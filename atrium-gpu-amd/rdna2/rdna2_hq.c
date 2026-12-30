@@ -739,6 +739,7 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 		v |= (HQ_ME << 5) | (q->pipe << 3) | q->queue;
 		gc1_w(sc, RLC_CP_SCHEDULERS, v);
 		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
+		sc->kiq_res = false;	/* a KIQ made anew was told nothing */
 	}
 	for (tries = 1; ; tries++) {
 		if ((sc->hq_try & 1) != 0 &&
@@ -1875,6 +1876,7 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 #define GFX10_MAX_HW_CONTEXTS	8	/* gfx_v10_0_gpu_early_init, GC 10.3 */
 #define PACKET3_MAP_QUEUES	0xa2
 #define PACKET3_UNMAP_QUEUES	0xa3
+#define PACKET3_SET_RESOURCES	0xa0
 /* struct v10_gfx_mqd (v10_structs.h), dword offsets. */
 #define MQD_BASE_ADDR		128
 #define MQD_BASE_ADDR_HI	129
@@ -2075,6 +2077,34 @@ rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
 }
 
 /*
+ * gfx10_kiq_set_resources: which compute queues the KIQ may map, once per KIQ,
+ * before the first of them. Without it the KIQ stood still on MAP_QUEUES
+ * (2026-12-30). One bit per queue, eight to a pipe, MEC1 first; not the KIQ's
+ * own (bit 0). hq_mtx held.
+ */
+static int
+kiq_set_resources(struct rdna2_softc *sc)
+{
+	uint32_t p[8] = { PACKET3(PACKET3_SET_RESOURCES, 6) };
+	u_int i;
+	int err;
+
+	if (sc->kiq_res)
+		return (0);
+	for (i = 0; i < RDNA2_HQ_PIPES; i++)
+		p[2] |= ((1u << rdna2_hq_queues(sc)) - 1) << (i * 8);
+	p[2] &= ~1u;
+	err = kiq_send(sc, p, nitems(p));
+	RDNA2_STEP("resources", p[2], err);
+	if (err == 0) {
+		sc->kiq_res = true;
+		device_printf(sc->dev, "hq: the KIQ took SET_RESOURCES, queue "
+		    "mask %#x\n", p[2]);
+	}
+	return (err);
+}
+
+/*
  * gfx10_kiq_map_queues for a compute queue (engine 0, ME field 0 is MEC1): the
  * CP loads the HQD from the MQD and activates it. If the KIQ does not answer, it
  * may still map the queue later, so the slot is not used again before a GPU
@@ -2090,6 +2120,13 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 
 	if (!sc->db_on)
 		return (ENXIO);
+	err = kiq_set_resources(sc);
+	if (err != 0) {
+		if (err == ETIMEDOUT && !rdna2_gfx_silent(sc, "SET_RESOURCES"))
+			hq_mark_bad(sc, q, "the KIQ did not take its resources",
+			    false);
+		return (err);
+	}
 	p[0] = PACKET3(PACKET3_MAP_QUEUES, 5);
 	p[1] = (q->queue << 13) | (q->pipe << 16) | (1u << 29);
 	p[2] = (uint32_t)q->db << 2;

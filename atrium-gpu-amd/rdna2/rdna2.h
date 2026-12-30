@@ -364,6 +364,7 @@ struct rdna2_softc {
 	u_int			hq_maps, hq_map_us;	/* hq_try 512: by the */
 	u_int			hq_unmaps, hq_unmap_us;	/* KIQ; the slowest */
 	u_int			hq_differs, hq_changed;	/* hq_try 1024 */
+	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
