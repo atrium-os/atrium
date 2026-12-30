@@ -1,5 +1,5 @@
 #!/bin/bash
-# next48, host side. Run it as: box run --who atrium-igpu -q alone --gpu --mem 14 --time 30m -- bash run.sh (box holds both locks). Six guests, one after another; each is a fresh start as on
+# next48, host side. Run it as: box run --who atrium-igpu -q alone --gpu --mem 14 --time 30m -- bash run.sh (box holds both locks). Seven guests, one after another; each is a fresh start as on
 # 2026-12-28. Everything is under $D and on disk as it happens: steps.log, host.log (per-CPU heartbeat), kernel.log, N/serial.log.
 set -u; H=$HOME/atrium-vm-amd64/igpu-tools/next48; cd $H; G="bash $H/guest.sh"; T=$HOME/atrium-vm-amd64/igpu-tools
 D=$HOME/atrium-vm-amd64/hang-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p $D
@@ -35,7 +35,7 @@ while read -r n m t r a <&3; do w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mk
   say "guest $n: the run"; timeout 900 $G run "DRY=${DRY:-} sh /root/next.sh $m $t $r $a > /root/next.txt 2>&1"; rc=$?
   $G get /root/next.txt $R/; $G get '/root/out/*' $R/; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
   # And the steps of the run itself: SMU messages, PSP commands and doorbells.
-  if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
+  if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; [ $t != 3 ] || echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
     [ "${DRY:-}" = 1 ] || ! echo " $X " | grep -q ' 0 ' || { say "guest $n: a kind of trail line is missing: stopped"; $G down $R; exit 1; }
     [ $a != try2d ] || [ "${DRY:-}" = 1 ] || grep -a -q '^@s .* waited us 10000' $R/trail.log || { say "guest $n: the wait never ran: stopped"; $G down $R; exit 1; }; fi
   say "$($G down $R)"; [ $rc = 0 ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }; state "after guest $n"; health $n
@@ -46,6 +46,7 @@ done 3< <([ "${DRY:-}" = 1 ] && echo "1 mod-trail3.ko 3 3 try2d" || cat <<L
 4 mod-trail3.ko 3 20 try2d
 5 mod-trail3.ko 3 20 base
 6 mod-trail3.ko 3 20 try2
+7 mod-trail3.ko 1 20 try2
 L
 )
 say "all guests ran and the host did not freeze"; echo $D

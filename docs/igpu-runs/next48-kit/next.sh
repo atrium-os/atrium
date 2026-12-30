@@ -13,7 +13,7 @@ one() { a=$1; n=$a$2; NR=$((NR+1)); G=; X=0; C=1
   [ $TR = - ] || kenv hw.atrium_rdna2.trail=$TR >/dev/null
   say "$n kldload"; kldload /boot/atrium/atrium_gpu_amd_rdna2.ko
   say "$n attach"; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || G=attach; sync; sleep 1
-  case $TR in -|0) ;; *) dmesg | grep -a -q "trail 1, " || G=trail;; esac
+  case $TR in -|0) ;; *) dmesg | grep -a -q "trail $TR, " || G=trail;; esac
   L=$(dmesg | grep -a -c "hq_try 0x$(printf %x $X): TEST"); [ $X = 0 ] || [ $L = 1 ] || G=try
   say "$n wait for GFXOFF"
   if [ $a = cgon ]; then sleep 1; else k=0; while [ "$(sysctl -n $N.gfxoff_allows)" -eq 0 ]; do k=$((k+1)); [ $k -gt 100 ] && { G=waits_off; break; }; sleep 0.1; done; sleep 1; fi

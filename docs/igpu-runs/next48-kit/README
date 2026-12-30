@@ -1,5 +1,5 @@
 next48: which register read hangs the host after a GFXOFF wake? Follows the freeze of 2026-12-30 16:24:44Z (../igpu-20261230T162226Z-hostfreeze).
-Six guests: try2d, base, try2, twice; 20 runs each (load, attach, wait for GFXOFF, one compute job, detach).
+Seven guests: try2d, base, try2, twice, then try2 at trail=1 (steps only, as in the run that froze); 20 runs each (load, attach, wait for GFXOFF, one compute job, detach).
   base   the driver as it was       try2   hq_try=2, the arm that froze       try2d  try2, with 10 ms more after the SMU's OK (wake_us)
 trail=3: every step; and from the wake to the next doorbell every register read ("@r" before, "." after) and GART entry written. Writes are not said.
 Each run also prints GRBM_CNTL at detach (0xff was set at attach): is it kept over a GFXOFF?

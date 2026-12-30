@@ -7,10 +7,10 @@ f459ca6331f5bdeb826c0cf231738e78  guest.sh
 93f50c37550d5ae78ed8f899d9eee2ed  healthtest.sh
 ad214e6dd0e0f279a38c5c14727bd4f8  hostrec
 95e5437e80d3ec670b75ac428de8054b  hostrec.c
-af52d842cd3d73eee4440519861046a2  mod-trail3.ko
-3e60916a5cbbfbf40a59b2dd6c784f8c  next.sh
-d8bc9d92d6ed0c02b21c8bff00efdb80  README
-03efa4ac19c32a1e00de49081a2ba2e7  run.sh
+638ab6a45df06b26f8cbb58c55619ae3  mod-trail3.ko
+134fb846b5149d42c7b0356e5ce209cf  next.sh
+d38e67fcf2ff7f700f366ba949ea13d8  README
+de3db48fa4145e00b1ed9ac24abd6af4  run.sh
 9294eebee79d69a661a74d0561d2df90  si-leftover
 e6563293775503213b5cf22164d4a0cc  syncer.py
 da3f18467cfd9c9423ec93a0916f64e8  trailer
