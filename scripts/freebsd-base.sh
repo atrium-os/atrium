@@ -36,8 +36,9 @@ KLP="${KLP:-$ROOT/atrium-klp/target/release/atrium-klp}"
 mk() {
     _obj="$1"; shift
     mkdir -p "$_obj"
-    # SYSROOT is one of FreeBSD's own names: with it set, headers are installed there.
-    env -u RUSTFLAGS -u SYSROOT CC="$L/clang" CXX="$L/clang++" CPP="$L/clang-cpp" MAKEOBJDIRPREFIX="$_obj" \
+    # SYSROOT and MEM (cloud-vm.sh's guest size) are FreeBSD's own names too: with them
+    # set, headers are installed elsewhere and libc++ does not install.
+    env -u RUSTFLAGS -u SYSROOT -u MEM CC="$L/clang" CXX="$L/clang++" CPP="$L/clang-cpp" MAKEOBJDIRPREFIX="$_obj" \
         XAR="$L/llvm-ar" XNM="$L/llvm-nm" XRANLIB="$L/llvm-ranlib" XSTRIPBIN="$L/llvm-strip" \
         XSIZE="$L/llvm-size" XSTRINGS="$L/llvm-strings" XOBJCOPY="$L/llvm-objcopy" \
         "$FBSD_SRC/tools/build/make.py" --cross-bindir="$L" TARGET="$TARGET" TARGET_ARCH="$TARGET_ARCH" \
