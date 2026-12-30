@@ -1,0 +1,5 @@
+next62: five guests, about 50 minutes. Replaces next60 and next61, which never ran.
+Guests 0-3 (quick, full, follow, silent): what has to pass before rdna2-vgq goes to main, on the branch with main merged in (mod-vgq.ko), gfxoff=0 and turns off by
+default; only silent's ki runs set gfxoff=1. The handover is compared with main's driver of today (mod-main.ko).
+Guest 4 (arms): the trial for the fault with gfxoff=1 (mod-trial.ko and si-leftover-trial, branch rdna2-gate-probe). It can freeze the host.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 110m -- env LIMIT=6400 bash run.sh   (crash recording on)
