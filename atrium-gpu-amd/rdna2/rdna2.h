@@ -703,6 +703,7 @@ struct rdna2_hq_range {
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 #define RDNA2_HQD_CONF		18
 struct rdna2_hq {
+	u_int		me;		/* 1 MEC1, 2 MEC2 (the KIQ, hq_try 512) */
 	u_int		pipe, queue, slot;
 	u_int		db;		/* doorbell, dwords into BAR2 */
 	void		*page[4];	/* ring, EOP, MQD, writeback */

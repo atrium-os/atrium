@@ -29,6 +29,16 @@
 #include <vm/pmap.h>
 
 #define HQ_ME			1
+/*
+ * hq_try 512: the KIQ on MEC2 pipe 1 queue 0, where amdgpu_gfx_kiq_acquire puts
+ * it, away from the queues it maps: on MEC1 pipe 0 queue 0 it never came back
+ * from unmapping pipe 0 queue 1 (2026-12-30). 2048 leaves it there, a control.
+ */
+#define HQ_KIQ_ME		2
+#define HQ_KIQ_PIPE		1
+/* CP_ME2_PIPE0_INT_CNTL follows CP_ME1_PIPE3_INT_CNTL. */
+#define HQ_INT_CNTL(q)		(CP_ME1_PIPE0_INT_CNTL + ((q)->me - 1) * 4 + \
+				    (q)->pipe)
 /* AMDGPU_NAVI10_DOORBELL_*: 64-bit doorbells, so dword index = 2 * n. */
 #define DB_MEC_RING0		0x003
 #define DB_USERQUEUE_END	0x08a
@@ -244,7 +254,7 @@ static void
 hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
     bool clients)
 {
-	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
+	u_int slot = q->kiq ? 0 : q->pipe + q->queue * RDNA2_HQ_PIPES;
 	int32_t blame = q->blame;
 	uint32_t uid = q->blame_uid;
 	bool ran = q->ran_gen == sc->gpu_resets + 1;
@@ -433,7 +443,7 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 		device_printf(sc->dev, "hq: write-pointer polling was off "
 		    "while idle %u times\n", sc->wptr_poll_offs);
 	rdna2_wptr_poll(sc, false);
-	for (p = 0; p < 4; p++)
+	for (p = 0; p < 8; p++)		/* ME1's four pipes, then ME2's */
 		gc_w(sc, CP_ME1_PIPE0_INT_CNTL + p,
 		    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + p) &
 		    ~TIME_STAMP_INT_ENABLE);
@@ -571,7 +581,7 @@ rdna2_hq_reread(struct rdna2_softc *sc, struct rdna2_hq *q)
 		return;
 	mtx_lock(&sc->hq_mtx);
 	if (q->live) {
-		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+		grbm_select(sc, q->me, q->pipe, q->queue, 0);
 		hqd_conf_read(sc, q, false);
 		grbm_select(sc, 0, 0, 0, 0);
 	}
@@ -613,7 +623,7 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	q->wptr = 0;
 	wmb();
 
-	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	grbm_select(sc, q->me, q->pipe, q->queue, 0);
 	/*
 	 * Never program an HQD that is still active: on the R9700 a write
 	 * pointer posted to a live HQD wedged CPF until a reset.
@@ -716,9 +726,9 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    pc, sr, gs);
 	}
 	grbm_select(sc, 0, 0, 0, 0);
-	/* gfx_v10_0_set_compute_eop_interrupt_state(1, pipe, enable). */
-	gc_w(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe,
-	    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe) | TIME_STAMP_INT_ENABLE);
+	/* gfx_v10_0_set_compute_eop_interrupt_state(me, pipe, enable). */
+	gc_w(sc, HQ_INT_CNTL(q), gc_r(sc, HQ_INT_CNTL(q)) |
+	    TIME_STAMP_INT_ENABLE);
 	if ((v & 1) == 0)
 		err = EIO;
 	return (err);
@@ -736,10 +746,13 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 		/* gfx_v10_0_kiq_setting: the RLC learns which HQD is the KIQ. */
 		uint32_t v = gc1_r(sc, RLC_CP_SCHEDULERS) & 0xffffff00u;
 
-		v |= (HQ_ME << 5) | (q->pipe << 3) | q->queue;
+		v |= (q->me << 5) | (q->pipe << 3) | q->queue;
 		gc1_w(sc, RLC_CP_SCHEDULERS, v);
 		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
 		sc->kiq_res = false;	/* a KIQ made anew was told nothing */
+		device_printf(sc->dev, "hq: KIQ on ME %u pipe %u queue %u, "
+		    "RLC_CP_SCHEDULERS %#x\n", q->me, q->pipe, q->queue,
+		    gc1_r(sc, RLC_CP_SCHEDULERS));
 	}
 	for (tries = 1; ; tries++) {
 		if ((sc->hq_try & 1) != 0 &&
@@ -790,7 +803,13 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	q->queue = queue;
 	q->kiq = kind == 1;
 	q->gfx = kind == 2;
+	q->me = HQ_ME;
 	q->slot = q->gfx ? RDNA2_HQ_GFX_SLOT : pipe * RDNA2_HQ_QUEUES + queue;
+	/* Its slot (pages, doorbell, and MEC1's place 0.0) stays its own. */
+	if (q->kiq && (sc->hq_try & (512 | 2048)) == 512) {
+		q->me = HQ_KIQ_ME;
+		q->pipe = HQ_KIQ_PIPE;
+	}
 	q->db = q->gfx ? DB_GFX_RING0 * 2 : (DB_MEC_RING0 + q->slot) * 2;
 	CTASSERT(DB_MEC_RING0 + RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES <=
 	    DB_USERQUEUE_END);
@@ -917,8 +936,8 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 {
 	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
 	struct rdna2_hq *q;
-	u_int slot, same = 0;
-	uint32_t own, past;
+	u_int i, slot = 0, same = 0;
+	uint32_t own, past, act, deq, bell;
 	int err = 0, inject;
 
 	if (n == 0) {
@@ -930,8 +949,16 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
 	inject = sc->inject;
 	sc->inject &= ~RDNA2_INJECT_HQD_STUCK;	/* meant for a client's stop */
-	for (slot = 1; slot < n; slot++) {	/* 0 is the KIQ's */
-		if (slot == n - 1 && (inject & RDNA2_INJECT_SLOT_FAIL) != 0)
+	for (i = 1; i < n; i++) {	/* slot 0 is the KIQ's */
+		slot = i;
+		/* hq_try 4096, a control: pipe 0's queues come last. */
+		if ((sc->hq_try & 4096) != 0) {
+			const u_int off = n - (n / RDNA2_HQ_PIPES - 1);
+
+			slot = i >= off ? (i - off + 1) * RDNA2_HQ_PIPES :
+			    i + (i - 1) / (RDNA2_HQ_PIPES - 1);
+		}
+		if (i == n - 1 && (inject & RDNA2_INJECT_SLOT_FAIL) != 0)
 			err = EIO;
 		else
 			err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
@@ -941,11 +968,17 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 		mtx_lock(&sc->hq_mtx);
 		own = hq_probe_base(sc, q->pipe, q->queue);
 		past = hq_probe_base(sc, q->pipe, q->queue + 4);
+		grbm_select(sc, q->me, q->pipe, q->queue, 0);
+		act = gc_r(sc, CP_HQD_ACTIVE);
+		deq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST);
+		bell = gc_r(sc, CP_HQD_PQ_DOORBELL_CONTROL);
+		grbm_select(sc, 0, 0, 0, 0);
 		mtx_unlock(&sc->hq_mtx);
 		same += own == past;
 		device_printf(sc->dev, "hq: slot check: pipe %u queue %u PQ_BASE "
-		    "%#x; queue %u reads %#x\n", q->pipe, q->queue, own,
-		    q->queue + 4, past);
+		    "%#x; queue %u reads %#x; doorbell %u, control %#x, ACTIVE "
+		    "%#x, DEQUEUE_REQUEST %#x\n", q->pipe, q->queue, own,
+		    q->queue + 4, past, q->db, bell, act, deq);
 		rdna2_hq_stop(sc, q);
 		rdna2_hq_free(q);
 		if (sc->hq_bad != 0) {
@@ -1548,7 +1581,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			rdna2_hq_report(sc, q, "after the kill");
 		return (err);
 	}
-	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	grbm_select(sc, q->me, q->pipe, q->queue, 0);
 	err2 = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 	grbm_select(sc, 0, 0, 0, 0);
 	(void)rdna2_rlc_safe_mode(sc, false);
@@ -1692,7 +1725,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			goto out;
 		}
 	}
-	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	grbm_select(sc, q->me, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
 		beside = rdna2_turn_beside(sc, q);
@@ -1700,7 +1733,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
 		sq_kill_vmid(sc, q->vmid, q);
-		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+		grbm_select(sc, q->me, q->pipe, q->queue, 0);
 		if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
 			atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
 		if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
@@ -1845,7 +1878,7 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 		return;
 	}
 	mtx_lock(&sc->hq_mtx);
-	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	grbm_select(sc, q->me, q->pipe, q->queue, 0);
 	for (i = 0; i < nitems(regs); i++)
 		v[i] = gc_r(sc, regs[i].r);
 	grbm_select(sc, 0, 0, 0, 0);
@@ -2141,7 +2174,7 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 			hq_mark_bad(sc, q, "the KIQ did not map it", false);
 		return (err);
 	}
-	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	grbm_select(sc, q->me, q->pipe, q->queue, 0);
 	active = gc_r(sc, CP_HQD_ACTIVE);
 	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
 	if ((sc->hq_try & 1024) != 0 && (active & 1) != 0)
@@ -2152,9 +2185,9 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    "MAP_QUEUES\n", q->pipe, q->queue);
 		return (EIO);
 	}
-	/* gfx_v10_0_set_compute_eop_interrupt_state(1, pipe, enable). */
-	gc_w(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe,
-	    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe) | TIME_STAMP_INT_ENABLE);
+	/* gfx_v10_0_set_compute_eop_interrupt_state(me, pipe, enable). */
+	gc_w(sc, HQ_INT_CNTL(q), gc_r(sc, HQ_INT_CNTL(q)) |
+	    TIME_STAMP_INT_ENABLE);
 	sc->hq_maps++;
 	sc->hq_map_us = MAX(sc->hq_map_us, (u_int)sbttous(sbinuptime() - t0));
 	return (0);
@@ -2183,7 +2216,7 @@ hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 			(void)rdna2_gfx_silent(sc, "an unmap");
 		return (err);
 	}
-	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	grbm_select(sc, q->me, q->pipe, q->queue, 0);
 	for (us = 0; us < 10000; us++) {
 		if ((gc_r(sc, CP_HQD_ACTIVE) & 1) == 0)
 			break;

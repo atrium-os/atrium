@@ -1,0 +1,7 @@
+next55 (2026-12-31): a short run, GFXOFF never allowed (hq_try 32), about 8 minutes.
+next54: the KIQ (MEC1 pipe 0 queue 0) mapped 4 compute queues and unmapped 1.0, 2.0 and 3.0, but never came back from unmapping 0.1.
+That one was at once the first on its own pipe, the first with queue number 1 and the fourth in a row.
+Guest 0: the KIQ on MEC2 pipe 1 queue 0, as Linux places it (GC 10.3.6: num_mec 2); all 15 compute slots mapped and unmapped; one job on a new queue, 60 on an existing one.
+Guest 1: seven rounds of pgon3 (old setup, loses the job) and pgmap3 (new setup).
+Guest 2, the control: the KIQ on MEC1 again, pipe 0's queues last. It stops at 0.1 (13th): its own pipe is the cause. At 1.1 (4th): the queue number or the count is.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 45m -- env LIMIT=2700 bash run.sh. capture.sh on first, off after.
