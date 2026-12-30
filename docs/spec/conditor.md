@@ -429,6 +429,30 @@ takes links, so one opens only once an app that takes its kind is installed. The
 
 `scripts/installer-apps-vm-check.sh` checks it from an empty disk.
 
+### 5.9 The screen of an installed system (as built 2026-12-30)
+
+Without a driver for the graphics card, frescod draws on the screen as the firmware set it up (§2.2). The base
+payload carries `atrium_bootfb.ko` (`scripts/bootfb-kmod.sh`), and the builder refuses a login screen without it.
+`conditord` lists it in `kld_list` rather than in the boot loader's file, so the kernel checks its signature, and
+refuses an unsigned one before the disk is made to boot. FreeBSD's own `vtgpu` is turned off: it would take the
+firmware's screen away in a virtual machine and give Atrium none.
+
+**The text console is on the same screen.** `vt(4)` paints on that memory whenever something writes to its front
+window, and USB and I2C keyboards type into that window as well as into Tactus. Before this step the front window
+was `ttyv0`, with a login on it: what a person typed on the desktop, their passcode too, was also typed there as a
+login name. Now `atrium-platform` puts `ttyv8` in front before the desktop draws: it has no login and nothing
+writes on it. `atrium-tactus-console` holds it while Tactus is up, drops what is typed there, and has the console
+give bare key codes, which also turns its shortcuts off (Alt-F1, Ctrl-Alt-Del). When Tactus is down the shortcuts
+work again, and Alt-F1 leads to a text login. A kernel panic still shows, because the kernel puts its own window
+in front. `moused` is not started for USB mice: the console would draw a second pointer.
+
+A service whose manifest mounts a folder of `/var/run/atrium` does not start unless
+`platform/etc/atrium-platform.mtree` makes that folder, even if the service that uses it is not in the image:
+frescod stopped starting on installed systems when it gained `gpu-broker-compositor`, and only this check showed it.
+
+Checked by `scripts/installer-apps-vm-check.sh`, whose pictures come from the machine's screen, outside the guest
+(`vaahana x86-sys --framebuffer`).
+
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 
 ### 6.1 Encryption Architecture

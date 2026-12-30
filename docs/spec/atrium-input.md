@@ -113,7 +113,10 @@ FreeBSD's `hidbus(4)` sits under USB HID (`usbhid`) and I2C HID
 attach), and `hidraw(4)` exposes every top-level collection as
 `/dev/hidraw<N>` with `HIDIOCGRDESC` for its descriptor. Reading
 hidraw runs alongside the kernel's own drivers (`hkbd`, `hms`,
-`hmt`), which keep feeding the console. This is the main source and
+`hmt`), which keep feeding the console; so that a passcode is not also
+typed into a text login there, tactus-console keeps a text screen
+without one in front while tactusd is up ([conditor.md](conditor.md)
+§5.9). This is the main source and
 replaces rev. 1's `uhid(4)`, which is USB-only.
 
 Tactus parses the descriptor in full (generalising `consumer.rs`:
