@@ -726,6 +726,8 @@ mod tests {
         std::fs::create_dir_all(d.join("game")).unwrap();
         make(&d, "game", "2-b", "one").unwrap();
         assert!(make(&d, "game", "2-b", "two").is_err());
+        let mode = |path: &str| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(d.join(path)).unwrap().permissions()) & 0o777;
+        assert_eq!((mode("game/levels"), mode("game/levels/2-b.toml")), (0o775, 0o664), "the workspace's own to change");
         assert_eq!(std::fs::read_to_string(d.join("game/levels/2-b.toml")).unwrap(), "one");
         let long = "x".repeat(LONGEST + 1);
         for name in ["", ".", "..", "a/b", "A", "a b", "a.toml", long.as_str()] {

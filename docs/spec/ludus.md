@@ -4439,7 +4439,10 @@ first level is Run and begins there.
 **The keys after a game ends.** The guest showed a name typed into the picture instead of its field: when a
 window that has the focus goes, frescod gave the focus to whatever was topmost, which could be a scene in a
 slot of another window, and no press on that window took it back. It now falls to the topmost window that is
-in no slot, no pop-up and no notification (`Compositor::next_focus`).
+in no slot, is not hidden, no pop-up and no notification (`Compositor::next_focus`). The guest showed two
+things more: the line that says a level isn't saved stood above the lists and moved them as a piece was
+placed, so the next press met another row (it is at the foot now); and a new level's file and folder were
+not the workspace's group's to write, so another tool of the same person could not change them.
 
 **Left out.** The panel changes the leading thing alone. A piece is not dragged out of the list into the
 picture. Levels are not renamed, moved in their order or removed in Artifex: that is done to their files.

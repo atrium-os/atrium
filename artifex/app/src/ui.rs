@@ -2478,7 +2478,14 @@ mod tests {
         s.level.as_mut().unwrap().art = Some(Art { rows: vec![offer(None, 0), offer(Some("lid"), 1), bad], ..Default::default() });
         state.set(s.clone());
         app.tick();
-        assert_eq!(press(&mut app, SECOND_ART), [Act::LevelPiece("art/yard.glb".into(), Some("lid".into()))]);
+        // Placing one leaves the level unsaved, and the rows where they are.
+        for unsaved in [false, true] {
+            s.level.as_mut().unwrap().unsaved = unsaved;
+            state.set(s.clone());
+            app.tick();
+            assert_eq!(press(&mut app, SECOND_ART), [Act::LevelPiece("art/yard.glb".into(), Some("lid".into()))]);
+        }
+        assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content.contains("changes that"))));
         let y = row(&app, "art/yard.glb");
         assert_eq!(press(&mut app, (150.0, y)), [Act::LevelPiece("art/yard.glb".into(), None)]);
         let y = row(&app, "bad.gltf: no JSON");

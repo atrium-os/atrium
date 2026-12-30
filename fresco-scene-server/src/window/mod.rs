@@ -1284,7 +1284,7 @@ impl Compositor {
     /// press (or its parent) gives them, within its parent (`embed_focus`):
     /// with the focus itself it would keep them from a press on the parent.
     fn next_focus(&self) -> Option<WindowId> {
-        let can = |&id: &WindowId| id != 0 && !self.is_notification(id) && self.windows.get(&id).is_some_and(|w| w.popup.is_none() && w.slot.is_none());
+        let can = |&id: &WindowId| id != 0 && !self.is_notification(id) && self.windows.get(&id).is_some_and(|w| !w.hidden && w.popup.is_none() && w.slot.is_none());
         self.z_order.iter().rev().copied().find(can).or_else(|| self.windows.contains_key(&0).then_some(0))
     }
 
@@ -2989,6 +2989,18 @@ mod notification_tests {
             c.press_focus(p);
             assert_eq!(c.keyboard_window(), p as u32, "a press in the parent has the keys there");
         }
+    }
+
+    #[test]
+    fn the_focus_of_a_window_that_goes_falls_to_no_hidden_one() {
+        let mut c = Compositor::new();
+        let seen = c.create(1, (400, 300));
+        let kept = c.create(2, (400, 300));
+        let gone = c.create(3, (100, 100));
+        c.raise(gone);
+        c.set_hidden(kept, true);
+        assert!(c.destroy(gone, 3));
+        assert_eq!(c.focus, Some(seen));
     }
 
     #[test]

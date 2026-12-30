@@ -894,12 +894,13 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
         icon(ctx, x0 + em(16.0), y + em(8.0), phosphor::WARNING, 14.0, t.warning_fg());
         y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
     }
+    let mut foot = level_panel(v, area).0.h();
     if v.unsaved {
-        y += para(ctx, x0 + em(16.0), y + em(8.0), &format!("{} has changes that aren't saved. Ctrl+S saves them.", v.file()),
-                  lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
+        // Under the list, whose rows stay where they are when it comes.
+        foot += em(40.0);
+        para(ctx, x0 + em(16.0), y1 - foot + em(12.0), &format!("{} has changes that aren't saved. Ctrl+S saves them.", v.file()),
+             lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2);
     }
-
-    let foot = level_panel(v, area).0.h();
     level_said(ctx, v, state, field, q, area);
 
     if v.error.is_none() || v.art.is_some() {

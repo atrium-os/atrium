@@ -116,7 +116,8 @@ ran "a new level is a new file, and a Run begins with the level on show" "
     a_new_level_is_a_new_file_and_nothing_is_written_over_or_through
     a_new_level_is_named_and_a_piece_is_picked_from_the_art_in_the_level_view
     an_editor_says_where_the_game_begins_or_is_not_waited_for
-    the_focus_of_a_window_that_goes_falls_to_no_slots_child"
+    the_focus_of_a_window_that_goes_falls_to_no_slots_child
+    the_focus_of_a_window_that_goes_falls_to_no_hidden_one"
 ran "a running game that is followed is seen in the editor as it plays, and the level stands again once it is left" \
     "a_followed_game_is_seen_as_it_plays_and_the_level_stands_again_once_it_is_left"
 ran "a cooked level is taken out of a workspace by its hashes, and no link, pipe or excess" \
