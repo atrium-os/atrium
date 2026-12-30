@@ -73,7 +73,7 @@ pub struct Pack {
 
 impl Pack {
     /// What its entry says. Nothing if it can't be read here.
-    fn new(entry: &[u8; 64]) -> Option<Pack> {
+    pub(crate) fn new(entry: &[u8; 64]) -> Option<Pack> {
         let flags = u32_at(entry, FLAGS)?;
         Pack::lies(entry).filter(|_| flags & FOR_A_GROUP == 0)
     }
@@ -265,6 +265,25 @@ impl Pack {
         geom_from_header(blocks.block(head)?, bytes).map_err(|_| bad)
     }
 
+    /// The name of the blob that is this one of its index, if it has so
+    /// many.
+    pub(crate) fn name_of<D: Disk>(
+        self,
+        blocks: &mut Blocks<'_, D>,
+        roots: &Roots,
+        number: u32,
+    ) -> Result<Option<Hash>, Wrong> {
+        let bad = damaged("a pack's index", self.start);
+        let all = self.geometry(blocks, roots)?;
+        if number >= all.blob_count {
+            return Ok(None);
+        }
+        let mut name = [0; 32];
+        let at = entry_at(&all, number).ok_or(bad)?;
+        self.bytes(blocks, roots, at, &mut name)?;
+        Ok(Some(name))
+    }
+
     /// Where in it the blob of this name is, and how long it is. Only what
     /// is on the way of the search is read of the index, which can be
     /// large.
@@ -279,9 +298,7 @@ impl Pack {
         let (mut low, mut high) = (0u32, all.blob_count);
         while low < high {
             let middle = low.midpoint(high);
-            let size = u64::try_from(PACK_INDEX_ENTRY_SIZE).map_err(|_| bad)?;
-            let at = u64::from(middle).checked_mul(size);
-            let at = at.and_then(|at| at.checked_add(all.index_off)).ok_or(bad)?;
+            let at = entry_at(&all, middle).ok_or(bad)?;
             let mut entry = [0u8; PACK_INDEX_ENTRY_SIZE];
             self.bytes(blocks, roots, at, &mut entry)?;
             let has = entry.get(..name.len()).ok_or(bad)?;
@@ -301,6 +318,26 @@ impl Pack {
         }
         Ok(None)
     }
+}
+
+/// Where in a pack this entry of its index is.
+fn entry_at(all: &Geometry, number: u32) -> Option<u64> {
+    let size = u64::try_from(PACK_INDEX_ENTRY_SIZE).ok()?;
+    u64::from(number)
+        .checked_mul(size)?
+        .checked_add(all.index_off)
+}
+
+/// The name of the pack in which the blob of this name is found.
+///
+/// # Errors
+/// [`Wrong`].
+pub(crate) fn holds<D: Disk>(
+    blocks: &mut Blocks<'_, D>,
+    roots: &Roots,
+    name: &Hash,
+) -> Result<Option<[u8; 16]>, Wrong> {
+    Ok(finds(blocks, roots, name)?.map(|(pack, _)| pack))
 }
 
 /// Read the blob of this name into `into`, from the pack that is being
@@ -324,7 +361,7 @@ pub fn blob<D: Disk>(
             return Ok(length);
         }
     }
-    let (pack, at, length) =
+    let (_, (pack, at, length)) =
         finds(blocks, roots, name)?.ok_or(damaged("a blob is gone", number))?;
     let length = usize::try_from(length).ok();
     let to = length.and_then(|length| into.get_mut(..length));
@@ -336,13 +373,16 @@ pub fn blob<D: Disk>(
     Ok(to.len())
 }
 
-/// The pack with this blob, where in it, and how long it is. What is
+/// A pack with a blob, where in it that is, and how long.
+type Place = (Pack, u64, u32);
+
+/// The pack with this blob, its name, where in it, and how long it is. What is
 /// damaged beside it is no matter, unless it is found nowhere.
 fn finds<D: Disk>(
     blocks: &mut Blocks<'_, D>,
     roots: &Roots,
     name: &Hash,
-) -> Result<Option<(Pack, u64, u32)>, Wrong> {
+) -> Result<Option<([u8; 16], Place)>, Wrong> {
     let mut damage = None;
     // The table of blobs is a help that may be out of date.
     let mut looked = None;
@@ -353,7 +393,7 @@ fn finds<D: Disk>(
             if let Some(entry) = entry.flatten() {
                 let found = beside(within(blocks, roots, name, &entry), &mut damage)?;
                 if let Some(found) = found.flatten() {
-                    return Ok(Some(found));
+                    return Ok(Some((pack, found)));
                 }
             }
         }
@@ -363,7 +403,7 @@ fn finds<D: Disk>(
         if looked != Some(pack) {
             let found = beside(within(blocks, roots, name, &entry), &mut damage)?;
             if let Some(found) = found.flatten() {
-                return Ok(Some(found));
+                return Ok(Some((pack, found)));
             }
         }
         last = Some(pack);
@@ -388,7 +428,7 @@ fn within<D: Disk>(
     roots: &Roots,
     name: &Hash,
     entry: &[u8; 64],
-) -> Result<Option<(Pack, u64, u32)>, Wrong> {
+) -> Result<Option<Place>, Wrong> {
     let Some(pack) = Pack::new(entry) else {
         return Ok(None);
     };

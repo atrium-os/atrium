@@ -3,13 +3,15 @@
 
 use crate::calls::*;
 use crate::names::{is_name, names};
-use crate::{damaged, words, Allowed, Damage, Facts, How, Kind, Run, Volume, Wrong};
+use crate::{damaged, words, Allowed, Damage, Facts, Held, How, Kind, Run, Volume, Wrong};
 use columen_rt::badge::InstanceBadge;
 
 /// How many files an instance may have open.
 pub const MOST_OPEN: usize = 32;
 /// How often a call may read from the disk.
 pub const READS_A_CALL: u32 = 1024;
+/// And one step of tending: others wait for it.
+pub const READS_A_STEP: u32 = 256;
 /// And all calls of a client in a second.
 pub const READS_A_SECOND: u32 = 4096;
 
@@ -99,6 +101,24 @@ impl<N: Copy, D: Copy> Client<N, D> {
         since: 0,
         spent: 0,
     };
+
+    /// How often it may read from the disk in this second.
+    fn left(&mut self, now: u64, second: u64) -> u32 {
+        if now.saturating_sub(self.since) >= second {
+            self.since = now;
+            self.spent = 0;
+        }
+        READS_A_SECOND.saturating_sub(self.spent)
+    }
+
+    /// What it has open.
+    fn held(&self) -> impl Iterator<Item = Held<'_, N, D>> {
+        self.open.iter().filter_map(|open| match &open.what {
+            Some(What::File(node)) => Some(Held::Node(node)),
+            Some(What::Draft(draft)) => Some(Held::Draft(draft)),
+            Some(What::Lost) | None => None,
+        })
+    }
 
     /// What has this number.
     fn what(&mut self, number: u64) -> Option<&mut What<N, D>> {
@@ -283,6 +303,9 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
         room: &mut [u64; ROOM],
     ) -> Result<usize, No> {
         let badge = InstanceBadge::from_raw(request.badge);
+        if request.label == TEND {
+            return self.tends(volume, badge, request.count, now, room);
+        }
         if !badge.may(MAY_READ) {
             return Err(No::Refused);
         }
@@ -296,11 +319,7 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
         let has = |pen: &usize| self.clients.iter().any(|client| client.pen == Some(*pen));
         let pen = (0..volume.pens()).find(|pen| !has(pen));
         let client = self.clients.get_mut(row).ok_or(No::Full)?;
-        if now.saturating_sub(client.since) >= second {
-            client.since = now;
-            client.spent = 0;
-        }
-        let left = READS_A_SECOND.saturating_sub(client.spent);
+        let left = client.left(now, second);
         volume.begins(Allowed {
             reads: left.min(READS_A_CALL),
             until: now.saturating_add(second / 2),
@@ -316,6 +335,41 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
             volume,
         };
         one.does(shares, request, room)
+    }
+
+    /// One step of freeing what nobody has.
+    fn tends<V: Volume<Node = N, Draft = D>>(
+        &mut self,
+        volume: &mut V,
+        badge: InstanceBadge,
+        count: usize,
+        now: u64,
+        room: &mut [u64; ROOM],
+    ) -> Result<usize, No> {
+        if !badge.may(MAY_TEND) || count != 0 {
+            return Err(No::Refused);
+        }
+        let second = self.second;
+        let (row, pen) = self.row(badge, now)?;
+        if let Some(pen) = pen {
+            volume.drops(pen);
+        }
+        let client = self.clients.get_mut(row).ok_or(No::Full)?;
+        if client.left(now, second) < READS_A_STEP {
+            return Err(Wrong::TooMuch.into());
+        }
+        volume.begins(Allowed {
+            reads: READS_A_STEP,
+            until: now.saturating_add(second / 2),
+        });
+        let more = volume.tends(self.clients.iter().flat_map(Client::held));
+        if let Some(client) = self.clients.get_mut(row) {
+            client.spent = client.spent.saturating_add(volume.reads());
+        }
+        if let Some(word) = room.get_mut(1) {
+            *word = more?.into();
+        }
+        Ok(2)
     }
 }
 

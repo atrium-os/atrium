@@ -455,6 +455,18 @@ impl Files {
         self.change(k, MOVE, words, now).map(drop)
     }
 
+    /// Have the store go on for one step with freeing what nobody needs any
+    /// more. Whether there is more to do at once. The way to it needs the
+    /// right [`MAY_TEND`].
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn tend<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<bool, No> {
+        let answer = self.ask(k, (TEND, &[]), now)?;
+        let more = answer.word(k, 1).ok_or(No::Answer(answer.label))?;
+        Ok(more != 0)
+    }
+
     /// It is not needed any more.
     ///
     /// # Errors

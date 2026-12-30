@@ -60,6 +60,9 @@ pub const REMOVE: u16 = 13;
 /// the length of the first path, that of the second, the first path, and
 /// from a new word on the second. Answer: the epoch.
 pub const MOVE: u16 = 14;
+/// Go on for one step with freeing what nobody needs any more. No words.
+/// Answer: the epoch, and 1 if there is more to do at once, else 0.
+pub const TEND: u16 = 15;
 
 /// There may be nothing of the new name yet.
 pub const NEW: u64 = 0;
@@ -115,6 +118,8 @@ pub const NOT_EMPTY: u16 = 14;
 pub const MAY_READ: u32 = 1;
 /// And to change what is in the client's own directory.
 pub const MAY_WRITE: u32 = 2;
+/// To have the store free what nobody needs any more, and nothing else.
+pub const MAY_TEND: u32 = 4;
 /// The bits of a badge's rights that say which place of the store's table
 /// is the client's own directory.
 const PLACE_AT: u32 = 8;

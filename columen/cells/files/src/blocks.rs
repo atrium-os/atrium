@@ -175,6 +175,14 @@ impl<'m, D: Disk> Blocks<'m, D> {
         self.reads
     }
 
+    /// Whether more than this part of what the call may cost is left.
+    #[must_use]
+    pub fn has_left(&self, part: u32) -> bool {
+        let left =
+            |most: u32, used: u32| most.saturating_sub(used) > most.checked_div(part).unwrap_or(0);
+        left(self.allowed.reads, self.reads) && left(MOST_STEPS, self.steps)
+    }
+
     /// Count a step of this call.
     ///
     /// # Errors

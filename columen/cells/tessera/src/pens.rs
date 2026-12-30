@@ -26,6 +26,8 @@ pub const PIECE: NonZeroU64 = NonZeroU64::new(1 << 16).unwrap();
 /// How many pieces a list has.
 const LIST: usize = 256;
 const LIST_64: u64 = 256;
+/// How many pieces four pens may have that no content names yet.
+pub(crate) const HELD_BY_PENS: usize = 4 * LIST;
 /// How many lists a file may have: as many as one tree names.
 const LISTS: u64 = 6500;
 const _: () = assert!(6500 * TREE_RECORD_SIZE + MANIFEST_HEADER_SIZE < MOST_MANIFEST);
@@ -71,6 +73,11 @@ impl Draft {
         (self.content, self.size, self.leaf)
     }
 
+    /// Whether all that was written of it is there in this life.
+    pub(crate) fn is_of(&self, life: u64) -> bool {
+        self.life.is_none_or(|of| of == life)
+    }
+
     /// It is one of the file that it was kept as.
     pub(crate) fn kept(&mut self) {
         self.began = self.content;
@@ -106,6 +113,8 @@ pub struct Pen {
     /// Which list `new` is about, if it has anything.
     list: Option<u64>,
     new: [Piece; LIST],
+    /// The life in which they were put somewhere, as [`Draft`] has it.
+    life: Option<u64>,
 }
 
 impl Pen {
@@ -119,10 +128,24 @@ impl Pen {
         used: false,
         list: None,
         new: [Piece::Same; LIST],
+        life: None,
     };
 
     pub(crate) fn bytes(&self) -> &[u8] {
         self.bytes.get(..self.have).unwrap_or(&[])
+    }
+
+    /// The pieces that it has put somewhere and no content names yet, if
+    /// they are there in this life.
+    pub(crate) fn pieces(&self, life: u64) -> impl Iterator<Item = &Hash> {
+        let there = self.life == Some(life);
+        self.new
+            .iter()
+            .filter(move |_| there)
+            .filter_map(|is| match is {
+                Piece::Is(name) => Some(name),
+                _ => None,
+            })
     }
 
     /// Have nothing.
@@ -136,6 +159,7 @@ impl Pen {
     fn folded(&mut self) {
         self.list = None;
         self.new.fill(Piece::Same);
+        self.life = None;
     }
 
     /// This piece is that now.
@@ -418,6 +442,7 @@ impl<D: Disk> Tessera<'_, D> {
         };
         let has = self.pen(pen)?;
         has.says(number, is);
+        has.life = draft.life;
         has.changed = false;
         Ok(())
     }

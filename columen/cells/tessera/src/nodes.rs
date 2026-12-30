@@ -35,6 +35,8 @@ pub struct Nodes {
     /// it began with.
     kept: Map,
     keeps: bool,
+    /// Those that the collector has walked.
+    known: Map,
     /// How many are not taken.
     free: u64,
     /// Where to look for a free one.
@@ -78,6 +80,7 @@ impl Nodes {
         snapshots: [0; WORDS],
         kept: [0; WORDS],
         keeps: false,
+        known: [0; WORDS],
         free: 0,
         from: 0,
         end: 0,
@@ -255,6 +258,20 @@ impl Nodes {
     /// The state of the last commit is needed until [`Self::lets_go`].
     pub fn keeps(&mut self) {
         self.keeps = true;
+        self.known.fill(0);
+    }
+
+    /// Whether all that this node leads to was walked since then.
+    #[must_use]
+    pub fn is_known(&self, block: u64) -> bool {
+        self.number(block).is_some_and(|n| has(&self.known, n))
+    }
+
+    /// It was.
+    pub fn knows(&mut self, block: u64) {
+        if let Some(number) = self.number(block) {
+            set(&mut self.known, number);
+        }
     }
 
     /// See [`Self::keeps`].

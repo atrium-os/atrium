@@ -8,7 +8,7 @@ use crate::pens::{Draft, Pen};
 use crate::tree::INODES;
 use columen_files::blocks::{Blocks, Disk};
 use columen_files::calls::END;
-use columen_files::{damaged, Allowed, Facts, How, Kind, Run, Time, Volume, Wrong};
+use columen_files::{damaged, Allowed, Facts, Held, How, Kind, Run, Time, Volume, Wrong};
 use core::ops::Range;
 use tessera_decode::codec::{superblock, superblock_layout};
 use tessera_decode::le::{range, u16_at, u32_at, u64_at};
@@ -64,6 +64,8 @@ pub(crate) mod inode_at {
     pub const LINKS: usize = 64;
     pub const FLAGS: usize = 68;
     pub const CONTENT: usize = 72;
+    /// The name of a blob with attributes.
+    pub const MORE: usize = 104;
     pub const DOMAIN: usize = 136;
 }
 
@@ -754,6 +756,13 @@ impl<D: Disk> Volume for Tessera<'_, D> {
         time: Time,
     ) -> Result<(), Wrong> {
         self.renames_node(name, new, how, time)
+    }
+
+    fn tends<'a>(
+        &mut self,
+        held: impl Iterator<Item = Held<'a, Node, Draft>>,
+    ) -> Result<bool, Wrong> {
+        self.collects(held)
     }
 }
 

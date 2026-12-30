@@ -5,6 +5,7 @@
 //! new state is on the disk for certain, the older superblock is written
 //! over with it.
 
+use crate::collector::Collector;
 use crate::making::{Made, Making, What, MOST_BLOCKS};
 use crate::names::Sorting;
 use crate::nodes::Nodes;
@@ -103,6 +104,7 @@ pub struct Desk {
     /// The way to where the walk is, and how long it is.
     way: [(u64, u32); DEEPEST],
     depth: usize,
+    pub(crate) collector: Collector,
     /// Pairs of runs that the next commit makes one.
     joined: [Option<(Run, Run)>; JOINED],
     made: Option<Made>,
@@ -146,6 +148,7 @@ impl Desk {
         stage: Stage::Nothing,
         way: [(0, 0); DEEPEST],
         depth: 0,
+        collector: Collector::NONE,
         joined: [None; JOINED],
         made: None,
         closed: None,
@@ -176,7 +179,7 @@ impl Desk {
             .unwrap_or([0; 16])
     }
 
-    fn word(&self, at: usize) -> u64 {
+    pub(crate) fn word(&self, at: usize) -> u64 {
         u64_at(&self.superblock, at).unwrap_or(0)
     }
 
@@ -188,6 +191,7 @@ impl Desk {
     /// The volume is not as it is known here: all of that is forgotten.
     pub(crate) fn forgets(&mut self) {
         self.stage = Stage::Nothing;
+        self.collector.stops();
         self.loses();
     }
 
@@ -512,6 +516,7 @@ impl<D: Disk> Tessera<'_, D> {
         change: impl FnOnce(&mut Self) -> Result<T, Wrong>,
     ) -> Result<T, Wrong> {
         self.prepares()?;
+        self.makes_way();
         self.deletes = deletes;
         if let Some(desk) = self.desk.as_mut() {
             desk.full = false;

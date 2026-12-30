@@ -116,6 +116,15 @@ pub struct Allowed {
     pub until: u64,
 }
 
+/// What a client has open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Held<'a, N, D> {
+    /// Something that was found.
+    Node(&'a N),
+    /// A draft.
+    Draft(&'a D),
+}
+
 /// The time of a change, in nanoseconds since 1970, by whoever makes it.
 pub type Time = u64;
 
@@ -283,6 +292,23 @@ pub trait Volume {
         _how: How,
         _time: Time,
     ) -> Result<(), Wrong> {
+        Err(ONLY_READ)
+    }
+
+    /// Go on for one step with freeing what nobody needs. `held` is all
+    /// that anybody has open, whose content is needed. Whether there is
+    /// more to do at once.
+    ///
+    /// # Errors
+    /// [`Wrong`].
+    fn tends<'a>(
+        &mut self,
+        _held: impl Iterator<Item = Held<'a, Self::Node, Self::Draft>>,
+    ) -> Result<bool, Wrong>
+    where
+        Self::Node: 'a,
+        Self::Draft: 'a,
+    {
         Err(ONLY_READ)
     }
 }

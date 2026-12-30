@@ -5,9 +5,11 @@
 use super::*;
 use crate::commit::Desk;
 use crate::pens::{Draft, Pen};
-use columen_files::{Damage, How};
+use columen_files::{Damage, Held, How};
 use std::collections::HashMap;
 use tessera_decode::codec::off;
+
+mod collecting;
 
 type Sector = [u8; 512];
 
@@ -337,23 +339,28 @@ fn needs(picture: &Picture) -> Blocks {
             }
         }
         for (_, pack) in values(picture, long(&block, 96), &mut all) {
-            let (start, length) = (long(&pack, 16), long(&pack, 24));
-            if pack[60] & 4 == 0 {
+            for (start, length) in runs(picture, &pack, &mut all) {
                 all.adds(start, length);
-                continue;
-            }
-            let mut list = start;
-            while list != 0 {
-                all.adds(list, 1);
-                let has = picture.block(list);
-                let count =
-                    u32::from_le_bytes(has[off::PEL_EXTENT_COUNT..][..4].try_into().unwrap());
-                for piece in has[off::PEL_EXTENTS..].chunks(16).take(count as usize) {
-                    all.adds(long(piece, 0), long(piece, 8));
-                }
-                list = long(&has, 24);
             }
         }
+    }
+    all
+}
+
+/// Where a pack's bytes are. The blocks that say so go to `blocks`.
+fn runs(picture: &Picture, pack: &[u8], blocks: &mut Blocks) -> Vec<(u64, u64)> {
+    let (start, length) = (long(pack, 16), long(pack, 24));
+    if pack[60] & 4 == 0 {
+        return vec![(start, length)];
+    }
+    let (mut list, mut all) = (start, Vec::new());
+    while list != 0 {
+        blocks.adds(list, 1);
+        let has = picture.block(list);
+        let count = u32::from_le_bytes(has[off::PEL_EXTENT_COUNT..][..4].try_into().unwrap());
+        let pieces = has[off::PEL_EXTENTS..].chunks(16).take(count as usize);
+        all.extend(pieces.map(|piece| (long(piece, 0), long(piece, 8))));
+        list = long(&has, 24);
     }
     all
 }
@@ -463,6 +470,8 @@ enum Act {
     Directory(Vec<u8>),
     Remove(Vec<u8>),
     Move(Vec<u8>, Vec<u8>, How),
+    /// A step of freeing what nobody needs, with so many transfers.
+    Tend(u32),
 }
 
 impl std::fmt::Debug for Edit {
@@ -485,6 +494,7 @@ impl std::fmt::Debug for Act {
             Act::Directory(path) => write!(f, "directory {}", text(path)),
             Act::Remove(path) => write!(f, "remove {}", text(path)),
             Act::Move(path, to, how) => write!(f, "move {} {} {how:?}", text(path), text(to)),
+            Act::Tend(reads) => write!(f, "tend {reads}"),
         }
     }
 }
@@ -581,6 +591,7 @@ fn model(tree: &Tree, act: &Act, time: u64) -> Result<Tree, Wrong> {
                 new.insert([to, &old[path.len()..]].concat(), is);
             }
         }
+        Act::Tend(_) => {}
     }
     Ok(new)
 }
@@ -629,7 +640,29 @@ fn does(store: &mut Writer<'_>, disk: &Paper, act: &Act, time: u64) -> Result<()
                 store.moves((&from, name), (&to, new), *how, time)
             })
         }
+        Act::Tend(reads) => tends(store, disk, *reads, &[]).map(drop),
     }
+}
+
+/// One step of the collector.
+fn tends(
+    store: &mut Writer<'_>,
+    disk: &Paper,
+    reads: u32,
+    held: &[Held<'_, Node, Draft>],
+) -> Result<bool, Wrong> {
+    for _ in 0..1000 {
+        let before = disk.now();
+        store.begins(Allowed { reads, ..MUCH });
+        let done = store.tends(held.iter().copied());
+        let cost = disk.now() - before;
+        // The last of a commit is done whatever it costs.
+        assert!(cost <= u64::from(reads) + 4, "{cost} of {reads}: {done:?}");
+        if done != Err(Wrong::Later) {
+            return done;
+        }
+    }
+    panic!("it is never done");
 }
 
 fn writes(
@@ -658,6 +691,9 @@ fn writes(
 
 /// Something to do with this volume.
 fn anything_to_do(random: &mut Random, tree: &Tree) -> Act {
+    if random.below(4) == 0 {
+        return Act::Tend(256 << random.below(3));
+    }
     let paths: Vec<&Vec<u8>> = tree.keys().filter(|path| !path.is_empty()).collect();
     let some = |random: &mut Random| paths[random.below(paths.len() as u64) as usize].clone();
     let kind = |path: &Vec<u8>| tree[path].kind;
@@ -1241,16 +1277,32 @@ fn a_full_disk() {
     others_agree(&disk.0.borrow().certain, &tree);
     // The deepest first.
     let paths: Vec<Vec<u8>> = tree.keys().filter(|p| !p.is_empty()).cloned().collect();
-    for path in paths.into_iter().rev().take(20) {
+    for path in paths.into_iter().rev() {
         time += 1;
+        // Now and then somebody tidies up.
+        while time.is_multiple_of(16) && tends(store, &disk, 256, &[]) == Ok(true) {}
         let act = Act::Remove(path);
         assert_eq!(does(store, &disk, &act, time), Ok(()), "{act:?}");
         tree = model(&tree, &act, time).unwrap();
         disk.takes();
     }
+    assert_eq!(tree.len(), 1);
+    collecting::quiet(store, &disk, &[]);
     let (all, _) = look(store, &disk, 100);
     same(&all, &tree);
-    others_agree(&disk.0.borrow().certain, &tree);
+    let certain = disk.0.borrow().certain.clone();
+    others_agree(&certain, &tree);
+    // And all of the room is there again.
+    assert!(collecting::packs_of(&certain).0 <= 2);
+    let large = random.bytes(3_000_000);
+    let act = Act::Keep(
+        b"new".to_vec(),
+        false,
+        vec![Edit::Write(0, large)],
+        How::New,
+        false,
+    );
+    assert_eq!(does(store, &disk, &act, time), Ok(()));
 }
 
 /// A block of a picture as something else.

@@ -9,6 +9,7 @@ pub const TO_DISK: u32 = 1;
 pub const TO_LOG: u32 = 2;
 
 pub mod change;
+pub(crate) mod collector;
 pub mod commit;
 pub mod making;
 pub mod names;
