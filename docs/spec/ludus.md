@@ -4436,6 +4436,11 @@ alone; the buttons are pressed in a drawn window. In the guest gate, by pointer 
 shown empty, two pieces come from the art unsaved, both are chosen, copied and saved, and a copy of the
 first level is Run and begins there.
 
+**The keys after a game ends.** The guest showed a name typed into the picture instead of its field: when a
+window that has the focus goes, frescod gave the focus to whatever was topmost, which could be a scene in a
+slot of another window, and no press on that window took it back. It now falls to the topmost window that is
+in no slot, no pop-up and no notification (`Compositor::next_focus`).
+
 **Left out.** The panel changes the leading thing alone. A piece is not dragged out of the list into the
 picture. Levels are not renamed, moved in their order or removed in Artifex: that is done to their files.
 

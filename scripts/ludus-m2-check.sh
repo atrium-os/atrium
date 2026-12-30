@@ -46,7 +46,7 @@ for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard lamp
 done
 # How the scene lies in the game's window is the compositor's and limend's.
 for crate in fresco-scene-server limen; do
-    (cd "$root/$crate" && cargo test --locked under 2>&1) >>"$log" || {
+    (cd "$root/$crate" && cargo test --locked -- under the_focus_of 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
     }
@@ -115,7 +115,8 @@ ran "a new level is a new file, and a Run begins with the level on show" "
     what_is_new_reads_as_it_was_meant
     a_new_level_is_a_new_file_and_nothing_is_written_over_or_through
     a_new_level_is_named_and_a_piece_is_picked_from_the_art_in_the_level_view
-    an_editor_says_where_the_game_begins_or_is_not_waited_for"
+    an_editor_says_where_the_game_begins_or_is_not_waited_for
+    the_focus_of_a_window_that_goes_falls_to_no_slots_child"
 ran "a running game that is followed is seen in the editor as it plays, and the level stands again once it is left" \
     "a_followed_game_is_seen_as_it_plays_and_the_level_stands_again_once_it_is_left"
 ran "a cooked level is taken out of a workspace by its hashes, and no link, pipe or excess" \

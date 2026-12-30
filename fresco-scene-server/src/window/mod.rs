@@ -1277,6 +1277,17 @@ impl Compositor {
         }
     }
 
+    /// The topmost window that can have the focus unasked, or else the screen
+    /// (0). Not a pop-up:
+    /// one that grabs has the keys as such, a tooltip takes none; nor a
+    /// notification. Nor a slot's child, which has the keys only once a
+    /// press (or its parent) gives them, within its parent (`embed_focus`):
+    /// with the focus itself it would keep them from a press on the parent.
+    fn next_focus(&self) -> Option<WindowId> {
+        let can = |&id: &WindowId| id != 0 && !self.is_notification(id) && self.windows.get(&id).is_some_and(|w| w.popup.is_none() && w.slot.is_none());
+        self.z_order.iter().rev().copied().find(can).or_else(|| self.windows.contains_key(&0).then_some(0))
+    }
+
     /// Destroy returns the focus shift caused by removing `id`, if
     /// any (the destroyed window had focus and a new top now owns
     /// it). Caller emits a FOCUS-blurred for `id` regardless.
@@ -1291,7 +1302,7 @@ impl Compositor {
         self.z_order.retain(|&w| w != id);
         self.release_slots_in(id);
         let shift = if self.focus == Some(id) {
-            let new_focus = self.z_order.last().copied();
+            let new_focus = self.next_focus();
             self.focus = new_focus;
             new_focus.map(|n| FocusChange { prev: Some(id), new: n })
         } else { None };
@@ -1438,7 +1449,7 @@ impl Compositor {
         self.windows.remove(&id);
         self.z_order.retain(|&w| w != id);
         self.release_slots_in(id);
-        if self.focus == Some(id) { self.focus = self.z_order.last().copied(); }
+        if self.focus == Some(id) { self.focus = self.next_focus(); }
         self.emit(DisplayEvent::WindowDestroyed { window_id: id as u32 });
         true
     }
@@ -1771,12 +1782,7 @@ impl Compositor {
     /// focus, or with none the topmost window (a sheet's, while it holds it).
     fn base_keyboard_window(&self) -> WindowId {
         let w = match self.focus.unwrap_or(0) {
-            // Not a pop-up: one that grabs was taken above, a tooltip takes no keys.
-            // Nor a slot's child: it sits right above its parent, but has
-            // the keys only once a press (or its parent) gives them.
-            0 => self.z_order.iter().rev()
-                .find(|&&id| id != 0 && !self.is_notification(id) && self.windows.get(&id).is_some_and(|w| w.popup.is_none() && w.slot.is_none()))
-                .copied().unwrap_or(0),
+            0 => self.next_focus().unwrap_or(0),
             f => f,
         };
         // A sheet takes the keys of the window it holds (scrinium.md §4.4).
@@ -2959,6 +2965,30 @@ mod notification_tests {
         assert_eq!(c.keyboard_window(), p as u32, "no focus: the topmost window, not its viewer");
         c.press_focus(e);
         assert_eq!(c.keyboard_window(), e as u32, "a press in the viewer gives it the keys");
+    }
+
+    #[test]
+    fn the_focus_of_a_window_that_goes_falls_to_no_slots_child() {
+        use fresco_protocol::slot::kind;
+        for shift in [false, true] {
+            let mut c = Compositor::new();
+            let p = c.create(1, (400, 300));
+            let e = c.create(2, (10, 10));
+            let game = c.create(3, (100, 100));
+            assert_eq!(c.bind_slot(e, p, kind::PLAIN, Some([0.0, 40.0, 400.0, 260.0]), 0), Ok(()));
+            c.raise(game);
+            assert_eq!(c.keyboard_window(), game as u32);
+            if shift {
+                assert!(c.destroy_with_focus_shift(game, 3).0);
+            } else {
+                assert!(c.destroy(game, 3));
+            }
+            assert_eq!(c.focus, Some(p));
+            c.press_focus(e);
+            assert_eq!(c.keyboard_window(), e as u32);
+            c.press_focus(p);
+            assert_eq!(c.keyboard_window(), p as u32, "a press in the parent has the keys there");
+        }
     }
 
     #[test]
