@@ -129,8 +129,8 @@
                 ..
                 fresco-stats uid=65010 gid=65010
                 ..
-                # The graphics broker's, by number: it isn't in the image, and
-                # frescod's jail mounts this folder either way.
+                # The graphics broker isn't in the image; frescod's jail mounts its
+                # folder either way.
                 gpu-broker-compositor uid=65014 gid=65014
                 ..
                 moderamen-power uid=65059 gid=65059

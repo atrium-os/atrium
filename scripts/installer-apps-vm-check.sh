@@ -39,7 +39,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 71
+gate_begin installer-apps 72
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -422,8 +422,8 @@ settled "$W/desk-before.png"
 got 'echo; echo "GATE: a line for the console" > /dev/console; sysctl -n kern.msgbuf | tail -5 | grep GATE' > "$W/console.log"
 keys alt-f1; settled "$W/desk-console.png"
 check "a console message and the console's own Alt-F1 leave the desktop's picture alone" yes "$(same "$W/desk-before.png" "$W/desk-console.png")"
-check "what was typed so far reached no text login: each still waits for a name" "8 0" \
-    "$(got 'ps -axo command' | grep -c '^/usr/libexec/getty Pc ttyv') $(got 'ps -axo command' | grep -Ec '^login( |$)')"
+check "what was typed so far reached no text login: each still waits for a name, and the screen in front has none" "8 0 1" \
+    "$(got 'ps -axo command' | grep -c '^/usr/libexec/getty Pc ttyv') $(got 'ps -axo command' | grep -Ec '^login( |$)') $(got 'cat /etc/ttys' | grep -Ec '^ttyv8[[:space:]].*[[:space:]]off([[:space:]]|$)')"
 check "a wrong or right passcode is in no log" 0 "$(got "cat /var/log/*log /var/log/atrium/* 2>/dev/null | grep -aEc 'Lantern'")"
 menu_app m3; painted "$W/crash-before.png"; settled "$W/crash-before.png"
 got "($DESK) > /var/gate/d1; jls jid name | grep winmenu > /var/gate/a1; for i in \$(cat /var/gate/d1); do kill -9 \$i; done; sleep 1"
@@ -615,6 +615,10 @@ await 40 'pgrep -qx vestibulum'
 picture "$W/again.png"
 check "a login screen that crashes is opened again" "1 new" \
     "$(got 'pgrep -x vestibulum | wc -l; [ $(pgrep -x vestibulum) != $(cat /var/gate/v1) ] && echo new' | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+# Last, because it leaves the text console on the screen: the same count does see a login that is typed on.
+got 'vidcontrol -s 1 < /dev/ttyv0'; keys text:name ret; sleep 3
+check "with the console's own screen in front, the same keys do reach its login" "7 1" \
+    "$(got 'ps -axo command' | grep -c '^/usr/libexec/getty Pc ttyv') $(got 'ps -axo command' | grep -Ec '^login( |$)')"
 got 'cat /var/log/atrium/atrium-ostiarius.log /var/log/portcullisd.log' > "$W/end.log"
 VAAHANA_DISK=$DISK vm down
 gate_end
