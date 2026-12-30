@@ -358,6 +358,7 @@ fn main() -> io::Result<()> {
                 | "--backend"
                 | "--quality"
                 | "--depth-prepass"
+                | "--visbuf"
                 | "--time-parts"
                 | "--dump-last"
                 | "--supervised"
@@ -394,6 +395,10 @@ fn main() -> io::Result<()> {
         Some(v) => parse_cli_switch(v, "bad --depth-prepass")?,
         None => parse_env_switch("LUDUS_DEPTH_PREPASS", "bad LUDUS_DEPTH_PREPASS")?
             .unwrap_or(!no_depth_prepass_marker),
+    };
+    let visbuf = match opts.get("--visbuf").copied() {
+        Some(v) => parse_cli_switch(v, "bad --visbuf")?,
+        None => parse_env_switch("LUDUS_VISBUF", "bad LUDUS_VISBUF")?.unwrap_or(false),
     };
     let time_parts_requested = match opts.get("--time-parts").copied() {
         Some(v) => parse_cli_switch(v, "bad --time-parts")?,
@@ -484,6 +489,7 @@ fn main() -> io::Result<()> {
         shadow_side,
         shadow_distance,
         depth_prepass,
+        visbuf,
         time_parts_requested,
         measure,
         shaders_dir,
@@ -516,6 +522,7 @@ struct RunConfig<'a> {
     shadow_side: u32,
     shadow_distance: Option<Option<f32>>,
     depth_prepass: bool,
+    visbuf: bool,
     time_parts_requested: bool,
     measure: Option<Vec<u8>>,
     shaders_dir: &'a Path,
@@ -542,6 +549,7 @@ fn run_with_device<D: Device>(
         shadow_side,
         shadow_distance,
         depth_prepass,
+        visbuf,
         time_parts_requested,
         measure,
         shaders_dir,
@@ -608,6 +616,9 @@ fn run_with_device<D: Device>(
         renderer.set_shadow_distance(dist);
     }
     renderer.set_depth_prepass(depth_prepass);
+    if visbuf {
+        renderer.set_visbuf(true).map_err(io::Error::other)?;
+    }
     let timing = hand_over || time_parts_requested;
     if timing {
         renderer.time_parts();
@@ -646,8 +657,9 @@ fn run_with_device<D: Device>(
             None => eprintln!("ludus-worker: quality: auto (device budget unavailable; fixed)"),
         }
     }
-    if timing || probe || depth_prepass {
+    if timing || probe || depth_prepass || visbuf {
         eprintln!("ludus-worker: depth-prepass: {}", if depth_prepass { "on" } else { "off" });
+        eprintln!("ludus-worker: visbuf: {}", if visbuf { "on" } else { "off" });
     }
     if timing || probe {
         match renderer.calibrate_gpu_timestamps() {

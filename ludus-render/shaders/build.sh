@@ -9,6 +9,7 @@ glslang=${GLSLANG:-glslangValidator}
 # Any other build leaves no such directory.
 rm -rf probe
 for src in *.vert *.frag; do
+    case $src in vis.*) continue ;; esac
     "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
     # A particle's stages, the show pass's, a cut-out's shadow and depth pre-pass
     # have one form each.
@@ -44,6 +45,17 @@ for src in *.vert *.frag; do
         "$glslang" --quiet -V --target-env vulkan1.0 -DSKIN -o "${src%.*}.skin.vert.spv" "$src" ;;
     esac
 done
+# Step 1.4 Visibility Buffer raster & tile-classified compute shading shaders.
+"$glslang" --quiet -V --target-env vulkan1.0 -o vis.vert.spv vis.vert
+"$glslang" --quiet -V --target-env vulkan1.0 -DROWS -o vis.rows.vert.spv vis.vert
+"$glslang" --quiet -V --target-env vulkan1.0 -DCUT -o vis.cut.vert.spv vis.vert
+"$glslang" --quiet -V --target-env vulkan1.0 -DCUT -DROWS -o vis.cut.rows.vert.spv vis.vert
+"$glslang" --quiet -V --target-env vulkan1.0 -o vis.frag.spv vis.frag
+"$glslang" --quiet -V --target-env vulkan1.0 -DCUT -o vis.cut.frag.spv vis.frag
+"$glslang" --quiet -V --target-env vulkan1.0 -o vis_classify.comp.spv vis_classify.comp
+"$glslang" --quiet -V --target-env vulkan1.2 -DCLASS_PLAIN -o vis_shade.plain.comp.spv vis_shade.comp
+"$glslang" --quiet -V --target-env vulkan1.2 -DCLASS_BARE -o vis_shade.bare.comp.spv vis_shade.comp
+"$glslang" --quiet -V --target-env vulkan1.2 -DCLASS_FINISH -o vis_shade.finish.comp.spv vis_shade.comp
 # A game's own surface stage, for the tests: the scene's fragment stage with
 # the cooker's toon ramp after it, as the cooker builds a title's.
 stage=$(mktemp -d)

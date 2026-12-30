@@ -312,8 +312,8 @@ fn aot_ludus_builds_and_roundtrips_both_targets() {
         let archive = AotArchive::decode(&raw).expect("decode generated AOT archive");
         archive.validate().expect("validate generated AOT archive");
         assert_eq!(archive.target, expected_target);
-        assert_eq!(archive.entries.len(), 48);
-        for id in 1..=48u16 {
+        assert_eq!(archive.entries.len(), 58);
+        for id in 1..=58u16 {
             assert!(
                 archive.get_by_id(SystemShaderId(id)).is_some(),
                 "missing SystemShaderId({id}) in {target_arg} archive"

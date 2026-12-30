@@ -15,7 +15,7 @@ use bevy::math::Affine3A;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fresco_3d::{
-    Geometry, GeometryParams, GeometrySurface, LightParams, PhysicalCameraParams,
+    Finish, Geometry, GeometryParams, GeometrySurface, InBatch, LightParams, PhysicalCameraParams,
     PhysicalEnvironmentParams, PhysicalSurfaceParams, Snapshot, SunParams, Texture, HAS_NORMALS,
     HAS_UVS, MAX_GEOMETRY_TRIANGLES, MAX_LIGHTS, MAX_LIGHT_POWER, MAX_LIGHT_RANGE, MAX_NORMAL,
     MAX_SHADOWED, MAX_SHADOW_CONE, MAX_TEXTURE_SIDE,
@@ -23,7 +23,7 @@ use fresco_3d::{
 use sha2::{Digest, Sha256};
 use wgpu_types::TextureFormat;
 
-use crate::material::AtriumMaterial;
+use crate::material::{AtriumMaterial, MaterialBatchKey};
 
 /// Maximum cached meshes held by [`RetainedAssetCache`].
 ///
@@ -42,6 +42,16 @@ pub const MAX_MESH_VERTICES: usize = 1 << 20;
 pub const MAX_FRAME_PLACEMENTS: usize = 8_192;
 /// Maximum cumulative triangles across all placements in a single extracted frame.
 pub const MAX_FRAME_TRIANGLES: u32 = MAX_GEOMETRY_TRIANGLES;
+/// Maximum number of auto-instanced [`InBatch`] groups emitted per frame.
+///
+/// Keeps retained GPU row-buffer allocations well within AGNP's `MAX_BUFFERS`.
+pub const MAX_AUTO_BATCHES: usize = 512;
+/// Maximum rows in a single auto-instanced [`InBatch`] group (matches 16-bit instance IDs).
+pub const MAX_BATCH_ROWS: usize = 0xFFFF;
+/// Upper bound on persistent batch node ID cache entries.
+const MAX_CACHED_BATCH_NODES: usize = MAX_AUTO_BATCHES * 4;
+
+type BatchGroupKey = (AssetId<Mesh>, MaterialBatchKey, u32);
 
 /// Diagnostics emitted per extracted [`Snapshot`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +62,12 @@ pub struct ExtractStats {
     pub shadowed_spots: usize,
     pub cached_meshes: usize,
     pub cached_textures: usize,
+    /// Number of auto-instanced [`fresco_3d::InBatch`] groups emitted this frame.
+    pub batches: usize,
+    /// Total placements folded into auto-instanced batches this frame.
+    pub batched_instances: usize,
+    /// Effective draw units emitted (`batches + unbatched placements`).
+    pub draw_units: usize,
 }
 
 /// Persistent cache mapping Bevy asset IDs to retained `Arc<Geometry>` and
@@ -60,6 +76,8 @@ pub struct ExtractStats {
 pub struct RetainedAssetCache {
     meshes: HashMap<AssetId<Mesh>, Arc<Geometry>>,
     textures: HashMap<AssetId<Image>, Arc<Texture>>,
+    batch_nodes: HashMap<BatchGroupKey, u32>,
+    next_batch_node: u32,
     mesh_events: MessageCursor<AssetEvent<Mesh>>,
     image_events: MessageCursor<AssetEvent<Image>>,
 }
@@ -101,9 +119,36 @@ impl RetainedAssetCache {
         Some(tex)
     }
 
+    /// Return a persistent non-zero [`InBatch::node`] ID for a `(mesh, material, chunk)` key.
+    ///
+    /// Keeping the same node ID across frames lets `ludus-render::Renderer`
+    /// diff row bytes in place and upload 0 bytes on steady frames.
+    fn batch_node_id(&mut self, key: BatchGroupKey) -> Option<u32> {
+        if let Some(&id) = self.batch_nodes.get(&key) {
+            return Some(id);
+        }
+        if self.batch_nodes.len() >= MAX_CACHED_BATCH_NODES {
+            return None;
+        }
+        // Allocate a non-zero node ID that is not currently assigned.
+        for _ in 0..=MAX_CACHED_BATCH_NODES {
+            self.next_batch_node = self.next_batch_node.wrapping_add(1);
+            if self.next_batch_node == 0 {
+                self.next_batch_node = 1;
+            }
+            let candidate = self.next_batch_node;
+            if !self.batch_nodes.values().any(|&v| v == candidate) {
+                self.batch_nodes.insert(key, candidate);
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Explicitly invalidate a cached mesh (e.g. after out-of-band mutation).
     pub fn invalidate_mesh(&mut self, id: AssetId<Mesh>) {
         self.meshes.remove(&id);
+        self.batch_nodes.retain(|(mesh_id, _, _), _| *mesh_id != id);
     }
 
     /// Explicitly invalidate a cached texture (e.g. after out-of-band mutation).
@@ -125,6 +170,7 @@ impl RetainedAssetCache {
                     | AssetEvent::Removed { id }
                     | AssetEvent::Unused { id } => {
                         self.meshes.remove(id);
+                        self.batch_nodes.retain(|(mesh_id, _, _), _| mesh_id != id);
                     }
                     _ => {}
                 }
@@ -147,6 +193,7 @@ impl RetainedAssetCache {
     /// Drop cached entries whose Bevy assets were removed.
     pub fn prune(&mut self, meshes: &Assets<Mesh>, images: Option<&Assets<Image>>) {
         self.meshes.retain(|id, _| meshes.contains(*id));
+        self.batch_nodes.retain(|(mesh_id, _, _), _| meshes.contains(*mesh_id));
         if let Some(images) = images {
             self.textures.retain(|id, _| images.contains(*id));
         } else {
@@ -549,11 +596,23 @@ fn resolved_affine(gtf: Option<&GlobalTransform>, tf: &Transform) -> Affine3A {
 }
 
 /// Extract a complete retained [`fresco_3d::Snapshot`] from a Bevy [`World`]
-/// using [`RetainedAssetCache`] for zero-reupload geometry and texture sharing.
+/// using [`RetainedAssetCache`] for zero-reupload geometry and texture sharing,
+/// with automatic opaque/cutout instanced batching enabled.
 pub fn extract_snapshot(
     world: &mut World,
     width: u32,
     height: u32,
+) -> Option<(Snapshot, ExtractStats)> {
+    extract_snapshot_with_options(world, width, height, true)
+}
+
+/// Extract a complete retained [`fresco_3d::Snapshot`] from a Bevy [`World`]
+/// with explicit control over automatic [`fresco_3d::InBatch`] instancing.
+pub fn extract_snapshot_with_options(
+    world: &mut World,
+    width: u32,
+    height: u32,
+    auto_batch: bool,
 ) -> Option<(Snapshot, ExtractStats)> {
     // 1. Find primary valid Camera3d affine transform + FOV.
     let mut cam_query = world.query_filtered::<(
@@ -738,14 +797,17 @@ pub fn extract_snapshot(
 
     // 5. Collect visible mesh placements and convert/cache geometry & textures.
     struct PendingPlacement {
+        entity_bits: u64,
         mesh_id: AssetId<Mesh>,
         rows: [[f32; 4]; 3],
-        material: AtriumMaterial,
+        mat_key: MaterialBatchKey,
     }
 
+    let default_mat_key = AtriumMaterial::default().batch_key();
     let mut skipped_invalid = 0usize;
     let mut pending = Vec::new();
     let mut mesh_query = world.query::<(
+        Entity,
         &Mesh3d,
         Option<&GlobalTransform>,
         &Transform,
@@ -753,7 +815,7 @@ pub fn extract_snapshot(
         Option<&InheritedVisibility>,
         Option<&Visibility>,
     )>();
-    for (mesh_handle, gtf, tf, mat, inherited_vis, vis) in mesh_query.iter(world) {
+    for (entity, mesh_handle, gtf, tf, mat, inherited_vis, vis) in mesh_query.iter(world) {
         if matches!(vis, Some(Visibility::Hidden)) {
             continue;
         }
@@ -772,11 +834,15 @@ pub fn extract_snapshot(
             continue;
         };
         pending.push(PendingPlacement {
+            entity_bits: entity.to_bits(),
             mesh_id: mesh_handle.0.id(),
             rows,
-            material: mat.cloned().unwrap_or_default(),
+            mat_key: mat.map(AtriumMaterial::batch_key).unwrap_or(default_mat_key),
         });
     }
+    // Sort deterministically by entity ID so triangle-budget admission and
+    // auto-instanced batch row ordering stay identical across frames.
+    pending.sort_unstable_by_key(|p| p.entity_bits);
 
     // Pull cache out temporarily so we can borrow Assets<Mesh>, Assets<Image>, and AssetEvent messages.
     let mut cache = world
@@ -784,6 +850,11 @@ pub fn extract_snapshot(
         .unwrap_or_default();
     let mut geometry = Vec::with_capacity(pending.len());
     let mut total_triangles: u32 = 0;
+    let mut batches_emitted: usize = 0;
+    let mut batched_instances: usize = 0;
+    let mut draw_units: usize = 0;
+    let mut active_batch_keys: std::collections::HashSet<BatchGroupKey> =
+        std::collections::HashSet::new();
     {
         let mesh_events = world.get_resource::<Messages<AssetEvent<Mesh>>>();
         let image_events = world.get_resource::<Messages<AssetEvent<Image>>>();
@@ -793,49 +864,230 @@ pub fn extract_snapshot(
         let images = world.get_resource::<Assets<Image>>();
         if let Some(meshes) = meshes {
             cache.prune(meshes, images);
-            for item in pending {
-                let Some(geom) = cache.get_or_convert_mesh(item.mesh_id, meshes) else {
-                    skipped_invalid += 1;
-                    continue;
-                };
-                match total_triangles.checked_add(geom.declared.triangles) {
-                    Some(next) if next <= MAX_FRAME_TRIANGLES => total_triangles = next,
-                    _ => {
-                        skipped_invalid += 1;
-                        continue;
-                    }
+
+            // Resolve textures and `Finish` at most once per unique material key this frame.
+            let mut resolved_materials: HashMap<MaterialBatchKey, (Option<Arc<Texture>>, Finish)> =
+                HashMap::new();
+            let resolve_material = |cache: &mut RetainedAssetCache,
+                                    resolved: &mut HashMap<
+                                        MaterialBatchKey,
+                                        (Option<Arc<Texture>>, Finish),
+                                    >,
+                                    key: MaterialBatchKey|
+             -> (Option<Arc<Texture>>, Finish) {
+                if let Some((tex, finish)) = resolved.get(&key) {
+                    return (tex.clone(), finish.clone());
                 }
                 let resolve_tex = |cache: &mut RetainedAssetCache,
-                                   h: &Option<Handle<Image>>|
+                                   id: Option<AssetId<Image>>|
                  -> Option<Arc<Texture>> {
                     let images = images?;
-                    h.as_ref()
-                        .and_then(|handle| cache.get_or_convert_texture(handle.id(), images))
+                    id.and_then(|img_id| cache.get_or_convert_texture(img_id, images))
                 };
-                let base_tex = resolve_tex(&mut cache, &item.material.base_color_texture);
-                let mr_tex = resolve_tex(&mut cache, &item.material.metallic_roughness_texture);
-                let norm_tex = resolve_tex(&mut cache, &item.material.normal_map_texture);
-                let occ_tex = resolve_tex(&mut cache, &item.material.occlusion_texture);
-                let em_tex = resolve_tex(&mut cache, &item.material.emissive_texture);
-                let finish = item
-                    .material
-                    .to_fresco_finish(mr_tex, norm_tex, occ_tex, em_tex);
+                let base_tex = resolve_tex(cache, key.base_color_texture);
+                let mr_tex = resolve_tex(cache, key.metallic_roughness_texture);
+                let norm_tex = resolve_tex(cache, key.normal_map_texture);
+                let occ_tex = resolve_tex(cache, key.occlusion_texture);
+                let em_tex = resolve_tex(cache, key.emissive_texture);
+                let finish = key.to_fresco_finish(mr_tex, norm_tex, occ_tex, em_tex);
+                resolved.insert(key, (base_tex.clone(), finish.clone()));
+                (base_tex, finish)
+            };
 
-                geometry.push(GeometrySurface {
-                    geometry: geom,
-                    surface: PhysicalSurfaceParams {
-                        mesh: 0,
-                        reflectance: item.material.reflectance(),
-                    },
-                    world_from_mesh: Some(item.rows),
-                    texture: base_tex,
-                    batch: None,
-                    pose: None,
-                    stage: None,
-                    finish: Some(finish),
-                });
+            if auto_batch {
+                struct ValidPlacement {
+                    mesh_id: AssetId<Mesh>,
+                    geom: Arc<Geometry>,
+                    rows: [[f32; 4]; 3],
+                    mat_key: MaterialBatchKey,
+                }
+                struct BatchGroup {
+                    mesh_id: AssetId<Mesh>,
+                    mat_key: MaterialBatchKey,
+                    geom: Arc<Geometry>,
+                    rows: Vec<[[f32; 4]; 3]>,
+                }
+
+                let mut group_index: HashMap<(AssetId<Mesh>, MaterialBatchKey), usize> =
+                    HashMap::new();
+                let mut groups: Vec<BatchGroup> = Vec::new();
+                let mut unbatched: Vec<ValidPlacement> = Vec::new();
+
+                for item in pending {
+                    let Some(geom) = cache.get_or_convert_mesh(item.mesh_id, meshes) else {
+                        skipped_invalid += 1;
+                        continue;
+                    };
+                    match total_triangles.checked_add(geom.declared.triangles) {
+                        Some(next) if next <= MAX_FRAME_TRIANGLES => total_triangles = next,
+                        _ => {
+                            skipped_invalid += 1;
+                            continue;
+                        }
+                    }
+                    if item.mat_key.is_batchable() {
+                        let gkey = (item.mesh_id, item.mat_key);
+                        if let Some(&idx) = group_index.get(&gkey) {
+                            groups[idx].rows.push(item.rows);
+                        } else {
+                            let idx = groups.len();
+                            group_index.insert(gkey, idx);
+                            groups.push(BatchGroup {
+                                mesh_id: item.mesh_id,
+                                mat_key: item.mat_key,
+                                geom,
+                                rows: vec![item.rows],
+                            });
+                        }
+                    } else {
+                        unbatched.push(ValidPlacement {
+                            mesh_id: item.mesh_id,
+                            geom,
+                            rows: item.rows,
+                            mat_key: item.mat_key,
+                        });
+                    }
+                }
+
+                for group in groups {
+                    let reflectance = group.mat_key.reflectance();
+                    let (base_tex, finish) =
+                        resolve_material(&mut cache, &mut resolved_materials, group.mat_key);
+                    if group.rows.len() >= 2 && batches_emitted < MAX_AUTO_BATCHES {
+                        for (chunk_idx, chunk) in group.rows.chunks(MAX_BATCH_ROWS).enumerate() {
+                            let chunk_id = u32::try_from(chunk_idx).unwrap_or(u32::MAX);
+                            let bkey = (group.mesh_id, group.mat_key, chunk_id);
+                            let node_opt = if chunk.len() >= 2 && batches_emitted < MAX_AUTO_BATCHES
+                            {
+                                cache.batch_node_id(bkey)
+                            } else {
+                                None
+                            };
+                            if let Some(node) = node_opt {
+                                active_batch_keys.insert(bkey);
+                                batches_emitted += 1;
+                                batched_instances += chunk.len();
+                                draw_units += 1;
+                                for (row_idx, &rows) in chunk.iter().enumerate() {
+                                    geometry.push(GeometrySurface {
+                                        geometry: Arc::clone(&group.geom),
+                                        surface: PhysicalSurfaceParams {
+                                            mesh: 0,
+                                            reflectance,
+                                        },
+                                        world_from_mesh: Some(rows),
+                                        texture: base_tex.clone(),
+                                        batch: Some(InBatch {
+                                            node,
+                                            row: row_idx as u32,
+                                            base: reflectance,
+                                            tint: [255, 255, 255, 255],
+                                        }),
+                                        pose: None,
+                                        stage: None,
+                                        finish: Some(finish.clone()),
+                                    });
+                                }
+                            } else {
+                                for &rows in chunk {
+                                    draw_units += 1;
+                                    geometry.push(GeometrySurface {
+                                        geometry: Arc::clone(&group.geom),
+                                        surface: PhysicalSurfaceParams {
+                                            mesh: 0,
+                                            reflectance,
+                                        },
+                                        world_from_mesh: Some(rows),
+                                        texture: base_tex.clone(),
+                                        batch: None,
+                                        pose: None,
+                                        stage: None,
+                                        finish: Some(finish.clone()),
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        for rows in group.rows {
+                            draw_units += 1;
+                            geometry.push(GeometrySurface {
+                                geometry: Arc::clone(&group.geom),
+                                surface: PhysicalSurfaceParams {
+                                    mesh: 0,
+                                    reflectance,
+                                },
+                                world_from_mesh: Some(rows),
+                                texture: base_tex.clone(),
+                                batch: None,
+                                pose: None,
+                                stage: None,
+                                finish: Some(finish.clone()),
+                            });
+                        }
+                    }
+                }
+
+                for item in unbatched {
+                    let _ = item.mesh_id;
+                    let (base_tex, finish) =
+                        resolve_material(&mut cache, &mut resolved_materials, item.mat_key);
+                    draw_units += 1;
+                    geometry.push(GeometrySurface {
+                        geometry: item.geom,
+                        surface: PhysicalSurfaceParams {
+                            mesh: 0,
+                            reflectance: item.mat_key.reflectance(),
+                        },
+                        world_from_mesh: Some(item.rows),
+                        texture: base_tex,
+                        batch: None,
+                        pose: None,
+                        stage: None,
+                        finish: Some(finish),
+                    });
+                }
+            } else {
+                for item in pending {
+                    let Some(geom) = cache.get_or_convert_mesh(item.mesh_id, meshes) else {
+                        skipped_invalid += 1;
+                        continue;
+                    };
+                    match total_triangles.checked_add(geom.declared.triangles) {
+                        Some(next) if next <= MAX_FRAME_TRIANGLES => total_triangles = next,
+                        _ => {
+                            skipped_invalid += 1;
+                            continue;
+                        }
+                    }
+                    let (base_tex, finish) =
+                        resolve_material(&mut cache, &mut resolved_materials, item.mat_key);
+                    draw_units += 1;
+                    geometry.push(GeometrySurface {
+                        geometry: geom,
+                        surface: PhysicalSurfaceParams {
+                            mesh: 0,
+                            reflectance: item.mat_key.reflectance(),
+                        },
+                        world_from_mesh: Some(item.rows),
+                        texture: base_tex,
+                        batch: None,
+                        pose: None,
+                        stage: None,
+                        finish: Some(finish),
+                    });
+                }
             }
         }
+    }
+    // Prune any batch node IDs not emitted this frame so animated materials
+    // cannot leak entries or exhaust `MAX_CACHED_BATCH_NODES`; `ludus-render`
+    // only retains GPU row buffers used in consecutive frames.
+    if active_batch_keys.is_empty() {
+        cache.batch_nodes.clear();
+    } else {
+        cache
+            .batch_nodes
+            .retain(|k, _| active_batch_keys.contains(k));
     }
     let cached_meshes = cache.mesh_count();
     let cached_textures = cache.texture_count();
@@ -848,6 +1100,9 @@ pub fn extract_snapshot(
         shadowed_spots,
         cached_meshes,
         cached_textures,
+        batches: batches_emitted,
+        batched_instances,
+        draw_units,
     };
 
     let snapshot = Snapshot {

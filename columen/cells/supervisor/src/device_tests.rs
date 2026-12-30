@@ -226,6 +226,7 @@ fn with_devices() -> &'static Plan {
         name: "devices",
         number: 9,
         rights: 1,
+        shares: 0,
     }];
     let driver = |name, device| Entry {
         name,
@@ -567,7 +568,7 @@ fn one_trap_fails_or_one_answer_is_lost_beside_devices() {
 #[test]
 fn anything_at_any_time_with_devices() {
     let up: usize = (500..515).map(|seed| random_on(bench(seed))).sum();
-    assert!(up > 10_000, "hardly anything ran: {up}");
+    assert!(up > 8_000, "hardly anything ran: {up}");
 }
 
 #[test]

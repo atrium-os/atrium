@@ -16,16 +16,18 @@ use atrium_gpu_native_proto::{
     BlendMode, BufferUse, DrawDesc, GpuParts, GpuTimestampInfo, PassDesc, PipelineCreateDesc,
     ReadbackMode, ShaderManifest, ShaderTarget, ShareFormat, ShareTarget, TargetBudget,
     CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-    JOINTS_BLOCK, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, OWN_BYTES, ROW_BYTES, TEXTURE_GROUP_LEN,
+    CAP_VISBUF, JOINTS_BLOCK, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, OWN_BYTES, ROW_BYTES,
+    TEXTURE_GROUP_LEN,
 };
 use atrium_rdna4_cmd::descriptors::gfx10_htile_bytes;
 use atrium_rdna4_cmd::graphics::{ColorAttachment, ColorFormat, DepthHtile, DepthStencilFormat};
 
 use crate::pm4::{
     build_graphics_pipeline_state, d32_depth_attachment, depth_clear_op, emit_subpass_pm4,
-    emit_timestamp_calibration_pm4, pack_ps_user_sgprs, pack_vs_user_sgprs,
-    resolve_lean_shown_remapped, scene_color_attachments, EncodedDraw, PreClearOp,
-    PsUserSgprInputs, SubpassKind, SubpassPm4Spec, VsUserSgprInputs,
+    emit_timestamp_calibration_pm4, emit_visbuf_compute_pm4, pack_ps_user_sgprs,
+    pack_vs_user_sgprs, resolve_lean_shown_remapped, scene_color_attachments, EncodedDraw,
+    PreClearOp, PsUserSgprInputs, SubpassKind, SubpassPm4Spec, VisBufComputePm4Spec,
+    VisBufComputeStage, VsUserSgprInputs,
 };
 use crate::{
     clear_shown_word, load_env_target_budget, push_sample, sandbox, shown_byte,
@@ -280,6 +282,7 @@ pub struct CpuBackend {
     colour: Vec<[f32; 4]>,
     shown: Vec<[u8; 4]>,
     visibility: Vec<[u32; 2]>,
+    visbuf: Vec<[u32; 2]>,
     depth: Vec<f32>,
     buffers: HashMap<u32, CpuBuffer>,
     textures: HashMap<u32, CpuTexture>,
@@ -289,6 +292,8 @@ pub struct CpuBackend {
     next_synth_shader_slot: u64,
     readback: ReadbackMode,
     read_as: Option<ReadbackMode>,
+    visbuf_enabled: bool,
+    last_visbuf_tiles: [u32; 3],
     pipelines_made: u64,
     timing_enabled: bool,
     cpu_parts: [Vec<u64>; 4],
@@ -311,6 +316,7 @@ impl CpuBackend {
             colour: Vec::new(),
             shown: Vec::new(),
             visibility: Vec::new(),
+            visbuf: Vec::new(),
             depth: Vec::new(),
             buffers: HashMap::new(),
             textures: HashMap::new(),
@@ -320,6 +326,8 @@ impl CpuBackend {
             next_synth_shader_slot: 0,
             readback: ReadbackMode::Check,
             read_as: None,
+            visbuf_enabled: false,
+            last_visbuf_tiles: [0; 3],
             pipelines_made: 0,
             timing_enabled: false,
             cpu_parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -342,6 +350,11 @@ impl CpuBackend {
     /// Active dynamic render extent `(render_width, render_height)`.
     pub fn render_extent(&self) -> (u32, u32) {
         (self.render_width, self.render_height)
+    }
+
+    /// Per-class active 8x8 tile counts `[plain, bare, finish]` from the most recent VisBuf pass.
+    pub fn last_visbuf_tiles(&self) -> [u32; 3] {
+        self.last_visbuf_tiles
     }
 
     /// Number of PM4 dwords emitted by the most recent sub-pass (for diagnostic/test checks).
@@ -449,6 +462,7 @@ impl CpuBackend {
             max_index_count,
             instance_count,
             first_instance,
+            non_indexed: subpass == SubpassKind::VisBuf,
         })
     }
 
@@ -676,147 +690,165 @@ impl CpuBackend {
         let frame = FrameUbo::parse(&pass.frame_constants);
         let lamps = pass.lights.as_ref().map(|l| LampsUbo::parse(&l.table));
 
-        // 1. Optional depth pre-pass.
-        let ran_prepass = !pass.depth_prepass.is_empty();
-        if ran_prepass {
-            let pre_t0 = Instant::now();
-            let mut pre_encoded = Vec::with_capacity(pass.depth_prepass.len());
-            for draw in &pass.depth_prepass {
-                let pid = draw
-                    .pipeline
-                    .ok_or_else(|| BackendError::invalid("depth_prepass draw missing pipeline"))?;
+        if self.visbuf_enabled {
+            self.execute_scene_pass_visbuf(
+                pass,
+                kept,
+                w,
+                h,
+                rw,
+                rh,
+                colour_pitch,
+                shown_pitch,
+                vis_pitch,
+                z_bytes,
+                htile,
+                &frame,
+                lamps.as_ref(),
+            )?;
+        } else {
+            // 1. Optional depth pre-pass.
+            let ran_prepass = !pass.depth_prepass.is_empty();
+            if ran_prepass {
+                let pre_t0 = Instant::now();
+                let mut pre_encoded = Vec::with_capacity(pass.depth_prepass.len());
+                for draw in &pass.depth_prepass {
+                    let pid = draw
+                        .pipeline
+                        .ok_or_else(|| BackendError::invalid("depth_prepass draw missing pipeline"))?;
+                    self.realize_pipeline(pid, kept)?;
+                    pre_encoded.push(self.build_encoded_draw_for_pm4(
+                        draw,
+                        pid,
+                        SubpassKind::DepthPrepass,
+                    )?);
+                }
+                self.emit_and_verify_pm4(&SubpassPm4Spec {
+                    target: self.target,
+                    rings_va: SYNTH_RINGS_VA,
+                    width: w,
+                    height: h,
+                    viewport: Some((rw, rh)),
+                    color_attachments: Vec::new(),
+                    depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, w, h)),
+                    depth_htile: htile.map(|(va, _)| DepthHtile {
+                        va,
+                        clear_depth: 0.0,
+                        decompress: false,
+                    }),
+                    pre_clears: vec![depth_clear_op(
+                        self.target,
+                        SYNTH_DEPTH_VA,
+                        z_bytes,
+                        htile,
+                        0.0,
+                    )],
+                    timestamps: self
+                        .timing_enabled
+                        .then_some((SYNTH_TS_BASE_VA + 16, SYNTH_TS_BASE_VA + 24)),
+                    draws: pre_encoded,
+                })?;
+
+                for draw in &pass.depth_prepass {
+                    let pid = draw
+                        .pipeline
+                        .ok_or_else(|| BackendError::invalid("depth_prepass draw missing pipeline"))?;
+                    self.rasterize_depth_prepass_draw(draw, pid)?;
+                }
+                if self.timing_enabled {
+                    push_sample(
+                        &mut self.gpu_parts[1],
+                        pre_t0.elapsed().as_micros().max(1) as u64,
+                    );
+                }
+            }
+
+            // 2. Scene colour pass (real PM4 emission + deterministic rasterization).
+            let scene_t0 = Instant::now();
+            let mut shown_check = Vec::with_capacity(pass.draws.len());
+            for draw in &pass.draws {
+                let pid = draw.pipeline.unwrap_or(pass.pipeline);
+                let pipe = self
+                    .pipelines
+                    .get(&pid)
+                    .ok_or_else(|| BackendError::invalid("unknown scene draw pipeline"))?;
+                shown_check.push((&pipe.resolved.desc, pipe.resolved.fragment.as_ref()));
+            }
+            let lean_shown_remapped =
+                resolve_lean_shown_remapped(kept, shown_check).map_err(BackendError::invalid)?;
+
+            let mut scene_encoded = Vec::with_capacity(pass.draws.len());
+            for draw in &pass.draws {
+                let pid = draw.pipeline.unwrap_or(pass.pipeline);
                 self.realize_pipeline(pid, kept)?;
-                pre_encoded.push(self.build_encoded_draw_for_pm4(
+                scene_encoded.push(self.build_encoded_draw_for_pm4(
                     draw,
                     pid,
-                    SubpassKind::DepthPrepass,
+                    SubpassKind::SceneColour {
+                        kept,
+                        lean_shown_remapped,
+                    },
                 )?);
             }
+            let mut pre_clears = Vec::new();
+            if kept == Kept::All || kept == Kept::Shown {
+                pre_clears.push(PreClearOp::DmaFill {
+                    va: SYNTH_SHOWN_VA,
+                    bytes: u64::from(shown_pitch) * u64::from(h),
+                    value: clear_shown_word(pass.clear),
+                });
+            }
+            if !ran_prepass {
+                pre_clears.push(depth_clear_op(
+                    self.target,
+                    SYNTH_DEPTH_VA,
+                    z_bytes,
+                    htile,
+                    0.0,
+                ));
+            }
+
             self.emit_and_verify_pm4(&SubpassPm4Spec {
                 target: self.target,
                 rings_va: SYNTH_RINGS_VA,
                 width: w,
                 height: h,
                 viewport: Some((rw, rh)),
-                color_attachments: Vec::new(),
+                color_attachments: scene_color_attachments(
+                    kept,
+                    w,
+                    h,
+                    SYNTH_COLOUR_VA,
+                    colour_pitch,
+                    SYNTH_SHOWN_VA,
+                    shown_pitch,
+                    SYNTH_VIS_VA,
+                    vis_pitch,
+                    lean_shown_remapped,
+                ),
                 depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, w, h)),
                 depth_htile: htile.map(|(va, _)| DepthHtile {
                     va,
                     clear_depth: 0.0,
                     decompress: false,
                 }),
-                pre_clears: vec![depth_clear_op(
-                    self.target,
-                    SYNTH_DEPTH_VA,
-                    z_bytes,
-                    htile,
-                    0.0,
-                )],
+                pre_clears,
                 timestamps: self
                     .timing_enabled
-                    .then_some((SYNTH_TS_BASE_VA + 16, SYNTH_TS_BASE_VA + 24)),
-                draws: pre_encoded,
+                    .then_some((SYNTH_TS_BASE_VA + 32, SYNTH_TS_BASE_VA + 40)),
+                draws: scene_encoded,
             })?;
 
-            for draw in &pass.depth_prepass {
-                let pid = draw
-                    .pipeline
-                    .ok_or_else(|| BackendError::invalid("depth_prepass draw missing pipeline"))?;
-                self.rasterize_depth_prepass_draw(draw, pid)?;
+            for draw in &pass.draws {
+                let pid = draw.pipeline.unwrap_or(pass.pipeline);
+                self.rasterize_scene_draw(pass, draw, pid, &frame, lamps.as_ref())?;
             }
             if self.timing_enabled {
                 push_sample(
-                    &mut self.gpu_parts[1],
-                    pre_t0.elapsed().as_micros().max(1) as u64,
+                    &mut self.gpu_parts[2],
+                    scene_t0.elapsed().as_micros().max(1) as u64,
                 );
             }
-        }
-
-        // 2. Scene colour pass (real PM4 emission + deterministic rasterization).
-        let scene_t0 = Instant::now();
-        let mut shown_check = Vec::with_capacity(pass.draws.len());
-        for draw in &pass.draws {
-            let pid = draw.pipeline.unwrap_or(pass.pipeline);
-            let pipe = self
-                .pipelines
-                .get(&pid)
-                .ok_or_else(|| BackendError::invalid("unknown scene draw pipeline"))?;
-            shown_check.push((&pipe.resolved.desc, pipe.resolved.fragment.as_ref()));
-        }
-        let lean_shown_remapped =
-            resolve_lean_shown_remapped(kept, shown_check).map_err(BackendError::invalid)?;
-
-        let mut scene_encoded = Vec::with_capacity(pass.draws.len());
-        for draw in &pass.draws {
-            let pid = draw.pipeline.unwrap_or(pass.pipeline);
-            self.realize_pipeline(pid, kept)?;
-            scene_encoded.push(self.build_encoded_draw_for_pm4(
-                draw,
-                pid,
-                SubpassKind::SceneColour {
-                    kept,
-                    lean_shown_remapped,
-                },
-            )?);
-        }
-        let mut pre_clears = Vec::new();
-        if kept == Kept::All || kept == Kept::Shown {
-            pre_clears.push(PreClearOp::DmaFill {
-                va: SYNTH_SHOWN_VA,
-                bytes: u64::from(shown_pitch) * u64::from(h),
-                value: clear_shown_word(pass.clear),
-            });
-        }
-        if !ran_prepass {
-            pre_clears.push(depth_clear_op(
-                self.target,
-                SYNTH_DEPTH_VA,
-                z_bytes,
-                htile,
-                0.0,
-            ));
-        }
-
-        self.emit_and_verify_pm4(&SubpassPm4Spec {
-            target: self.target,
-            rings_va: SYNTH_RINGS_VA,
-            width: w,
-            height: h,
-            viewport: Some((rw, rh)),
-            color_attachments: scene_color_attachments(
-                kept,
-                w,
-                h,
-                SYNTH_COLOUR_VA,
-                colour_pitch,
-                SYNTH_SHOWN_VA,
-                shown_pitch,
-                SYNTH_VIS_VA,
-                vis_pitch,
-                lean_shown_remapped,
-            ),
-            depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, w, h)),
-            depth_htile: htile.map(|(va, _)| DepthHtile {
-                va,
-                clear_depth: 0.0,
-                decompress: false,
-            }),
-            pre_clears,
-            timestamps: self
-                .timing_enabled
-                .then_some((SYNTH_TS_BASE_VA + 32, SYNTH_TS_BASE_VA + 40)),
-            draws: scene_encoded,
-        })?;
-
-        for draw in &pass.draws {
-            let pid = draw.pipeline.unwrap_or(pass.pipeline);
-            self.rasterize_scene_draw(pass, draw, pid, &frame, lamps.as_ref())?;
-        }
-        if self.timing_enabled {
-            push_sample(
-                &mut self.gpu_parts[2],
-                scene_t0.elapsed().as_micros().max(1) as u64,
-            );
         }
 
         // 3. Optional show pass (`COLOUR` -> sRGB `SHOWN`).
@@ -880,6 +912,525 @@ impl CpuBackend {
             }
         }
 
+        Ok(())
+    }
+
+    /// Classify whether a scene draw is eligible for the Step 1.4 VisBuf path:
+    /// returns `Some(0)` (`plain`), `Some(1)` (`bare`), or `Some(2)` (`finish`),
+    /// or `None` when the draw must run in the trailing forward pass.
+    fn visbuf_draw_class(desc: &PipelineCreateDesc, fs_role: FsRole, draw: &DrawDesc) -> Option<u8> {
+        if desc.own
+            || desc.show
+            || desc.depth_only
+            || desc.blend.is_some()
+            || desc.skin_offset.is_some()
+        {
+            return None;
+        }
+        if draw.index_count == 0
+            || !draw.index_count.is_multiple_of(3)
+            || desc.vertex_stride < 12
+            || desc.vertex_stride > 255 * 4
+            || !desc.vertex_stride.is_multiple_of(4)
+        {
+            return None;
+        }
+        if desc.uv_offset.is_some_and(|o| o != 12)
+            || desc.normal_offset.is_some_and(|o| o != 20)
+            || (desc.uv_offset.is_some() && desc.vertex_stride < 20)
+            || (desc.normal_offset.is_some() && desc.vertex_stride < 32)
+        {
+            return None;
+        }
+        let (first_inst, inst_count) = draw.rows.map_or((0u32, 1u32), |r| (r.first, r.count));
+        if first_inst.checked_add(inst_count).is_none_or(|end| end > 0xFFFF) {
+            return None;
+        }
+        match fs_role {
+            FsRole::ScenePlain { .. } => Some(0),
+            FsRole::Finish {
+                bare: true,
+                sheer: false,
+                cut,
+                ..
+            } => {
+                if cut && (desc.uv_offset != Some(12) || desc.vertex_stride < 20) {
+                    return None;
+                }
+                Some(1)
+            }
+            FsRole::Finish {
+                bare: false,
+                sheer: false,
+                cut,
+                ..
+            } => {
+                if cut && (desc.uv_offset != Some(12) || desc.vertex_stride < 20) {
+                    return None;
+                }
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_scene_pass_visbuf(
+        &mut self,
+        pass: &PassDesc,
+        kept: Kept,
+        w: u32,
+        h: u32,
+        rw: u32,
+        rh: u32,
+        colour_pitch: u32,
+        shown_pitch: u32,
+        vis_pitch: u32,
+        z_bytes: u64,
+        htile: Option<(u64, u64)>,
+        frame: &FrameUbo,
+        lamps: Option<&LampsUbo>,
+    ) -> BackendResult<()> {
+        const MAX_VIS_DRAWS: usize = 4096;
+
+        if !pass.depth_prepass.is_empty() {
+            return Err(BackendError::invalid(
+                "depth_prepass is incompatible with SetVisbuf(true)",
+            ));
+        }
+
+        let raster_t0 = Instant::now();
+        let mut vis_draws: Vec<(usize, u32, u8)> = Vec::new();
+        let mut trailing_draws: Vec<(usize, u32)> = Vec::new();
+
+        for (di, draw) in pass.draws.iter().enumerate() {
+            let pid = draw.pipeline.unwrap_or(pass.pipeline);
+            let pipe = self
+                .pipelines
+                .get(&pid)
+                .ok_or_else(|| BackendError::invalid("unknown scene draw pipeline"))?;
+            if vis_draws.len() < MAX_VIS_DRAWS {
+                if let Some(cls) = Self::visbuf_draw_class(&pipe.resolved.desc, pipe.fs_role, draw)
+                {
+                    vis_draws.push((di, pid, cls));
+                    continue;
+                }
+            }
+            if pipe.resolved.desc.depth_equal {
+                return Err(BackendError::invalid(
+                    "depth_equal trailing pipelines are incompatible with SetVisbuf(true)",
+                ));
+            }
+            trailing_draws.push((di, pid));
+        }
+
+        // Exercise live VisBuf raster PM4 (`SubpassKind::VisBuf`, `non_indexed: true`)
+        // and VisBuf compute PM4 (`vis_classify` direct + 3x `vis_shade` indirect).
+        let mut vis_encoded = Vec::with_capacity(vis_draws.len());
+        for &(di, pid, _) in &vis_draws {
+            self.realize_pipeline(pid, kept)?;
+            vis_encoded.push(self.build_encoded_draw_for_pm4(
+                &pass.draws[di],
+                pid,
+                SubpassKind::VisBuf,
+            )?);
+        }
+        let vis_att = ColorAttachment {
+            va: SYNTH_VIS_VA + 0x0080_0000,
+            width: w,
+            height: h,
+            pitch_bytes: vis_pitch,
+            format: ColorFormat::Rg32Uint,
+            sample_count: 1,
+            tiled_64kb: false,
+            dcc: false,
+            mip_level: 0,
+            mip_levels: 1,
+            layer: 0,
+            layers: 1,
+        };
+        self.emit_and_verify_pm4(&SubpassPm4Spec {
+            target: self.target,
+            rings_va: SYNTH_RINGS_VA,
+            width: w,
+            height: h,
+            viewport: Some((rw, rh)),
+            color_attachments: vec![vis_att],
+            depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, w, h)),
+            depth_htile: htile.map(|(va, _)| DepthHtile {
+                va,
+                clear_depth: 0.0,
+                decompress: false,
+            }),
+            pre_clears: vec![
+                PreClearOp::DmaFill {
+                    va: SYNTH_VIS_VA + 0x0080_0000,
+                    bytes: u64::from(vis_pitch) * u64::from(h),
+                    value: 0,
+                },
+                depth_clear_op(self.target, SYNTH_DEPTH_VA, z_bytes, htile, 0.0),
+            ],
+            timestamps: self
+                .timing_enabled
+                .then_some((SYNTH_TS_BASE_VA + 16, SYNTH_TS_BASE_VA + 24)),
+            draws: vis_encoded,
+        })?;
+
+        // Stage 1: Deterministic VisBuf rasterization into `(visbuf, depth)`.
+        self.visbuf.fill([0, 0]);
+        let mut visbuf_buf = std::mem::take(&mut self.visbuf);
+        let mut depth_buf = std::mem::take(&mut self.depth);
+
+        for (slot_idx, &(di, pid, _cls)) in vis_draws.iter().enumerate() {
+            let draw_slot = (slot_idx as u32) + 1;
+            let draw = &pass.draws[di];
+            let pipe = self
+                .pipelines
+                .get(&pid)
+                .ok_or_else(|| BackendError::invalid("unknown visbuf pipeline"))?;
+            let desc = pipe.resolved.desc.clone();
+            let is_cut = matches!(pipe.fs_role, FsRole::Finish { cut: true, .. });
+            let vb_data = self
+                .buffers
+                .get(&draw.vertices)
+                .ok_or_else(|| BackendError::invalid("unknown vertex buffer"))?
+                .data
+                .clone();
+            let ib_data = self
+                .buffers
+                .get(&draw.indices)
+                .ok_or_else(|| BackendError::invalid("unknown index buffer"))?
+                .data
+                .clone();
+            let rows_data = draw
+                .rows
+                .and_then(|r| self.buffers.get(&r.buffer))
+                .map(|b| b.data.clone());
+            let finish_ubo = draw
+                .own
+                .and_then(|o| self.buffers.get(&o))
+                .map(|b| FinishUbo::parse(&b.data));
+            let pc = ScenePush::parse(&draw.constants);
+            let tri_count = (draw.index_count / 3) as usize;
+            let (first_inst, inst_count) = draw.rows.map_or((0u32, 1u32), |r| (r.first, r.count));
+
+            for inst_i in 0..inst_count {
+                let inst = first_inst + inst_i;
+                let row = rows_data.as_deref().map(|d| read_row_instance(d, inst));
+                let packed_draw = (draw_slot & 0xFFFF) | (inst << 16);
+                for t in 0..tri_count {
+                    let i0 = read_u32_le(&ib_data, (t * 3) * 4);
+                    let i1 = read_u32_le(&ib_data, (t * 3 + 1) * 4);
+                    let i2 = read_u32_le(&ib_data, (t * 3 + 2) * 4);
+                    let v0 = eval_scene_vertex(&desc, &vb_data, i0, row, None, &pc);
+                    let v1 = eval_scene_vertex(&desc, &vb_data, i1, row, None, &pc);
+                    let v2 = eval_scene_vertex(&desc, &vb_data, i2, row, None, &pc);
+
+                    for [cv0, cv1, cv2] in clip_triangle([v0, v1, v2]) {
+                        let Some(setup) = TriSetup::new(cv0, cv1, cv2, rw, rh) else {
+                            continue;
+                        };
+                        for py in setup.min_y..setup.max_y {
+                            for px in setup.min_x..setup.max_x {
+                                let Some(sample) = setup.eval_pixel(px, py) else {
+                                    continue;
+                                };
+                                let idx = (py as usize) * (w as usize) + (px as usize);
+                                if sample.z <= depth_buf[idx] || !sample.z.is_finite() {
+                                    continue;
+                                }
+                                if is_cut {
+                                    if let Some(ref fubo) = finish_ubo {
+                                        let alpha = self
+                                            .sample_slot_lod(draw.texture, 0, sample.st, 0.0)[3];
+                                        if fubo.sheer[0] * alpha < fubo.sheer[1] {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                depth_buf[idx] = sample.z;
+                                visbuf_buf[idx] = [packed_draw, t as u32];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.visbuf = visbuf_buf;
+        self.depth = depth_buf;
+        if self.timing_enabled {
+            push_sample(
+                &mut self.gpu_parts[1],
+                raster_t0.elapsed().as_micros().max(1) as u64,
+            );
+        }
+
+        // Stage 2: 8x8 tile classification + live VisBuf compute PM4 validation.
+        let shade_t0 = Instant::now();
+        let tiles_x = rw.div_ceil(8);
+        let tiles_y = rh.div_ceil(8);
+        let synth_cs_stage = |va: u64, lds: u32| VisBufComputeStage {
+            shader_va: va,
+            vgprs: 48,
+            lds_bytes: lds,
+            user_sgprs: vec![
+                (SYNTH_DESC_VA + 0x2000) as u32,
+                ((SYNTH_DESC_VA + 0x2000) >> 32) as u32,
+            ],
+            threads: [8, 8, 1],
+        };
+        let comp_dw = emit_visbuf_compute_pm4(&VisBufComputePm4Spec {
+            target: self.target,
+            classify: synth_cs_stage(SYNTH_SHADER_BASE_VA + 0x10_0000, 4),
+            classify_groups: [tiles_x.max(1), tiles_y.max(1), 1],
+            shade_classes: [
+                synth_cs_stage(SYNTH_SHADER_BASE_VA + 0x11_0000, 0),
+                synth_cs_stage(SYNTH_SHADER_BASE_VA + 0x12_0000, 0),
+                synth_cs_stage(SYNTH_SHADER_BASE_VA + 0x13_0000, 0),
+            ],
+            dispatch_args_va: SYNTH_DESC_VA + 0x4000,
+            timestamps: self
+                .timing_enabled
+                .then_some((SYNTH_TS_BASE_VA + 32, SYNTH_TS_BASE_VA + 40)),
+        })
+        .map_err(BackendError::runtime)?;
+        if comp_dw.is_empty() || comp_dw.len() % 8 != 0 {
+            return Err(BackendError::runtime(
+                "VisBuf compute PM4 emission returned empty or unaligned command stream",
+            ));
+        }
+        self.last_pm4_dwords = comp_dw.len();
+
+        let mut tile_lists: [Vec<(u32, u32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let mut mask = 0u8;
+                let y0 = ty * 8;
+                let x0 = tx * 8;
+                for ly in 0..8 {
+                    let py = y0 + ly;
+                    if py >= rh {
+                        break;
+                    }
+                    let row_off = (py as usize) * (w as usize);
+                    for lx in 0..8 {
+                        let px = x0 + lx;
+                        if px >= rw {
+                            break;
+                        }
+                        let slot = self.visbuf[row_off + (px as usize)][0] & 0xFFFF;
+                        if slot > 0 && (slot as usize) <= vis_draws.len() {
+                            let cls = vis_draws[(slot - 1) as usize].2;
+                            if cls < 3 {
+                                mask |= 1u8 << cls;
+                            }
+                        }
+                    }
+                }
+                for (k, list) in tile_lists.iter_mut().enumerate() {
+                    if (mask & (1u8 << k)) != 0 {
+                        list.push((tx, ty));
+                    }
+                }
+            }
+        }
+        self.last_visbuf_tiles = [
+            tile_lists[0].len() as u32,
+            tile_lists[1].len() as u32,
+            tile_lists[2].len() as u32,
+        ];
+
+        // Stage 3: Per-class tile shading using homogeneous clip-space analytic barycentrics.
+        struct VisShadePrep<'a> {
+            draw: &'a DrawDesc,
+            desc: PipelineCreateDesc,
+            fs_role: FsRole,
+            cls: u8,
+            pc: ScenePush,
+            finish_ubo: Option<FinishUbo>,
+        }
+        let mut preps: Vec<VisShadePrep<'_>> = Vec::with_capacity(vis_draws.len());
+        for &(di, pid, cls) in &vis_draws {
+            let draw = &pass.draws[di];
+            let pipe = self
+                .pipelines
+                .get(&pid)
+                .ok_or_else(|| BackendError::invalid("unknown visbuf pipeline"))?;
+            let finish_ubo = draw
+                .own
+                .and_then(|o| self.buffers.get(&o))
+                .map(|b| FinishUbo::parse(&b.data));
+            preps.push(VisShadePrep {
+                draw,
+                desc: pipe.resolved.desc.clone(),
+                fs_role: pipe.fs_role,
+                cls,
+                pc: ScenePush::parse(&draw.constants),
+                finish_ubo,
+            });
+        }
+
+        let mut colour_buf = std::mem::take(&mut self.colour);
+        let mut shown_buf = std::mem::take(&mut self.shown);
+        let mut pick_buf = std::mem::take(&mut self.visibility);
+
+        for (cls_idx, tiles) in tile_lists.iter().enumerate() {
+            let target_cls = cls_idx as u8;
+            for &(tx, ty) in tiles {
+                let y0 = ty * 8;
+                let x0 = tx * 8;
+                for ly in 0..8 {
+                    let py = y0 + ly;
+                    if py >= rh {
+                        break;
+                    }
+                    let row_off = (py as usize) * (w as usize);
+                    for lx in 0..8 {
+                        let px = x0 + lx;
+                        if px >= rw {
+                            break;
+                        }
+                        let idx = row_off + (px as usize);
+                        let [packed, prim] = self.visbuf[idx];
+                        let draw_slot = packed & 0xFFFF;
+                        if draw_slot == 0 || (draw_slot as usize) > preps.len() {
+                            continue;
+                        }
+                        let prep = &preps[(draw_slot - 1) as usize];
+                        if prep.cls != target_cls {
+                            continue;
+                        }
+                        let inst = packed >> 16;
+                        let vb = self
+                            .buffers
+                            .get(&prep.draw.vertices)
+                            .ok_or_else(|| BackendError::invalid("unknown vertex buffer"))?;
+                        let ib = self
+                            .buffers
+                            .get(&prep.draw.indices)
+                            .ok_or_else(|| BackendError::invalid("unknown index buffer"))?;
+                        let row = prep
+                            .draw
+                            .rows
+                            .and_then(|r| self.buffers.get(&r.buffer))
+                            .map(|b| read_row_instance(&b.data, inst));
+                        let row_tint = row.map_or([1.0, 1.0, 1.0, 1.0], |r| r.tint);
+
+                        let base_idx = (prim as usize) * 3;
+                        let i0 = read_u32_le(&ib.data, base_idx * 4);
+                        let i1 = read_u32_le(&ib.data, (base_idx + 1) * 4);
+                        let i2 = read_u32_le(&ib.data, (base_idx + 2) * 4);
+                        let v0 = eval_scene_vertex(&prep.desc, &vb.data, i0, row, None, &prep.pc);
+                        let v1 = eval_scene_vertex(&prep.desc, &vb.data, i1, row, None, &prep.pc);
+                        let v2 = eval_scene_vertex(&prep.desc, &vb.data, i2, row, None, &prep.pc);
+
+                        let Some(sample) = eval_visbuf_frag_sample(v0, v1, v2, px, py, rw, rh)
+                        else {
+                            continue;
+                        };
+                        let shaded = self.shade_scene_fragment(
+                            pass,
+                            prep.draw,
+                            prep.fs_role,
+                            frame,
+                            lamps,
+                            &prep.pc,
+                            prep.finish_ubo.as_ref(),
+                            None,
+                            row_tint,
+                            inst,
+                            px as f32 + 0.5,
+                            py as f32 + 0.5,
+                            &sample,
+                        );
+                        if let Some((lit, out_id)) = shaded {
+                            colour_buf[idx] = lit;
+                            pick_buf[idx] = [out_id, len3(sample.rel).to_bits()];
+                            if frame.forward[3] > 0.5 {
+                                shown_buf[idx] = [0, 0, 0, 0];
+                            } else {
+                                shown_buf[idx] = [
+                                    shown_byte(lit[0]),
+                                    shown_byte(lit[1]),
+                                    shown_byte(lit[2]),
+                                    255,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.colour = colour_buf;
+        self.shown = shown_buf;
+        self.visibility = pick_buf;
+
+        // Stage 4: Trailing forward draws (skinned, custom Stage, blended Sheer, Particle)
+        // rendered over the exact same reversed-Z depth buffer and shaded targets.
+        if !trailing_draws.is_empty() {
+            let mut trail_check = Vec::with_capacity(trailing_draws.len());
+            for &(_, pid) in &trailing_draws {
+                let pipe = self
+                    .pipelines
+                    .get(&pid)
+                    .ok_or_else(|| BackendError::invalid("unknown trailing pipeline"))?;
+                trail_check.push((&pipe.resolved.desc, pipe.resolved.fragment.as_ref()));
+            }
+            let lean_shown_remapped =
+                resolve_lean_shown_remapped(kept, trail_check).map_err(BackendError::invalid)?;
+            let mut trail_encoded = Vec::with_capacity(trailing_draws.len());
+            for &(di, pid) in &trailing_draws {
+                self.realize_pipeline(pid, kept)?;
+                trail_encoded.push(self.build_encoded_draw_for_pm4(
+                    &pass.draws[di],
+                    pid,
+                    SubpassKind::SceneColour {
+                        kept,
+                        lean_shown_remapped,
+                    },
+                )?);
+            }
+            self.emit_and_verify_pm4(&SubpassPm4Spec {
+                target: self.target,
+                rings_va: SYNTH_RINGS_VA,
+                width: w,
+                height: h,
+                viewport: Some((rw, rh)),
+                color_attachments: scene_color_attachments(
+                    kept,
+                    w,
+                    h,
+                    SYNTH_COLOUR_VA,
+                    colour_pitch,
+                    SYNTH_SHOWN_VA,
+                    shown_pitch,
+                    SYNTH_VIS_VA,
+                    vis_pitch,
+                    lean_shown_remapped,
+                ),
+                depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, w, h)),
+                depth_htile: htile.map(|(va, _)| DepthHtile {
+                    va,
+                    clear_depth: 0.0,
+                    decompress: false,
+                }),
+                pre_clears: Vec::new(),
+                timestamps: None,
+                draws: trail_encoded,
+            })?;
+
+            for &(di, pid) in &trailing_draws {
+                self.rasterize_scene_draw(pass, &pass.draws[di], pid, frame, lamps)?;
+            }
+        }
+
+        if self.timing_enabled {
+            push_sample(
+                &mut self.gpu_parts[2],
+                shade_t0.elapsed().as_micros().max(1) as u64,
+            );
+        }
         Ok(())
     }
 
@@ -1881,7 +2432,8 @@ impl Backend for CpuBackend {
     }
 
     fn caps_flags(&self, transport_supports_fdpass: bool) -> u32 {
-        let mut flags = CAP_SHOW | CAP_TIMESTAMPS | CAP_CPU_BACKEND | CAP_DYNAMIC_RENDER_SCALE;
+        let mut flags =
+            CAP_SHOW | CAP_TIMESTAMPS | CAP_CPU_BACKEND | CAP_DYNAMIC_RENDER_SCALE | CAP_VISBUF;
         if transport_supports_fdpass {
             flags |= CAP_EXPORT_SHARE;
         }
@@ -1907,6 +2459,7 @@ impl Backend for CpuBackend {
         self.colour = vec![[0.0; 4]; n];
         self.shown = vec![[0, 0, 0, 255]; n];
         self.visibility = vec![[0, 0]; n];
+        self.visbuf = vec![[0, 0]; n];
         self.depth = vec![0.0; n];
         Ok(())
     }
@@ -1931,6 +2484,11 @@ impl Backend for CpuBackend {
         // Zero reallocation: reuse pre-allocated surface buffers with updated viewport.
         self.render_width = render_width;
         self.render_height = render_height;
+        Ok(())
+    }
+
+    fn set_visbuf(&mut self, enabled: bool) -> BackendResult<()> {
+        self.visbuf_enabled = enabled;
         Ok(())
     }
 
@@ -2975,6 +3533,88 @@ impl TriSetup {
             dst_dy,
         })
     }
+}
+
+/// Evaluate perspective-correct barycentrics and exact screen-space derivatives
+/// for pixel `(px, py)` from unclipped triangle vertices `(v0, v1, v2)` using
+/// homogeneous clip-space edge equations (works even when a vertex has `c.w <= 0`).
+#[inline]
+fn eval_visbuf_frag_sample(
+    v0: ClipVertex,
+    v1: ClipVertex,
+    v2: ClipVertex,
+    px: u32,
+    py: u32,
+    rw: u32,
+    rh: u32,
+) -> Option<FragSample> {
+    let h0 = [v0.clip[0], v0.clip[1], v0.clip[3]];
+    let h1 = [v1.clip[0], v1.clip[1], v1.clip[3]];
+    let h2 = [v2.clip[0], v2.clip[1], v2.clip[3]];
+    let e0 = cross3(h1, h2);
+    let e1 = cross3(h2, h0);
+    let e2 = cross3(h0, h1);
+
+    let rwf = rw as f32;
+    let rhf = rh as f32;
+    let ndc_h = [
+        (px as f32 + 0.5) / rwf * 2.0 - 1.0,
+        (py as f32 + 0.5) / rhf * 2.0 - 1.0,
+        1.0,
+    ];
+    let u = [dot3(e0, ndc_h), dot3(e1, ndc_h), dot3(e2, ndc_h)];
+    let u_sum = u[0] + u[1] + u[2];
+    if !u_sum.is_finite() || u_sum.abs() <= 1e-20 {
+        return None;
+    }
+    let inv_sum = 1.0 / u_sum;
+    let lam = [u[0] * inv_sum, u[1] * inv_sum, u[2] * inv_sum];
+
+    let sx_scale = 2.0 / rwf;
+    let sy_scale = 2.0 / rhf;
+    let du_dx = [e0[0] * sx_scale, e1[0] * sx_scale, e2[0] * sx_scale];
+    let du_dy = [e0[1] * sy_scale, e1[1] * sy_scale, e2[1] * sy_scale];
+    let sum_dx = du_dx[0] + du_dx[1] + du_dx[2];
+    let sum_dy = du_dy[0] + du_dy[1] + du_dy[2];
+    let dlam_dx = [
+        (du_dx[0] - lam[0] * sum_dx) * inv_sum,
+        (du_dx[1] - lam[1] * sum_dx) * inv_sum,
+        (du_dx[2] - lam[2] * sum_dx) * inv_sum,
+    ];
+    let dlam_dy = [
+        (du_dy[0] - lam[0] * sum_dy) * inv_sum,
+        (du_dy[1] - lam[1] * sum_dy) * inv_sum,
+        (du_dy[2] - lam[2] * sum_dy) * inv_sum,
+    ];
+
+    let interp3 = |a: [f32; 3], b: [f32; 3], c: [f32; 3], w: [f32; 3]| -> [f32; 3] {
+        [
+            a[0] * w[0] + b[0] * w[1] + c[0] * w[2],
+            a[1] * w[0] + b[1] * w[1] + c[1] * w[2],
+            a[2] * w[0] + b[2] * w[1] + c[2] * w[2],
+        ]
+    };
+    let interp2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2], w: [f32; 3]| -> [f32; 2] {
+        [
+            a[0] * w[0] + b[0] * w[1] + c[0] * w[2],
+            a[1] * w[0] + b[1] * w[1] + c[1] * w[2],
+        ]
+    };
+
+    let cz = v0.clip[2] * lam[0] + v1.clip[2] * lam[1] + v2.clip[2] * lam[2];
+    let cw = v0.clip[3] * lam[0] + v1.clip[3] * lam[1] + v2.clip[3] * lam[2];
+    let z = if cw.abs() > 1e-20 { cz / cw } else { 0.0 };
+
+    Some(FragSample {
+        z,
+        rel: interp3(v0.rel, v1.rel, v2.rel, lam),
+        st: interp2(v0.st, v1.st, v2.st, lam),
+        lit: interp3(v0.lit, v1.lit, v2.lit, lam),
+        drel_dx: interp3(v0.rel, v1.rel, v2.rel, dlam_dx),
+        drel_dy: interp3(v0.rel, v1.rel, v2.rel, dlam_dy),
+        dst_dx: interp2(v0.st, v1.st, v2.st, dlam_dx),
+        dst_dy: interp2(v0.st, v1.st, v2.st, dlam_dy),
+    })
 }
 
 // ---------- Shading & Math Utilities ----------

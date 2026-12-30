@@ -20,6 +20,19 @@ pub const WRITE: u16 = 3;
 /// certain. Answer: the epoch. With the right to write.
 pub const FLUSH: u16 = 4;
 
+/// As [`READ`], into the memory that the client shares with the driver.
+/// Words: the first sector, how many, at which byte of that memory they
+/// begin, a multiple of a sector's. Answer: the epoch. As many as that
+/// memory has room for. After any other answer nobody knows what is there.
+///
+/// An instance asks for something else first, and waits for the answer:
+/// the driver may still be at work for the one before it, whose memory it
+/// was.
+pub const READ_TO: u16 = 5;
+/// As [`WRITE`], from there, with the words of [`READ_TO`]. What is changed
+/// there before the answer may or may not be written.
+pub const WRITE_FROM: u16 = 6;
+
 /// Of [`SIZE`]: it can't be written.
 pub const READ_ONLY: u64 = 1;
 

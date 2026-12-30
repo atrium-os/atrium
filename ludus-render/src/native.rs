@@ -35,7 +35,8 @@ use atrium_gpu_native_proto::{
     PipelineCreateDesc, QualityBias as WireQualityBias, ReadbackMode, Request, Response, RowsDesc,
     ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
     TargetBudget as WireTargetBudget, ThermalTier as WireThermalTier, VertexAttrDesc,
-    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, CAP_VISBUF,
+    DEFAULT_MRT_REMAP,
     JOINTS_BLOCK, JOINT_BYTES, MAX_BUFFERS, MAX_BUFFER_BYTES, MAX_COMPILE_RESPONSE_BYTES,
     MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_EXTENT, MAX_FRAME_BYTES, MAX_FRAME_CONSTANTS, MAX_GROUPS,
     MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_OWNS, MAX_PIPELINES, MAX_POSES, MAX_SHADOW_SIDE,
@@ -2069,42 +2070,54 @@ impl Device for NativeDevice {
             return Err(Error::Invalid("total texture bytes exceed cap"));
         }
 
-        let mut packed = Vec::with_capacity(
-            usize::try_from(total_bytes).map_err(|_| Error::Invalid("texture too large"))?,
-        );
-        for &(_, _, data) in levels {
-            packed.extend_from_slice(data);
-        }
-
         let id = self.next_texture_id;
         let next_id = id
             .checked_add(1)
             .ok_or(Error::Invalid("texture id overflow"))?;
 
         let max_chunk = self.max_frame_bytes.saturating_sub(256).max(1);
-        let first_len = packed.len().min(max_chunk);
-        self.send_expect_ok(
-            &Request::CreateTexture {
-                id,
-                plain,
-                levels: dims,
-                data: packed[..first_len].to_vec(),
-            },
-            "CreateTexture",
-        )?;
-
-        let mut offset = first_len;
-        while offset < packed.len() {
-            let end = (offset + max_chunk).min(packed.len());
+        if levels.len() == 1 && levels[0].2.len() <= max_chunk {
             self.send_expect_ok(
-                &Request::UploadTextureChunk {
+                &Request::CreateTexture {
                     id,
-                    offset: offset as u64,
-                    data: packed[offset..end].to_vec(),
+                    plain,
+                    levels: dims,
+                    data: levels[0].2.to_vec(),
                 },
-                "UploadTextureChunk",
+                "CreateTexture",
             )?;
-            offset = end;
+        } else {
+            let mut packed = Vec::with_capacity(
+                usize::try_from(total_bytes).map_err(|_| Error::Invalid("texture too large"))?,
+            );
+            for &(_, _, data) in levels {
+                packed.extend_from_slice(data);
+            }
+
+            let first_len = packed.len().min(max_chunk);
+            self.send_expect_ok(
+                &Request::CreateTexture {
+                    id,
+                    plain,
+                    levels: dims,
+                    data: packed[..first_len].to_vec(),
+                },
+                "CreateTexture",
+            )?;
+
+            let mut offset = first_len;
+            while offset < packed.len() {
+                let end = (offset + max_chunk).min(packed.len());
+                self.send_expect_ok(
+                    &Request::UploadTextureChunk {
+                        id,
+                        offset: offset as u64,
+                        data: packed[offset..end].to_vec(),
+                    },
+                    "UploadTextureChunk",
+                )?;
+                offset = end;
+            }
         }
 
         self.next_texture_id = next_id;
@@ -2504,6 +2517,27 @@ impl Device for NativeDevice {
             Response::Ok => Ok(()),
             other => {
                 let msg = format!("unexpected response to SetRenderScale: {other:?}");
+                self.set_fatal(msg.clone());
+                Err(Error::Device(msg))
+            }
+        }
+    }
+
+    fn set_visbuf(&mut self, enabled: bool) -> Result<bool> {
+        if (self.caps_flags & CAP_VISBUF) == 0 {
+            if enabled {
+                return Err(Error::Device(
+                    "native executor does not advertise CAP_VISBUF (rebuild/load 58-entry AOT archive)"
+                        .to_string(),
+                ));
+            }
+            return Ok(false);
+        }
+        let resp = self.send_and_recv(&Request::SetVisbuf { enabled })?;
+        match resp {
+            Response::Ok => Ok(enabled),
+            other => {
+                let msg = format!("unexpected response to SetVisbuf: {other:?}");
                 self.set_fatal(msg.clone());
                 Err(Error::Device(msg))
             }

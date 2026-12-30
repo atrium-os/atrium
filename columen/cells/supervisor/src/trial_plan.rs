@@ -36,6 +36,7 @@ const fn witness(role: u32) -> Uses {
         name: "witness",
         number: cell::WITNESS.saturating_add(role),
         rights: 0,
+        shares: 0,
     }
 }
 
@@ -43,18 +44,21 @@ const TO_STORE: Uses = Uses {
     name: "store",
     number: cell::TO_STORE,
     rights: 0,
+    shares: 0,
 };
 
 const TO_LOG: Uses = Uses {
     name: "log",
     number: cell::TO_LOG,
     rights: 0,
+    shares: 0,
 };
 
 const TO_DEVICES: Uses = Uses {
     name: "devices",
     number: cell::TO_DEVICES,
     rights: MAY_CLAIM,
+    shares: 0,
 };
 
 const fn to_disk(number: u32, rights: u32) -> Uses {
@@ -62,6 +66,7 @@ const fn to_disk(number: u32, rights: u32) -> Uses {
         name: "disk",
         number,
         rights,
+        shares: 0,
     }
 }
 
@@ -138,6 +143,7 @@ const ENTRIES: &[Entry] = &[
                 name: "never",
                 number: cell::TO_NEVER,
                 rights: 0,
+                shares: 0,
             },
             witness(cell::HOPES),
         ],
@@ -206,7 +212,10 @@ const ENTRIES: &[Entry] = &[
         memory: true,
         limit: 3,
         uses: &[
-            to_disk(cell::TO_DISK, cell::DISK_READS | cell::DISK_WRITES),
+            Uses {
+                shares: cell::SHARES,
+                ..to_disk(cell::TO_DISK, cell::DISK_READS | cell::DISK_WRITES)
+            },
             to_disk(cell::TO_DISK_TO_READ, cell::DISK_READS),
             to_disk(cell::TO_DISK_FOR_NOTHING, 0),
             witness(cell::BLOCKS),

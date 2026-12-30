@@ -68,7 +68,7 @@ knows what to end, also when it did not hear the answer to `Begin`.
 |---|---|---|
 | `Begin` | a number, the file's length, the limit in chunks, the sizes of its CNode and stack, whether it gets a way to its account | the numbers of its two accounts, the cell's and the copy's |
 | `File` | a cell, how many bytes went before, the next bytes: at most 1904 in one message | how much of it is still to come |
-| `Give` | a cell, what it is for (`Given`), a number, an endpoint or a notification; or nothing, for a chunk of its account | |
+| `Give` | a cell, what it is for (`Given`), a number, an endpoint, a notification or a frame that is shared; or nothing, for a chunk of its account | |
 | `Start` | a cell, whether the time is a reserve; its time and its parent's endpoint | how much is left to do |
 | `Step` | a cell | how much is left to do, nought when it runs |
 | `End` | a cell | how much is left to take back, nought when it is gone or was not there |

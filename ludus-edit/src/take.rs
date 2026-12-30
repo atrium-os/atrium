@@ -255,7 +255,11 @@ pub fn take(cooked: &Folder, own: &Path) -> Result<Taken, String> {
     let [cube, cone, ring] = own_names;
     // Clips move a game's figures and are not read by a scene.
     let named: BTreeSet<[u8; 32]> =
-        index.geometries.iter().chain(&index.textures).chain(index.looks.iter().map(|look| &look.stage)).copied().collect();
+        (index.geometries.iter().chain(&index.textures))
+            .chain(index.looks.iter().map(|look| &look.stage))
+            .chain(index.morphs.morphs.iter().map(|morph| &morph.targets))
+            .copied()
+            .collect();
     let mut left = MAX_ASSETS;
     let mut shapes = std::collections::BTreeMap::new();
     let solid: BTreeSet<&[u8; 32]> = index.geometries.iter().collect();

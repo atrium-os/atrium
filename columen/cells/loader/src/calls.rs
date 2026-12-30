@@ -25,7 +25,8 @@ pub const FILE: u16 = 2;
 /// Something for the cell to start with. Words: the cell, what it is
 /// for ([`columen_rt::record::Given`]), and the number that is to go
 /// with it in the start record. With a capability to an endpoint or a
-/// notification for `Serves` and `Service`; with none for `Memory`,
+/// notification for `Serves` and `Service`, and to a frame for `Shared`:
+/// that it is one is for whoever gives it to see to. With none for `Memory`,
 /// which is a chunk of the cell's own account, whatever the number, and
 /// for `Space`, its own address space: not for a cell that has a way to
 /// its account, whose space is the memory manager's to map in.

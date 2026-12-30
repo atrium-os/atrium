@@ -14,7 +14,7 @@ use rapier3d::prelude::{
 };
 
 use crate::limb::{place_of, turn_of};
-use crate::physics::{Body, Physics};
+use crate::physics::{vector, Body, Physics};
 use crate::Rig;
 
 /// A part slower than this, in metres and radians a second, for the
@@ -99,9 +99,6 @@ fn pose_of(place: &Mat4) -> Option<(Vec3, Quat, f32)> {
     let (scale, turn, at) = place.to_scale_rotation_translation();
     let even = scale.min_element() > 0.0 && scale.max_element() - scale.min_element() <= 0.01 * scale.max_element();
     (even && place.is_finite()).then(|| (at, turn.normalize(), scale.x))
-}
-fn vector(v: Vec3) -> Vector {
-    Vector::new(v.x, v.y, v.z)
 }
 fn pose(at: Vec3, turn: Quat) -> Pose {
     Pose::from_parts(vector(at), Rotation::from_xyzw(turn.x, turn.y, turn.z, turn.w))

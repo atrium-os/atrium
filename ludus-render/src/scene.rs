@@ -371,6 +371,8 @@ pub struct Renderer<D: Device> {
     /// Lazy `depth_equal` colour-pass pipelines for plain/rows/skin and
     /// opaque/bare/cut-out finishes, plus depth-only pre-pass pipelines.
     depth_prepass: bool,
+    /// Step 1.4 Visibility Buffer + tile-classified compute shading A/B toggle (default `false`).
+    visbuf: bool,
     depth_cut_stage: Vec<u32>,
     depth_only_pipelines: Option<[PipelineId; 3]>,
     depth_cut_pipelines: Option<[PipelineId; 3]>,
@@ -767,6 +769,9 @@ fn hold<D: Device>(
     match held.get_mut(&key).filter(|has| has.bytes.len() == bytes.len()) {
         Some(has) => {
             has.frame = frame;
+            if has.bytes == bytes {
+                return Ok((has.buffer, has.version));
+            }
             let differs = |i: &usize| has.bytes[i * size..(i + 1) * size] != bytes[i * size..(i + 1) * size];
             let count = bytes.len() / size;
             if let Some(first) = (0..count).find(differs) {
@@ -812,8 +817,15 @@ fn posed_bounds(bounds: [[f32; 3]; 2], joints: &[fresco_3d::Joint]) -> [[f32; 3]
 /// One row as the device reads it: where the placement is, then its tint.
 fn row_bytes(placement: &fresco_3d::GeometrySurface, row: &fresco_3d::InBatch, out: &mut Vec<u8>) {
     let rows = placement.world_from_mesh.unwrap_or([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
-    out.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
-    out.extend_from_slice(&row.tint);
+    let mut buf = [0u8; 52];
+    for (r_idx, r) in rows.iter().enumerate() {
+        for (c_idx, &v) in r.iter().enumerate() {
+            let off = (r_idx * 4 + c_idx) * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf[48..52].copy_from_slice(&row.tint);
+    out.extend_from_slice(&buf);
 }
 
 /// The box, in world space, of placements given by their boxes in mesh
@@ -1066,7 +1078,14 @@ fn light_table(snapshot: &Snapshot) -> Vec<u8> {
             [light.power[0] * share, light.power[1] * share, light.power[2] * share, inner],
             [light.direction[0], light.direction[1], light.direction[2], outer],
         ];
-        out.extend(rows.iter().flatten().flat_map(|x| x.to_le_bytes()));
+        let mut buf = [0u8; 48];
+        for (ri, r) in rows.iter().enumerate() {
+            for (ci, &v) in r.iter().enumerate() {
+                let off = (ri * 4 + ci) * 4;
+                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&buf);
     }
     // The spots that cast shadows, in the scene's order: each one's map
     // from eye-relative space, its light's number, and its texel's width
@@ -1127,18 +1146,6 @@ fn spot_clip(light: &fresco_3d::LightParams, eye: [f64; 3]) -> [[f64; 4]; 4] {
     let deep = far / (far - NEAR_A_SPOT);
     let row = |basis: [f64; 3], by: f64, add: f64| [basis[0] * by, basis[1] * by, basis[2] * by, -dot(basis, at) * by + add];
     [row(side, 1.0 / slope, 0.0), row(over, 1.0 / slope, 0.0), row(along, deep, -deep * NEAR_A_SPOT), row(along, 1.0, 0.0)]
-}
-
-/// The cells' lights as a texture's bytes: a row of nine texels a cell,
-/// each byte in turn: the count, then the lights' numbers.
-fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
-    let mut out = vec![0u8; cells.cells.len() * CELL_TEXELS as usize * 4];
-    for (row, lights) in out.chunks_exact_mut(CELL_TEXELS as usize * 4).zip(&cells.cells) {
-        let kept = lights.len().min(fresco_3d::MAX_CELL_LIGHTS);
-        row[0] = kept as u8;
-        row[1..1 + kept].copy_from_slice(&lights[..kept]);
-    }
-    out
 }
 
 impl<D: Device> Renderer<D> {
@@ -1252,6 +1259,7 @@ impl<D: Device> Renderer<D> {
             alpha_stages,
             finish,
             depth_prepass: true,
+            visbuf: false,
             depth_cut_stage: shaders.depth_cut_fragment.to_vec(),
             depth_only_pipelines: None,
             depth_cut_pipelines: None,
@@ -1488,6 +1496,19 @@ impl<D: Device> Renderer<D> {
     /// Whether reverse-Z depth pre-pass mode is active.
     pub fn depth_prepass(&self) -> bool {
         self.depth_prepass
+    }
+
+    /// Enable or disable Step 1.4 Visibility Buffer + tile-classified compute
+    /// shading on the underlying device. Defaults to `false` (Decision D8).
+    pub fn set_visbuf(&mut self, on: bool) -> Result<bool> {
+        let active = self.device.set_visbuf(on)?;
+        self.visbuf = active;
+        Ok(active)
+    }
+
+    /// Whether Step 1.4 Visibility Buffer shading is active.
+    pub fn visbuf_enabled(&self) -> bool {
+        self.visbuf
     }
 
     /// How many frames had particles and were shown without them: a device
@@ -1837,7 +1858,7 @@ impl<D: Device> Renderer<D> {
             (How::Cut(_), false) => 2,
             (_, bare) => usize::from(bare),
         };
-        let use_depth_equal = self.depth_prepass && slot < 3;
+        let use_depth_equal = self.depth_prepass && !self.visbuf && slot < 3;
         let cached = if use_depth_equal {
             self.finish_depth_equal[slot]
         } else {
@@ -2069,13 +2090,15 @@ impl<D: Device> Renderer<D> {
         let eye = snapshot.camera.origin;
         let env = snapshot.environment.radiance;
         let mut uploaded = 0u64;
+        let total_placements = snapshot.surfaces.len() + snapshot.geometry.len();
         // One entry per placement, in id order: its buffers, where it is,
         // its box in mesh space and its reflectance.
-        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> = Vec::new();
+        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> =
+            Vec::with_capacity(total_placements);
         // The draws those make, in the same order: a batch's rows are one.
         let mut units: Vec<Unit> = Vec::new();
         // The texture of each placement, in the same order.
-        let mut textured: Vec<Option<TextureId>> = Vec::new();
+        let mut textured: Vec<Option<TextureId>> = Vec::with_capacity(total_placements);
         // Small meshes are a few hundred bytes and are not retained between
         // frames; they are sent again each time and released after the pass.
         let mut transient = Vec::new();
@@ -2103,36 +2126,40 @@ impl<D: Device> Renderer<D> {
             let mut open: Option<(u32, Vec<u8>)> = None;
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
-                if !self.held.contains_key(&key) {
-                    brings = true;
-                    let g = &placement.geometry;
-                    let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
-                    let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
-                    let index_count = u32::try_from(indices.len() / 4)
-                        .map_err(|_| Error::Invalid("index count"))?;
-                    uploaded += (vertices.len() + indices.len()) as u64;
-                    let vertices = self.device.create_buffer(BufferUse::Vertex, &vertices)?;
-                    let indices = match self.device.create_buffer(BufferUse::Index, &indices) {
-                        Ok(indices) => indices,
-                        Err(e) => {
-                            self.device.destroy_buffer(vertices);
-                            return Err(e);
-                        }
+                let (held_vertices, held_indices, held_index_count, held_bounds) =
+                    if let Some(held) = self.held.get_mut(&key) {
+                        held.frame = self.frame;
+                        (held.vertices, held.indices, held.index_count, held.bounds)
+                    } else {
+                        brings = true;
+                        let g = &placement.geometry;
+                        let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
+                        let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
+                        let index_count = u32::try_from(indices.len() / 4)
+                            .map_err(|_| Error::Invalid("index count"))?;
+                        uploaded += (vertices.len() + indices.len()) as u64;
+                        let vertices = self.device.create_buffer(BufferUse::Vertex, &vertices)?;
+                        let indices = match self.device.create_buffer(BufferUse::Index, &indices) {
+                            Ok(indices) => indices,
+                            Err(e) => {
+                                self.device.destroy_buffer(vertices);
+                                return Err(e);
+                            }
+                        };
+                        let bounds = bounds_of(g.positions.iter());
+                        self.held.insert(
+                            key,
+                            Held {
+                                _geometry: placement.geometry.clone(),
+                                vertices,
+                                indices,
+                                index_count,
+                                bounds,
+                                frame: self.frame,
+                            },
+                        );
+                        (vertices, indices, index_count, bounds)
                     };
-                    self.held.insert(
-                        key,
-                        Held {
-                            _geometry: placement.geometry.clone(),
-                            vertices,
-                            indices,
-                            index_count,
-                            bounds: bounds_of(g.positions.iter()),
-                            frame: 0,
-                        },
-                    );
-                }
-                let held = self.held.get_mut(&key).ok_or(Error::Invalid("geometry"))?;
-                held.frame = self.frame;
                 let rows =
                     placement.world_from_mesh.map_or(IDENTITY, |r| r.map(|row| row.map(f64::from)));
                 // A batch's rows follow one another: the first opens a
@@ -2146,7 +2173,7 @@ impl<D: Device> Renderer<D> {
                             self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
                         }
                         units.push(Unit { first: placed.len(), rows: None, joints: None });
-                        let mut bytes = Vec::new();
+                        let mut bytes = Vec::with_capacity((ROW_BYTES as usize) * 8);
                         row_bytes(placement, row, &mut bytes);
                         open = Some((row.node, bytes));
                     }
@@ -2160,19 +2187,18 @@ impl<D: Device> Renderer<D> {
                 if let Some((node, pose)) = &placement.pose {
                     self.hold_pose(*node, pose, &mut units, &mut uploaded)?;
                 }
-                let held = self.held.get(&key).ok_or(Error::Invalid("geometry"))?;
                 let named = usize::try_from(placement.geometry.joints).unwrap_or(usize::MAX);
                 let bounds = match &placement.pose {
-                    Some((_, pose)) => posed_bounds(held.bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
-                    None => held.bounds,
+                    Some((_, pose)) => posed_bounds(held_bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
+                    None => held_bounds,
                 };
                 // A batch's draw carries its material's colour; each row's
                 // tint is in its row.
                 let reflectance = placement.batch.map_or(placement.surface.reflectance, |row| row.base);
                 placed.push((
-                    held.vertices,
-                    held.indices,
-                    held.index_count,
+                    held_vertices,
+                    held_indices,
+                    held_index_count,
                     rows,
                     bounds,
                     reflectance,
@@ -2466,6 +2492,7 @@ impl<D: Device> Renderer<D> {
             }
 
             let has_prepass_casters = self.depth_prepass
+                && !self.visbuf
                 && dressed.iter().any(|(how, _)| !matches!(how, How::Sheer | How::Absent));
             let prepass_pipes = if has_prepass_casters {
                 Some((self.depth_only_pipelines()?, self.depth_equal_scene()?))
@@ -2716,18 +2743,21 @@ impl<D: Device> Renderer<D> {
             } else if let Some(held) = self.cells.as_ref().filter(|held| held.camera == camera && held.lights == snapshot.lights) {
                 Some(held.texture)
             } else {
-                let sorted = fresco_3d::clusters(snapshot);
-                if sorted.left_out != self.lights_left_out {
-                    self.lights_left_out = sorted.left_out;
-                    if sorted.left_out > 0 {
+                const TOTAL_CELLS: usize =
+                    fresco_3d::CELLS[0] * fresco_3d::CELLS[1] * fresco_3d::CELLS[2];
+                let mut texels =
+                    Vec::with_capacity(TOTAL_CELLS * fresco_3d::CLUSTER_TEXEL_ROW_BYTES);
+                let left_out = fresco_3d::clusters_into_texels(snapshot, &mut texels);
+                if left_out != self.lights_left_out {
+                    self.lights_left_out = left_out;
+                    if left_out > 0 {
                         eprintln!(
                             "ludus-render: {} lights left out of cells of the view that had more than {}",
-                            sorted.left_out,
+                            left_out,
                             fresco_3d::MAX_CELL_LIGHTS
                         );
                     }
                 }
-                let texels = cell_texels(&sorted);
                 let lights = snapshot.lights.clone();
                 match self.cells.take() {
                     Some(held) if held.texels == texels => {
@@ -2739,7 +2769,7 @@ impl<D: Device> Renderer<D> {
                         if let Some(old) = old {
                             self.device.destroy_texture(old.texture);
                         }
-                        let rows = u32::try_from(sorted.cells.len()).map_err(|_| Error::Invalid("cells"))?;
+                        let rows = u32::try_from(TOTAL_CELLS).map_err(|_| Error::Invalid("cells"))?;
                         uploaded += texels.len() as u64;
                         let texture = self.device.create_texture_plain(CELL_TEXELS, rows, &texels)?;
                         self.cells = Some(Cells { texture, texels, camera, lights });

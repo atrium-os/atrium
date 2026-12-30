@@ -40,7 +40,7 @@ pub use wire::{
     GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc, QualityBias,
     ReadbackMode, Request, Response, RowsDesc, ShareFormat, ShareTarget, TargetBudget, ThermalTier,
     CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-    MAX_TARGET_FRAME_US,
+    CAP_VISBUF, MAX_TARGET_FRAME_US,
 };
 
 /// Wire frame magic bytes (`AGNP`: Atrium GPU Native Protocol).

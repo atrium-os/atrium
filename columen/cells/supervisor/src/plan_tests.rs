@@ -73,6 +73,7 @@ const APP: Entry = Entry {
         name: "files",
         number: 1,
         rights: 0,
+        shares: 0,
     }],
     ..SERVER
 };
@@ -102,11 +103,13 @@ fn a_plan_says_who_is_reached() {
             name: "files",
             number: 7,
             rights: 0,
+            shares: 0,
         },
         Uses {
             name: "names",
             number: 8,
             rights: 0,
+            shares: 0,
         },
     ];
     let both = Entry { uses, ..APP };
@@ -143,21 +146,25 @@ fn a_plan_with_a_fault_is_none() {
             name: "names",
             number: 1,
             rights: 0,
+            shares: 0,
         }][..],
         &[Uses {
             name: "filed",
             number: 1,
             rights: 0,
+            shares: 0,
         }],
         &[Uses {
             name: "file",
             number: 1,
             rights: 0,
+            shares: 0,
         }],
         &[Uses {
             name: "",
             number: 1,
             rights: 0,
+            shares: 0,
         }],
     ] {
         let app = Entry { uses, ..APP };
@@ -168,6 +175,7 @@ fn a_plan_with_a_fault_is_none() {
             name: "files",
             number,
             rights: 0,
+            shares: 0,
         };
         Box::leak(Box::new([uses(a), uses(b)]))
     };
@@ -235,6 +243,7 @@ fn nobody_waits_for_itself() {
             name,
             number: 1,
             rights: 0,
+            shares: 0,
         }]))
     };
     let circle = |last| vec![name(to("b"), "a"), name(to("c"), "b"), name(to(last), "c")];
@@ -275,6 +284,7 @@ fn what_is_given_fits() {
             name: "files",
             number,
             rights: 0,
+            shares: 0,
         })
         .collect();
     let many: &'static [Uses] = many.leak();
@@ -519,16 +529,146 @@ const NAMES_ALONE: &[Uses] = &[Uses {
     name: "names",
     number: 1,
     rights: 0,
+    shares: 0,
 }];
 const BOTH: &[Uses] = &[
     Uses {
         name: "files",
         number: 1,
         rights: 0,
+        shares: 0,
     },
     Uses {
         name: "others",
         number: 2,
         rights: 0,
+        shares: 0,
     },
 ];
+
+/// An app with room to map, which uses these.
+fn shares(uses: &[(&'static str, u8)]) -> Entry {
+    let one = |(number, (name, shares)): (u32, &(&'static str, u8))| Uses {
+        name,
+        number,
+        rights: 0,
+        shares: *shares,
+    };
+    let uses: Vec<Uses> = (1..).zip(uses).map(one).collect();
+    Entry {
+        account: false,
+        uses: Box::leak(uses.into_boxed_slice()),
+        ..APP
+    }
+}
+
+const STORE: Entry = Entry {
+    account: false,
+    ..SERVER
+};
+
+#[test]
+fn what_two_share_is_theirs() {
+    let other = Entry {
+        name: "names",
+        serves: serves("names"),
+        ..STORE
+    };
+    let entries = vec![
+        shares(&[("files", 12), ("names", 0)]),
+        shares(&[("names", 20), ("files", 13)]),
+        APP,
+        STORE,
+        other,
+        shares(&[("files", 13)]),
+    ];
+    let plan = Plan::new(Box::leak(entries.into_boxed_slice()), &MACHINE).unwrap();
+    let all = plan.regions();
+    let all: Vec<_> = all.map(|r| (r.bits, r.client, r.uses, r.server)).collect();
+    assert_eq!(
+        all,
+        [(20, 1, 0, 4), (13, 1, 1, 3), (13, 5, 0, 3), (12, 0, 0, 3)]
+    );
+    let space: Vec<bool> = (0..8).map(|n| plan.has_space(n)).collect();
+    assert_eq!(space, [true, true, false, true, true, true, false, false]);
+    assert_eq!(GOOD.regions().count(), 0);
+}
+
+#[test]
+fn what_can_not_be_shared_is_not() {
+    let with = |app: Entry| wrong(vec![app, STORE]);
+    for bits in 0..=255 {
+        let good = bits == 0 || (12..=20).contains(&bits);
+        let must = (!good).then_some(Wrong::Shares(0));
+        assert_eq!(with(shares(&[("files", bits)])), must, "{bits}");
+    }
+    let app = shares(&[("files", 12)]);
+    // Who could not map it.
+    let account = Entry {
+        account: true,
+        ..app
+    };
+    assert_eq!(with(account), Some(Wrong::Shares(0)));
+    let memory = Entry {
+        memory: false,
+        ..app
+    };
+    assert_eq!(with(memory), Some(Wrong::Shares(0)));
+    assert_eq!(wrong(vec![app, SERVER]), Some(Wrong::Shares(1)));
+    // Twice with one server, which could not tell which.
+    let twice = shares(&[("files", 12), ("files", 13)]);
+    assert_eq!(with(twice), Some(Wrong::Shares(0)));
+    assert_eq!(with(shares(&[("files", 12), ("files", 0)])), None);
+    // Too much: 2 MiB have no room for two of 1 MiB and what the kernel
+    // keeps for them.
+    let large = shares(&[("files", 20)]);
+    let half = shares(&[("files", 19)]);
+    assert_eq!(wrong(vec![large, STORE, large]), Some(Wrong::Shares(2)));
+    assert_eq!(wrong(vec![large, STORE, half]), None);
+    assert_eq!(
+        wrong(vec![half, large, STORE, half]),
+        Some(Wrong::Shares(3))
+    );
+    // Too many, and more than fits in the server's root CNode.
+    let many = |count, slot_bits| {
+        let store = Entry { slot_bits, ..STORE };
+        let mut entries = vec![app; count];
+        entries.push(store);
+        wrong(entries)
+    };
+    // It has 14 in its start record, three of them for what else it is given.
+    assert_eq!((many(11, 5), many(12, 5)), (None, Some(Wrong::TooMuch(12))));
+    assert_eq!(
+        (many(16, 5), many(17, 5)),
+        (Some(Wrong::TooMuch(16)), Some(Wrong::Shares(16)))
+    );
+    let three = Entry {
+        slot_bits: 3,
+        ..app
+    };
+    assert_eq!(with(three), Some(Wrong::Size(0)));
+}
+
+/// What all rests on: whoever has every piece of what others share does not
+/// look into it.
+#[test]
+fn the_supervisor_maps_nothing() {
+    for (name, source) in [
+        ("lib.rs", include_str!("lib.rs")),
+        ("main.rs", include_str!("main.rs")),
+        ("manage.rs", include_str!("manage.rs")),
+        ("devices.rs", include_str!("devices.rs")),
+        ("events.rs", include_str!("events.rs")),
+    ] {
+        for word in [
+            "OwnSpace",
+            "own_space",
+            "Space::",
+            "AddressSpace",
+            "Mapped",
+            "Window",
+        ] {
+            assert!(!source.contains(word), "{name} has {word}");
+        }
+    }
+}

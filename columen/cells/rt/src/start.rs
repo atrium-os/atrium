@@ -337,6 +337,75 @@ impl Service {
     }
 }
 
+/// With whom a cell shares a piece of memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum With {
+    /// The service that it knows by this number.
+    Service(u32),
+    /// Whoever calls by the badge of an instance of this entry
+    /// ([`crate::badge::InstanceBadge::entry`]).
+    Client(u32),
+}
+
+/// A piece of memory that a cell shares with one other, for as long as
+/// both run: neither of them can take it back or seal it.
+///
+/// The other one may write there at any time. What lies there is so never
+/// more than what somebody says: it is copied out first, and the copy is
+/// looked at. What an instance before this one left is there still.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shared {
+    /// The frame.
+    pub frame: Cap<Frame>,
+    /// How many bytes it has, as a power of two.
+    pub bits: u8,
+}
+
+/// Where the number says how large it is, and which of the two is meant.
+const SHARED_BITS_AT: u32 = 32;
+const OF_CLIENT: u64 = 1 << 40;
+
+/// The number that a [`Given::Shared`] of `2^bits` bytes has.
+#[must_use]
+pub fn shared_number(with: With, bits: u8) -> u64 {
+    let (who, of) = match with {
+        With::Service(number) => (number, 0),
+        With::Client(entry) => (entry, OF_CLIENT),
+    };
+    of | u64::from(bits) << SHARED_BITS_AT | u64::from(who)
+}
+
+impl Shared {
+    /// Every one that the record says is shared with a client, and with
+    /// which entry's.
+    pub fn with_clients<'r>(record: &Record<'r>) -> impl Iterator<Item = (u32, Shared)> + 'r {
+        record.all(Given::Shared).filter_map(|(slot, number)| {
+            let [a, b, c, d, bits, ..] = number.to_le_bytes();
+            let entry = u32::from_le_bytes([a, b, c, d]);
+            let is = number == shared_number(With::Client(entry), bits);
+            is.then_some((
+                entry,
+                Shared {
+                    frame: Cap::at(slot),
+                    bits,
+                },
+            ))
+        })
+    }
+
+    /// The one that the record says is shared with that one.
+    #[must_use]
+    pub fn of_record(record: &Record<'_>, with: With) -> Option<Shared> {
+        record.all(Given::Shared).find_map(|(slot, number)| {
+            let bits = number.to_le_bytes()[4];
+            (number == shared_number(with, bits)).then_some(Shared {
+                frame: Cap::at(slot),
+                bits,
+            })
+        })
+    }
+}
+
 /// Where a cell that writes frames for others has its window: beside
 /// what whoever built it put there, and with nothing mapped.
 pub const WINDOW_AT: u64 = 0x6006_0000;

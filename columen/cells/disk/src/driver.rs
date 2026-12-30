@@ -3,7 +3,7 @@
 use crate::block::Requests;
 use crate::pci::{Device, Is, Registers};
 use crate::queue::Shared;
-use crate::{Do, Drive, Wrong};
+use crate::{Data, Do, Drive, Wrong};
 
 /// The machine's part in it.
 pub trait Machine {
@@ -39,7 +39,7 @@ impl<R: Registers, S: Shared, M: Machine> Drive for Disk<R, S, M> {
         self.is.read_only
     }
 
-    fn does(&mut self, what: Do, sector: u64, words: &mut [u64]) -> Result<(), Wrong> {
+    fn does(&mut self, what: Do, sector: u64, mut data: Data<'_>) -> Result<(), Wrong> {
         if what == Do::Flush && !self.is.keeps {
             return Ok(());
         }
@@ -47,13 +47,13 @@ impl<R: Registers, S: Shared, M: Machine> Drive for Disk<R, S, M> {
         let Disk {
             requests, machine, ..
         } = self;
-        requests.start(&|| machine.order(), (what, sector), words)?;
+        requests.start(&|| machine.order(), (what, sector), &data)?;
         self.device.ring().ok_or(Wrong::Broken)?;
         loop {
             // It is looked at once more when the time is over.
             let more = self.machine.waits();
             let machine = &self.machine;
-            if self.requests.finish(&|| machine.order(), what, words)? {
+            if self.requests.finish(&|| machine.order(), what, &mut data)? {
                 return Ok(());
             }
             if !self.device.goes() {

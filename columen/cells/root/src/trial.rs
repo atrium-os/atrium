@@ -25,7 +25,7 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BLOCKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK,
-    LOOKS, LOUD, NEVER, PRODUCT_OF, ROLES, STRAYS_TO, WRITES,
+    LOOKS, LOUD, NEVER, PRODUCT_OF, ROLES, STRAYS_TO, WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -82,6 +82,11 @@ impl Seen {
     }
 }
 
+/// How often it is looked, a tenth of a second apart, whether something
+/// has come again. In the software machine the devices' manager and a
+/// driver after it take 5 to 9 seconds, and more than 10 were seen once.
+const LOOKS_AGAIN: u32 = 400;
+
 fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -> Told {
     let ask = Message {
         label: LOOK,
@@ -119,8 +124,11 @@ fn settled<G: Gate>(
             let line = Line::new().text("root trial times");
             line.hex(seen.times).say(k.gate);
             for (role, told) in (0u64..).zip(&seen.told) {
-                let line = Line::new().text("root trial").hex(role);
-                told.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+                // Two to a line: more would be cut off at its end.
+                for (part, some) in (0u64..).zip(told.chunks(2)) {
+                    let line = Line::new().text("root trial").hex(role).hex(part);
+                    some.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+                }
             }
             return seen;
         }
@@ -207,7 +215,10 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 7], new: b
     // it wrote itself when it was there before; and was refused the rest.
     let [_, told, epoch, _, wrong, was_new] = seen.of(BLOCKS);
     let is = (epoch, wrong, was_new) == (1, 0, u64::from(new));
-    said.check(disk, told != 0 && is);
+    // What it shares with the driver was nought: each supervisor makes that
+    // anew.
+    let [_, shares, before, ..] = seen.of(WIDE);
+    said.check(disk, told != 0 && is && shares != 0 && before == 0);
 }
 
 /// Whether what the driver told is of its device: what it was told that
@@ -232,7 +243,7 @@ fn comes_to<G: Gate>(
     so: impl Fn(&State) -> bool,
 ) -> Option<State> {
     let k = root.k;
-    for _ in 0..100u32 {
+    for _ in 0..LOOKS_AGAIN {
         let state = by.state(&k, entry, root.within(3_000_000_000));
         if let Some(state) = state.ok().filter(&so) {
             return Some(state);
@@ -395,7 +406,7 @@ fn devices<G: Gate>(
     let own = root.own.root;
     own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(60_000_000_000);
+    let until = root.within(120_000_000_000);
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     let (drives, manages) = (entry(b"drives"), entry(b"devices"));
     let lacks = by.state(&k, entry(b"lacks"), until);
@@ -409,7 +420,7 @@ fn devices<G: Gate>(
     let blocks = look(&k, witness, BLOCKS, until);
     // An instance of the driver later than that number has its device.
     let later = |root: &mut Root<'_, Noted<G>>, than: u64| {
-        (0..100u32).any(|_| {
+        (0..LOOKS_AGAIN).any(|_| {
             let _ = root.pause(root.within(100_000_000));
             let told = look(&k, witness, DRIVES, until);
             let [who, ..] = told;
@@ -460,7 +471,7 @@ fn devices<G: Gate>(
     // Who uses the disk ran on, saw that it is another epoch, and found
     // what it had written.
     let [user, ..] = blocks;
-    let goes_on = (0..100u32).any(|_| {
+    let goes_on = (0..LOOKS_AGAIN).any(|_| {
         let [who, _, epoch, _, wrong, _] = look(&k, witness, BLOCKS, until);
         let goes_on = (who, epoch, wrong) == (user, 3, 0);
         if !goes_on {
@@ -471,6 +482,25 @@ fn devices<G: Gate>(
     let disk = by.state(&k, entry(b"disk"), until);
     let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
     said.check("a-disk-goes-on-in-another-epoch", goes_on && disk);
+    // Whoever uses it is another now, and the driver the same: what they
+    // share is there as the last one left it, and is written and read again.
+    let ended = (
+        by.stop(&k, entry(b"blocks"), until),
+        by.start(&k, entry(b"blocks"), until),
+    );
+    let finds = (0..LOOKS_AGAIN).any(|_| {
+        let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
+        let [other, _, before, ..] = look(&k, witness, WIDE, until);
+        let is = who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1);
+        if !is {
+            let _ = root.pause(root.within(100_000_000));
+        }
+        is
+    });
+    let other = by.state(&k, entry(b"disk"), until);
+    let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
+    let ended = ended.0 == Ok(()) && ended.1.is_ok();
+    said.check("what-two-share-outlives-both", ended && finds && stays);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
         let line = Line::new().text("root device state").hex(n);

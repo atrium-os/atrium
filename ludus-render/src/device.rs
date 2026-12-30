@@ -372,6 +372,20 @@ pub trait Device {
     fn set_render_scale(&mut self, _width: u32, _height: u32) -> Result<()> {
         Ok(())
     }
+    /// Toggle Step 1.4 Visibility Buffer + tile-classified compute shading.
+    ///
+    /// Returns `Ok(true)` when enabled on a supporting backend, `Ok(false)` when
+    /// disabled, or `Err` if explicitly enabled on a backend that does not
+    /// advertise `CAP_VISBUF`.
+    fn set_visbuf(&mut self, enabled: bool) -> Result<bool> {
+        if enabled {
+            Err(Error::Device(
+                "backend does not support visibility buffer shading".to_string(),
+            ))
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 /// What a scene pass leaves for the host to read.

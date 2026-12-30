@@ -36,8 +36,16 @@ pub const LOOKS: u32 = 9;
 pub const LACKS: u32 = 10;
 /// Reads and writes the disk's sectors for ever.
 pub const BLOCKS: u32 = 11;
+/// No cell: under this number [`BLOCKS`] tells what calls to the disk cost.
+/// One that the driver answers by itself, a read of one sector and of
+/// three, and a write of three, each as [`cost`].
+pub const COSTS: u32 = 12;
+/// Likewise, for what it shares with the disk's driver: what it found in
+/// the last word there, and what reads of so many sectors into it cost
+/// ([`WIDE_READS`]).
+pub const WIDE: u32 = 13;
 /// How many there are.
-pub const ROLES: usize = 12;
+pub const ROLES: usize = 14;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -50,7 +58,7 @@ pub const DEVICE: Description = Description::Pci {
 };
 /// The places it is at in the machines this is tried on: what says so is
 /// the same device to everybody but the plan.
-pub const PLACES: [Description; 2] = [at(0x20), at(0x28)];
+pub const PLACES: [Description; 2] = [at(0x28), at(0x30)];
 
 const fn at(number: u16) -> Description {
     Description::PciAt {
@@ -104,11 +112,33 @@ pub const WRITTEN: u64 = 100;
 /// See [`SECTORS`].
 pub const EPOCHS: u64 = 200;
 
+/// How much it shares with the driver: bytes as a power of two.
+pub const SHARES: u8 = 16;
+/// How many sectors those reads are of. The most that there is room for is
+/// the last.
+pub const WIDE_READS: [u64; 3] = [3, 8, 128];
+/// From here on so many are as the script made them.
+pub const MADE: u64 = 300;
+
 /// The `n`th eight bytes of a sector, the first byte lowest, as the script
 /// makes them; and with every bit the other way once it is written.
 #[must_use]
 pub const fn sector_word(sector: u64, n: u64) -> u64 {
     (sector << 32 | n) ^ 0x434f_4c55_4d45_4e21
+}
+
+/// How many times each is done to see what it costs.
+pub const COSTED: usize = 101;
+
+/// In one word, of so many counts of the time counter each in order: the
+/// middle one, and above bit 32 the least.
+#[must_use]
+pub fn cost(counts: &mut [u64; COSTED]) -> u64 {
+    counts.sort_unstable();
+    let [least, ..] = *counts;
+    let middle = counts.get(COSTED / 2).copied().unwrap_or(0);
+    let most = u64::from(u32::MAX);
+    least.min(most) << 32 | middle.min(most)
 }
 
 /// How many lines that one says, each as long as a line can be.

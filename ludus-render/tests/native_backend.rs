@@ -2496,3 +2496,82 @@ fn stage3b_sealed_budget_to_live_executor_renderer_drs_and_fixed_override() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn visbuf_matches_forward_and_worker_cli_rejects_bogus() {
+    let _alone = common::alone();
+    let shaders = ShaderFiles::read(&common::shaders()).expect("read shaders");
+    let snap = aot_system_scene(0.35, 0.2);
+
+    // 1. Forward render (default visbuf = false, depth_prepass = true).
+    let dev_fwd = spawn_native_device(64, 48);
+    let mut r_fwd = Renderer::new(dev_fwd, &shaders.shaders(), 64).expect("Renderer::new fwd");
+    assert!(!r_fwd.visbuf_enabled(), "VisBuf must default to OFF (Decision D8)");
+    r_fwd.set_readback(Readback::Check);
+    let f_fwd = r_fwd.render(&snap).expect("render forward Check");
+    r_fwd.set_readback(Readback::Shown);
+    let s_fwd = r_fwd.render(&snap).expect("render forward Shown");
+    drop(r_fwd);
+
+    // 2. VisBuf render (visbuf = true on the exact same scene).
+    let dev_vb = spawn_native_device(64, 48);
+    let mut r_vb = Renderer::new(dev_vb, &shaders.shaders(), 64).expect("Renderer::new vb");
+    assert!(
+        r_vb.set_visbuf(true).expect("enable visbuf on NativeDevice"),
+        "set_visbuf(true) must return Ok(true) when CAP_VISBUF is advertised"
+    );
+    assert!(r_vb.visbuf_enabled());
+    r_vb.set_readback(Readback::Check);
+    let f_vb = r_vb.render(&snap).expect("render visbuf Check");
+    r_vb.set_readback(Readback::Shown);
+    let s_vb = r_vb.render(&snap).expect("render visbuf Shown");
+    drop(r_vb);
+
+    // Exact placement ID parity across the entire framebuffer.
+    assert_eq!(f_fwd.visibility.len(), f_vb.visibility.len());
+    for (i, (&a, &b)) in f_fwd.visibility.iter().zip(f_vb.visibility.iter()).enumerate() {
+        assert_eq!(a.map(|x| x.0), b.map(|x| x.0), "placement id mismatch at pixel {i}");
+    }
+
+    // Tight linear colour & sRGB shown parity.
+    assert_eq!(f_fwd.colour.len(), f_vb.colour.len());
+    let mut max_col = 0.0f32;
+    for (&a, &b) in f_fwd.colour.iter().zip(f_vb.colour.iter()) {
+        for c in 0..4 {
+            max_col = max_col.max((a[c] - b[c]).abs());
+        }
+    }
+    assert!(
+        max_col <= 1e-3,
+        "VisBuf vs Forward linear colour max diff {max_col} exceeds 1e-3"
+    );
+
+    assert_eq!(s_fwd.shown.len(), s_vb.shown.len());
+    let max_shown = s_fwd
+        .shown
+        .iter()
+        .zip(s_vb.shown.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_shown <= 1,
+        "VisBuf vs Forward sRGB shown max diff {max_shown} exceeds 1 LSB"
+    );
+    assert!(
+        s_vb.shown.iter().any(|&b| b > 0),
+        "VisBuf rendered frame must not be all black"
+    );
+
+    // Negative control: ludus-worker rejects invalid --visbuf value cleanly.
+    let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_ludus-worker"));
+    let bad_cli = Command::new(&worker_bin)
+        .args(["--visbuf", "bogus", "--shaders"])
+        .arg(common::shaders())
+        .output()
+        .expect("run ludus-worker --visbuf bogus");
+    assert!(
+        !bad_cli.status.success(),
+        "ludus-worker must fail closed on invalid --visbuf value"
+    );
+}
+

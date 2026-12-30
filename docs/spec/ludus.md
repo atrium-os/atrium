@@ -401,6 +401,8 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
 | M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls (design §9.43) | One fixture each; the yard's figure places its feet on the ramp |
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
+| M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
+| M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -4183,6 +4185,119 @@ walker's fall played there too. Morphs have been drawn on the host only, and non
 **Left out.** Getting up is a jump to the next pose: no fade from the pose on the floor. No muscles: a
 limp rig does not try to hold a pose. The entity's `Transform` stays where the figure fell; a game that
 wants it to walk on from there reads `Limp::body`. Parts are listed in the game's code, not in the level.
+
+### 9.47 M7: Lamplighter, a small complete game (design)
+
+Shankar's choice, 2026-12-30: "a walking character on a level made in the editor, with sound and a goal.
+It uses everything built so far and shows what is missing."
+
+**The game.** A small figure crosses an island at dusk, lights five lanterns and goes home through the
+gate, against the clock. It walks, jumps and shoves crates out of a gap; there are stepping stones, a
+slope boulders roll down, a bridge with a ledge beside it. Who falls in the water or is hit by a boulder
+goes limp and stands up again where they lit the last lantern; the clock goes on. The best time is kept.
+
+**What is the engine's and what the game's.** What any game with a figure needs goes in `ludus`: walking,
+the line of text, sounds, pads, a level's movements read for it, a level's lights changed while it
+plays. The game has its rules, its figure's movements and its numbers. Numbers one may want to try are
+the level's values.
+
+**Where it lives.** `lamplighter/`, laid out as `cargo atrium new --template game` lays a project out:
+`level.toml`, `art/`, `src/`, `atrium.toml`. Its art is made by `art/make-art.py`, so nothing in it is
+anybody else's.
+
+### 9.48 M7: Lamplighter (as built)
+
+**In the engine.**
+
+- `ludus::Walker` (`walk.rs`): an entity that walks. The game writes the way it is to go and a jump; each
+  step the walker is moved by rapier's shape casts, carried by the ground under its feet and not by its
+  hull, so that a step up to 0.3 m is no wall and a slope down is no hop. It shoves loose bodies by its
+  weight, says how fast the fastest loose body came at it (`struck`), jumps up to a tenth of a second
+  after it ran off an edge, and is out of the world while its rig is limp. `Stance` leaves a walker in
+  the air alone and looks past its body.
+- `play`: `Settings { line, sound }`; the resources `Headline` and `Sounds` that systems write; a pad's
+  stick and buttons beside the keys (`Input::way`), and `Button::AGAIN` (R, a pad's Start). `play` reads
+  the level's movements into `Clips` (`Clips::of_level`), which a game had to do by itself before.
+- `Shine`: a level's light is an entity, and a change of its numbers is sent once. `Physics::put` puts a
+  body back as it stood, turned as it was.
+
+**The game.** `rules.rs` finds what it needs by name (`lantern-N`, `flame-N`, `crate-N`, `boulder-N`,
+`bars`) and refuses a level that lacks it. A lantern's flame and light are put where the lantern is, so
+one moved in the editor takes them along. A jump pressed up to 8 steps before the landing is kept for it.
+Boulders come only while somebody is on the way up. The view follows at a fixed heading, so that up is
+always the way on. Sounds are computed when the game opens; there is no recording. The best time is 4
+bytes in the game's saves; one that is no time from a step to a day is not believed.
+
+**What it showed was missing.** The Level view could not open a level with morph targets: it did not
+take their files along. Fixed (`ludus-edit/src/take.rs`).
+The first film of a play showed the figure running backwards. The level turns the figure half round, that
+turn is in its skin, and the game had given `Walker::new` the way it faces from its entity, which knows
+nothing of it. `Walker::new` and `Stance::new` now take the facing and the way the knees point as the
+figure's first joint has them and turn them as the figure is drawn, so a level's `turn` changes neither.
+The play test follows the drawn head and knees on every straight run.
+An app that asks for `audio` does not start at all on a system where no audio service ever made
+`/atrium/sockets/audio`: its jail has nothing to mount there. An installed system runs the service, so
+this is left as it is; the guest check makes the directory where it runs without the service.
+
+**Checks** (`ludus-m2-check.sh`). A pilot with a stick and two buttons plays the cooked level to the gate
+in 40 seconds of game time; every lantern lights exactly its own light, the gate stays shut before the
+fifth, the time is kept and R brings back the start. The water, twice, a held jump button, a restart from
+under water, three damaged best times. The level opens in the editor, and a lantern moved there is drawn
+where the level cooked again has it.
+
+In a guest (`cloud-vm.sh test ludus-sound`, 2026-12-30, in the cloud, an emulated processor and no GPU):
+57 checks of the jails and 17 of the run, all passed. Lamplighter is Run from its workspace, it and its
+worker are in jails of their own, the figure is on the screen and walks on while the up key is held, and
+its steps reach the sound device. It has not run on a real GPU.
+
+**Left out.** No menu, no pause (§9.8's window has none). The level was written as text and not
+placed by hand in the Level view. The figure does not hold the pole with its hand when limp. Lanterns'
+lights cast no shadow. The iron of a lit lantern is so near its light that it is drawn white.
+
+### 9.49 M8: menus, pause and settings
+
+Shankar's choice, 2026-12-30: "Any game gets a title screen, pause, volume and key choices, tried out in
+Lamplighter."
+
+**Where it is drawn.** A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
+could stand over it, but one opens only from the window that has the keys, and in a game the scene may
+have them; it also goes when the keys do. So the menu is a page at the left of the game's own window, and
+the scene is made smaller and stands beside it, in the shape it is played in (`menu::layout`). Where there
+is no room for both, the scene is hidden while the page is open. Neither the compositor nor limend is asked
+for anything new, and the worker draws on at its own size.
+
+**What a game writes.** `Settings { menu: Some(Menu { about, actions }) }`: a line under the title, and
+what its player may choose keys for, in the game's words. Without a menu a game starts at once, as before.
+A system that tells the player what to press asks `Res<Controls>` for the key's name.
+
+**What the player has.** Play, Settings and Quit on the title page; Continue, Start again (where the game
+names `Button::AGAIN`), Settings and Quit in the pause, with the game's own line of text under the title.
+Settings has the volume in ten steps and off, and the controls: one is chosen, then a key or a pad's button
+is pressed for it. What that key did before is done by the one it replaced, so nothing is left without a
+key. Arrows, Enter, space and Escape, a pad's cross, stick, A, B and Start, or the mouse. Those are always
+the menu's own, whatever the game's keys are; Escape and Start cannot be chosen. A key held
+while the menu closes does nothing in the game until it is pressed again. In a game with a menu a
+pad's Start is the menu's and View starts again.
+
+**What stands still.** The game's time (`Game::stand_still`): frames are drawn and no step runs, and the
+time is not made up for afterwards. The game's sounds are held where they are; the menu's own tick, for the
+volume, is heard. Behind the title page the level first runs for 30 frames, unheard and without the
+player's keys, so that things have come to rest and the view is the game's. Whoever goes to another window
+finds the game paused: 0.4 seconds and three frames after the keys left, since between the window and its
+scene they pass by two ways. A game an editor follows (§9.41) begins at once and is not paused so.
+
+**What is kept.** The volume and the keys, in the game's saves as `settings`: a version, then numbers, all
+checked against what a player can choose; anything else is said once and the game's own are used.
+
+**Checks.** `ludus/src/menu.rs` and `play.rs` test it without a window. In the guest gate Lamplighter's
+title page and pause must be on the screen beside a scene with the figure in it, two pictures of the pause
+five seconds apart must be the same, and Quit in the menu must end the game.
+
+Checked 2026-12-30: the host gate 40 of 40, and a guest in the cloud (software-emulated, no real GPU) 58
+and 18 of 18, at 02844731c.
+
+**Left out.** Full screen and the window's size are the window manager's. No choice of picture quality, no
+page of the game's own, no second key for one action, and the names of keys are those of a US keyboard.
 
 ## 10. Where it will not work
 

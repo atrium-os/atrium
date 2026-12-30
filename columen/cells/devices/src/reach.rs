@@ -1,13 +1,13 @@
 //! What a driver lets its device reach (docs/spec/columen-devices.md
 //! §14): buffers of its own memory, each at one place for the driver and
-//! at one for the device.
+//! at one for the device, and what it shares with a client.
 
 use columen_abi::{Access, Error as Status, Rights, SlotAddr, PAGE_SIZE};
 use columen_rt::cap::{CNode, Cap, DmaDomain, Frame, Kernel};
 use columen_rt::ipc::yield_now;
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES};
 use columen_rt::slots::Slots;
-use columen_rt::start::{Mapped, OwnSpace};
+use columen_rt::start::{Mapped, OwnSpace, Shared};
 use columen_rt::{again, Error, Gate};
 
 /// The places for the device: below 4 GiB, since some can say no more, and
@@ -33,7 +33,7 @@ pub struct Buffer<T = Mapped> {
 }
 
 /// The domain that a driver's device reaches memory through, and what is
-/// in it. Only memory that this makes ever is.
+/// in it: only memory that this makes, and what [`Reach::shared`] is told of.
 pub struct Reach {
     domain: Space<Cap<DmaDomain>>,
     /// A mapping belongs to a capability, so each frame needs two, and one
@@ -82,27 +82,62 @@ impl Reach {
         bits: u8,
         device: Access,
     ) -> Result<Buffer, Error> {
-        self.shared(k, memory, (bits, device), |frame| {
+        self.made(k, memory, (bits, device), |frame| {
             space.map(memory, slots, frame, bits, Access::Write)
         })
+    }
+
+    /// Let the device read and write what the driver shares with a client.
+    /// Where it begins for the device, which has it until the driver ends:
+    /// it can write there at any time.
+    ///
+    /// That memory outlives the driver and the client (docs/spec/
+    /// columen-shared-memory.md §2), so nothing that either does takes it
+    /// from under the device.
+    ///
+    /// # Errors
+    /// As [`Reach::buffer`].
+    pub fn shared<G: Gate, const N: usize>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        memory: &Untypeds<N>,
+        with: Shared,
+    ) -> Result<u64, Error> {
+        let place = self.place(with.bits)?;
+        let (at, _) = place;
+        self.show(k, memory, with.frame, (place, Access::Write))?;
+        Ok(at)
     }
 
     /// The same, with what it takes for the driver to reach it. That comes
     /// first and the device last, so that what fails half way is nothing
     /// that the device reaches. It takes its place and its slots with it.
-    fn shared<G: Gate, const N: usize, T>(
+    fn made<G: Gate, const N: usize, T>(
         &mut self,
         k: &Kernel<'_, G>,
         memory: &Untypeds<N>,
         (bits, device): (u8, Access),
         for_driver: impl FnOnce(Cap<Frame>) -> Result<T, Error>,
     ) -> Result<Buffer<T>, Error> {
+        if device == Access::Exec {
+            return Err(Error::Kernel(Status::BadArgument));
+        }
+        let place = self.place(bits)?;
+        let (at, _) = place;
+        let ours: Cap<Frame> = memory.make(k, &mut self.inside, bits)?;
+        let mapped = for_driver(ours)?;
+        let theirs = self.show(k, memory, ours, (place, device))?;
+        Ok(Buffer {
+            mapped,
+            at,
+            bits,
+            theirs,
+        })
+    }
+
+    /// The next place for `2^bits` bytes, and its end.
+    fn place(&self, bits: u8) -> Result<(u64, u64), Error> {
         let bad = Error::Kernel(Status::BadArgument);
-        let rights = match device {
-            Access::Read => Rights::READ,
-            Access::Write => Rights::READ.union(Rights::WRITE),
-            Access::Exec => return Err(bad),
-        };
         let size = 1u64.checked_shl(bits.into()).ok_or(bad)?;
         if size < PAGE_SIZE {
             return Err(bad);
@@ -112,22 +147,28 @@ impl Reach {
             let end = at.checked_add(size).filter(|end| *end <= END)?;
             Some((at, end))
         };
-        let full = Error::Kernel(Status::NoMemory);
-        let (at, end) = place(self.next).ok_or(full)?;
-        let ours: Cap<Frame> = memory.make(k, &mut self.inside, bits)?;
-        let mapped = for_driver(ours)?;
+        place(self.next).ok_or(Error::Kernel(Status::NoMemory))
+    }
+
+    /// This frame is there for the device, through a capability of its own.
+    fn show<G: Gate, const N: usize>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        memory: &Untypeds<N>,
+        frame: Cap<Frame>,
+        ((at, end), device): ((u64, u64), Access),
+    ) -> Result<Cap<Frame>, Error> {
+        let rights = match device {
+            Access::Read => Rights::READ,
+            _ => Rights::READ.union(Rights::WRITE),
+        };
         let (index, copy) = self.inside.take().ok_or(Error::NoSlot)?;
-        self.cnode.copy(k, ours.slot(), index, rights)?;
+        self.cnode.copy(k, frame.slot(), index, rights)?;
         let theirs: Cap<Frame> = Cap::at(copy);
         self.next = end;
         self.domain
             .map(k, memory, &mut self.inside, theirs, at, device, None)?;
-        Ok(Buffer {
-            mapped,
-            at,
-            bits,
-            theirs,
-        })
+        Ok(theirs)
     }
 
     /// The device reaches this one no more, once this is answered. The
