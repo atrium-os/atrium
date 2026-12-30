@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 284; else gate_begin columen-smoke 278; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 286; else gate_begin columen-smoke 280; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -408,6 +408,9 @@ check "the longest hold of the kernel's lock by one entry was said" 1 \
     "$(has "^columen: TEST the kernel's lock was held for at most [1-9][0-9]* counts of the time counter by one entry from the program\$")"
 check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"
 check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
+check "calls and answers went by the short path" 1,1 \
+    "$(has '^columen: TEST short path: a call [1-9][0-9]*$'),$(has '^columen: TEST short path: an answer [1-9][0-9]*$')"
+check "what the short path takes for granted was so at every call" 1 "$(has "^columen: TEST short path: no: the kernel's own 0\$")"
 # A processor reports the step of the call made with the trap flag
 # at the first instruction of the kernel's entry, once; this
 # emulator does not report it at all. The kernel goes on either way,

@@ -363,7 +363,16 @@ pub struct Machine<C> {
     /// reads and clears them.
     #[cfg(feature = "measure")]
     told: [u64; 2],
+    /// How the calls and answers of messages were made, by a place
+    /// the entry code gives each way: a test image reads and clears
+    /// them.
+    #[cfg(feature = "measure")]
+    ways: [u64; WAYS],
 }
+
+/// How many ways [`Machine::went`] tells apart.
+#[cfg(feature = "measure")]
+pub const WAYS: usize = 10;
 
 impl<C: Cpu> Machine<C> {
     /// A machine for one core. `None` if the core is not one of
@@ -420,6 +429,8 @@ impl<C: Cpu> Machine<C> {
             broken: None,
             #[cfg(feature = "measure")]
             told: [0; 2],
+            #[cfg(feature = "measure")]
+            ways: [0; WAYS],
         })
     }
 
@@ -1319,6 +1330,20 @@ impl<C: Cpu> Machine<C> {
     #[cfg(feature = "measure")]
     pub fn told(&mut self) -> [u64; 2] {
         core::mem::take(&mut self.told)
+    }
+
+    /// One more went this way.
+    #[cfg(feature = "measure")]
+    pub fn went(&mut self, way: usize) {
+        if let Some(n) = self.ways.get_mut(way) {
+            *n = n.saturating_add(1);
+        }
+    }
+
+    /// How many went each way since this was last asked.
+    #[cfg(feature = "measure")]
+    pub fn ways(&mut self) -> [u64; WAYS] {
+        core::mem::take(&mut self.ways)
     }
 
     #[cfg(feature = "measure")]

@@ -259,6 +259,10 @@ struct Shared {
     /// sum of the kernel proper for them, and the least of one.
     #[cfg(feature = "test")]
     traps: [[u64; 3]; 7],
+    /// How the calls and the answers of messages were made
+    /// ([`WAYS`]).
+    #[cfg(feature = "test")]
+    ways: [u64; columen_hal::x86_64::WAYS],
     /// How often the state was swept, and how long it took.
     #[cfg(feature = "sweep")]
     sweeps: sweep::Sweeps,
@@ -1546,6 +1550,24 @@ impl Stop for Halt {
     }
 }
 
+/// The ways [`Shared::ways`] counts: a call and an answer by the
+/// short path, and why the general path was asked instead, in the
+/// order of `columen_core::NotShort`. Most of those that are not its
+/// message, or name no endpoint, are calls of the kernel's own.
+#[cfg(feature = "test")]
+const WAYS: [&str; columen_hal::x86_64::WAYS] = [
+    "a call",
+    "an answer",
+    "no: the core",
+    "no: the message",
+    "no: the name",
+    "no: the other thread",
+    "no: the time",
+    "no: one before it",
+    "no: memory taken back",
+    "no: the kernel's own",
+];
+
 /// The kinds of entry [`Shared::kinds`] counts apart: a trap, the
 /// core's timer, another core's asking and the rest, each by whether
 /// the core goes back to the thread it came from.
@@ -1780,6 +1802,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 kept_asked: 0,
                 #[cfg(feature = "test")]
                 traps: [[0, 0, u64::MAX]; 7],
+                #[cfg(feature = "test")]
+                ways: [0; columen_hal::x86_64::WAYS],
                 #[cfg(feature = "sweep")]
                 sweeps: sweep::Sweeps::NONE,
             }),
@@ -2504,6 +2528,10 @@ fn user(
         }
     }
     #[cfg(feature = "test")]
+    for (sum, n) in shared.ways.iter_mut().zip(local.hw.ways()) {
+        *sum = sum.wrapping_add(n);
+    }
+    #[cfg(feature = "test")]
     let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
     #[cfg(feature = "test")]
     let touched = shared
@@ -2658,7 +2686,10 @@ fn finish(local: &mut Local) -> ! {
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
     #[cfg(feature = "test")]
-    let kinds = local.lock().ok().map(|shared| (shared.kinds, shared.traps));
+    let kinds = local
+        .lock()
+        .ok()
+        .map(|shared| (shared.kinds, shared.traps, shared.ways));
     // What was run past budgets and is owed by nobody, on all cores,
     // and the most of one such run that is owed.
     #[cfg(feature = "test")]
@@ -2726,7 +2757,15 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
-        let (kinds, traps) = kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7]));
+        let (kinds, traps, ways) =
+            kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7], [0; columen_hal::x86_64::WAYS]));
+        for (way, n) in WAYS.iter().zip(ways) {
+            serial.text("columen: TEST short path: ");
+            serial.text(way);
+            serial.text(" ");
+            serial.decimal(n);
+            serial.text("\n");
+        }
         for (name, k) in KINDS.iter().zip(kinds) {
             let each = |sum: u64| sum.checked_div(k[0]).unwrap_or(0);
             serial.text("columen: TEST entries: ");

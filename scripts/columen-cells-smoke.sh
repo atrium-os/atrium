@@ -66,7 +66,7 @@ handler-issued handler-bell handler-ack port-range port-read-back port-outside t
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=19; else MORE=17; fi
+if [ "$ACCEL" = kvm ]; then MORE=20; else MORE=18; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -271,6 +271,8 @@ if [ "$ACCEL" = kvm ]; then
     check "nobody waits for one that takes nothing, and an app has one share, at the first try" 1,1 \
         "$(grep -a -c '^COLUMEN-TEST root hog ' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root by app' "$LOG" || true)"
 fi
+check "what the short path takes for granted was so at every call" 1 \
+    "$(grep -a -c "^columen: TEST short path: no: the kernel's own 0\$" "$LOG" || true)"
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries
 # again. One boot of a run may do so in the software machine, and none

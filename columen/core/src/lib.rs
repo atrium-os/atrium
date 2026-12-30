@@ -45,6 +45,7 @@ mod pte;
 mod rank;
 mod ready;
 mod second;
+mod short;
 #[cfg(any(test, feature = "checking"))]
 mod sweep;
 mod tables;
@@ -91,6 +92,7 @@ pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
 /// ([`Kernel::sweep`]). An image for a machine is built without it
 /// and says so by asserting that this is `false`.
 pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
+pub use short::{NotShort, Short};
 #[cfg(any(test, feature = "checking"))]
 pub use sweep::{Broken, Count, Rule, Swept};
 pub use wait::{Accept, Answered, Give, Kinds, Message, Names, MAX_MESSAGE_CAPS, MESSAGE_WORDS};

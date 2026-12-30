@@ -1627,6 +1627,141 @@ That is why a plant that charges the bound context changes nothing.
   is said for a wait that begins twice or ends without having begun, for a core that takes a
   thread while it waits, and for more waited than the time that is counted with it.
 
+## 4v. Decision C-D9 (agreed with the reviewer, measured and kept 2026-12-30): the short path of a call and its answer
+
+**Why.** A switch between two cells costs 18 µs under KVM; 6 of them are the predictor barrier
+and what it leaves cold, and most of the rest is 46 KiB of kernel code met cold (hardware layer
+spec, §10zl). Doing the same steps faster no longer helps. The usual call takes almost none of
+the turns the general path is built for, so it gets a path that has none of them. This is the
+fast path of kernel spec §5.2.
+
+**What it is.** Two functions of the core, one for a `Call` and one for a `ReplyRecv`. Each has
+two parts. The first only reads: it answers "not this one" at the first thing that is not the
+usual case, and the trap goes on to the general path as if nothing had been asked. The second
+only writes, and can fail only as a fault of the kernel. There is no third state: a short path
+that has written has made the whole call.
+
+**Where it begins.** After what every trap is asked first: whether the counter stands, whether the
+address of the trap is one the program may trap from, whether the thread still runs. It replaces none of that.
+
+**The usual case**, all of it, or it is "not this one":
+
+1. Threads are queued by cores; the core has no record to wait for, its idle word is not set,
+   no other core's request is unanswered, and the thread it runs still runs there.
+2. The message is in registers: no capability is sent, no word beyond the registers; and the
+   call waits: its deadline is "for ever" or later than now. Slots it names for capabilities that
+   may come are free.
+3. The names are found in the thread's root CNode itself, with the rights the general path asks for.
+4. `Call`: a receiver waits alone in the endpoint's line, what it named still names that endpoint
+   and its Reply object, and the slots it named are free.
+   `ReplyRecv`: the Reply object holds a caller that waits for this answer;
+   the line of the endpoint has no caller in it, and no notification of the server's has anything.
+5. The thread that goes on has its time on this core (its own, or, for a server without any,
+   what the caller lends, also when that was lent to the caller), neither side is on a reserve,
+   has a second SchedContext or
+   is held at the end of a budget, and the budget of each that is counted has more left than was run.
+6. No thread is ready on this core at the level of the one that goes on, or above it. So the general
+   path would take that thread next, and no fairness is given up.
+7. Neither thread is being stopped or moved. (A revoke of its own that the thread has not finished
+   is given up, as every wait gives it up.) The endpoint, the Reply object and the address space the core goes to are live, none is being taken back or
+   destroyed, and none is held by a record.
+8. The general path would write nothing into a message buffer for this message.
+
+**What it keeps.** Every header, slot and link it uses is proven as the general path proves it,
+and memory is reached through `Mem` alone. No rule of the kernel is checked less; there are only
+fewer questions, because each answer but one leaves the path. A number out of a register reaches a
+table through the same function as on the general path, the one that cuts it (hardware layer spec,
+§3, C-SP-1): the first part reads before anything is decided, on every call.
+
+**How it is checked.** The claim is one sentence: *where the short path answers, all of the
+kernel's memory, every register it writes and everything it tells the hardware are, word for word,
+what the general path would have made of the same state.* That is tested as it is said:
+
+- In the lockstep, every `Call` and `ReplyRecv` of every walk is made twice from copies of the same
+  state, with the short path and without it, and the two memories are compared whole. The
+  model is compared with the result as before. A walk fails that never took the short path, and
+  one that never declined for each of the conditions above.
+- In that comparison the clock moves on at each time it is read, so a path that reads it once more or
+  at another moment differs; and what the hardware is told is compared in its order.
+  Eighteen forms are counted apart (a reserve on another core, a deadline another core keeps, lent time, time lent on, a listener, a reserve, a deadline
+  set and one ended, named slots, a revoke given up, budgets, levels), and each must be met.
+  One difference is let through: where another core's timer was late before the entry, and
+  that core has been asked already, the general path asks it again at every entry and the short
+  path does not.
+- **Where the walks are blind.** These are reached by directed tests only, so a change to one of them needs its test
+  looked at, not a longer walk: for whom the server works and that it answered, read back from the thread after the short
+  path (`the_short_path_says_for_whom_and_whether_it_was_answered`), and the three named next.
+- What the walks do not come to has tests of its own (`the_short_path_sees_what_changed_since_the_receive`,
+  `a_short_answer_takes_the_deadlines_of_the_lenders_along`,
+  `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with`), and at every short call
+  the same registers are tried from an address outside the trap page.
+- **Other cores** (review finding C-FW-4). The long walks never came to a call after which another core has
+  to be told. `the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores` is for that: the pair, the
+  server's reserve or its own time, and a third thread that waits, begin on every choice of three cores;
+  the caller's time, the reserve and the deadlines move. Each trap is compared as above, so in every core's
+  timer, queue and count, and in whom the kernel tells.
+  What the short path does to another core is little, and the steps are functions both paths call:
+  it says on which core the server's deadline is (`timer_stays`), ends the other's deadline wherever that is kept
+  (`timer_end`), brings the lenders' deadlines here (`lenders_follow`) and tells the core that keeps the
+  server's next one (`tell_keeper`, by the same question as the general path's look at all cores). It wakes
+  nobody elsewhere: it asks that the time and the registers of the thread it goes on with are not on another core.
+  Each of the six is taken out of the short path alone, and a test notices: this walk the first,
+  the second, the fourth and the question for the time, `a_short_answer_takes_the_deadlines_of_the_lenders_along` the
+  lenders', `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with` the registers.
+- The first part is given memory that cannot be written (`&self`), so "not this one" has changed
+  nothing by its type. That a store in it does not compile is one of the plants.
+- Each condition and each store is taken out in turn (103 plants), and a test must notice. 90 are
+  noticed. The depth limit is noticed by the kernel's `lending_ends_at_the_depth_limit_in_the_kernel`, a revoke
+  that is not given up by the walk (its form "a revoke given up").
+- Of the other 13, ten ask what the other rules of the kernel keep true already: whoever makes a
+  trap waits for nothing and has its registers on this core, a line has no thread above its only
+  one, what a Reply object holds is a thread that waits by it and has no time if that is lent, a
+  reserve rests while its server is on lent time. They stay, and each that fails answers `Odd`: every walk
+  that makes calls as traps fails at one `Odd`, so a change elsewhere that ends such a rule is found, and
+  the test image counts them ("the kernel's own"). Two more: that threads are queued by cores, which only a
+  test's kernel does not do; and the address space of a caller that another core changed, which the
+  question for its trap page finds as well. The last was the store that said on which core a lender's
+  deadline stays: the deadline is put on this core a few lines later for every lender, so it is gone (2026-12-30).
+- That a pair which only calls and answers is stopped at the end of its budget (review finding C-D9-2)
+  has a test: `a_pair_that_only_takes_the_short_path_is_stopped_at_the_end_of_its_budget`. The short path sets the
+  timer of its own core at every call, for the earliest of the core's deadlines and the end of what
+  the next thread has left, and does not begin with a budget that is used up. What it leaves out is only
+  the second word to **another** core whose timer was late already.
+- The image's boot test runs with the short path; a build without it runs the same tests.
+- How often each condition sent a call away is counted, and the test image prints it: that says
+  whether the case is drawn too narrowly for real programs.
+- This is a test and not a proof. If the Verus proofs reach this code, what is owed is: the short path
+  refines the general one.
+
+**What was drawn too narrowly at first.** As agreed, the case had no deadline, no named slot, no time lent
+twice and no revoke in progress. In the cells' boot test not one call of 51,200 was such: a
+server names slots for what may come, the memory manager leaves revokes for later, a
+service's own call lends on what was lent to it. With those four taken in, 46,900 of them (92%) go by the short
+path. The counts per condition, which the reviewer asked for, are what showed it.
+
+**What it counts to** (the host's rig, optimised for speed, a client and a server that call and
+answer, both ways): 94,800 instructions a round, against 227,400 on the general path; code met, with
+the rig's own, 944 cache lines against 1,484. The short path's own functions are 14.8 KB. A call of the kernel's
+own never asks for it: its time limit is nought, and that is seen before a name is read.
+
+**When it stays.** It is a second way to do one thing, which is a cost for good. It stays only if
+it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
+without it, as C-D8 was, and its code is counted beside it (bytes, and cache lines met), so the reason
+is seen and not only the time. Otherwise it is dropped and the measurement kept.
+
+**It stays** (2026-12-30, 828df6a11 under KVM on a Ryzen 9 9900X, 4.4 GHz, one guest at a time, load 1 to 2.5; the cells' boot test
+eight times, with it and without it in turn; the kernel proper's part of a trap that goes on to another thread, means of the boots):
+
+| trap | general path | with the short path | |
+|---|---|---|---|
+| a `Call` | 90,352 counts, 20.5 µs | 49,942, 11.4 µs | 45% off |
+| a `ReplyRecv` | 87,864, 20.0 µs | 50,618, 11.5 µs | 42% off |
+| all that go on to another thread | 89,081, 20.2 µs | 50,282, 11.4 µs | 44% off |
+
+The boots of one kind lie within 1.5% of each other. In the boots with it 1.4 million calls and as many answers went by it, and the ones it sent
+away were mostly for a message that is not in registers. In the same minute the programs made 1.6 times as many switches. The test for a
+cut call failed in all eight, with it and without it: its cut comes after fewer counts than one switch takes on this processor, which is the test's.
+
 ## 4x. Who pays for a call that was cut (2026-12-29; kernel spec §6.2e)
 
 - **Words.** `thread::CUT_FOR` (140, 141): the context a server goes on for on its reserve, by address and stamp. `sched::CUT_LEFT` (bits 48 to 63 of `TIMER`): how much more reserves may
@@ -1646,6 +1781,7 @@ That is why a plant that charges the bound context changes nothing.
 - **Written** at the three places where a thread takes a message (`call_as` with a receiver that waits, `recv_until` with a caller that waits, `send_now`), by `takes_from` with the badge and
   `makes_for(maker)`. That is asked before the meeting lends anything: after it the maker has no time of its own.
 - **Cleared** where `recv_until` comes to wait and in `hears_bits`, beside `CUT_FOR`.
+- **The short path** (§4v) does the same three things at its meeting, its answer and its wait: `the_short_path_says_for_whom_and_whether_it_was_answered`.
 
 ## 4w. The sweep of the checking build (C-D10)
 
