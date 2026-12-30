@@ -1,0 +1,87 @@
+19:41:37.711 guest 0: mod-wake.ko trail 1, quick x 1: start
+19:42:07.345 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:42:07.350 guest 0: up; copying
+19:42:08.126 guest 0: reboot into the atrium kernel
+19:42:34.534 guest 0: trail path ok: @s 13952977 cpu3 load 1 0
+19:42:34.540 guest 0: the run
+ARM pgmap3: lost 0 of 1 jobs, 1 attaches, odd 0, slowest ping 0 us
+ARM oldmap: lost 0 of 60 jobs, 1 attaches, odd 0, slowest ping 0 us
+REPORT queues stopped by registers after an unmap: 0
+19:42:44.566 guest 0: rc 0; REPORT mod-wake.ko quick: 2 runs, bad 0
+19:42:44.575 guest 0: trail lines: smu> 6 psp> 31 doorbell 138 
+19:42:51.755 down; iGPU driver: vfio-pci
+19:42:51.772 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:42:51.785 host healthy after guest 0
+19:42:51.790 guest 1: mod-wake.ko trail 1, lost x 1: start
+19:43:21.416 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:43:21.421 guest 1: up; copying
+19:43:22.255 guest 1: reboot into the atrium kernel
+19:43:48.676 guest 1: trail path ok: @s 14056846 cpu3 load 1 0
+19:43:48.682 guest 1: the run
+ARM lost: lost 1 of 1 jobs, 1 attaches, odd 1, slowest ping 0 us
+REPORT queues stopped by registers after an unmap: 0
+19:43:50.901 guest 1: rc 0; REPORT mod-wake.ko lost: 1 runs, bad 1
+19:43:50.910 guest 1: trail lines: smu> 4 psp> 15 doorbell 6 
+19:43:58.957 down; iGPU driver: vfio-pci
+19:43:58.108 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:43:58.121 host healthy after guest 1
+19:43:58.126 guest 2: mod-wake.ko trail 1, wake x 14: start
+19:44:27.741 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:44:27.747 guest 2: up; copying
+19:44:28.576 guest 2: reboot into the atrium kernel
+19:44:58.166 guest 2: trail path ok: @s 16407254 cpu2 load 1 0
+19:44:58.214 guest 2: the run
+ARM ctl3: lost 14 of 14 jobs, 14 attaches, odd 0, slowest ping 0 us
+ARM map3: lost 0 of 14 jobs, 14 attaches, odd 0, slowest ping 0 us
+REPORT queues stopped by registers after an unmap: 0
+19:46:37.860 guest 2: rc 0; REPORT mod-wake.ko wake: 28 runs, bad 0
+19:46:37.870 guest 2: trail lines: smu> 142 psp> 448 doorbell 602 
+19:46:45.847 down; iGPU driver: vfio-pci
+19:46:45.108 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:46:45.120 host healthy after guest 2
+19:46:45.127 gate: map3 lost 0 of 14, ctl3 lost 14 of 14
+19:46:45.133 guest 3: mod-wake.ko trail 1, soak x 25: start
+19:47:11.655 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:47:11.659 guest 3: up; copying
+19:47:12.382 guest 3: reboot into the atrium kernel
+19:47:40.852 guest 3: trail path ok: @s 16299606 cpu2 load 1 0
+19:47:40.857 guest 3: the run
+ARM soak: lost 0 of 250 jobs, 25 attaches, odd 0, slowest ping 981 us
+REPORT queues stopped by registers after an unmap: 0
+19:52:59.946 guest 3: rc 0; REPORT mod-wake.ko soak: 25 runs, bad 0
+19:52:59.956 guest 3: trail lines: smu> 600 psp> 400 doorbell 2550 
+19:53:07.123 down; iGPU driver: vfio-pci
+19:53:07.139 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:53:07.153 host healthy after guest 3
+19:53:07.158 guest 4: mod-wake.ko trail 1, soak x 25: start
+19:53:36.773 iGPU at the start of guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:53:36.778 guest 4: up; copying
+19:53:37.589 guest 4: reboot into the atrium kernel
+19:54:07.394 guest 4: trail path ok: @s 16453324 cpu3 load 1 0
+19:54:07.452 guest 4: the run
+ARM soak: lost 0 of 250 jobs, 25 attaches, odd 0, slowest ping 904 us
+REPORT queues stopped by registers after an unmap: 0
+19:59:26.398 guest 4: rc 0; REPORT mod-wake.ko soak: 25 runs, bad 0
+19:59:26.407 guest 4: trail lines: smu> 600 psp> 400 doorbell 2550 
+19:59:33.577 down; iGPU driver: vfio-pci
+19:59:33.603 iGPU after guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:59:33.616 host healthy after guest 4
+19:59:33.622 guest 5: mod-wake.ko trail 1, soak x 25: start
+19:59:59.131 iGPU at the start of guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:59:59.135 guest 5: up; copying
+19:59:59.896 guest 5: reboot into the atrium kernel
+20:00:26.295 guest 5: trail path ok: @s 13694560 cpu0 load 1 0
+20:00:26.300 guest 5: the run
+ARM soak: lost 0 of 250 jobs, 25 attaches, odd 0, slowest ping 1003 us
+REPORT queues stopped by registers after an unmap: 0
+20:05:45.122 guest 5: rc 0; REPORT mod-wake.ko soak: 25 runs, bad 0
+20:05:45.132 guest 5: trail lines: smu> 600 psp> 400 doorbell 2550 
+20:05:52.299 down; iGPU driver: vfio-pci
+20:05:52.326 iGPU after guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+20:05:52.338 host healthy after guest 5
+TOTAL ctl3: lost 14 of 14 jobs in 14 attaches
+TOTAL map3: lost 0 of 14 jobs in 14 attaches
+TOTAL pgmap3: lost 0 of 1 jobs in 1 attaches
+TOTAL oldmap: lost 0 of 60 jobs in 1 attaches
+TOTAL soak: lost 0 of 750 jobs in 75 attaches
+20:05:52.357 finished and the host did not freeze
