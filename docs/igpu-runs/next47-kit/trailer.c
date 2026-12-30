@@ -11,7 +11,7 @@ int main(void)
 	if (open("/dev/io", O_RDWR) < 0) { perror("/dev/io"); return 1; }
 	for (;; n++) {
 		clock_gettime(CLOCK_REALTIME, &t);
-		snprintf(b, sizeof(b), "\n@t %lu %ld.%06ld\n", n, (long)t.tv_sec, t.tv_nsec / 1000);
+		snprintf(b, sizeof(b), "@t %lu %ld.%06ld\n", n, (long)t.tv_sec, t.tv_nsec / 1000);
 		for (p = b; *p; p++) outb(0x3f8, *p);
 	}
 }

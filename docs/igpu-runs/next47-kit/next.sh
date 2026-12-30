@@ -3,6 +3,7 @@
 # (- for a module without one), $3 how many rounds. Each step is said on the console, which the host has on disk, before it is done.
 N=dev.atrium_gpu_amd_rdna2.0; M=$1; TR=$2; ROUNDS=$3; BAD=0; NR=0
 mkdir -p /root/out; dmesg -c > /root/out/dmesg-all.txt
+pciconf -lc vgapci0 > /root/out/pciconf-before.txt 2>&1; sync
 say() { echo "@k $(date -u +%T) $*" > /dev/console; }
 cp /root/$M /boot/atrium/atrium_gpu_amd_rdna2.ko; [ "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" = "$(md5 -q /root/$M)" ] || { echo "module not in place"; exit 1; }
 sync

@@ -3,11 +3,12 @@ Needs: capture.sh on (sudo, Shankar), Shankar at the machine, the coordinator's 
   /data/booking/box submit --who atrium-igpu -q alone --gpu --mem 14 --time 30m -- bash ~/atrium-vm-amd64/igpu-tools/next47/run.sh
 Six fresh guests: 1-3 trail 1 (SMU/PSP messages, doorbells), 4 the same module with trail 0, 5-6 the module that froze, unchanged. trail 2 (every
 register) only once the step is known. It stops at the first odd run; a job that is lost (MISS) is not odd, it is the known second fault.
-mod-vgq.ko 9fbf7f0c4 (next46's own)  mod-trail.ko 5efb9232b (the same code + the trail; branch rdna2-hang-trail)
+mod-vgq.ko 9fbf7f0c4 (next46's own)  mod-trail.ko 6b6430da6 (the same code + the trail; branch rdna2-hang-trail)
 vaahana-1228: vaahana 5158a42, what ~/vaahana had checked out on the 28th. mod-guard.ko b147396ff is not used here.
 Read after a freeze: ~/atrium-vm-amd64/hang-*/steps.log, host.log (which CPU stopped first), kernel.log, N/serial.log (last "@" line), /var/crash.
 "@r off" without a "." after it: that read never returned. "@w off val": posted, so the culprit may be it or the next read.
-Why the guest cannot get ahead of the disk (guests 1-3): Vaahana handles outb on the vCPU thread that did it (vaahana-x86-kvm kvm.rs, IoOut ->
-pio_out -> Uart::write: write_all of one byte, then flush, to stdout), stdout is the file itself, opened O_DSYNC (dsync.py), so outb
-returns after the byte is on disk. No pipe, no buffer, no other process. Guests 4-6 are not slowed: that file is synced every 20 ms.
+Why the guest cannot get ahead of the disk (guests 1-3, vaahana-lines = 5158a42 + vaahana-lines.patch): Vaahana handles outb on the vCPU
+thread that did it (kvm.rs IoOut -> pio_out -> Uart::write -> LineOut), which holds bytes until a newline or a "." and then makes one
+write(2) on the log file itself, opened O_DSYNC (dsync.py), so that outb returns after the line is on disk. Every trail record ends
+with a newline before its access is made. No pipe, no other process. Guests 4-6 (vaahana-1228, unchanged): synced every 20 ms.
 Crash test: crashtest.sh, then the crash, then crashcheck.sh.

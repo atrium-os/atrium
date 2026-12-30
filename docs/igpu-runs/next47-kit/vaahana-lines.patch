@@ -1,0 +1,105 @@
+From 9ac9011a7ea2f68a95ff7a862c2b68d7509f72c5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 20:31:25 +0530
+Subject: [PATCH] x86-kvm: COM1 to stdout goes out once per line or '.', before
+ outb returns (test build for the iGPU hang trail)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/vaahana-x86-kvm/src/kvm.rs    |  2 +-
+ crates/vaahana-x86-kvm/src/serial.rs | 59 ++++++++++++++++++++++++++++
+ 2 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/crates/vaahana-x86-kvm/src/kvm.rs b/crates/vaahana-x86-kvm/src/kvm.rs
+index 10138f1..2e1e672 100644
+--- a/crates/vaahana-x86-kvm/src/kvm.rs
++++ b/crates/vaahana-x86-kvm/src/kvm.rs
+@@ -897,7 +897,7 @@ pub fn run(opts: &Options) -> Result<i32> {
+     } else if opts.serial.is_null() {
+         Box::new(std::io::sink())
+     } else {
+-        Box::new(std::io::stdout())
++        Box::new(crate::serial::LineOut::new(std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?.into()))
+     };
+     let com2_rx: Arc<OnceLock<std::sync::Weak<Machine>>> = Arc::new(OnceLock::new());
+     let com2_out: Box<dyn std::io::Write + Send> = match &opts.serial2 {
+diff --git a/crates/vaahana-x86-kvm/src/serial.rs b/crates/vaahana-x86-kvm/src/serial.rs
+index 6afe446..77d4b3e 100644
+--- a/crates/vaahana-x86-kvm/src/serial.rs
++++ b/crates/vaahana-x86-kvm/src/serial.rs
+@@ -20,6 +20,48 @@ const LSR_DR: u8 = 0x01;
+ const LSR_THRE: u8 = 0x20;
+ const LSR_TEMT: u8 = 0x40;
+ 
++/// COM1 to the console file, for the iGPU hang test: one write(2) at each '\n' and '.', made before the guest's outb
++/// returns. With an O_DSYNC file, everything up to that byte is then on disk before the guest goes on.
++pub struct LineOut {
++    f: std::fs::File,
++    buf: Vec<u8>,
++}
++
++impl LineOut {
++    pub fn new(f: std::fs::File) -> Self {
++        Self { f, buf: Vec::with_capacity(4096) }
++    }
++
++    fn put(&mut self) -> std::io::Result<()> {
++        let r = self.f.write_all(&self.buf);
++        self.buf.clear();
++        r
++    }
++}
++
++impl Write for LineOut {
++    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
++        for &c in b {
++            self.buf.push(c);
++            if c == b'\n' || c == b'.' || self.buf.len() >= 4096 {
++                self.put()?;
++            }
++        }
++        Ok(b.len())
++    }
++
++    /// The UART flushes after every byte; only a line's end puts it out.
++    fn flush(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Drop for LineOut {
++    fn drop(&mut self) {
++        let _ = self.put();
++    }
++}
++
+ pub struct Uart {
+     out: Box<dyn Write + Send>,
+     rx: VecDeque<u8>,
+@@ -139,6 +181,23 @@ impl Uart {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn line_out_is_in_the_file_at_each_line_end_and_dot() {
++        let p = std::env::temp_dir().join(format!("vaahana-lineout-{}", std::process::id()));
++        let mut u = Uart::new(Box::new(LineOut::new(std::fs::File::create(&p).unwrap())));
++        let mut put = |s: &str| s.bytes().for_each(|c| u.write(0, c));
++        put("@r1a");
++        assert_eq!(std::fs::read(&p).unwrap(), b"");
++        put("\n");
++        assert_eq!(std::fs::read(&p).unwrap(), b"@r1a\n");
++        put(".");
++        assert_eq!(std::fs::read(&p).unwrap(), b"@r1a\n.");
++        put("tail");
++        drop(u);
++        assert_eq!(std::fs::read(&p).unwrap(), b"@r1a\n.tail");
++        std::fs::remove_file(&p).unwrap();
++    }
++
+     #[test]
+     fn loopback_and_scratch() {
+         let mut u = Uart::new(Box::new(std::io::sink()));
+-- 
+2.55.0
+

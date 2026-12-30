@@ -17,17 +17,23 @@ fi
 python3 -I dsync.py $D/kernel.log journalctl -k -f -n 0 -o short-precise & JR=$!
 trap 'kill $HR $JR 2>/dev/null; sync' EXIT
 # DRY=1: one guest without the iGPU, to try the plumbing; every attach there fails.
+PCI=/sys/bus/pci/devices/0000:7c:00.0
+# Read only, from sysfs and the kernel log; nothing of the iGPU's own registers is read from the host.
+state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PCI/driver)); last reset lines: $(grep -a '7c:00.0' $D/kernel.log | tail -2 | sed 's/.*kernel: //' | tr '\n' ';')"; }
+# The host's health since the run began: kernel errors, or a CPU whose thread did not run for 2 s.
+health() { b=$(grep -a -i -E 'hardware error|mce:|AER:|AMD-Vi.*(fault|event|timeout)|IO_PAGE_FAULT|lockup|rcu.*(stall|detected)|BUG:|Oops|hung task|blocked for more|ccp.*(error|fail|timeout)|nvme.*(timeout|reset)' $D/kernel.log | head -3)
+  h=$(grep -a -m3 -E 'cpu[0-9]+:([2-9]|[0-9]{2,})[0-9]{3}ms' $D/host.log); [ -z "$b$h" ] || { say "HOST NOT HEALTHY after guest $1: $b $h"; exit 1; }; say "host healthy after guest $1"; }
 # number, module, trail, rounds. The steps first, so a freeze at the first try is on record; then the module that froze, unchanged.
 while read -r n m t r <&3; do w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mkdir $R; say "guest $n: $m trail $t, $r round(s): start"
   $G up $R $w || { say "guest $n did not start"; $G down $R; exit 1; }
-  say "guest $n: up; copying"
+  state "at the start of guest $n"; say "guest $n: up; copying"
   $G run 'mkdir -p /boot/atrium /boot/firmware/amdgpu' && $G put ~/obj-amd64/home/user/freebsd-src/amd64.amd64/sys/ATRIUM/kernel $H/$m /boot/atrium/ && $G run "cp /boot/atrium/$m /boot/atrium/atrium_gpu_amd_rdna2.ko" &&
     $G put $T/fw/*.bin /boot/firmware/amdgpu/ && $G put $H/next.sh $H/$m $H/si-leftover /root/ || { say "guest $n: copy failed"; $G down $R; exit 1; }
   say "guest $n: reboot into the atrium kernel"; $G run 'nextboot -k atrium && sync && (sleep 1; shutdown -r now) >/dev/null 2>&1 &'; sleep 25
   k=0; until $G run 'kenv kernelname' 2>/dev/null | grep -q /boot/atrium/; do k=$((k+1)); [ $k -gt 30 ] && { say "guest $n: no reboot"; $G down $R; exit 1; }; sleep 3; done
   say "guest $n: the run"; timeout 900 $G run "DRY=${DRY:-} sh /root/next.sh $m $t $r > /root/next.txt 2>&1"; rc=$?
   $G get /root/next.txt $R/; $G get '/root/out/*' $R/; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
-  say "$($G down $R)"; [ $rc = 0 ] || { say "guest $n: stopped here, to look first"; exit 1; }
+  say "$($G down $R)"; [ $rc = 0 ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }; state "after guest $n"; health $n
 done 3< <([ "${DRY:-}" = 1 ] && echo "1 mod-trail.ko 1 1" || cat <<L
 1 mod-trail.ko 1 1
 2 mod-trail.ko 1 1
