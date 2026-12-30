@@ -126,6 +126,11 @@ impl Level {
             };
             scene.set_camera(&view.camera())?;
             world.insert_resource(view);
+        } else {
+            // A scene is seen from somewhere. No `View` says that the game
+            // has yet to choose, with a [`View`] of its own.
+            let first = View { origin: Vec3::new(0.0, 2.0, 8.0), rotation: Quat::IDENTITY, field_of_view: 0.7, aspect: 16.0 / 9.0 };
+            scene.set_camera(&first.camera())?;
         }
         let skins: Vec<std::sync::Arc<index::Skin>> = index.skins.iter().cloned().map(std::sync::Arc::new).collect();
         for model in &index.models {

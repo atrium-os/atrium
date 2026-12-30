@@ -18986,6 +18986,77 @@ fn a_domain_deleted_after_its_device_left_stays_until_the_iommu_has_answered() {
     }
 }
 
+/// The memory a domain, its tables and its frames were made of is
+/// taken back at once, by whoever holds it, while a device still
+/// stands behind the domain (a manager of drivers that ended half-way):
+/// the revoke is answered only when the IOMMU has let go, nothing of
+/// that memory is given again before, and the device object stays,
+/// attached to nothing.
+#[test]
+fn memory_taken_back_under_an_attached_device_waits_for_the_iommu() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, issued) = (slot(third, 2), slot(third, 6));
+    // The device's capability is not in the memory that goes: it is
+    // moved to the slot the first CNode had for an address space.
+    let device = root(2);
+    let deleted = by(&mut w, 0, Op::Delete(device, 100));
+    assert!(matches!(deleted, JoinOutcome::Waiting | JoinOutcome::Done));
+    w.settle();
+    assert_eq!(by(&mut w, 0, Op::Move(issued, device)), JoinOutcome::Done);
+    let leaf_obj = object(&w, slot(fourth, 3));
+    let frame = slot(second, 5);
+    let map = Op::Map(frame, domain, leaf_obj, Access::Write, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    let v = object(&w, device);
+    let gone = [domain, frame, slot(fourth, 0), slot(fourth, 3)].map(|s| object(&w, s));
+    assert!(w.cored().hw.entries[0].is_some());
+
+    let revoke = || Op::Revoke(S::BOOT_UNTYPED_SLOT, 8);
+    let mut rounds = 0;
+    let mut kept = 0;
+    let mut let_go = false;
+    loop {
+        rounds += 1;
+        assert!(rounds < 200, "the revoke does not end");
+        let mut answer = by(&mut w, 1, revoke());
+        while answer == JoinOutcome::Waiting {
+            for core in 0..CORES {
+                w.serve(core);
+            }
+            // Every core has answered and the IOMMU has not: the call
+            // is not over, and what it still may walk to is what it
+            // was. An earlier round may have ended with its answer.
+            let there = gone.map(|id| w.model.obj_view(id).unwrap().kind.is_some());
+            assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
+            assert_eq!(
+                gone.map(|id| w.model.obj_view(id).unwrap().kind.is_some()),
+                there
+            );
+            if w.cored().hw.entries[0].is_some() {
+                assert!(there[0] && there[2], "the domain or its top table is gone");
+                kept += 1;
+            }
+            assert!(w.iommu_serve());
+            let_go |= w.cored().hw.entries[0].is_none();
+            answer = w.retire(1).unwrap();
+        }
+        match answer {
+            JoinOutcome::Done => break,
+            JoinOutcome::Preempted => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(kept > 0 && let_go);
+    assert_eq!(w.cored().hw.table[0], None);
+    assert_eq!(w.cored().hw.entries, [None; GROUPS]);
+    for id in gone {
+        assert!(w.model.obj_view(id).unwrap().kind.is_none(), "{id:?}");
+    }
+    assert_eq!(object(&w, device), v);
+    assert_eq!(w.model.attached_to(v), None);
+}
+
 /// Whoever issues a device keeps the capability it was issued and
 /// hands a copy to the driver: the copy is taken back by a revoke, and
 /// the device from its domain by deleting what was kept, with no

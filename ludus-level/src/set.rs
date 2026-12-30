@@ -2,8 +2,9 @@
 
 use std::ops::Range;
 
-use toml_edit::{ImDocument, Item, TableLike};
+use toml_edit::{ImDocument, Item, Table, TableLike};
 
+use crate::whole::{block, lines_of};
 use crate::{beside, refuse, Edit, Error, Level, Value};
 
 /// What a key is of.
@@ -29,7 +30,6 @@ pub type Change<'a> = (&'a [&'a str], Option<Value>);
 /// and it differs from the one before in those keys alone, or it is refused.
 pub fn set(text: &str, of: Of<'_>, changes: &[Change<'_>]) -> Result<Vec<Edit>, Error> {
     Level::parse(text)?;
-    let read = |text: &str| toml::from_str::<toml::Table>(text).map_err(|e| Error(e.to_string()));
     let mut wanted = read(text)?;
     let mut new = text.to_owned();
     for (path, to) in changes {
@@ -50,17 +50,26 @@ pub fn set(text: &str, of: Of<'_>, changes: &[Change<'_>]) -> Result<Vec<Edit>, 
     if after != wanted {
         return refuse("this text cannot be changed so without changing more");
     }
-    // One replacement, from the first byte that differs to the last.
+    Ok(difference(text, &new))
+}
+
+pub(crate) fn read(text: &str) -> Result<toml::Table, Error> {
+    toml::from_str(text).map_err(|e| Error(e.to_string()))
+}
+
+/// What makes `text` into `new`: one replacement, from the first byte that
+/// differs to the last.
+pub(crate) fn difference(text: &str, new: &str) -> Vec<Edit> {
     let head = text.char_indices().zip(new.chars()).find(|((_, a), b)| a != b).map(|((at, _), _)| at);
     let head = head.unwrap_or_else(|| text.len().min(new.len()));
     let (old, now) = (text.get(head..).unwrap_or(""), new.get(head..).unwrap_or(""));
     let tail: usize = old.chars().rev().zip(now.chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
     let edit = Edit { range: head..text.len() - tail, text: now.get(..now.len() - tail).unwrap_or("").to_owned() };
-    Ok(if text == new { Vec::new() } else { vec![edit] })
+    if text == new { Vec::new() } else { vec![edit] }
 }
 
 /// A value as a person would write it.
-fn literal(value: &Value) -> Result<String, Error> {
+pub(crate) fn literal(value: &Value) -> Result<String, Error> {
     let number = |x: f64| -> Result<String, Error> {
         if !x.is_finite() {
             return refuse("a number is finite");
@@ -78,7 +87,7 @@ fn literal(value: &Value) -> Result<String, Error> {
     })
 }
 
-fn written(key: &str) -> String {
+pub(crate) fn written(key: &str) -> String {
     let bare = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if bare { key.to_owned() } else { toml::Value::String(key.to_owned()).to_string() }
 }
@@ -137,7 +146,7 @@ fn expect(level: &mut toml::Table, of: Of<'_>, path: &[&str], to: Option<toml::V
 }
 
 /// A table that holds nothing says nothing.
-fn prune(table: &mut toml::Table) {
+pub(crate) fn prune(table: &mut toml::Table) {
     table.retain(|_, value| match value {
         toml::Value::Table(inner) => {
             prune(inner);
@@ -152,7 +161,7 @@ fn prune(table: &mut toml::Table) {
 }
 
 /// `text` with the key at `path` as `said`, or without it.
-fn one(text: &str, of: Of<'_>, path: &[&str], said: Option<&str>) -> Result<String, Error> {
+pub(crate) fn one(text: &str, of: Of<'_>, path: &[&str], said: Option<&str>) -> Result<String, Error> {
     let odd = || Error(format!("\"{}\" cannot be changed in this text", path.join(".")));
     let doc = ImDocument::parse(text).map_err(|e| Error(e.to_string()))?;
     let root: &dyn TableLike = doc.as_table();
@@ -210,6 +219,18 @@ fn one(text: &str, of: Of<'_>, path: &[&str], said: Option<&str>) -> Result<Stri
                 _ if same(&was, &new, of) => {}
                 _ => out.replace_range(inside(text, Some(span)).ok_or_else(odd)?, said),
             }
+        }
+        // One written by dotted keys goes key by key.
+        (Some((_, item)), None) if item.as_table().is_some_and(Table::is_dotted) => {
+            let keys: Vec<String> = item.as_table().into_iter().flat_map(Table::iter).map(|(key, _)| key.to_owned()).collect();
+            for key in keys {
+                let path: Vec<&str> = path.iter().copied().chain([key.as_str()]).collect();
+                out = one(&out, of, &path, None)?;
+            }
+        }
+        (Some((_, Item::Table(table))), None) => {
+            let cut = lines_of(text, &block(table).ok_or_else(odd)?);
+            out.replace_range(inside(text, Some(cut)).ok_or_else(odd)?, "");
         }
         (Some((key, item)), None) => {
             let start = key.span().ok_or_else(odd)?.start;
