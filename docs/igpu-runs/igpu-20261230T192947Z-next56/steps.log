@@ -1,0 +1,52 @@
+19:30:48.572 guest 0: mod-wake.ko trail 1, quick x 1: start
+19:31:14.632 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:31:14.635 guest 0: up; copying
+19:31:15.414 guest 0: reboot into the atrium kernel
+19:31:40.872 guest 0: trail path ok: @s 13297605 cpu0 load 1 0
+19:31:40.878 guest 0: the run
+ARM pgmap3: lost 0 of 1 jobs, 1 attaches, odd 0, slowest ping 0 us
+ARM oldmap: lost 0 of 60 jobs, 1 attaches, odd 0, slowest ping 0 us
+REPORT    2 atrium_gpu_amd_rdna20: hq: slot check: 12 compute slots took a queue; queue k + 4 reads as queue k on 12 of them
+REPORT    2 atrium_gpu_amd_rdna20: hq: the KIQ took SET_RESOURCES, queue mask 0xf0f0f00
+19:31:50.930 guest 0: rc 0; REPORT mod-wake.ko quick: 2 runs, bad 0
+19:31:50.940 guest 0: trail lines: smu> 6 psp> 31 doorbell 138 
+19:31:58.112 down; iGPU driver: vfio-pci
+19:31:58.127 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:31:58.138 host healthy after guest 0
+19:31:58.144 guest 1: mod-wake.ko trail 1, pair x 14: start
+19:32:27.761 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:32:27.766 guest 1: up; copying
+19:32:28.612 guest 1: reboot into the atrium kernel
+19:32:54.976 guest 1: trail path ok: @s 13374199 cpu3 load 1 0
+19:32:54.980 guest 1: the run
+ARM pgon3: lost 14 of 14 jobs, 14 attaches, odd 0, slowest ping 0 us
+ARM pgmap3: lost 0 of 14 jobs, 14 attaches, odd 0, slowest ping 0 us
+REPORT   14 atrium_gpu_amd_rdna20: hq: slot check: 12 compute slots took a queue; queue k + 4 reads as queue k on 12 of them
+REPORT   14 atrium_gpu_amd_rdna20: hq: slot check: 15 compute slots took a queue; queue k + 4 reads as queue k on 15 of them
+REPORT   14 atrium_gpu_amd_rdna20: hq: the KIQ took SET_RESOURCES, queue mask 0xf0f0f00
+19:35:06.831 guest 1: rc 0; REPORT mod-wake.ko pair: 28 runs, bad 0
+19:35:06.840 guest 1: trail lines: smu> 56 psp> 420 doorbell 574 
+19:35:14.507 down; iGPU driver: vfio-pci
+19:35:14.296 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:35:14.426 host healthy after guest 1
+19:35:14.482 guest 2: mod-wake.ko trail 1, old x 4: start
+19:35:43.652 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:35:43.658 guest 2: up; copying
+19:35:44.475 guest 2: reboot into the atrium kernel
+19:36:12.909 guest 2: trail path ok: @s 16343567 cpu0 load 1 0
+19:36:12.914 guest 2: the run
+ARM oldpg: lost 0 of 240 jobs, 4 attaches, odd 0, slowest ping 0 us
+ARM oldmap: lost 0 of 240 jobs, 4 attaches, odd 0, slowest ping 0 us
+REPORT    4 atrium_gpu_amd_rdna20: hq: slot check: 12 compute slots took a queue; queue k + 4 reads as queue k on 12 of them
+REPORT    4 atrium_gpu_amd_rdna20: hq: slot check: 15 compute slots took a queue; queue k + 4 reads as queue k on 15 of them
+REPORT    4 atrium_gpu_amd_rdna20: hq: the KIQ took SET_RESOURCES, queue mask 0xf0f0f00
+19:37:08.318 guest 2: rc 0; REPORT mod-wake.ko old: 8 runs, bad 0
+19:37:08.328 guest 2: trail lines: smu> 32 psp> 128 doorbell 692 
+19:37:15.494 down; iGPU driver: vfio-pci
+19:37:15.521 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:37:15.533 host healthy after guest 2
+TOTAL pgon3: lost 14 of 14 jobs in 14 attaches
+TOTAL pgmap3: lost 0 of 15 jobs in 15 attaches
+TOTAL oldpg: lost 0 of 240 jobs in 4 attaches
+TOTAL oldmap: lost 0 of 300 jobs in 5 attaches
+19:37:15.552 finished and the host did not freeze
