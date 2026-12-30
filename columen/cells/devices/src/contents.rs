@@ -52,7 +52,7 @@ pub fn write(
     words
 }
 
-/// Whether [`write`] had room for everything.
+/// Whether [`write()`] had room for everything.
 #[must_use]
 pub const fn is_all(words: &[u64; WORDS]) -> bool {
     let [_, count, ..] = words;
