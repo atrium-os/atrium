@@ -1,0 +1,3 @@
+next60: one guest, about 8 minutes. Why a second graphics queue does not run with gfxoff=1, and which cure works (arms.sh says what decides).
+mod-vgq.ko is built from branch rdna2-gate-probe (rdna2-vgq 984738f50 and trial code on top, not for merging).
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 40m -- env LIMIT=2400 bash run.sh   (crash recording on; it can freeze the host)
