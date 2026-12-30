@@ -1315,14 +1315,13 @@ rdna2_attach(device_t dev)
 	    "write (root may)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-<<<<<<< HEAD
 	    "priv_canary_sel", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
 	    0, priv_canary_sel_sysctl, "IU", "which register priv_canary is");
-=======
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "flush_fail", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    flush_fail_sysctl, "IU", "test: 1, the next client TLB flush times "
 	    "out; 2, on a hung KIQ; a GPU reset follows");
->>>>>>> 88ddaa733872cee0fb76aea3ef6a4ea7ef4da56d
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
