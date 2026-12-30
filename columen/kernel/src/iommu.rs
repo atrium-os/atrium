@@ -196,7 +196,8 @@ impl<W: Words, R: Raw> Io for Both<'_, W, R> {
 /// [`INTERRUPT_MEMORY`] and [`NOTED_MEMORY`], in whole pages nobody
 /// else has or will have, reached through `words`. `boot` is the
 /// number of the boot core's interrupt controller, where the units
-/// send their own interrupts.
+/// send their own interrupts, and `every` how often one may for long
+/// ([`Unit::every`]).
 ///
 /// # Errors
 /// [`Why`]. Whatever was switched on by then stays on, with every
@@ -208,6 +209,7 @@ pub fn start<W: Words, R: Raw>(
     iommus: &Iommus,
     memory: u64,
     boot: u32,
+    every: u64,
 ) -> Result<Started, Why> {
     let spaces = spaces.ok_or(Why::NoConfigSpace)?;
     // 1. Looked at before any unit is touched: from the moment a
@@ -235,6 +237,7 @@ pub fn start<W: Words, R: Raw>(
         events: 0,
         seen: 0,
         silent: false,
+        every: 0,
     }; MAX_IOMMUS];
     let mut count = 0usize;
     let mut looks = 0u32;
@@ -251,6 +254,7 @@ pub fn start<W: Words, R: Raw>(
             events: commands.wrapping_add(2 * PAGE),
             seen: commands.wrapping_add(PAGE).wrapping_add(SEEN),
             silent: false,
+            every,
         };
         // Where it says that it wrote to its log: before it can.
         let to = u8::try_from(boot).ok().filter(|to| *to != u8::MAX);

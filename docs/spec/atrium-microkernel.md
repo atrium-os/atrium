@@ -3190,7 +3190,7 @@ last one the function's number, the address, and whether it was a read or a writ
 fills as it likes: they are said and never followed. The order for a supervisor is: wait, acknowledge, ask. Nothing is lost by it: the count is kept
 over the acknowledgement, and a refusal between the last two is at most one signal more, which finds a count of nought. The answer has two marks beside:
 **something may be missing** (an IOMMU's log was full, or the kernel had stopped its interrupt, below; then the count is "at least"), and **this
-IOMMU cannot interrupt**, so whoever wants to know asks from time to time.
+IOMMU cannot interrupt**, never or not at present: whoever wants to know asks from time to time until that is not said.
 
 **The source is off unless somebody listens.** AMD's device table entry has a bit that holds back the events of its device (bit 98). The kernel sets it in
 every entry, and clears it for a group while a handler of index 64 is bound, has its notification and is not switched off. So a device nobody watches cannot
@@ -3198,10 +3198,11 @@ fill the log, a storm costs a few events and one interrupt for each acknowledgem
 The unit is told to read the entry again. Nothing waits for that: what it logs before it has done so is read and counted.
 When the bit is set, what is still logged is for nobody; when it is cleared, a refusal the unit judges by the old entry is one not told.
 
-**The rest of a storm.** That bit holds back refused accesses only. A device can also make the unit log interrupt requests it may not make, or malformed ones, as many as it
-likes, and those are told to nobody. So the kernel counts the unit's interrupts that told nobody anything. After 32 in a row the unit's interrupt is
-switched off, and every group with a handler is signalled once with the mark that something may be missing. The next question about a group of that
-unit, or the next acknowledgement, turns it on again. The bound holds whatever the unit makes of the bit in its table.
+**The unit's interrupt is bounded by time.** That bit holds back refused accesses only. A device can also make the unit log interrupt requests it may not make, or malformed ones, as many as it
+likes, and a supervisor that acknowledges at once hears its device's refusals as fast as they come. Reading the log is charged to nobody. So a unit may interrupt 32 times at once and
+once in a millisecond for long, whoever is told and whatever they answer. Beyond that its interrupt is switched off, and every group with a handler is signalled once with the mark that
+something may be missing. The first question or acknowledgement after time has given all of it back (at most 32 ms) switches it on; until then the answer says that the unit cannot interrupt.
+The kernel sets no timer for it: a supervisor that wants to hear again asks again. The bound holds whatever the unit makes of the bit in its table.
 
 **Whose event it is.** The group of the function whose number is in the event. When the kernel issues a group's Device it reads the log to its
 end and forgets what it had noted of that group, so nothing logged for an earlier holder is told to the next. What is logged while a handler is switched off is nobody's.

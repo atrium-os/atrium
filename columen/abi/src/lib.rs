@@ -111,8 +111,9 @@ pub mod refused {
     /// An IOMMU lost some of what it had to say: there may have been
     /// more than are counted, of this group or not.
     pub const LOST: u64 = 1 << 49;
-    /// The group's IOMMU cannot interrupt: the handler may never be
-    /// signalled, and whoever wants to know asks from time to time.
+    /// The group's IOMMU cannot interrupt, never or not at present
+    /// (it did too often): the handler may not be signalled, and whoever
+    /// wants to know asks from time to time until this is not said.
     pub const SILENT: u64 = 1 << 50;
 }
 

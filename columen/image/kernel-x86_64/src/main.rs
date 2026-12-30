@@ -1718,8 +1718,9 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         ports: kept(&facts),
     };
     // The smoke image that shows a device's interrupt arriving where
-    // nothing holds it back: the third word of every entry, which
-    // says the interrupt table is valid and holds none, is nought.
+    // nothing holds it back: every entry's interrupt table is said
+    // not to be valid (bit 0 of the third word). Its address stays, for
+    // the kernel finds a device's group by it.
     // An emulated unit reads an entry each time; a real one would
     // have to be told.
     #[cfg(feature = "smoke-open")]
@@ -1728,12 +1729,13 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         let mut memory = machine.core.memory();
         for unit in units {
             for entry in 0..0x1_0000u64 {
-                memory.store(unit.table + entry * 32 + 16, 0);
+                let at = unit.table + entry * 32 + 16;
+                memory.store(at, memory.load(at) & !1);
             }
         }
         let _ = writeln!(
             serial,
-            "columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass"
+            "columen: SMOKE: no entry of the device tables has a valid interrupt table: device interrupts pass"
         );
     }
     let Some(hw) = Hw::new(machine.core, &setup) else {
