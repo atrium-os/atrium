@@ -18,6 +18,12 @@ pub const MOST_USES: usize = 8;
 /// The most cores a plan is made for. On a machine with more it fits
 /// too.
 pub const MOST_CORES: usize = 8;
+/// The most interrupts all drivers together may have: they come to one
+/// core, which has 192 vectors, and of those the kernel needs some itself.
+pub const MOST_INTERRUPTS: u16 = 128;
+/// The most that one may have: so many handlers the device manager has room
+/// for. The kernel has 64 entries for a group.
+pub const MOST_OF_ONE: u8 = 16;
 /// The number by which a cell knows its way to the scheduler. No name
 /// has it.
 pub const TO_SCHEDULER: u32 = 0;
@@ -49,6 +55,9 @@ pub struct Serves {
     /// How long its clients wait for an answer at most, in
     /// milliseconds: they stand in its queue while it is started again.
     pub patience: u32,
+    /// Only one entry may call it: it does one thing at a time, and that
+    /// may take so long that another one is not to wait for it.
+    pub alone: bool,
 }
 
 /// A name a cell may call.
@@ -74,6 +83,17 @@ pub enum Devices {
     /// It drives that one, and asks for it by the name of whoever manages
     /// them.
     Drives(Description),
+}
+
+impl Devices {
+    /// Whether it drives something, which may be this.
+    #[must_use]
+    pub const fn may_be(self, device: Description) -> bool {
+        match self {
+            Devices::Drives(own) => own.may_be(device),
+            Devices::None | Devices::Manages => false,
+        }
+    }
 }
 
 /// One service or app.
@@ -111,6 +131,16 @@ pub struct Entry {
     pub again: bool,
     /// What it has to do with devices.
     pub devices: Devices,
+    /// A driver begins by stopping whatever its device still does, through
+    /// its registers. Of a device that has no reset nobody else may have
+    /// it a second time.
+    pub stops: bool,
+    /// How many interrupts of its device a driver may have: a core has
+    /// only so many for all of them ([`MOST_INTERRUPTS`]).
+    pub interrupts: u8,
+    /// Whether a driver may have its device reach memory: what it maps for
+    /// it of its own.
+    pub transfers: bool,
 }
 
 /// The machine a plan is made for, at least.
@@ -148,6 +178,8 @@ pub enum Wrong {
     Circle(usize),
     /// It is to receive, and has no memory for what that takes.
     Memory(usize),
+    /// It would call whoever serves one entry alone, which another does.
+    Alone(usize),
     /// Its clients would not wait for an answer.
     Patience(usize),
     /// No core has room for its time.
@@ -156,6 +188,12 @@ pub enum Wrong {
     /// driver that has no way to whoever does, or whose device is another
     /// entry's too.
     Devices(usize),
+    /// It may have its device reach memory, and has no device or no
+    /// memory.
+    Transfers(usize),
+    /// It may have interrupts and drives nothing, or it is too many of
+    /// them, its own or all up to it.
+    Interrupts(usize),
 }
 
 /// A plan with nothing wrong in it.
@@ -212,21 +250,26 @@ impl Plan {
         if let Err(wrong) = plan.devices() {
             return Err(wrong);
         }
-        // Whoever leads to `over` leads to all that `over` leads to.
-        let mut over = 0;
-        while over < entries.len() {
-            let mut n = 0;
-            while n < entries.len() {
-                if plan.leads[n] >> over & 1 == 1 {
-                    plan.leads[n] |= plan.leads[over];
-                }
-                n += 1;
-            }
-            over += 1;
-        }
+        // Of two that may lead to one device the second waits for the first.
+        let mut waits = plan.leads;
         let mut n = 0;
         while n < entries.len() {
-            if plan.leads[n] >> n & 1 == 1 {
+            if let Devices::Drives(device) = entries[n].devices {
+                let mut before = 0;
+                while before < n {
+                    if entries[before].devices.may_be(device) {
+                        waits[n] |= 1 << before;
+                    }
+                    before += 1;
+                }
+            }
+            n += 1;
+        }
+        plan.leads = closed(plan.leads);
+        waits = closed(waits);
+        let mut n = 0;
+        while n < entries.len() {
+            if waits[n] >> n & 1 == 1 {
                 return Err(Wrong::Circle(n));
             }
             n += 1;
@@ -240,6 +283,19 @@ impl Plan {
     /// Look up who manages the devices, and who has which.
     const fn devices(&mut self) -> Result<(), Wrong> {
         let entries = self.entries;
+        let (mut n, mut all) = (0, 0);
+        while n < entries.len() {
+            let most = entries[n].interrupts;
+            all += most as u16;
+            let drives = matches!(entries[n].devices, Devices::Drives(_));
+            if most > MOST_OF_ONE || all > MOST_INTERRUPTS || most != 0 && !drives {
+                return Err(Wrong::Interrupts(n));
+            }
+            if entries[n].transfers && !(drives && entries[n].memory) {
+                return Err(Wrong::Transfers(n));
+            }
+            n += 1;
+        }
         let mut n = 0;
         while n < entries.len() {
             if let Devices::Manages = entries[n].devices {
@@ -321,6 +377,14 @@ impl Plan {
             let Some(to) = server(self.entries, name) else {
                 return Err(Wrong::Nobody(n));
             };
+            let alone = matches!(&self.entries[to].serves, Some(serves) if serves.alone);
+            let mut other = 0;
+            while alone && other < n {
+                if self.leads[other] >> to & 1 == 1 {
+                    return Err(Wrong::Alone(n));
+                }
+                other += 1;
+            }
             self.servers[n][i] = to as u8;
             self.leads[n] |= 1 << to;
             i += 1;
@@ -362,6 +426,27 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+/// Whoever leads to `over` leads to all that `over` leads to.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "as above"
+)]
+const fn closed(mut leads: [u32; MOST_ENTRIES]) -> [u32; MOST_ENTRIES] {
+    let mut over = 0;
+    while over < MOST_ENTRIES {
+        let mut n = 0;
+        while n < MOST_ENTRIES {
+            if leads[n] >> over & 1 == 1 {
+                leads[n] |= leads[over];
+            }
+            n += 1;
+        }
+        over += 1;
+    }
+    leads
 }
 
 /// Which entry serves that name first.
@@ -479,8 +564,17 @@ impl Entry {
             + self.serves.is_some() as usize
             + self.memory as usize
             + self.has_scheduler() as usize
-            // The box and the address space.
-            + 2 * matches!(self.devices, Devices::Manages) as usize
+            + self.has_space() as usize
+            // The box.
+            + matches!(self.devices, Devices::Manages) as usize
+    }
+
+    /// Whether it gets its own address space, to map registers in: whoever
+    /// has to do with devices, but for a driver whose space is the memory
+    /// manager's to map in.
+    #[must_use]
+    pub const fn has_space(&self) -> bool {
+        !matches!(self.devices, Devices::None) && !self.account
     }
 
     /// The parts of a core that its time is, or nothing if the scheduler

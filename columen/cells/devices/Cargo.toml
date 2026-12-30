@@ -32,6 +32,9 @@ columen-abi = { path = "../../abi" }
 columen-rt = { path = "../rt" }
 columen-supervisor = { path = "../supervisor" }
 
+[dev-dependencies]
+columen-small = { path = "../small" }
+
 # It is an empty program anywhere else.
 [target.'cfg(target_os = "none")'.dependencies]
 columen-log = { path = "../log" }

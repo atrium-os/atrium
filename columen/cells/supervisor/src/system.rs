@@ -40,10 +40,14 @@ const ENTRIES: &[Entry] = &[
             name: "log",
             takes: NOTHING,
             patience: 20,
+            alone: false,
         }),
         uses: &[],
         again: true,
         devices: Devices::None,
+        stops: false,
+        interrupts: 0,
+        transfers: false,
     },
 ];
 

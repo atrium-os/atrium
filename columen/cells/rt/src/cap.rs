@@ -328,6 +328,21 @@ impl Cap<Frame> {
         )
     }
 
+    /// `Frame.Map` at `address` in `domain`: a device behind it reaches the
+    /// frame there.
+    ///
+    /// # Errors
+    /// As [`Self::map`]; the kernel refuses an executable one.
+    pub fn map_for_device<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        domain: Cap<DmaDomain>,
+        address: u64,
+        access: Access,
+    ) -> Result<(), Error> {
+        self.map(k, Cap::at(domain.slot), address, access, None)
+    }
+
     /// `Frame.Unmap`: remove the mapping made through this capability.
     ///
     /// # Errors

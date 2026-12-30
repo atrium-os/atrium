@@ -13,6 +13,18 @@ dependencies = [
  "columen-abi",
  "columen-log",
  "columen-rt",
+ "columen-small",
+ "columen-supervisor",
+]
+
+[[package]]
+name = "columen-disk"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-devices",
+ "columen-log",
+ "columen-rt",
  "columen-supervisor",
 ]
 
@@ -73,6 +85,7 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-devices",
+ "columen-disk",
  "columen-log",
  "columen-memory",
  "columen-rt",

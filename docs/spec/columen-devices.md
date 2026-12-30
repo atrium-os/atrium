@@ -1,4 +1,4 @@
-# Columen's device manager, and the first drivers (design, 2026-12-29; step 1 built, 2026-12-30)
+# Columen's device manager, and the first drivers (design, 2026-12-29; built, 2026-12-30)
 
 The cell that finds the machine's devices and hands each to one driver. It follows the system spec (§2 the table of cells, §8.6 configuration space) and the hardware layer's spec (§5e). Shankar chose it on 2026-12-30. What is built is in §11, where it is also said what came out differently from the design above it.
 
@@ -37,6 +37,8 @@ Bus mastering is off until the group has its domain, and message interrupts are 
 **No translations kept in devices.** The IOMMU's entries never allow a device to ask for translations (ATS), so a detach has nothing to call back from a device. The manager leaves that capability off in the function as well.
 
 ## 4. Transfers
+
+**Built otherwise: §14.** The driver maps its own frames, and the memory manager is not changed.
 
 A driver never holds a domain. The memory manager owns all data memory, a cell holds no frames, and a page a device can write must not be given to another cell while it can. So:
 
@@ -95,8 +97,8 @@ The log's note (§1) had a serial port as the first driver. The disk goes first 
    - Every page that the MSI-X table or its waiting bits touch is withheld, both sized by the number of interrupts (up to 32 KiB, and 8 bytes for each 64). One that ends outside its range makes the function's interrupts unusable.
    - A capability is only written if all of it lies below 0x100, and what was read of a function at boot is read and checked again before each write.
 3. `Interrupt`.
-4. Transfers, with the memory manager's part.
-5. virtio block, with a note of its own.
+4. Transfers (§14: without the memory manager).
+5. virtio block, with a note of its own: [columen-disk.md](columen-disk.md).
 
 ## 10. The review (2026-12-29)
 
@@ -133,3 +135,113 @@ The root task's call and the loader's answer about a file's hash are new for bot
 **The review** (2026-12-30): nothing High; the box and taking it back are sound. C-DM-1 (Low) is done: on a machine with more devices than there is room for (256 functions, 96 ranges) nothing but the pages goes into the box. The pages say so, the manager writes an error to the log, and every device is one that is not there. The numbers a device says of itself are a claim (C-DM-2, Medium); that and three more points are in step 2 of §9.
 
 **Not there yet:** a system plan with a manager; a boot check that a cell of another file does not get the box (the host tests have it, with another hash and with none).
+
+## 12. Step 2 as built: registers, quiet devices, and taking them back (2026-12-30)
+
+`devices/src/pci.rs` reads configuration space, `writes.rs` is the only file that writes there, `cut.rs` cuts ranges into pieces, and `lib.rs` decides.
+
+**Registers come in pieces, each a frame of its own.** A frame may be any power of two from 4 KiB to 2 MiB. Each range of a function is cut into the largest such frames that hold no page of the MSI-X table or its waiting bits. A range without either is one frame if it is no larger than 2 MiB. They are made out of the range in order, so what lies between is made too, and kept from everybody. At most 32 pieces for a function and 256 in all; a function that needs more is nobody's. `Registers(n)` gives a driver its n-th piece: which range it is of, from where, how large, and a copy of the frame for reading and writing, without the owner's right. The frames are in a CNode that the manager makes for them: it was given none, and only through one can it take back what it has handed out. The driver maps it in its own address space, which the supervisor has the loader give to each driver without an account (`Given::Space`). A driver with an account comes with step 4, where the memory manager maps what a driver shows it. A range that is less than a page has no piece (C-DM-3; the kernel hands out whole pages, none over another's).
+
+**What is written to configuration space** is this and no more, each write with everything off and read back:
+
+| when | what | why |
+|---|---|---|
+| when a manager starts, to every function but bridges | bus mastering off, the rest of the command as it was | whatever the last manager left reaches no memory; a second lock beside the IOMMU, which refuses all of them from the boot on |
+| at `Expect` | the command off, then the reset, if it has one | its queues and registers are as at the beginning |
+| 100 ms later at the soonest | the six base addresses as they were, the ROM's off; then the command: answers at its registers | a reset forgets them |
+| at `Leave` | the command off, then the frames revoked | the driver's mappings are gone; the reset waits for the next `Expect` |
+
+- *Bridges are left alone.* Their bit for bus mastering lets through what is behind them, which step 4 needs.
+- *Where the base addresses belong, the kernel says,* by the ranges in the box. What is read from the function says only which kind each one is, in bits that can't be written. At the first manager they must be there already; a later one may find a function that forgot them, since the manager before it ended in the middle of a reset. A base address among memory that is none of the kernel's ranges makes the function nobody's, for then nobody could put it back. Those for I/O ports are left as they are: nothing ever answers there. One that says nought may be none, or one that was given no place, and would answer at the bottom of memory once the function answers at all: it is asked with all ones while the function is off, and if it is there the function is nobody's (C-DM-5). So a device can't move its registers to another's.
+- *What a function was at the start, it must be before the reset and after it:* numbers, class, kind of header, interrupts, the place of the reset. If not, it is nobody's from then on.
+- *Never bus mastering,* but for messages (§13), and never the bit for I/O ports. The command is written as two bytes, so the status beside it is not touched.
+- *Which reset counts:* the function's own, by PCI Express or by Advanced Features. Not the one by its power state, and never the bus's, which takes others with it.
+- *Nobody waits in the manager.* Until the function is back the answer to `Expect` is `Later`, and the supervisor asks again. All ones or `0xffff0001` means not yet; after a second that is the end of it. While it is being reset for one entry, nobody else gets it or anything in its group. A new manager waits, a second at most, until every function answers again: one that is away for a reset could not be made out, and would be nobody's for good. How long a second is, the pages in the box say (`hz`); without a clock nothing is handed out.
+
+**A device is whose it was first.** A device with memory of its own keeps what is in it over a reset. The answer to `Expect` says which function it is, and the supervisor, which outlives the manager, keeps that with the entry for good. An entry that is led to another function than before, or to one that another entry had, stays down (`Absent`). After a restart of the supervisor that record is empty; then only the plan speaks for it, which is fixed and leads to the same function unless one has vanished from the machine. That is what is left of this point.
+
+**A function without a reset.** Its base addresses are written and its ROM turned off all the same. After its first driver nobody can say what it still does. It goes out a second time only to the entry that had it, and only if the plan says that its driver begins by stopping it (`stops`). Whether it had a driver before, a new manager can't know. So the box has one more slot, with a second capability to its pages, until the root task takes the box back for the first time. A manager that can't map it counts every function as used.
+
+**By place** (C-DM-2). `Description::PciAt` is a function by segment, bus, device and function, if it also has the numbers. Where the machine's own disk is, is known only for a machine that is built for it; for others something has to look for it at the start, which is for the disk's note.
+
+**The first in the plan is the first.** Two entries with the same numbers may lead to one device, by its numbers and by its place, or when one of two devices is gone. Which of them has it must not depend on which is quicker. So a driver is told to the manager only when every entry before it with the same numbers has had its answer once, or is down. A plan in which that and the names lead round in a circle is not built. (Found on a boot after the design: the supervisor was busy for longer than the second for which the manager keeps a device for whoever asked, and after its restart another entry was given the device.)
+
+**Two entries that lead to one group** the plan can't see. The second is answered `Absent`, which is no failure of the manager's. In step 1 the manager refused it, and the supervisor would have ended it for that, again and again.
+
+**Changed from the design:** the reset comes when somebody wants the device and not when a manager starts or a driver leaves, so nothing has to wait for it at either; the base addresses are worked out from the kernel's ranges and not only read; bridges keep their bit; the record of who had what is the supervisor's.
+
+**What it costs in trust.** The manager is the only cell that can write to configuration space. The runtime has two more `unsafe` lines, a register written with four bytes and with two.
+
+**Found by the tests on the way.** Two faults of the design, both after a manager that ends in the middle of a reset: the next one took the function for a missing one, and then for one whose registers were elsewhere. The model of the machine on the host has time, resets that forget, and new managers at any moment, and showed both within seconds.
+
+## 13. Step 3 as built: interrupts (2026-12-30)
+
+**The call.** `Interrupt(n)`: a driver's n-th interrupt. The answer brings a copy of its `IRQHandler`, with the rights to name a notification and to answer, and no other. The driver binds a notification of its own to it, and waits for that. Asked again for the same one it is given the same handler.
+
+**How many.** As many as the device can send (`Claim` says it), and no more than the driver's entry in the plan allows (`interrupts`), which the supervisor tells the manager with `Expect`, and never more than 16. All of them come to core 0 in this version, which has 192 vectors, some of them the kernel's own. So a plan with more than 128 in all, or 16 for one, is not built (C-DM-4). The kernel has 64 for a group; 16 is what the manager keeps memory for, as a handler takes 576 bytes. A message interrupt without a table comes in powers of two: of an allowance of three the driver has two.
+
+**What the manager makes, and from what.** The `Device` of the group comes from the box's control, at the first `Interrupt`, and each handler when it is asked for: entry `n` of the group's table for the n-th. They are made in a block of memory that belongs to a row for the group. Both are revoked at `Leave`, the block stays: a driver that is started again without end costs the manager nothing. A group is what the kernel says cannot be told apart by the IOMMU, and that takes access control into account: functions below a switch without it are one group.
+
+**Who tells the device.** The manager, as for all that is in configuration space:
+
+| | what is written | when |
+|---|---|---|
+| message interrupts | off; the address, its upper half where there is one, the number of the first entry (nought); then how many and on | at the first `Interrupt` |
+| with a table (MSI-X) | on with everything masked, then each of its entries masked, one by one; then in entry `n` masked, the address, its upper half, `n`, unmasked; then the mask for everything off | the first half at the first `Interrupt`, entry `n` at its own |
+| pins | the command's bit that turns the pin off, whenever the command is written | always |
+| the command | bus mastering on, since a message is a write to memory | last, at the first `Interrupt` |
+| a function without a reset | messages off | when it is brought to rest at `Expect` |
+
+- *The handler is there before the device is told of it.* If there is none to be had the device is told nothing.
+- *The address and the word of a message* are the processor's business: `arch::own::message(n)` gives them, and is the only thing in this that is to be written for another processor.
+- *The table is in registers that the driver does not get* (§12). The manager maps those pages itself, uncached as every device's are, at the first interrupt that needs them, and keeps them. That is the only thing the manager touches in a device's registers. It is written and never believed: what is read back is read to make the write arrive.
+
+**Bus mastering is on without a domain.** The group is attached to nothing until step 4, so the IOMMU refuses each of its transfers, and a message is looked up in the group's own table, where only the entries with a handler are on. What a device can do with it is ring its own driver. The rule of §12, never bus mastering, is now: never before the group has its `Device`, and off before that goes.
+
+**`Leave`,** in this order: the command off, read back; the `Device` revoked and deleted, which turns every handler off and is over when the IOMMU has answered; the block revoked; the frames revoked, as before. If one of these can't be done the answer is `Refused`, and the supervisor ends the manager, which takes the box and with it the `Device`.
+
+**A storm** is the kernel's to stop (an entry that is not answered is turned off after a fixed number, hardware layer's spec H5-16) and the driver's to answer. The manager does nothing about it.
+
+**A notification is a hint:** an interrupt of the driver before may arrive late at a new one. A driver looks at its device each time, and the trial's driver does.
+
+**Trust.** Nothing new is `unsafe`: the table is written through `Mapped`, as registers are.
+
+**Checks.** On the host the model of the machine has both capabilities and the table, full of somebody's leftovers, and works out which entries of the group's table each function could ring at any moment: only those with a handler that its driver asked for, never with the pin on, never with bus mastering and no `Device`. It refuses a word written in the wrong order: an entry that is not masked, an address while messages are on, an entry unmasked before its handler is there. On a boot the driver of the test device has it interrupt twice, hears both, finds the device's own word for why, answers, and is refused one more than there are.
+
+**Not there yet:** what the IOMMU refused (kernel spec §7.5) is of use once a device has transfers that are allowed, so it comes with step 4. More cores for interrupts come when a plan needs more than one core's.
+
+**The review** (2026-12-30, 073e1bf3d and 917c51cb9): nothing High. C-DM-5 (Medium, in §12), C-DM-6 (every entry of a table is masked, not only those that are used) and C-DM-7 (a message's word has two bytes, more is refused) are done.
+
+## 14. Step 4 as built: transfers (2026-12-30)
+
+**Changed from §4: the driver holds its domain, and the memory manager stays as it is.** §4 had the memory manager map pages for devices, since a cell held no frames and a page that a device can write must not be given to another cell. Both have another answer now:
+
+- *A cell has frames.* Whoever has `memory` in the plan gets a chunk of 2 MiB of its account's, as untyped memory, and makes what it likes from it. The kernel zeroes what is made.
+- *A page cannot be given to another cell while a device can write it.* The chunk goes back by a revoke, and the kernel answers that only when the IOMMU has forgotten each mapping (kernel spec §5.5). That holds for every frame, whoever mapped it. And `Leave` comes before the memory manager's `End` (§5).
+
+So what a domain in the hands of the driver allows is to let its own device reach frames that the driver holds itself, with the rights that it has: the kernel takes a mapping for writing only from a capability that may write, and refuses sealed and executable frames and those of device registers. The driver has no `Device`, so it can attach and detach nothing. The memory manager is in the critical set, and one that does not learn of devices is better than one that does.
+
+**The call.** `Transfers()`: the driver's domain, with the rights to read and to write, not the owner's. At the first such call the manager makes it in the group's block (§13), then the handler for refusals (below), attaches the group's `Device`, and turns bus mastering on, in this order. Asked again it gives the same one, and a call that failed half way goes on where it stopped. The plan says who may (`transfers`, only for an entry that drives a device and has memory), so a driver that needs none has none.
+
+**Before it asks, the driver has stopped its device.** After a reset there is nothing to stop. For a device without one (`stops`, §5) this is where its own stop belongs: before `Transfers` and before the first `Interrupt`, which turns bus mastering on too.
+
+**`Reach`** (`columen_devices::reach`) is what the driver does with it:
+
+- It makes a CNode of its own from its chunk, since a mapping is recorded in the capability it was made with, so that a frame that is mapped twice needs two, and copying one takes a CNode capability.
+- `buffer(bits, access)` makes a frame, maps it for the driver and in the domain, and says both places. It maps only frames that it made itself. Letting a device reach a frame that came from another cell would be a call of its own, on purpose; there is none yet.
+- What the device calls it starts at 1 MiB and counts up to 3 GiB, for devices that can say no more. A place is never used twice: at the end the answer is `NoMemory`, not the beginning again.
+- A frame can be mapped for the device to read only, and `hide` takes one out of the domain; it is answered when the IOMMU has forgotten it.
+
+**Order between the two.** Before a driver tells the device that there is something to do, and between looking at what the device wrote last and reading the rest, it calls `arch::own::order()`: on x86 a full fence, on another processor the barrier that devices take part in. What is in a buffer is read once, copied, and checked after that, since a device may write it at any time.
+
+**What the IOMMU refused** (kernel spec §7.5). The kernel notes refused accesses only while the group has a handler of index 64, with a notification. The manager makes both; nobody waits on that notification. `Strays()` answers how many there were since the last question, the last address, and whether it was a write, whether some were lost, and whether the unit is silent. It acknowledges the handler, which says no more after three that nobody did, so the count is *at least* so many. **Nobody is told at once:** the manager runs on its callers' time and cannot wait for a notification. A driver that wants to know soon asks from time to time; else the only record is the one at `Leave`, whose answer has the count and the address, and which the supervisor keeps as an event of the instance (`Strayed`). A refused access has done no harm, and nobody is ended for one.
+
+**`Leave`** is as in §13. The command off first; the question; then the `Device` goes, which detaches the group and is answered when the IOMMU has let go; then the block, and with it the domain and every copy of it. The driver's tables and frames are still there, mapped in nothing, until the memory manager takes the chunk.
+
+**What it costs in trust.** The manager can now give a device the reach of memory, but only through a domain in which only the driver has mapped anything. No new `unsafe`.
+
+**Checks.** *Host:* the model has the domain, what a group was refused, and what is on: a domain is only a holder's whose entry has the plan's word; never bus mastering for a driver that asked for neither; nothing left after `Leave`; the end in the order above. *On a boot* the driver of the test device lets it copy a buffer into its own memory and back to another, and finds there what it wrote and nought beyond; then the device tries a write where it may only read, a write and a read where nothing is, and a write to a buffer that was hidden: nothing changes, and `Strays` names each. Every driver finds its new buffers nought, while the device of the one before was made to write to its memory for as long as that lived. The last access of each driver goes where it may not and is told to nobody, and the supervisor's events have it.
+
+**The review** (2026-12-30, e78eff7ba): nothing High. C-DM-8 (Low): a failed `Attach` left a group without a domain until its driver's end, since the notification can be named to a handler only once. What was done before counts as done now. What a group has is a module of its own (`groups.rs`), so that the host tests run it, and `Reach` too, over the small kernel: they make each single call of the kernel fail once, and see that the next try has all of it, that nothing is left at the end, and that a device never reaches what its driver was not given. An acknowledgement that fails shows in the answer as *may have lost some*.
+
+**Not there yet:** memory that two cells share. A disk driver could then map the page of whoever reads into its domain, and nothing is copied. That note has to say what becomes of a page that is mapped in a domain when its owner takes it back, and of the memory manager, which does not know which pages a device holds.

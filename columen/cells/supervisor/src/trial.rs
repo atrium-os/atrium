@@ -31,10 +31,16 @@ pub const WRITES: u32 = 7;
 pub const DRIVES: u32 = 8;
 /// May ask for a device, and none is its: it asks, and is done.
 pub const LOOKS: u32 = 9;
-/// Its device is not in the machine: it is never started.
+/// Its device is not in the machine, or another entry's: it is never
+/// started.
 pub const LACKS: u32 = 10;
+/// Reads and writes the disk's sectors for ever.
+pub const BLOCKS: u32 = 11;
 /// How many there are.
-pub const ROLES: usize = 11;
+pub const ROLES: usize = 12;
+
+/// How many interrupts the driver may have of it.
+pub const INTERRUPTS: u8 = 2;
 
 /// The device that the driver has: the emulator's device for lessons.
 pub const DEVICE: Description = Description::Pci {
@@ -42,12 +48,68 @@ pub const DEVICE: Description = Description::Pci {
     device: 0x11e8,
     which: 0,
 };
+/// The places it is at in the machines this is tried on: what says so is
+/// the same device to everybody but the plan.
+pub const PLACES: [Description; 2] = [at(0x20), at(0x28)];
+
+const fn at(number: u16) -> Description {
+    Description::PciAt {
+        vendor: 0x1234,
+        device: 0x11e8,
+        segment: 0,
+        number,
+    }
+}
+
+/// Where nothing is for the device, and it writes there at the end: whoever
+/// ends the driver finds that.
+pub const STRAYS_TO: u64 = 0x0f00_0000;
+
+/// What the driver has the device compute: the product of the numbers up
+/// to this one.
+pub const PRODUCT_OF: u32 = 12;
+
 /// The one that is not there: of nobody's.
 pub const NO_DEVICE: Description = Description::Pci {
     vendor: 0xfffe,
     device: 0xfffe,
     which: 0,
 };
+
+/// The disk made for the test: the second of its kind, since the machine
+/// starts from the first. By its place it can't be said, which is another
+/// on each machine this is tried on; so whoever writes there looks first
+/// whether it is that one.
+pub const DISK: Description = Description::Pci {
+    vendor: 0x1af4,
+    device: 0x1042,
+    which: 1,
+};
+/// The numbers by which the disk driver knows the device manager and the
+/// log, and the rights it knows (`columen_disk::calls`).
+pub const DISKS_DEVICES: u32 = 1;
+/// See [`DISKS_DEVICES`].
+pub const DISKS_LOG: u32 = 2;
+/// See [`DISKS_DEVICES`].
+pub const DISK_READS: u32 = 1;
+/// See [`DISKS_DEVICES`].
+pub const DISK_WRITES: u32 = 2;
+/// How many sectors the disk has. Those from [`WRITTEN`] on, three of
+/// them, and the last one are written once, and of those from [`EPOCHS`]
+/// on the one of each epoch. Nobody writes any other, and when the machine
+/// is off the script looks (`scripts/columen-cells-disk.py`).
+pub const SECTORS: u64 = 2048;
+/// See [`SECTORS`].
+pub const WRITTEN: u64 = 100;
+/// See [`SECTORS`].
+pub const EPOCHS: u64 = 200;
+
+/// The `n`th eight bytes of a sector, the first byte lowest, as the script
+/// makes them; and with every bit the other way once it is written.
+#[must_use]
+pub const fn sector_word(sector: u64, n: u64) -> u64 {
+    (sector << 32 | n) ^ 0x434f_4c55_4d45_4e21
+}
 
 /// How many lines that one says, each as long as a line can be.
 pub const LINES: u64 = 1000;
@@ -72,6 +134,12 @@ pub const TO_NEVER: u32 = 2;
 pub const TO_LOG: u32 = 3;
 /// See [`TO_STORE`].
 pub const TO_DEVICES: u32 = 4;
+/// See [`TO_STORE`]. To read and write.
+pub const TO_DISK: u32 = 5;
+/// See [`TO_STORE`]. The same, and it may only read there.
+pub const TO_DISK_TO_READ: u32 = 6;
+/// See [`TO_STORE`]. The same, and it may do nothing there.
+pub const TO_DISK_FOR_NOTHING: u32 = 7;
 
 /// To a service. The answer: its epoch.
 pub const ASK: u16 = 1;

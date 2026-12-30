@@ -26,6 +26,7 @@ const fn serves(name: &'static str) -> Option<Serves> {
         name,
         takes: TAKES,
         patience: 500,
+        alone: false,
     })
 }
 
@@ -51,6 +52,9 @@ const SERVER: Entry = Entry {
     uses: &[],
     again: true,
     devices: Devices::None,
+    stops: false,
+    interrupts: 0,
+    transfers: false,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -191,6 +195,32 @@ fn a_plan_with_a_fault_is_none() {
         ..SERVER
     };
     assert_eq!(wrong(vec![silent]), Some(Wrong::Patience(0)));
+}
+
+#[test]
+fn who_serves_one_alone_has_one_client() {
+    let alone = |alone| Entry {
+        serves: SERVER.serves.map(|s| Serves { alone, ..s }),
+        ..SERVER
+    };
+    // By two names of one entry it is still one.
+    let first = APP.uses[0];
+    let twice = Uses {
+        number: 77,
+        ..first
+    };
+    let uses = Box::leak(Box::new([first, twice]));
+    let app = Entry { uses, ..APP };
+    assert_eq!(wrong(vec![alone(true), app]), None);
+    assert_eq!(wrong(vec![app, alone(true)]), None);
+    let other = Entry {
+        name: "other",
+        ..APP
+    };
+    assert_eq!(wrong(vec![alone(false), app, other]), None);
+    let is = Some(Wrong::Alone(2));
+    assert_eq!(wrong(vec![alone(true), app, other]), is);
+    assert_eq!(wrong(vec![other, app, alone(true)]), Some(Wrong::Alone(1)));
 }
 
 #[test]
@@ -425,6 +455,30 @@ fn a_device_has_one_driver_and_one_that_manages() {
         let all = vec![manager, NAMES, without];
         assert_eq!(wrong(all), Some(Wrong::Devices(2)));
     }
+    // Whoever's device reaches memory drives one, and has memory.
+    let reaches = |of: Entry, memory| Entry {
+        transfers: true,
+        memory,
+        ..of
+    };
+    assert_eq!(wrong(vec![reaches(driver, true), manager]), None);
+    let all = vec![reaches(driver, false), manager];
+    assert_eq!(wrong(all), Some(Wrong::Transfers(0)));
+    let all = vec![driver, reaches(manager, true)];
+    assert_eq!(wrong(all), Some(Wrong::Transfers(1)));
+    // Two that may lead to one device wait for each other in the plan's
+    // order: not if the first can't do without the second.
+    let served = Entry {
+        serves: serves("others"),
+        memory: true,
+        ..second
+    };
+    let asks = Entry {
+        uses: BOTH,
+        ..driver
+    };
+    assert_eq!(wrong(vec![served, asks, manager]), None);
+    assert_eq!(wrong(vec![asks, served, manager]), Some(Wrong::Circle(0)));
     // One that manages for nobody, or whose space is another's to map in.
     for manager in [
         Entry {
@@ -438,6 +492,27 @@ fn a_device_has_one_driver_and_one_that_manages() {
     ] {
         assert_eq!(wrong(vec![manager]), Some(Wrong::Devices(0)));
     }
+    // Interrupts: as many as there are vectors for, and only for drivers.
+    let has = |of: Entry, interrupts| Entry { interrupts, ..of };
+    let both = |a, b| wrong(vec![has(driver, a), has(second, b), manager]);
+    assert_eq!(both(16, 16), None);
+    assert_eq!(both(17, 0), Some(Wrong::Interrupts(0)));
+    let mut all: Vec<Entry> = (0..8)
+        .map(|n| Entry {
+            devices: device(n),
+            ..has(driver, 16)
+        })
+        .collect();
+    let ninth = Entry {
+        devices: device(8),
+        ..has(driver, 1)
+    };
+    all.push(manager);
+    assert_eq!(wrong(all.clone()), None);
+    all.insert(8, ninth);
+    assert_eq!(wrong(all), Some(Wrong::Interrupts(8)));
+    let all = vec![driver, has(manager, 1)];
+    assert_eq!(wrong(all), Some(Wrong::Interrupts(1)));
 }
 
 const NAMES_ALONE: &[Uses] = &[Uses {
@@ -445,3 +520,15 @@ const NAMES_ALONE: &[Uses] = &[Uses {
     number: 1,
     rights: 0,
 }];
+const BOTH: &[Uses] = &[
+    Uses {
+        name: "files",
+        number: 1,
+        rights: 0,
+    },
+    Uses {
+        name: "others",
+        number: 2,
+        rights: 0,
+    },
+];

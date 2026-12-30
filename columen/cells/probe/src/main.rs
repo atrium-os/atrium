@@ -411,8 +411,7 @@ mod program {
     /// That too, and it breaks each call off soon after it was made, and
     /// waits for a while: all else that is done for it is not on its time.
     const CUTS_OFF: u64 = 12;
-    /// How soon, and how long it waits, in counts.
-    const SOON: u64 = 40_000;
+    /// How long it waits, in counts.
     const WAITS: u64 = 5_000_000;
     /// After so many calls that were cut short, and one of each kind
     /// that was not, it says how it went.
@@ -443,6 +442,20 @@ mod program {
         const WORDS: usize = 200;
         const PARTS: u64 = 8;
         const BYTES: u64 = 1600;
+        /// Of no request: the loader looks at it and says no.
+        const NONE: u16 = 99;
+        // How soon it breaks one off: when the loader has just begun,
+        // however fast the processor is. The way there is less than half
+        // of a call for which nothing is done.
+        let mut quickest = u64::MAX;
+        if how == CUTS_OFF {
+            for _ in 0..16u32 {
+                let from = counter();
+                let _ = ipc::call(k, loader, &Message::empty(NONE), FOREVER);
+                quickest = quickest.min(counter().saturating_sub(from));
+            }
+        }
+        let after = quickest.saturating_mul(3) / 4;
         let ends = how == PESTER;
         let (mut done, mut cut, mut odd) = (0u64, 0u64, 0u64);
         // A bit for each label that was done once.
@@ -455,7 +468,7 @@ mod program {
         let mut ask = |label: u16, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
             let say = Message { label, words, caps };
             let until = match how {
-                CUTS_OFF => counter().saturating_add(SOON),
+                CUTS_OFF => counter().saturating_add(after),
                 _ => FOREVER,
             };
             let answer = ipc::call(k, loader, &say, until);

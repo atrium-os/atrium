@@ -53,6 +53,7 @@ as_conversions = "deny"
 [target.'cfg(target_os = "none")'.dependencies]
 columen-abi = { path = "../../abi" }
 columen-devices = { path = "../devices" }
+columen-disk = { path = "../disk" }
 columen-log = { path = "../log" }
 columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }

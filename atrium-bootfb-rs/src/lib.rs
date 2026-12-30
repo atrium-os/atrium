@@ -516,6 +516,19 @@ impl BootFb {
         )
     }
 
+    /// Blit a small image, `w` pixels wide, with its corner at `(x, y)` on the screen.
+    /// What falls beyond the right and bottom edges is left out.
+    pub fn blit_at(&mut self, src_bgra: &[u32], w: u32, (x, y): (u32, u32)) -> usize {
+        let (stride, layout) = (self.info.stride, self.layout);
+        let (dst_w, dst_h) = (self.info.width.saturating_sub(x), self.info.height.saturating_sub(y));
+        let h = u32::try_from(src_bgra.len() / w.max(1) as usize).unwrap_or(u32::MAX);
+        let start = y as usize * stride as usize + x as usize * layout.bytes_per_pixel() as usize;
+        match self.pixels_mut().get_mut(start..) {
+            Some(dst) => blit_damage_to_slice(dst, dst_w, dst_h, stride, layout, src_bgra, w, h, [0, 0, w, h]),
+            None => 0,
+        }
+    }
+
     /// Blit the full framebuffer extent from a BGRA8 source buffer.
     pub fn blit_full(&mut self, src_bgra: &[u32], src_w: u32, src_h: u32) -> usize {
         let w = self.info.width;

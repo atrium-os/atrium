@@ -483,8 +483,9 @@ blown up. `reserved_top` (the strip's rows, sent in `OP_DISPLAY_INFO` and
 over a bar-hosted panel (`HOSTED_LABEL_GAP`) is pt at the bar's scale. Input is in pt at the
 source: relative pointer motion moves the cursor `dx x scale` device px of the monitor under
 it, a wheel detent scrolls 8 pt and touchpad scrolling is finger travel in pt, so scroll
-amounts reach apps unconverted. frescod draws no cursor image today (the pointer is the
-hardware's or the host's); when it does, it follows this rule.
+amounts reach apps unconverted. On the firmware's screen (`bootfb`) frescod draws
+the pointer itself, a vector shape at the screen's scale; with a graphics driver it is still the
+host's, and on bare hardware there is none yet.
 
 ## 9. Embedded and non-Pergola surfaces
 

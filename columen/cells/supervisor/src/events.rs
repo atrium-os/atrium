@@ -42,6 +42,9 @@ pub enum What {
     ToStop,
     /// Or to start.
     ToStart,
+    /// Its device wanted to reach what is not its driver's: how many times
+    /// at least, and the last address.
+    Strayed(u64, u64),
 }
 
 impl What {
@@ -63,6 +66,7 @@ impl What {
             What::ToStop => [6, 0, 0],
             What::ToStart => [7, 0, 0],
             What::Unknown => [8, 0, 0],
+            What::Strayed(count, address) => [9, count, address],
         }
     }
 
@@ -84,6 +88,7 @@ impl What {
             [6, 0, 0] => What::ToStop,
             [7, 0, 0] => What::ToStart,
             [8, 0, 0] => What::Unknown,
+            [9, count, address] if count != 0 => What::Strayed(count, address),
             _ => return None,
         })
     }

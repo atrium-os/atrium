@@ -370,16 +370,63 @@ impl Mapped {
     /// multiple of four.
     #[must_use]
     pub fn read32(&self, offset: usize) -> Option<u32> {
-        let end = offset.checked_add(4)?;
-        if offset & 3 != 0 || end > self.bytes {
-            return None;
-        }
-        let at = self.at.checked_add(offset)?;
+        let at = self.inside(offset, 4)?;
         // SAFETY: `OwnSpace::map` alone makes one of these, for a frame it
         // mapped at `at`, a multiple of its size, at a place where nothing
         // else ever is. A frame that is shorter than was said ends the
         // cell by a fault, as does one that was taken back.
         Some(unsafe { arch::read_register(at) })
+    }
+
+    /// As [`Mapped::read32`], with two bytes.
+    #[must_use]
+    pub fn read16(&self, offset: usize) -> Option<u16> {
+        let at = self.inside(offset, 2)?;
+        // SAFETY: as in `read32`.
+        Some(unsafe { arch::read_short_register(at) })
+    }
+
+    /// As [`Mapped::read32`], with one byte.
+    #[must_use]
+    pub fn read8(&self, offset: usize) -> Option<u8> {
+        let at = self.inside(offset, 1)?;
+        // SAFETY: as in `read32`.
+        Some(unsafe { arch::read_byte_register(at) })
+    }
+
+    /// Write four bytes at `offset`. Nothing beyond the end, or if it is
+    /// no multiple of four. The frame has to have been mapped to be
+    /// written.
+    pub fn write32(&self, offset: usize, word: u32) -> Option<()> {
+        let at = self.inside(offset, 4)?;
+        // SAFETY: as in `read32`; and to write where it was mapped to be
+        // read ends the cell by a fault.
+        unsafe { arch::write_register(at, word) };
+        Some(())
+    }
+
+    /// As [`Mapped::write32`], with two bytes.
+    pub fn write16(&self, offset: usize, word: u16) -> Option<()> {
+        let at = self.inside(offset, 2)?;
+        // SAFETY: as in `write32`.
+        unsafe { arch::write_short_register(at, word) };
+        Some(())
+    }
+
+    /// As [`Mapped::write32`], with one byte.
+    pub fn write8(&self, offset: usize, byte: u8) -> Option<()> {
+        let at = self.inside(offset, 1)?;
+        // SAFETY: as in `write32`.
+        unsafe { arch::write_byte_register(at, byte) };
+        Some(())
+    }
+
+    /// The address of `offset`, if it is a multiple of `bytes` and all of
+    /// them lie in the frame.
+    fn inside(&self, offset: usize, bytes: usize) -> Option<usize> {
+        let end = offset.checked_add(bytes)?;
+        let whole = offset.checked_rem(bytes) == Some(0) && end <= self.bytes;
+        whole.then(|| self.at.checked_add(offset))?
     }
 }
 

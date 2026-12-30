@@ -451,6 +451,7 @@ fn plan() -> &'static Plan {
             name,
             takes: Taking::new(1, false, false, 1 << ObjectType::Frame.raw()).unwrap(),
             patience: 700,
+            alone: false,
         })
     };
     let shared = Time {
@@ -481,6 +482,9 @@ fn plan() -> &'static Plan {
         uses: uses(&[("namer", 0), ("store", ALL_RIGHTS)]),
         again: true,
         devices: plan::Devices::None,
+        stops: false,
+        interrupts: 0,
+        transfers: false,
     };
     let server = Entry {
         time: reserve,
@@ -1072,9 +1076,8 @@ impl Bench {
             assert!(!has || due || !(down || cut), "it has {} still", uses.name);
         }
         self.world.others.holds(self, cell, row);
-        // Its address space, and the box is nothing that is kept here.
-        let space = entry.devices == plan::Devices::Manages;
-        let own = [entry.account, entry.memory, space];
+        // The box is nothing that is kept here.
+        let own = [entry.account, entry.memory, entry.has_space()];
         let own = own.into_iter().filter(|has| *has).count();
         assert_eq!(slots.len(), own, "{slots:?}");
 
@@ -1992,6 +1995,8 @@ fn only_the_last_events_of_each_are_kept() {
         What::ToStop,
         What::ToStart,
         What::Unknown,
+        What::Strayed(1, 0),
+        What::Strayed(u64::MAX, u64::MAX),
     ];
     let raw: BTreeSet<_> = all.iter().map(|what| what.raw()).collect();
     assert_eq!(raw.len(), all.len());
