@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 286; else gate_begin columen-smoke 280; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 288; else gate_begin columen-smoke 282; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -460,7 +460,9 @@ rm -f "$TRACE"
 # `edu` keeps 28 bits of an address unless told: the test has it
 # write where message interrupts are written, which is above them.
 MACHINE="--amd-iommu=pins --edu dma_mask=0xffffffff"
-MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff"
+# In this boot there are two of them, each in a group of its own
+# (Vaahana from PR 190 on): one storms and the other behaves.
+MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff --edu dma_mask=0xffffffff"
 EXTRA="$MACHINE_TRACED" boot "$LOADER" "$LOG.iommu"
 traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
 # A line is `amdvi-ir unit=N device=XXXX address=0x.. data=0x..`
@@ -524,6 +526,10 @@ check "what the IOMMU refused the device was told to the program that listens fo
     "$(has '^COLUMEN-TEST device-refused told ok$')"
 check "the IOMMU's interrupts for refused interrupts that nobody is told of were switched off in the storm" 1 \
     "$(has '^COLUMEN-TEST device-refused storm-ended ok$')"
+check "that storm was one: the IOMMU refused the device's interrupts by the hundred" 1 \
+    "$([ "$(sent 0xfee00000 0xb6 "$EDU")" -ge 100 ] && echo 1 || echo 0)"
+check "whoever holds another device of the unit's was told, and heard in the storm what its own was refused" 1 \
+    "$(has '^COLUMEN-TEST device-refused heard-in-anothers-storm ok$')"
 # The pin's message carries the level bit, and the device raises
 # its pin again whenever its status stands with messages switched
 # off, as a real one does: once at least.
