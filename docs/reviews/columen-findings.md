@@ -6978,6 +6978,15 @@ Review of 2de36fe (no High). Asked for and built:
   interrupt after. The host test (`two_threads_of_one_core_take_turns_by_yield_wait_and_signal`)
   fails without it, and still counts an interrupt nothing was set for. On boots in
   the software machine: none in eight with it, one in nine without, which shows little.
+- **C-T-20 (Low, open; the cells' thread, 2026-12-30): one early timer again.** One of nine cells
+  boots in the software machine said that an interrupt of a timer came 12,867,591 counts (12.9 ms)
+  before its count. Everything else in that boot passed, and the latest end of a wait there was 28.8 ms
+  late, so the host did stop it for that long at times. The image that found the software machine's own
+  fault of this kind (mended in Vaahana's PR 187; it had shown three in one boot) shows none now in nine
+  boots, three at a time, with waits up to 79 ms late. So it is another case than that one, in the
+  kernel's count, the kernel or the machine: not known. An interrupt that comes too early costs a look at the
+  clock and ends no wait. Next, if it is seen again: that image's ring of settings and interrupts
+  in the image of the cells' boot.
 - **C-F-5 accepted by the reviewer** (2026-12-27); it asked for the state of a thread
   whose queued report ends as the slot is emptied, which the model test asserts: it
   runs its instruction again, faults, finds no endpoint and stops, counted.

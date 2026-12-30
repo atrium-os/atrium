@@ -142,6 +142,8 @@ uint32_t rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid);
 #define RDNA2_FE_CQ_PENDING	0
 #define RDNA2_FE_CQ_DONE	1
 #define RDNA2_FE_CQ_DEAD	2
+#define RDNA2_FE_CQ_SPARED	3	/* dead by a reset its account did not owe */
+void	rdna2_fe_spared(struct rdna2_softc *sc);	/* one such job failed: count */
 int	rdna2_fe_cq_state(struct rdna2_softc *sc, void *q, uint32_t seq);
 int	rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q, uint32_t head);
 void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q, bool charge);

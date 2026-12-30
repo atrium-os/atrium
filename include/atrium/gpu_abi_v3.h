@@ -343,6 +343,12 @@ struct atrium_gpu_vm_unbind {			/* 16 bytes; 'A', 28 */
 	uint32_t	pad;			/* must be 0 */
 };
 
+/*
+ * Any queue (the RDNA2 module): work a GPU or engine reset dropped fails with
+ * EIO if this client's own account caused the reset, and with ECANCELED if it
+ * did not. In that case the queue is not lost and takes new work: submit again,
+ * with a new syncobj, since a failed one keeps its error.
+ */
 /* Copy queue operations (QUEUE_FAMILY_COPY = 2; kernel writes SDMA packets). */
 #define ATRIUM_GPU_COPY_OP_COPY		1u
 #define ATRIUM_GPU_COPY_OP_FILL		2u

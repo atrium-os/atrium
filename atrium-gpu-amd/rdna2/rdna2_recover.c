@@ -17,8 +17,10 @@
  *
  * What clients keep: their VMs (the page tables are in the carve-out,
  * which the reset leaves alone), BOs and queues. What they lose: every
- * submission that had not landed, which fails with EIO (each queue's dead
- * range). The queues take new work at once.
+ * submission that had not landed, which fails (each queue's dead range): with
+ * EIO if its account owed the reset, else with ECANCELED, counted
+ * (spared_jobs), and that account is neither charged nor banned. The queues
+ * take new work at once.
  *
  * Every client entry point that touches the GPU holds reset_sx shared
  * (rdna2_fe.c); the reset holds it exclusive, so no ioctl is half way
@@ -86,6 +88,20 @@ rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 {
 	return ((jail != 0 && ban_has(sc, jail)) ||
 	    (uid != RDNA2_NO_UID && ban_has(sc, uid_tag(uid))));
+}
+
+bool
+rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
+    uint32_t uid_b)
+{
+	/*
+	 * 0: clients of the client node itself, which is root's and the
+	 * compositor's. Those with no uid known all count as one account.
+	 */
+	if (jail_a == 0 || jail_b == 0)
+		return (jail_a == jail_b && uid_a == uid_b);
+	return (jail_a == jail_b ||
+	    (uid_a != RDNA2_NO_UID && uid_a == uid_b));
 }
 
 /*
@@ -193,10 +209,11 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
  * that drops others' work must be charged at once). With turns, a queue the
  * hang check found with others waiting behind it is charged at once
  * (rdna2_turn_charge_now); one killed at its turn's limit is an event like
- * any other, and so is a close that kills. hq_mtx.
+ * any other, and so is a close that kills. `beside`: others' work was on the
+ * hardware just before the kill (rdna2_turn_beside). hq_mtx.
  */
 void
-rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
+rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q, bool beside)
 {
 	const sbintime_t now = sbinuptime();
 	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
@@ -205,7 +222,7 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	bool charge, now_due;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	now_due = rdna2_turn_charge_now(sc, q);
+	now_due = rdna2_turn_charge_now(sc, q, beside);
 	if (q->blame == 0)		/* the kernel's or the client node's */
 		return;
 	/* Its entry, else the one longest without an event (0: a free one). */
@@ -306,6 +323,14 @@ rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 	mtx_unlock(&sc->hq_mtx);
 }
 
+/* Is a GPU reset coming? Nothing is consumed, unlike rdna2_recover_needed. */
+bool
+rdna2_reset_owed(struct rdna2_softc *sc)
+{
+	return (sc->recover_req != 0 || sc->hub_wedged || sc->sdma_wedged ||
+	    sc->hq_bad != 0 || sc->gq_bad || sc->recovering);
+}
+
 /* Is a reset owed? *why names the cause. */
 bool
 rdna2_recover_needed(struct rdna2_softc *sc, const char **why)
@@ -368,6 +393,35 @@ recover_dead(struct rdna2_softc *sc)
 }
 
 /*
+ * Clock and power gating on again, only once the graphics CP has read a
+ * clear-state preamble, as at attach (gfx_v10_0: late_init, after cp_resume).
+ * With gating first a new graphics queue never read its ring (2026-12-30, 12 of
+ * 12). A live graphics queue read it in rdna2_hq_restore. If none did, gating
+ * stays off until the next reset or attach. reset_sx held.
+ */
+static void
+recover_gating(struct rdna2_softc *sc)
+{
+	struct rdna2_hq *owner;
+	bool ready = true;
+
+	sx_assert(&sc->reset_sx, SA_XLOCKED);
+	if (sc->gfx_offer) {
+		mtx_lock(&sc->hq_mtx);
+		owner = sc->gq_owner;
+		ready = owner != NULL && owner->live;
+		mtx_unlock(&sc->hq_mtx);
+		if (owner == NULL)
+			ready = rdna2_gq_test(sc, 1) == 0;
+	}
+	if (ready)
+		rdna2_gfxoff_rlc(sc, true);
+	else
+		device_printf(sc->dev, "recover: no graphics queue ran: clock and "
+		    "power gating stay off\n");
+}
+
+/*
  * Reset GFX under the open clients and bring every engine back. From the
  * service task only. 0: done, the clients' queues run on. EIO: the device
  * is dead (recover_dead).
@@ -378,6 +432,9 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	struct timeval t0, t1;
 	bool sdma_was;
 	u_int i, recent = 0, queues = 0;
+	int32_t jail[nitems(sc->culprit)];
+	uint32_t uid[nitems(sc->culprit)];
+	u_int k, owed = 0;
 	bool charged, driver;
 	int err, err2, ms;
 
@@ -403,6 +460,21 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		device_printf(sc->dev, "recover: %d charged resets in %d s: "
 		    "minting paused for %d s\n", RDNA2_CHARGED_MAX, RDNA2_BAN_S,
 		    RDNA2_BAN_S);
+	/*
+	 * Every queue of an account that is charged: its dropped work reads
+	 * failed by its own doing, and nobody else's does. They are banned, so
+	 * they make no queue before the reset.
+	 */
+	for (k = 0; charged && k < sc->nculprits; k++) {
+		jail[k] = sc->culprit[k].jail;
+		uid[k] = sc->culprit[k].uid;
+		owed++;
+		for (i = 0; i < nitems(sc->hq_live); i++)
+			if (sc->hq_live[i] != NULL &&
+			    rdna2_same_account(sc->hq_live[i]->blame,
+			    sc->hq_live[i]->blame_uid, jail[k], uid[k]))
+				sc->hq_live[i]->owes = true;
+	}
 	sc->nculprits = 0;
 	sc->culprits_more = false;
 	sc->sdma_charged = sc->sdma_anon = false;
@@ -411,6 +483,14 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	driver = sc->recover_driver;
 	sc->recover_driver = false;
 	mtx_unlock(&sc->hq_mtx);
+	mtx_lock(&sc->sdma_mtx);
+	for (k = 0; k < owed; k++)
+		for (i = 0; i < nitems(sc->cq_live); i++)
+			if (sc->cq_live[i] != NULL &&
+			    rdna2_same_account(sc->cq_live[i]->blame,
+			    sc->cq_live[i]->blame_uid, jail[k], uid[k]))
+				sc->cq_live[i]->owes = true;
+	mtx_unlock(&sc->sdma_mtx);
 	for (i = 0; !charged && !driver && i < nitems(sc->reset_at); i++)
 		if (RDNA2_RECENT(sbinuptime(), sc->reset_at[i],
 		    RECOVER_WINDOW_S))
@@ -448,6 +528,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		pause("rdna2rl", hz / 10);	/* RLC autoload, as at attach */
 		if (!rdna2_rlc_running(sc))
 			err = EIO;
+		else
+			err = rdna2_pg_off(sc, "recovery");
 	}
 	/* Memory first: GFXHUB's GART, then every client VMID. */
 	if (err == 0)
@@ -463,8 +545,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		err2 = rdna2_hq_restore(sc);
 		rdna2_sdma_restore(sc, sdma_was);
 	}
-	if (err == 0 && sc->gfxoff_on)
-		rdna2_gfxoff_rlc(sc, true);	/* the reset cleared it */
+	if (err == 0 && sc->gfxoff_on)		/* the reset cleared it */
+		recover_gating(sc);
 	/*
 	 * That the reset dropped GL2 is not taken on trust: a flush on the
 	 * KIQ, now running again. Only a recovery that got this far counts
@@ -474,6 +556,9 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	if (err == 0 && (err = rdna2_gl2_flush_once(sc, true)) != 0)
 		device_printf(sc->dev, "recover: the GL2 flush after the reset "
 		    "failed (%d)\n", err);
+	/* No client's work is written before reset_sx is dropped. */
+	if (err == 0)
+		rdna2_gds_zero(sc, "recovery");
 	if (err != 0)
 		recover_dead(sc);
 	else
@@ -494,7 +579,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	device_printf(sc->dev, "recover: %s in %d ms (reset %u)%s; %s\n",
 	    err == 0 ? "done" : "FAILED", ms, sc->gpu_resets,
 	    err2 != 0 ? ", a queue would not take" : "",
-	    err == 0 ? "unlanded work fails with EIO, queues run on" :
+	    err == 0 ? "unlanded work fails (EIO, or "
+	    "ECANCELED where its account did not owe this), queues run on" :
 	    "client work fails until detach");
 	return (err);
 }

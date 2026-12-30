@@ -70,18 +70,33 @@ hq_wb(const struct rdna2_hq *q)
  * the RLC has taken the message it can still write GRBM_GFX_CNTL, and a
  * queue programmed right after another queue's reset read back all zero
  * with the select gone to 0 (two clients at once, 2026-12-21).
+ *
+ * Counted: the first in enters, the last out leaves. hq_mtx held from the enter
+ * to the leave: a GPU reset zeroes the count (rdna2_hq_restore).
  */
 int
 rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
 {
 	int us;
 
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (on) {
+		if (sc->safe_depth++ != 0)
+			return (0);
+	} else {
+		KASSERT(sc->safe_depth != 0, ("rdna2: RLC safe mode left "
+		    "without being entered"));
+		if (--sc->safe_depth != 0)
+			return (0);
+	}
 	gc1_w(sc, RLC_SAFE_MODE, on ? 0x3 : 0x1);	/* CMD | MESSAGE */
 	for (us = 0; us < 100000; us++) {
 		if ((gc1_r(sc, RLC_SAFE_MODE) & 1) == 0)
 			return (0);
 		DELAY(1);
 	}
+	device_printf(sc->dev, "rlc: safe mode %s: no answer in 100 ms\n",
+	    on ? "on" : "off");
 	return (ETIMEDOUT);
 }
 
@@ -144,16 +159,12 @@ hq_kill_mark(struct rdna2_softc *sc, u_int vmid, const struct rdna2_hq *self)
 		return;
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		q = sc->hq_live[i];
-		/* The shared ring (own) is no one VM's: its clients follow. */
+		/* The shared ring (own) is no one VM's; its clients are here too. */
 		if (q != NULL && q != self && q->own == NULL && q->vmid == vmid)
 			hq_range_add(&q->nkilled, q->killed,
 			    rdna2_hq_landed(q) + 1, q->seq + ((sc->turn_test &
 			    RDNA2_TURN_TEST_MARK) != 0 ? q->nwait : 0));
 	}
-	LIST_FOREACH(q, &sc->gq_vqs, vq_link)
-		if (q->vmid == vmid)
-			hq_range_add(&q->nkilled, q->killed,
-			    rdna2_hq_landed(q->ring) + 1, q->seq);
 }
 
 /*
@@ -259,8 +270,29 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 			blame = o->blame;
 			uid = o->uid;
 			ran = true;
+			if (o->sw && !sc->gq_bad) {
+				sc->switch_hangs++;
+				device_printf(sc->dev, "hq: the switch sequence "
+				    "hung, after uid %d's work\n", (int)uid);
+			}
 		}
 	}
+	/*
+	 * Whose unlanded work reads failed by its own doing, not by another's:
+	 * this queue's, or on the shared ring that account's queues. Also when
+	 * nobody is charged (the client node's own hang).
+	 */
+	if (clients && q->own == NULL)
+		q->owes = true;
+	else if (clients)
+		for (u_int c = 0; c < nitems(sc->hq_live); c++) {
+			struct rdna2_hq *vq = sc->hq_live[c];
+
+			if (vq != NULL && vq->ring == q &&
+			    rdna2_same_account(vq->blame, vq->blame_uid, blame,
+			    uid))
+				vq->owes = true;
+		}
 	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
 	if (!clients || blame == 0 ||
 	    (sc->inject & RDNA2_INJECT_NO_CHARGE) != 0)
@@ -302,10 +334,25 @@ static int	hq_create(struct rdna2_softc *, struct rdna2_hq *, u_int, u_int,
 static void	gq_me_halt(struct rdna2_softc *);
 static int	gq_program(struct rdna2_softc *, struct rdna2_hq *);
 static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *);
+static int	hq_map(struct rdna2_softc *, struct rdna2_hq *);
+static int	hq_unmap(struct rdna2_softc *, struct rdna2_hq *);
+
+/*
+ * Compute queues are mapped and unmapped by the KIQ from a filled MQD, as
+ * amdgpu does. One programmed by registers loses its first job to RLC power
+ * gating (14 of 14 against 0 of 14, 2026-12-30). Without a doorbell BAR there
+ * is no GFXOFF either, and the registers are used.
+ */
+static bool
+hq_by_kiq(const struct rdna2_softc *sc)
+{
+	return (sc->doorbell != NULL);
+}
+
 static void	gq_report(struct rdna2_softc *, struct rdna2_hq *, const char *);
-static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *);
+static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *, bool);
 static void	hq_put(struct rdna2_softc *, struct rdna2_hq *, const uint32_t *,
-		    u_int);
+		    u_int, struct rdna2_hq *);
 
 /* The MEC runs (gfx_v10_0_cp_compute_enable) once a queue exists. */
 void
@@ -410,6 +457,78 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 	sc->mec_on = false;
 }
 
+/* struct v10_compute_mqd (v10_structs.h), dword offsets: the CP_HQD part follows
+ * the registers from CP_MQD_BASE_ADDR, which is dword 128. */
+#define CMQD_HEADER		0
+#define CMQD_PIPELINESTAT_ENABLE 11
+#define CMQD_THREAD_MGMT_SE0	23
+#define CMQD_THREAD_MGMT_SE1	24
+#define CMQD_THREAD_MGMT_SE2	26
+#define CMQD_THREAD_MGMT_SE3	27
+#define CMQD_MISC_RESERVED	32
+#define CMQD_REG(r)		(128 + (r) - CP_MQD_BASE_ADDR)
+#define CMQD_DWORDS		512
+CTASSERT(CMQD_DWORDS * 4 <= PAGE_SIZE);
+CTASSERT(CMQD_REG(CP_HQD_PQ_WPTR_HI) == 183);
+
+/*
+ * gfx_v10_0_compute_mqd_init: everything MAP_QUEUES loads into the HQD, and what
+ * the CP has to restore it from. The queue's HQD is selected and not active (its
+ * registers give the fields amdgpu reads too); hq_mtx held.
+ */
+static void
+hq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint32_t *m = q->page[HQ_MQD];
+	uint64_t ring = hq_gart(q, HQ_RING), eop = hq_gart(q, HQ_EOP);
+	uint64_t mqd = hq_gart(q, HQ_MQD), wbg = hq_gart(q, HQ_WB);
+	uint32_t v;
+
+	memset(m, 0, CMQD_DWORDS * 4);
+	m[CMQD_HEADER] = 0xc0310800;
+	m[CMQD_PIPELINESTAT_ENABLE] = 1;
+	m[CMQD_THREAD_MGMT_SE0] = m[CMQD_THREAD_MGMT_SE1] = 0xffffffff;
+	m[CMQD_THREAD_MGMT_SE2] = m[CMQD_THREAD_MGMT_SE3] = 0xffffffff;
+	m[CMQD_MISC_RESERVED] = 3;
+	m[CMQD_REG(CP_HQD_EOP_BASE_ADDR)] = (uint32_t)(eop >> 8);
+	m[CMQD_REG(CP_HQD_EOP_BASE_ADDR_HI)] = (uint32_t)(eop >> 40);
+	m[CMQD_REG(CP_HQD_EOP_CONTROL)] =
+	    (gc_r(sc, CP_HQD_EOP_CONTROL) & ~0x3fu) |
+	    (uint32_t)(ffs(GFX10_MEC_HPD_SIZE / 4) - 2);
+	/* DOORBELL_SOURCE and DOORBELL_HIT cleared with the offset. */
+	v = gc_r(sc, CP_HQD_PQ_DOORBELL_CONTROL) &
+	    ~(0x0ffffffcu | 0x10000000u | HQD_DOORBELL_EN | 0x80000000u);
+	m[CMQD_REG(CP_HQD_PQ_DOORBELL_CONTROL)] = sc->db_on ?
+	    v | HQD_DOORBELL_OFFSET(q->db) | HQD_DOORBELL_EN : v;
+	m[CMQD_REG(CP_MQD_BASE_ADDR)] = (uint32_t)mqd & 0xfffffffc;
+	m[CMQD_REG(CP_MQD_BASE_ADDR_HI)] = (uint32_t)(mqd >> 32);
+	m[CMQD_REG(CP_MQD_CONTROL)] = gc_r(sc, CP_MQD_CONTROL) & ~0xfu;
+	m[CMQD_REG(CP_HQD_PQ_BASE)] = (uint32_t)(ring >> 8);
+	m[CMQD_REG(CP_HQD_PQ_BASE_HI)] = (uint32_t)(ring >> 40);
+	v = gc_r(sc, CP_HQD_PQ_CONTROL) & ~(0x3fu | 0x3f00u | 0xf0000000u);
+	v |= (uint32_t)(ffs(HQ_RING_DW) - 2);		/* QUEUE_SIZE */
+	v |= (uint32_t)(ffs(PAGE_SIZE / 4) - 2) << 8;	/* RPTR_BLOCK_SIZE */
+	v |= 0x10000000 | 0x40000000 | 0x80000000;	/* UNORD, PRIV, KMD */
+	m[CMQD_REG(CP_HQD_PQ_CONTROL)] = v;
+	m[CMQD_REG(CP_HQD_PQ_RPTR_REPORT_ADDR)] =
+	    (uint32_t)(wbg + WB_RPTR) & 0xfffffffc;
+	m[CMQD_REG(CP_HQD_PQ_RPTR_REPORT_ADDR_HI)] =
+	    (uint32_t)(wbg >> 32) & 0xffff;
+	m[CMQD_REG(CP_HQD_PQ_WPTR_POLL_ADDR)] =
+	    (uint32_t)(wbg + WB_WPTR) & 0xfffffff8;
+	m[CMQD_REG(CP_HQD_PQ_WPTR_POLL_ADDR_HI)] =
+	    (uint32_t)(wbg >> 32) & 0xffff;
+	m[CMQD_REG(CP_HQD_PERSISTENT_STATE)] =
+	    (gc_r(sc, CP_HQD_PERSISTENT_STATE) & ~0x3ff00u) | (0x53u << 8);
+	/* MIN_IB_AVAIL_SIZE 3 */
+	m[CMQD_REG(CP_HQD_IB_CONTROL)] = gc_r(sc, CP_HQD_IB_CONTROL) |
+	    0x00300000u;
+	m[CMQD_REG(CP_HQD_QUANTUM)] = 1u | (1u << 4) | (1u << 8);
+	/* As in the graphics queue's MQD, which the KIQ maps with it set. */
+	m[CMQD_REG(CP_HQD_ACTIVE)] = 1;
+	wmb();
+}
+
 /* gfx_v10_0_kiq_init_register, the MQD's values inline, ring empty. */
 static int
 hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
@@ -417,6 +536,7 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	volatile uint32_t *wb = hq_wb(q);
 	uint64_t ring = hq_gart(q, HQ_RING), eop = hq_gart(q, HQ_EOP);
 	uint64_t mqd = hq_gart(q, HQ_MQD), wbg = hq_gart(q, HQ_WB);
+	const uint32_t *m = q->page[HQ_MQD];
 	uint32_t v;
 	int err;
 
@@ -437,6 +557,11 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 		hq_mark_bad(sc, q, "would not drain before programming", false);
 		return (err);
 	}
+	hq_mqd_init(sc, q);
+	if (hq_by_kiq(sc) && !q->kiq) {
+		grbm_select(sc, 0, 0, 0, 0);
+		return (hq_map(sc, q));
+	}
 	gc_w(sc, CP_HQD_PQ_RPTR, 0);
 	gc_w(sc, CP_HQD_PQ_DOORBELL_CONTROL, 0);
 	gc_w(sc, CP_HQD_EOP_BASE_ADDR, (uint32_t)(eop >> 8));
@@ -452,6 +577,8 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * before ACTIVE, as kgd_gfx_v10_hqd_load does); without that the
 	 * cleared pointers and the fetcher disagree and no fence lands.
 	 */
+	q->eop_was[0] = gc_r(sc, CP_HQD_EOP_RPTR);
+	q->eop_was[1] = gc_r(sc, CP_HQD_EOP_WPTR);
 	gc_w(sc, CP_HQD_EOP_RPTR, 0);
 	gc_w(sc, CP_HQD_EOP_WPTR, 0);
 	gc_w(sc, CP_HQD_EOP_EVENTS, 0);
@@ -483,9 +610,12 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_VMID, 0);
 	gc_w(sc, CP_HQD_PERSISTENT_STATE, (gc_r(sc, CP_HQD_PERSISTENT_STATE) &
 	    ~0x3ff00u) | (0x53u << 8));
+	gc_w(sc, CP_HQD_IB_CONTROL, m[CMQD_REG(CP_HQD_IB_CONTROL)]);
+	gc_w(sc, CP_HQD_QUANTUM, m[CMQD_REG(CP_HQD_QUANTUM)]);
 	gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_INIT_FETCHER);
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
+	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
 	if ((v & 1) == 0) {
 		uint32_t dq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST),
 		    st = gc_r(sc, CP_HQD_HQ_STATUS0), er = gc_r(sc, CP_HQD_ERROR),
@@ -526,6 +656,7 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 		v |= (HQ_ME << 5) | (q->pipe << 3) | q->queue;
 		gc1_w(sc, RLC_CP_SCHEDULERS, v);
 		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
+		sc->kiq_res = false;	/* a KIQ made anew was told nothing */
 	}
 	for (tries = 1; ; tries++) {
 		err = hq_program_once(sc, q);
@@ -566,11 +697,21 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	if (!sc->gmc_on || sc->ip.gc.nbase < 2 || pipe >= RDNA2_HQ_PIPES ||
 	    queue >= rdna2_hq_queues(sc))
 		return (EINVAL);
+	if (kind == 0 && !rdna2_hq_slot_ok(sc, pipe + queue * RDNA2_HQ_PIPES)) {
+		device_printf(sc->dev, "hq: pipe %u queue %u refused: the "
+		    "KIQ's\n", pipe, queue);
+		return (EINVAL);
+	}
 	memset(q, 0, sizeof(*q));
 	q->pipe = pipe;
 	q->queue = queue;
 	q->kiq = kind == 1;
 	q->gfx = kind == 2;
+	/*
+	 * This index (pages, doorbell, hq_live) counts by pipe first. The slot in
+	 * hq_slots, hq_bad and rdna2_hq_slot_ok counts by queue first: pipe +
+	 * queue * RDNA2_HQ_PIPES. Not the same number, except on the diagonal.
+	 */
 	q->slot = q->gfx ? RDNA2_HQ_GFX_SLOT : pipe * RDNA2_HQ_QUEUES + queue;
 	q->db = q->gfx ? DB_GFX_RING0 * 2 : (DB_MEC_RING0 + q->slot) * 2;
 	CTASSERT(DB_MEC_RING0 + RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES <=
@@ -599,6 +740,10 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	}
 	if ((err = rdna2_gart_flush(sc)) != 0)
 		return (err);
+	/* A compute queue is mapped by the KIQ, so that one comes first. */
+	if (kind == 0 && hq_by_kiq(sc) &&
+	    (err = rdna2_hq_kiq_ensure(sc)) != 0)
+		return (err);
 	mtx_lock(&sc->hq_mtx);
 	rdna2_mec_enable(sc);
 	err = hq_program(sc, q);
@@ -608,6 +753,40 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	}
 	mtx_unlock(&sc->hq_mtx);
 	return (err);
+}
+
+/*
+ * A virtual graphics queue's fence page, for slot RDNA2_HQ_SLOTS or later: made
+ * once and mapped until detach, as hq_create's. The caller owns the slot, and
+ * nothing the ring still runs writes its fence: a queue leaves its slot only
+ * once its work landed, and with a GPU reset owed no new queue is made.
+ */
+int
+rdna2_vq_page(struct rdna2_softc *sc, struct rdna2_hq *q, u_int slot)
+{
+	void **pg;
+	int err;
+
+	KASSERT(slot >= RDNA2_HQ_SLOTS && slot < RDNA2_HQ_ALL,
+	    ("rdna2: virtual queue slot %u", slot));
+	pg = &sc->hq_page[slot][HQ_WB];
+	q->slot = slot;
+	if (*pg == NULL) {
+		*pg = contigmalloc(PAGE_SIZE, M_DEVBUF, M_WAITOK | M_ZERO, 0,
+		    ~(vm_paddr_t)0, PAGE_SIZE, 0);
+		if ((err = rdna2_gart_map(sc, hq_gart(q, HQ_WB),
+		    vtophys(*pg))) != 0) {
+			contigfree(*pg, PAGE_SIZE, M_DEVBUF);
+			*pg = NULL;
+			return (err);
+		}
+	} else
+		memset(*pg, 0, PAGE_SIZE);
+	/* Every time, as hq_create: the flush for a new page may have failed. */
+	if ((err = rdna2_gart_flush(sc)) != 0)
+		return (err);
+	q->page[HQ_WB] = *pg;
+	return (0);
 }
 
 /*
@@ -628,6 +807,19 @@ rdna2_hq_queues(const struct rdna2_softc *sc)
 		    sc->ip.gc.minor == t[i].minor && sc->ip.gc.rev == t[i].rev)
 			return (MIN(t[i].queues, RDNA2_HQ_QUEUES));
 	return (0);
+}
+
+/*
+ * May a compute queue take this slot (pipe slot % 4, queue slot / 4)? Slot 0 is
+ * the KIQ's. Where the KIQ unmaps the queues (hq_by_kiq), it never comes back
+ * from unmapping one of its own pipe (2026-12-30: 0.1 hung, the 12 on pipes 1
+ * to 3 did not), so all of pipe 0 is out.
+ */
+bool
+rdna2_hq_slot_ok(const struct rdna2_softc *sc, u_int slot)
+{
+	return (hq_by_kiq(sc) ? slot % RDNA2_HQ_PIPES != 0 :
+	    slot != 0);
 }
 
 /*
@@ -659,8 +851,8 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 {
 	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
 	struct rdna2_hq *q;
-	u_int slot, same = 0;
-	uint32_t own, past;
+	u_int slot, took = 0, same = 0;
+	uint32_t own, past, act, deq, bell;
 	int err = 0, inject;
 
 	if (n == 0) {
@@ -672,7 +864,9 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
 	inject = sc->inject;
 	sc->inject &= ~RDNA2_INJECT_HQD_STUCK;	/* meant for a client's stop */
-	for (slot = 1; slot < n; slot++) {	/* 0 is the KIQ's */
+	for (slot = 1; slot < n; slot++) {
+		if (!rdna2_hq_slot_ok(sc, slot))
+			continue;
 		if (slot == n - 1 && (inject & RDNA2_INJECT_SLOT_FAIL) != 0)
 			err = EIO;
 		else
@@ -683,11 +877,18 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 		mtx_lock(&sc->hq_mtx);
 		own = hq_probe_base(sc, q->pipe, q->queue);
 		past = hq_probe_base(sc, q->pipe, q->queue + 4);
+		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+		act = gc_r(sc, CP_HQD_ACTIVE);
+		deq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST);
+		bell = gc_r(sc, CP_HQD_PQ_DOORBELL_CONTROL);
+		grbm_select(sc, 0, 0, 0, 0);
 		mtx_unlock(&sc->hq_mtx);
 		same += own == past;
+		took++;
 		device_printf(sc->dev, "hq: slot check: pipe %u queue %u PQ_BASE "
-		    "%#x; queue %u reads %#x\n", q->pipe, q->queue, own,
-		    q->queue + 4, past);
+		    "%#x; queue %u reads %#x; doorbell %u, control %#x, ACTIVE "
+		    "%#x, DEQUEUE_REQUEST %#x\n", q->pipe, q->queue, own,
+		    q->queue + 4, past, q->db, bell, act, deq);
 		rdna2_hq_stop(sc, q);
 		rdna2_hq_free(q);
 		if (sc->hq_bad != 0) {
@@ -705,25 +906,31 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	else
 		device_printf(sc->dev, "hq: slot check: %u compute slots took a "
 		    "queue; queue k + 4 reads as queue k on %u of them\n",
-		    n - 1, same);
+		    took, same);
 	return (err);
 }
 
 /*
  * The address the queue's fences are written to and the last fence's
- * number, for another queue to wait on; false when it is not live.
- * hq_mtx held.
+ * number, for the cleaner to wait on (RDNA2_FENCE_WAIT). RDNA2_FENCE_NONE:
+ * nothing to wait for: not live, all landed, or what had not landed was dropped
+ * by a GPU reset (its fence never comes). RDNA2_FENCE_REFUSE: a GPU reset is
+ * owed, as in rdna2_hq_skip: waves of the stuck work may still run, so nothing
+ * may be taken as finished before it. hq_mtx held.
  */
-bool
+int
 rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
     uint32_t *seq)
 {
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	if (q == NULL || !q->live)
-		return (false);
+	if (sc->hq_bad != 0 || sc->gq_bad || sc->clean_reset || sc->gpu_dead ||
+	    (q != NULL && q->live && q->lost))
+		return (RDNA2_FENCE_REFUSE);
+	if (q == NULL || !q->live || !rdna2_hq_busy(q))
+		return (RDNA2_FENCE_NONE);
 	*va = hq_gart(q, HQ_WB) + WB_FENCE;
 	*seq = q->seq;
-	return (true);
+	return (RDNA2_FENCE_WAIT);
 }
 
 /*
@@ -731,7 +938,8 @@ rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
  * ENOSPC when the ring has no room (the caller waits on an earlier fence).
  */
 /* Every submission in flight on a ring has a slot of q->own (n >= 1). */
-CTASSERT(HQ_RING_DW / 9 < RDNA2_HQ_OWN);
+#define HQ_FENCE_DW	8		/* hq_fence_pkt */
+CTASSERT(HQ_RING_DW / (HQ_FENCE_DW + 1) < RDNA2_HQ_OWN);
 
 int
 rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -742,8 +950,8 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 
 /*
  * The same, on the shared graphics ring for its virtual queue `vq`: under the
- * lock that numbers it, the submission is recorded as vq's owner's and as
- * vq's newest (so a wave kill's marks, hq_kill_mark, can't miss it).
+ * lock that numbers it on both, the submission is recorded as vq's owner's.
+ * *seq is vq's number (a wave kill's marks, hq_kill_mark, can't miss it).
  */
 int
 rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -773,21 +981,21 @@ rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 		return (EIO);	/* stopped, or lost to a GPU reset */
 	wb = hq_wb(q);
 	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
-	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW)
+	if (n > HQ_RING_DW / 2 ||
+	    used + n + (vq != NULL ? 2 : 1) * HQ_FENCE_DW >= HQ_RING_DW)
 		return (ENOSPC);
 	if (n == 0)
 		return (EINVAL);
-	hq_put(sc, q, dw, n);
-	*seq = q->seq;
+	hq_put(sc, q, dw, n, vq);
+	*seq = vq != NULL ? vq->seq : q->seq;
 	if (q->own != NULL) {
 		struct rdna2_hq_own *o = &q->own[q->seq % RDNA2_HQ_OWN];
 
 		o->seq = q->seq;
 		o->blame = vq != NULL ? vq->blame : 0;
 		o->uid = vq != NULL ? vq->blame_uid : RDNA2_NO_UID;
+		o->sw = false;
 	}
-	if (vq != NULL)
-		vq->seq = q->seq;
 	return (0);
 }
 
@@ -822,32 +1030,59 @@ rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n)
 	return (true);
 }
 
-/* Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. */
+/*
+ * The end-of-pipe write of `q`'s fence `seq`, caches written back first;
+ * `irq`: with an interrupt once it is in memory.
+ */
 static void
-hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
-    u_int n)
+hq_fence_pkt(uint32_t *f, const struct rdna2_hq *q, uint32_t seq, bool irq)
+{
+	uint64_t fence = hq_gart(q, HQ_WB) + WB_FENCE;
+
+	f[0] = PACKET3(PACKET3_RELEASE_MEM, 6);
+	f[1] = RELEASE_MEM_GCR | CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
+	f[2] = RELEASE_MEM_DATA32 | (irq ? RELEASE_MEM_INT_CONFIRM : 0);
+	f[3] = (uint32_t)fence;
+	f[4] = (uint32_t)(fence >> 32);
+	f[5] = seq;
+	f[6] = 0;
+	f[7] = 0;
+}
+
+/*
+ * Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. For a
+ * virtual queue `vq` its own fence goes first, with no interrupt: whoever sees
+ * the ring's sees the queue's. A `ping` (rdna2_kiq_ping) is polled for: its
+ * fence raises no interrupt.
+ */
+static void
+hq_put_as(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
+    u_int n, struct rdna2_hq *vq, bool ping)
 {
 	uint32_t *ring = q->page[HQ_RING];
-	uint64_t fence = hq_gart(q, HQ_WB) + WB_FENCE;
-	uint32_t f[8];
-	u_int i;
+	uint32_t f[2 * HQ_FENCE_DW];
+	u_int i, nf = 0;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	for (i = 0; i < n; i++)
 		ring[(q->wptr + i) & (HQ_RING_DW - 1)] = dw[i];
-	q->seq++;
-	f[0] = PACKET3(PACKET3_RELEASE_MEM, 6);
-	f[1] = RELEASE_MEM_GCR | CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
-	f[2] = RELEASE_MEM_DATA32 | RELEASE_MEM_INT_CONFIRM;
-	f[3] = (uint32_t)fence;
-	f[4] = (uint32_t)(fence >> 32);
-	f[5] = q->seq;
-	f[6] = 0;
-	f[7] = 0;
-	for (i = 0; i < nitems(f); i++)
+	if (vq != NULL) {
+		hq_fence_pkt(f, vq, ++vq->seq, false);
+		nf = HQ_FENCE_DW;
+	}
+	hq_fence_pkt(f + nf, q, ++q->seq, !ping);
+	nf += HQ_FENCE_DW;
+	for (i = 0; i < nf; i++)
 		ring[(q->wptr + n + i) & (HQ_RING_DW - 1)] = f[i];
-	q->wptr += n + nitems(f);
-	hq_kick(sc, q);
+	q->wptr += n + nf;
+	hq_kick(sc, q, ping);
+}
+
+static void
+hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
+    u_int n, struct rdna2_hq *vq)
+{
+	hq_put_as(sc, q, dw, n, vq, false);
 }
 
 /*
@@ -856,7 +1091,7 @@ hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
  * (graphics). hq_mtx held.
  */
 static void
-hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
+hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q, bool ping)
 {
 	volatile uint32_t *wb = hq_wb(q);
 
@@ -865,7 +1100,9 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 	wb[WB_WPTR / 4] = q->wptr;
 	if (sc->db_on) {
 		wmb();
-		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0)
+		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0 &&
+		    !(ping && (sc->inject & RDNA2_INJECT_PING_LOST) != 0) &&
+		    !(q->kiq && sc->kiq_mute))
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
 	} else if (q->gfx) {
@@ -887,6 +1124,38 @@ rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 	    (int32_t)(q->lost_hi - seq) >= 0;
 	mtx_unlock(&sc->hq_mtx);
 	return (lost || rdna2_hq_dropped(sc, q, seq));
+}
+
+/*
+ * Work that reads dead: did a GPU reset drop it that its account did not owe?
+ * On a ring that is stuck now, the reset still to come.
+ */
+bool
+rdna2_hq_spared(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
+	bool spared;
+
+	mtx_lock(&sc->hq_mtx);
+	if (q->lost && (int32_t)(seq - q->lost_lo) > 0 &&
+	    (int32_t)(q->lost_hi - seq) >= 0)
+		spared = !q->owes;
+	else
+		spared = hq_range_has(q->nspared, q->spared, seq);
+	mtx_unlock(&sc->hq_mtx);
+	return (spared);
+}
+
+/* [lo, hi], just made dead, was lost to a reset q's account did not owe. */
+static void
+hq_spare(struct rdna2_hq *q, uint32_t lo, uint32_t hi)
+{
+	/* Forget the oldest, not merge: a merge could take in q's own fault. */
+	if (q->nspared == RDNA2_HQ_DEAD_N) {
+		q->nspared--;
+		memmove(&q->spared[0], &q->spared[1],
+		    q->nspared * sizeof(q->spared[0]));
+	}
+	hq_range_add(&q->nspared, q->spared, lo, hi);
 }
 
 /*
@@ -959,9 +1228,12 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->mec_on = false;
 	sc->db_on = false;
 	sc->wptr_poll_on = false;
+	sc->safe_depth = 0;		/* the RLC started afresh */
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
+	sc->gq_valid = false;		/* the ring's state is gone */
+	sc->gq_blame = 0;
 	sc->clean_reset = false;	/* reset: a handover may clean again */
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)
@@ -970,16 +1242,36 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		if (q->lost && (int32_t)(fence - q->lost_lo) > 0)
 			fence = q->lost_lo;
 		q->lost = false;
-		if ((int32_t)(q->seq - fence) > 0)
+		if ((int32_t)(q->seq - fence) > 0) {
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
+			if (!q->owes) {
+				hq_spare(q, fence + 1, q->seq);
+				device_printf(sc->dev, "hq: %u job(s) of uid "
+				    "%d's %s queue lost to a reset its account "
+				    "did not owe: ECANCELED\n", q->seq - fence,
+				    (int)q->blame_uid, q->gfx ? "graphics" :
+				    "compute");
+			}
+		}
+		q->owes = false;
 	}
 	rdna2_mec_enable(sc);
-	for (i = 0; i < nitems(sc->hq_live); i++) {
-		if ((q = sc->hq_live[i]) == NULL)
+	/* The KIQ first: it maps the others. */
+	for (i = 0; i <= nitems(sc->hq_live); i++) {
+		q = i == 0 ? sc->kiq : sc->hq_live[i - 1];
+		if (q == NULL || !q->live || (i != 0 && q == sc->kiq))
 			continue;
+		if (q->ring != NULL) {
+			/* The ring's slot comes first: it took, or did not. */
+			if (!q->ring->live) {
+				sc->hq_live[q->slot] = NULL;
+				q->live = false;
+			}
+			continue;
+		}
 		if (hq_program(sc, q) != 0) {
 			hq_mark_bad(sc, q, "would not take after the GPU reset", false);
-			sc->hq_live[i] = NULL;
+			sc->hq_live[q->slot] = NULL;
 			q->live = false;
 			err = EIO;
 		}
@@ -1008,20 +1300,12 @@ rdna2_hq_landed(const struct rdna2_hq *q)
 }
 
 /*
- * `q` ran on `hw` (itself, or the shared graphics ring) and is stopped:
- * work up to `fence` landed, the rest did not, whatever hw's fence says
- * from now on. hq_mtx held.
+ * `q` is stopped: work up to `fence` landed, the rest did not, whatever its
+ * fence page says from now on. hq_mtx held.
  */
 void
-rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw, uint32_t fence)
+rdna2_hq_end(struct rdna2_hq *q, uint32_t fence)
 {
-	if (q != hw) {
-		q->lost = hw->lost;
-		q->lost_lo = hw->lost_lo;
-		q->lost_hi = hw->lost_hi;
-		q->ndead = hw->ndead;
-		memcpy(q->dead, hw->dead, sizeof(q->dead));
-	}
 	q->end_fence = fence;
 	q->ended = true;
 }
@@ -1064,6 +1348,37 @@ gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
 }
 
 /*
+ * The waves of `vmid` on a graphics queue are gone: the fault they latched is
+ * unlatched before the next job runs there. Another VMID's is counted and left
+ * to the service task. hq_mtx held.
+ */
+void
+rdna2_hq_fault_unlatch(struct rdna2_softc *sc, u_int vmid)
+{
+	uint64_t page;
+	uint32_t st;
+	u_int i;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if ((st = rdna2_gfxhub_fault(sc, &page)) == 0)
+		return;
+	if (GFXHUB_FAULT_VMID(st) == vmid) {
+		rdna2_gfxhub_fault_clear(sc);
+		for (i = 0; i < 10 && (st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
+		    GFXHUB_FAULT_VMID(st) == vmid; i++)
+			DELAY(1);
+		if (st != 0 && GFXHUB_FAULT_VMID(st) == vmid) {
+			sc->fault_left++;
+			device_printf(sc->dev, "hq: VMID %u's fault stays "
+			    "latched after a graphics queue reset: %#x at "
+			    "%#jx\n", vmid, st, (uintmax_t)page);
+		}
+	}
+	if (st != 0 && GFXHUB_FAULT_VMID(st) != vmid)
+		sc->fault_other++;
+}
+
+/*
  * Reset one queue: its waves killed, then a compute queue's HQD dequeued and
  * programmed again, empty; a graphics queue's ring runs on to its end, or a
  * GPU reset is owed. Its unfinished work never reads done; q->seq goes on.
@@ -1071,8 +1386,7 @@ gq_settled(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq, u_int ms)
 int
 rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
-	uint64_t page;
-	uint32_t fence, seq, st = 0;
+	uint32_t fence, seq;
 	u_int i, resets __diagused;
 	bool settled = false;
 	int err, err2;
@@ -1138,28 +1452,32 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			 * clear is unlatched before the next job runs here.
 			 * Another VM's fault is the service task's to clear.
 			 */
-			if ((st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
-			    GFXHUB_FAULT_VMID(st) == q->vmid) {
-				rdna2_gfxhub_fault_clear(sc);
-				for (i = 0; i < 10 &&
-				    (st = rdna2_gfxhub_fault(sc, &page)) != 0 &&
-				    GFXHUB_FAULT_VMID(st) == q->vmid; i++)
-					DELAY(1);
-				if (st != 0 &&
-				    GFXHUB_FAULT_VMID(st) == q->vmid) {
-					sc->fault_left++;
-					device_printf(sc->dev, "hq: VMID %u's "
-					    "fault stays latched after a "
-					    "graphics queue reset: %#x at "
-					    "%#jx\n", q->vmid, st,
-					    (uintmax_t)page);
-				}
-			}
-			if (st != 0 && GFXHUB_FAULT_VMID(st) != q->vmid)
-				sc->fault_other++;
+			rdna2_hq_fault_unlatch(sc, q->vmid);
 		} else {
 			hq_mark_bad(sc, q, "is stuck", true);
+			q->owes = true;
 			hq_lost(q, fence);
+			/*
+			 * The shared ring's clients lose what has not landed
+			 * by now. What the kill took of its own client is in
+			 * that queue's killed range already.
+			 */
+			for (i = 0; i < nitems(sc->hq_live); i++) {
+				struct rdna2_hq *vq = sc->hq_live[i];
+				uint32_t upto;
+
+				if (vq == NULL || vq->ring != q ||
+				    !rdna2_hq_busy(vq))
+					continue;
+				upto = rdna2_hq_landed(vq);
+				/* Tests: its fence moves on before the reset. */
+				if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
+					atomic_store_rel_32(
+					    &hq_wb(vq)[WB_FENCE / 4], vq->seq);
+				if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
+					upto = rdna2_hq_landed(vq);
+				hq_lost(vq, upto);
+			}
 			err = ETIMEDOUT;
 		}
 		mtx_unlock(&sc->hq_mtx);
@@ -1167,6 +1485,8 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		device_printf(sc->dev, "hq: graphics queue reset (fence %u of "
 		    "%u): waves killed, the ring %s\n", fence, seq,
 		    settled ? "ran on" : "is stuck");
+		if (!settled)
+			rdna2_hq_report(sc, q, "after the kill");
 		return (err);
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
@@ -1188,8 +1508,10 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 		hq_wb(q)[WB_FENCE / 4] = q->seq;
 		err = hq_program(sc, q);
-	} else
+	} else {
+		q->owes = true;		/* its own reset failed */
 		hq_lost(q, fence);
+	}
 	mtx_unlock(&sc->hq_mtx);
 	q->resets++;
 	return (err);
@@ -1246,7 +1568,7 @@ void
 rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t fence = 0;
-	bool killed = false, settled = true, owed = false;
+	bool killed = false, settled = true, owed = false, beside = false;
 	int err = 0, unmap;
 
 	if (q->live && q->gfx)
@@ -1293,9 +1615,28 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		}
 		goto out;
 	}
+	/*
+	 * An idle queue the KIQ mapped is unmapped by it. Whatever that leaves
+	 * active, a queue with work on it and the KIQ itself go by registers.
+	 */
+	if (hq_by_kiq(sc) && !q->kiq && rdna2_hq_done(q, q->seq) &&
+	    (unmap = hq_unmap(sc, q)) != 0) {
+		device_printf(sc->dev, "hq: pipe %u queue %u: UNMAP_QUEUES "
+		    "failed (%d)%s\n", q->pipe, q->queue, unmap,
+		    unmap == EBUSY ? "; stopped by registers" : "");
+		/* A silent KIQ may still unmap it later: only a reset settles it. */
+		if (unmap != EBUSY) {
+			if (!sc->gpu_dead) {
+				hq_mark_bad(sc, q, "was not unmapped", false);
+				owed = true;
+			}
+			goto out;
+		}
+	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
+		beside = rdna2_turn_beside(sc, q);
 		killed = true;
 		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
@@ -1330,13 +1671,13 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 out:
 	/* A reset owed is charged as one; a kill alone counts by itself. */
 	if (killed && !owed)
-		rdna2_kill_note(sc, q);
+		rdna2_kill_note(sc, q, beside);
 	if (q->gfx && sc->gq_owner == q)
 		sc->gq_owner = NULL;
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
 	q->live = false;
-	rdna2_hq_end(q, q, killed ? fence : rdna2_hq_landed(q));
+	rdna2_hq_end(q, killed ? fence : rdna2_hq_landed(q));
 	mtx_unlock(&sc->hq_mtx);
 }
 
@@ -1380,6 +1721,17 @@ rdna2_hq_pages_free(struct rdna2_softc *sc)
 	if (sc->csb_page != NULL)
 		contigfree(sc->csb_page, PAGE_SIZE, M_DEVBUF);
 	sc->csb_page = NULL;
+	rdna2_switch_free(sc);
+}
+
+/* The clear-state buffer's dwords, or 0 when they do not fit `cap`. */
+u_int
+rdna2_csb_copy(uint32_t *p, u_int cap)
+{
+	if (nitems(gfx10_csb) > cap)
+		return (0);
+	memcpy(p, gfx10_csb, sizeof(gfx10_csb));
+	return (nitems(gfx10_csb));
 }
 
 /* An INDIRECT_BUFFER of `dw` dwords at `va` in `vmid`; 4 dwords. */
@@ -1404,13 +1756,24 @@ void
 rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 {
 	static const struct { const char *n; uint32_t r; } regs[] = {
-		{ "ACTIVE", CP_HQD_ACTIVE }, { "PQ_RPTR", CP_HQD_PQ_RPTR },
-		{ "PQ_WPTR", CP_HQD_PQ_WPTR_LO }, { "IB_RPTR", CP_HQD_IB_RPTR },
-		{ "IB_CONTROL", CP_HQD_IB_CONTROL },
-		{ "HQ_STATUS0", CP_HQD_HQ_STATUS0 },
-		{ "EOP_RPTR", CP_HQD_EOP_RPTR }, { "EOP_WPTR", CP_HQD_EOP_WPTR },
-		{ "EOP_EVENTS", CP_HQD_EOP_EVENTS }, { "ERROR", CP_HQD_ERROR },
-		{ "DEQUEUE_STATUS", CP_HQD_DEQUEUE_STATUS },
+		{ "CP_HQD_ACTIVE", CP_HQD_ACTIVE },
+		{ "CP_HQD_PQ_RPTR", CP_HQD_PQ_RPTR },
+		{ "CP_HQD_PQ_WPTR", CP_HQD_PQ_WPTR_LO },
+		{ "CP_HQD_IB_RPTR", CP_HQD_IB_RPTR },
+		{ "CP_HQD_IB_CONTROL", CP_HQD_IB_CONTROL },
+		{ "CP_HQD_HQ_STATUS0", CP_HQD_HQ_STATUS0 },
+		{ "CP_HQD_EOP_RPTR", CP_HQD_EOP_RPTR },
+		{ "CP_HQD_EOP_WPTR", CP_HQD_EOP_WPTR },
+		{ "CP_HQD_EOP_EVENTS", CP_HQD_EOP_EVENTS },
+		{ "CP_HQD_ERROR", CP_HQD_ERROR },
+		{ "CP_HQD_DEQUEUE_REQUEST", CP_HQD_DEQUEUE_REQUEST },
+		{ "CP_HQD_DEQUEUE_STATUS", CP_HQD_DEQUEUE_STATUS },
+		/* The whole chip's: is anything still busy, and which block? */
+		{ "GRBM_STATUS", GRBM_STATUS }, { "GRBM_STATUS2", GRBM_STATUS2 },
+		{ "GRBM_STATUS_SE0", GRBM_STATUS_SE0 },
+		{ "CP_CPC_STATUS", CP_CPC_STATUS },
+		{ "CP_CPC_BUSY_STAT", CP_CPC_BUSY_STAT },
+		{ "CP_CPC_STALLED_STAT1", CP_CPC_STALLED_STAT1 },
 	};
 	volatile uint32_t *wb = hq_wb(q);
 	uint32_t v[nitems(regs)];
@@ -1431,8 +1794,11 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	device_printf(sc->dev, "hq: pipe %u queue %u %s: wptr %u, rptr report "
 	    "%u, fence %u of %u, resets %u\n", q->pipe, q->queue, why, q->wptr,
 	    wb[WB_RPTR / 4], wb[WB_FENCE / 4], q->seq, q->resets);
+	device_printf(sc->dev, "hq:   when programmed: EOP_RPTR %#x EOP_WPTR "
+	    "%#x found, EOP_RPTR %#x once active\n", q->eop_was[0],
+	    q->eop_was[1], q->eop_made);
 	for (i = 0; i < nitems(regs); i++)
-		device_printf(sc->dev, "hq:   CP_HQD_%s %#x\n", regs[i].n, v[i]);
+		device_printf(sc->dev, "hq:   %s %#x\n", regs[i].n, v[i]);
 }
 
 /*
@@ -1451,6 +1817,7 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 #define GFX10_MAX_HW_CONTEXTS	8	/* gfx_v10_0_gpu_early_init, GC 10.3 */
 #define PACKET3_MAP_QUEUES	0xa2
 #define PACKET3_UNMAP_QUEUES	0xa3
+#define PACKET3_SET_RESOURCES	0xa0
 /* struct v10_gfx_mqd (v10_structs.h), dword offsets. */
 #define MQD_BASE_ADDR		128
 #define MQD_BASE_ADDR_HI	129
@@ -1491,11 +1858,20 @@ gq_me_halt(struct rdna2_softc *sc)
 static int
 gq_me_start(struct rdna2_softc *sc)
 {
+	uint32_t v;
 	int us;
 
 	if (sc->me_on)
 		return (0);
-	gc_w(sc, CP_ME_CNTL, gc_r(sc, CP_ME_CNTL) & ~CP_ME_HALTS);
+	/*
+	 * The constant engine runs too, though nothing of ours uses it: with
+	 * it halted the CP does not read the ring at all. Its RAM is cleared
+	 * instead (rdna2_ce_put).
+	 */
+	v = gc_r(sc, CP_ME_CNTL) & ~CP_ME_HALTS;
+	if ((sc->turn_test & RDNA2_TURN_TEST_CE_HALT) != 0)
+		v |= CP_CE_HALT;
+	gc_w(sc, CP_ME_CNTL, v);
 	/* gfx_v10_0_set_gfx_eop_interrupt_state: fences by interrupt. */
 	gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) |
 	    TIME_STAMP_INT_ENABLE);
@@ -1526,7 +1902,7 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
 	if (used + n + 8 >= HQ_RING_DW)
 		return (ENOSPC);
-	hq_put(sc, k, dw, n);
+	hq_put(sc, k, dw, n, NULL);
 	for (us = 0; us < 100000; us += 10) {
 		if (rdna2_hq_done(k, k->seq))
 			return (0);
@@ -1535,6 +1911,55 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	device_printf(sc->dev, "hq: KIQ fence %u missing (rptr %u of %u)\n",
 	    k->seq, hq_wb(k)[WB_RPTR / 4], k->wptr);
 	return (ETIMEDOUT);
+}
+
+/*
+ * Is the CP running after a GFXOFF wake? A fence through the KIQ says so
+ * without a GC register: the ring, the doorbell and the fence are memory and
+ * the doorbell BAR. Sleeps, at most `ms`. ENXIO: no live KIQ to ask.
+ */
+int
+rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us)
+{
+	const uint32_t nop[2] = { PACKET3(PACKET3_NOP, 0), 0 };
+	struct rdna2_hq *k;
+	sbintime_t t0 = sbinuptime(), end = t0 + ms * SBT_1MS;
+	uint32_t seq;
+	u_int used;
+	int err = 0;
+
+	mtx_lock(&sc->hq_mtx);
+	k = sc->kiq;
+	if (k == NULL || !k->live || !sc->db_on) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENXIO);
+	}
+	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (used + nitems(nop) + 8 >= HQ_RING_DW) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENOSPC);
+	}
+	hq_put_as(sc, k, nop, nitems(nop), NULL, true);
+	seq = k->seq;
+	while (!rdna2_hq_done(k, seq)) {
+		if (sbinuptime() >= end) {
+			err = ETIMEDOUT;
+			break;
+		}
+		mtx_unlock(&sc->hq_mtx);
+		if (sbinuptime() - t0 < SBT_1MS)
+			DELAY(5);
+		else
+			pause("rdna2wk", 1);
+		mtx_lock(&sc->hq_mtx);
+		if (sc->kiq != k || !k->live) {	/* a GPU reset took it */
+			err = ENXIO;
+			break;
+		}
+	}
+	mtx_unlock(&sc->hq_mtx);
+	*us = (u_int)(sbttous(sbinuptime() - t0));
+	return (err);
 }
 
 /*
@@ -1586,10 +2011,143 @@ rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
 		mtx_unlock(&sc->hq_mtx);
 		return (ETIMEDOUT);	/* the KIQ is not moving */
 	}
-	hq_put(sc, k, p, nitems(p));
+	hq_put(sc, k, p, nitems(p), NULL);
 	seq = k->seq;
 	mtx_unlock(&sc->hq_mtx);
 	return (rdna2_hq_wait(sc, k, seq, 1000));
+}
+
+/*
+ * gfx10_kiq_set_resources: which compute queues the KIQ may map, once per KIQ,
+ * before the first of them. Without it the KIQ stood still on MAP_QUEUES
+ * (2026-12-30). One bit per queue, eight to a pipe, MEC1 first; none of the
+ * KIQ's own pipe (rdna2_hq_slot_ok). hq_mtx held.
+ */
+static int
+kiq_set_resources(struct rdna2_softc *sc)
+{
+	uint32_t p[8] = { PACKET3(PACKET3_SET_RESOURCES, 6) };
+	u_int i;
+	int err;
+
+	if (sc->kiq_res)
+		return (0);
+	for (i = 1; i < RDNA2_HQ_PIPES; i++)	/* pipe 0 is the KIQ's */
+		p[2] |= ((1u << rdna2_hq_queues(sc)) - 1) << (i * 8);
+	err = kiq_send(sc, p, nitems(p));
+	if (err == 0) {
+		sc->kiq_res = true;
+		device_printf(sc->dev, "hq: the KIQ took SET_RESOURCES, queue "
+		    "mask %#x\n", p[2]);
+	}
+	return (err);
+}
+
+/*
+ * gfx10_kiq_map_queues for a compute queue (engine 0, ME field 0 is MEC1): the
+ * CP loads the HQD from the MQD and activates it. If the KIQ does not answer, it
+ * may still map the queue later, so the slot is not used again before a GPU
+ * reset. hq_mtx held.
+ */
+static int
+hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint64_t mqd = hq_gart(q, HQ_MQD), wptr = hq_gart(q, HQ_WB) + WB_WPTR;
+	sbintime_t t0 = sbinuptime();
+	uint32_t p[7], active;
+	int err;
+
+	if (!sc->db_on)
+		return (ENXIO);
+	err = kiq_set_resources(sc);
+	if (err != 0) {
+		if (err == ETIMEDOUT)
+			hq_mark_bad(sc, q, "the KIQ did not take its resources",
+			    false);
+		return (err);
+	}
+	p[0] = PACKET3(PACKET3_MAP_QUEUES, 5);
+	p[1] = (q->queue << 13) | (q->pipe << 16) | (1u << 29);
+	p[2] = (uint32_t)q->db << 2;
+	p[3] = (uint32_t)mqd;
+	p[4] = (uint32_t)(mqd >> 32);
+	p[5] = (uint32_t)wptr;
+	p[6] = (uint32_t)(wptr >> 32);
+	err = kiq_send(sc, p, nitems(p));
+	if (err != 0) {
+		if (err == ETIMEDOUT)
+			hq_mark_bad(sc, q, "the KIQ did not map it", false);
+		return (err);
+	}
+	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	active = gc_r(sc, CP_HQD_ACTIVE);
+	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
+	grbm_select(sc, 0, 0, 0, 0);
+	if ((active & 1) == 0) {
+		device_printf(sc->dev, "hq: pipe %u queue %u: not active after "
+		    "MAP_QUEUES\n", q->pipe, q->queue);
+		return (EIO);
+	}
+	/* gfx_v10_0_set_compute_eop_interrupt_state(1, pipe, enable). */
+	gc_w(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe,
+	    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe) | TIME_STAMP_INT_ENABLE);
+	sc->hq_maps++;
+	sc->hq_map_us = MAX(sc->hq_map_us, (u_int)sbttous(sbinuptime() - t0));
+	return (0);
+}
+
+/*
+ * PREEMPT_QUEUES (action 0) for an idle compute queue. EBUSY: the KIQ answered
+ * but the HQD stays active. Any other error: a GPU reset is owed.
+ * hq_mtx held.
+ */
+static int
+hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	sbintime_t t0 = sbinuptime();
+	uint32_t p[6];
+	int err, us;
+
+	p[0] = PACKET3(PACKET3_UNMAP_QUEUES, 4);
+	p[1] = 1u << 29;
+	p[2] = (uint32_t)q->db << 2;
+	p[3] = p[4] = p[5] = 0;
+	if (q->blame != 0 && (sc->turn_test & RDNA2_TURN_TEST_KIQ) != 0) {
+		sc->turn_test &= ~RDNA2_TURN_TEST_KIQ;
+		sc->kiq_mute = true;
+		device_printf(sc->dev, "hq: turns_test: the KIQ is silent for "
+		    "this unmap\n");
+	}
+	err = kiq_send(sc, p, nitems(p));
+	sc->kiq_mute = false;
+	if (err != 0) {
+		if (err == ETIMEDOUT) {
+			uint32_t act, deq, st;
+
+			grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+			act = gc_r(sc, CP_HQD_ACTIVE);
+			deq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST);
+			st = gc_r(sc, CP_HQD_HQ_STATUS0);
+			grbm_select(sc, 0, 0, 0, 0);
+			device_printf(sc->dev, "hq: pipe %u queue %u not "
+			    "unmapped: ACTIVE %#x DEQUEUE_REQUEST %#x "
+			    "HQ_STATUS0 %#x\n", q->pipe, q->queue, act, deq, st);
+		}
+		return (err);
+	}
+	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	for (us = 0; us < 10000; us++) {
+		if ((gc_r(sc, CP_HQD_ACTIVE) & 1) == 0)
+			break;
+		DELAY(1);
+	}
+	grbm_select(sc, 0, 0, 0, 0);
+	if (us == 10000)
+		return (EBUSY);
+	sc->hq_unmaps++;
+	sc->hq_unmap_us = MAX(sc->hq_unmap_us,
+	    (u_int)sbttous(sbinuptime() - t0));
+	return (0);
 }
 
 /* gfx_v10_0_gfx_mqd_init, HQD reset values where amdgpu reads them. */
@@ -1722,7 +2280,8 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	ring[q->wptr++] = CE_PARTITION_BASE;
 	ring[q->wptr++] = 0x8000;
 	ring[q->wptr++] = 0x8000;
-	hq_kick(sc, q);
+	q->wptr += rdna2_ce_put(sc, ring + q->wptr);
+	hq_kick(sc, q, false);
 	/*
 	 * The preamble fills most of the ring: the first submission has room
 	 * once the CP has read it, within 100 ms.
@@ -1806,6 +2365,8 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    vtophys(sc->csb_page))) != 0)
 			goto fail;
 	}
+	if ((err = rdna2_ce_prepare(sc)) != 0)
+		goto fail;
 	if ((err = rdna2_hq_kiq_ensure(sc)) != 0)
 		goto fail;
 	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)

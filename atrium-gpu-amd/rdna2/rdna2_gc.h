@@ -16,7 +16,9 @@
 #define PACKET3_WRITE_DATA	0x37
 #define PACKET3_WAIT_REG_MEM	0x3c
 #define PACKET3_INDIRECT_BUFFER	0x3f
+#define PACKET3_INDIRECT_BUFFER_CNST 0x33	/* the constant engine's */
 #define PACKET3_RELEASE_MEM	0x49
+#define PACKET3_DMA_DATA	0x50
 #define PACKET3_ACQUIRE_MEM	0x58
 /*
  * gfx_v10_0_emit_mem_sync's GCR_CNTL (nvd.h PACKET3_ACQUIRE_MEM_GCR_CNTL_*):
@@ -41,7 +43,9 @@
 
 #define GRBM_CNTL		0x0da0
 #define GRBM_GFX_CNTL		0x0dc2
+#define GRBM_STATUS2		0x0da2
 #define GRBM_STATUS		0x0da4
+#define GRBM_STATUS_SE0		0x0da5
 #define GRBM_STATUS_GUI_ACTIVE	0x80000000
 #define SQ_CMD			0x111b
 /* SQ_CMD: CMD 3 (kill), MODE 1 (broadcast), CHECK_VMID, VM_ID [31:28]. */
@@ -62,6 +66,19 @@
 #define GDS_GWS_VMID(v)		(0x20c0 + (v))
 #define GDS_OA_VMID(v)		(0x20d0 + (v))
 #define GDS_BYTES		0x10000
+/* Segment 1: GDS by its registers, no VMID in it (sysctl gds_word). */
+#define GDS_RD_ADDR		0x2400
+#define GDS_RD_DATA		0x2401
+#define GDS_WR_ADDR		0x2405
+#define GDS_WR_DATA		0x2406
+/* What counts or traces work: off between owners (rdna2_clean.c). */
+#define CP_PERFMON_CNTL		0x3808		/* 0: disabled and reset */
+#define RLC_PERFMON_CNTL	0x3cc0
+#define RLC_PERFMON_CLK_CNTL	0x3ce4
+#define SQ_THREAD_TRACE_BUF0_BASE 0x10e0	/* segment 0; SIZE, BUF1's two next */
+#define SQ_THREAD_TRACE_CTRL	0x10e7
+#define SQ_THREAD_TRACE_STATUS	0x10e8
+#define SQ_THREAD_TRACE_MODE	0x3u
 #define CP_CPC_STATUS		0x0e24
 #define CP_CPC_BUSY_STAT	0x0e25
 #define CP_CPC_STALLED_STAT1	0x0e26
@@ -84,6 +101,7 @@
 #define CP_HQD_ACTIVE		0x1fab
 #define CP_HQD_VMID		0x1fac
 #define CP_HQD_PERSISTENT_STATE	0x1fad
+#define CP_HQD_QUANTUM		0x1fb0
 #define CP_HQD_PQ_BASE		0x1fb1
 #define CP_HQD_PQ_BASE_HI	0x1fb2
 #define CP_HQD_PQ_RPTR		0x1fb3
@@ -128,6 +146,7 @@
 #define CP_BUSY_STAT		0x0f3f
 #define CP_ME_CNTL		0x0f56
 #define CP_ME_HALTS		((1u << 24) | (1u << 26) | (1u << 28)) /* CE PFP ME */
+#define CP_CE_HALT		(1u << 24)
 #define CP_DEVICE_ID		0x1deb
 #define CP_RB_DOORBELL_RANGE_LOWER 0x1dfa
 #define CP_RB_DOORBELL_RANGE_UPPER 0x1dfb
@@ -163,26 +182,26 @@
 static inline uint32_t
 gc_r(struct rdna2_softc *sc, uint32_t dw)
 {
-	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
+	return (rdna2_gfx_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
 }
 
 static inline void
 gc_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
 {
-	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
+	rdna2_gfx_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
 }
 
 /* Segment 1 (RLC). The caller checked sc->ip.gc.nbase >= 2. */
 static inline uint32_t
 gc1_r(struct rdna2_softc *sc, uint32_t dw)
 {
-	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4));
+	return (rdna2_gfx_rreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4));
 }
 
 static inline void
 gc1_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
 {
-	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
+	rdna2_gfx_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
 }
 
 /*
