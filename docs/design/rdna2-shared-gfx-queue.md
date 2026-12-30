@@ -623,6 +623,18 @@ So:
   turns) goes: nothing uses it, and it would double every test. Its two
   tests (`blame`, `ringfail`) move to turns.
 
+As built (branch `rdna2-vgq`; passed in kit next58, 2026-12-31): a virtual queue has a
+slot after the hardware's in `hq_live[]` (`RDNA2_VQ_N`, 16), so kills, turns and
+the reset walk it like any queue. Three things wait for `gfx_share` to go: the
+`own[]` list, since without turns several clients' work is on the ring at once;
+`gq_making`, which only covers making the ring; and the refusal of `turns` with
+it. If the ring does not take after a GPU reset, its queues read as lost, and
+it is made again once the last of them is gone.
+A virtual queue's kill after a VM fault unlatches that fault
+(`rdna2_hq_fault_unlatch`), as `rdna2_hq_reset` does for a queue with a ring of
+its own. With `turns` on, graphics clients now get virtual queues, and the last
+of the 16 slots is the compositor's, so the 16th app's queue gets `EBUSY`.
+
 **Kill, hang and close** act on the virtual queue: kill its VMID's waves, wait
 200 ms for its last written number, then a dead range on the queue. If the
 ring does not get there, `hq_mark_bad` charges the holder of the turn, which
@@ -644,11 +656,152 @@ the next job only after the ring's fence landed.
 - *Not known:* whether this chip takes the clear-state buffer from an IB. It
   is written straight to the ring today. If not, the graphics ring grows to
   16 KiB and the sequence goes there.
+As built (`rdna2_switch.c`, same branch; passed in kit next58):
+- The IB is built once at attach in two GART pages. If that fails, there are no
+  virtual queues. It is a submission of its own before the job it is for, and
+  no client's. The next job's hang check bounds it, and the GPU reset is charged
+  to the client whose work ran before it (`switch_hangs` counts them).
+- It goes before a job unless the ring's state is already that owner's: a
+  handover, a GPU reset and a new ring each make it owed again.
+- *The audit.* Our executor's preamble does not set `REQ_CTRL_ESGS`,
+  `REQ_CTRL_LSHS`, the HS stage, the legacy VS stage or any compute register
+  of the graphics pipe. Sooner than follow that list, which changes with the
+  executor, part 3 writes every SH and uconfig register Mesa shadows for
+  GFX10.3 (`ac_shadowed_regs.c`), those two and `COMPUTE_REQ_CTRL`, and the
+  eight scratch registers: zero, with every CU enabled. Left out:
+  `VGT_PRIMITIVE_TYPE` and `VGT_INDEX_TYPE`, which each draw sets.
+- *Performance counters* (passed in kit next58). One owner could leave them counting
+  and read the next owner's work from them. The handover, not the sequence,
+  stops them, since a compute client can set them too: `CP_PERFMON_CNTL` 0
+  (disabled and reset, the streaming ones too), `RLC_PERFMON_CNTL` and
+  `RLC_PERFMON_CLK_CNTL` 0, a thread trace turned off (logged, with its status
+  before and after) and its buffer registers zeroed (`clean_counters`, by
+  register access, turns on or off). *Open:* which counters are selected stays
+  readable by the next owner; the trace part has no test but its log line.
+- *GDS by its registers* (next42: not reached). `GDS_RD_ADDR`, `GDS_WR_DATA` and
+  their pairs are uconfig registers with no VMID in them, so a client's IB may
+  reach GDS past its closed range, from a compute queue too. `si_leftover
+  gdsreg` probes it. The kernel puts nothing in GDS: no kernel job or register
+  write stores there, and only VMID 0 has a range. What was in it before
+  attach or a GPU reset is zeroed at attach and in each recovery
+  (`rdna2_gds_zero`), and its first and last KiB are read back by the same job:
+  on next40 the job landed, yet the registers read all ones before and after, so
+  they can't tell whether it worked. `gds_word` is a kernel job now too, and
+  `gds_word_reg` the registers. A failure is logged and counted (`gds_zero_failed`) and
+  tried once more at the next handover; if that fails too, GDS keeps what it held
+  and work goes on (controls: `turns_test` 0x1000, and
+  0x2000, where only the first try fails). The zeroing is defence in depth
+  behind the closed ranges, which next42 showed to hold on this path (a client's
+  reads gave 0 and its writes did not land, on both queue families). If a client may have a
+  range (`gds_reach`: `rdna2_gds_open`, or inject 0x2000), a failed zeroing
+  stops every handover until a GPU reset and a try that works; `si_leftover
+  gdsblock` tests both. Every kit that changes how GDS is handled runs `gdsreg`. With `clean_gds` on, the
+  handover's clean must zero it, or nobody gets the GPU. The remedy
+  between owners, kenv `clean_gds` (off until it has run): the cleaner zeroes
+  all 64 KiB from VMID 0 with `DMA_DATA` at every handover. It goes on by
+  default if the probe shows that clients reach GDS; if the CP refuses them, it
+  stays off and that is recorded here.
+- `turns_test` leaves a part out: 0x20 the context registers, 0x40 the SH and
+  uconfig registers, 0x80 the CP state. 0x100 leaves the constant engine's RAM
+  as it is, 0x4000 halts that engine,
+  0x200 leaves a virtual queue's fault latched, 0x400 hangs one sequence that
+  follows an app's work, 0x800 leaves the performance counters on. Root's sysctls: `switches`,
+  the sequences written, and `me_cntl`, `CP_ME_CNTL` read back.
+- The constant engine runs, and a kernel IB for it zeroes all 64 KiB of its RAM
+  in every new graphics ring's preamble (so with `turns` off too) and before
+  every switch sequence (`rdna2_ce_prepare`, `rdna2_ce_put`). It needs no wait for the ME: the engine reads the ring in order.
 - An owner's own next job does not get the sequence, so a client may rely on
   its own state from job to job only while it is alone. Our executor sets its
   state in every IB; the ICD's notes must say it.
 
-**The constant engine.** Its microcode is loaded and `gq_me_start` clears its
+**The constant engine, halted: tried, and it can't be.** Boot next40
+(2026-12-27, run igpu-20261227T211842Z-vgq): with `CP_ME_CNTL` bit 24 set the
+CP never read the first graphics ring (rptr 0 of 953), so there was no graphics
+queue at all, and the kit stopped at its first test. The same preamble was read
+at all 15 attaches of the boot before, with the engine running. So the second
+way of section 3: it runs, and the kernel clears its RAM. `turns_test` 0x4000 halts it
+again, to show that this alone was the cause. What follows is the proposal as it
+was reviewed.
+
+Boot next41 (2026-12-28, run igpu-20261228T052904Z-vgq) showed the rest of
+that: with the engine running and its RAM cleared the preamble was read and the
+queue's own check passed; with 0x4000 it was not (rptr 0). It then stopped on a
+fault of `si_leftover`'s: `turndraw` wanted every word of a draw's waves to be
+the marker, and a wave's uncovered lanes store none.
+
+**Boot next42 (2026-12-28, run igpu-20261228T061006Z-vgq): 33 of 44 checks.**
+Three accounts' 150 draws by turns were exact and in order in all three runs, and after
+GFXOFF and a GPU reset; what one leaves in registers, context, the CP, LDS and
+VGPRS did not reach the next, and the controls did show it. A client's register packets read
+0 from GDS and changed nothing in it (6 of 6 on both queue families), so
+`clean_gds` stays off by the rule set before the boot. What failed:
+- *The cleaner waited for a fence that never comes.* It starts with a wait for
+  the shared ring's last fence. A GPU reset that drops work leaves that fence
+  unlanded for good, so no clean landed after it, and each failed clean asked
+  for another reset, until three in 60 s stopped the handovers. Now
+  `rdna2_hq_fence` names a fence only if work is outstanding, and while a GPU
+  reset is owed it refuses: stuck waves may still run then, so nothing is cleaned
+  before the reset, and that is not counted as a failed clean.
+- *One kill did not end a client's endless job with another client's job behind
+  it on the ring*, so a GPU reset followed (`turnabab`). The cause is not known.
+  The kill is now repeated every 20 ms while the job has not landed, as amdgpu's
+  soft recovery does; the CP's state is logged if that fails, and the test has two more
+  shapes to tell a VMID apart from a job behind.
+- *The constant engine's tests read nothing*, their controls included: the
+  packets sat in an ordinary client IB. Either the engine ignores them there,
+  and then no client reaches its RAM and main has no gap, or the test is wrong. `turns_test`
+  0x8000 makes the kernel hand the client's IB to the engine itself
+  (`turnceraw`), which shows the test's packets work, and the kernel's clear.
+- *Two expectations were wrong:* the queue whose job a hang took is lost, so
+  the test must open another (`turnswhang`, `turnbase`). A client whose own indirect
+  draw reads an unmapped address stops the CP, and that costs a GPU reset, charged to it.
+
+**Boot next43 (2026-12-28, run igpu-20261228T074033Z-vgq): 38 of 42 checks.**
+The reset storms are gone: an owed reset, a stuck ring, a hanging switch and the
+constant engine's waits each cost at most one GPU reset, charged to its owner, and the next
+client's work landed (3 of 3 each). `turnabab` passed in all three shapes with no
+reset, but 75 of 81 logged kills needed one kill and 6 needed three (the ones
+read were VM faults), so the repeat is not shown to be what fixed it. With
+0x8000 the kernel's clear of the constant engine's RAM works, and without it B
+reads A's words; from an ordinary client IB nothing reached the engine (3 of 3),
+so main has no gap by that route, and the clear on main
+(branch rdna2-ce-clear) is defence in depth. The dummy page is still not shown either way:
+B's load brought nothing. The failures:
+- `turnreset` wanted `ECANCELED` for a closed job that its own reset had
+  dropped; `EIO` is right.
+- One was the kit's: a check whose helper was missing.
+- "After every run" stopped at a run it misread (the engines are halted after a
+  GPU reset with no graphics queue, which is normal) and so hid a real fault:
+  `turnshare` and `turncomporder` counted `turn_foreign` 1 in 6 of 6 runs. A close that
+  killed looked for others' work after the kill, when the next account's job
+  could be written already, and in the runs read the closer was charged and banned at its
+  first kill instead of its fourth. It is now asked just before the kill
+  (`rdna2_turn_beside`).
+- The kernel job that reads GDS's first word failed in one of three runs right
+  after GFXOFF (two of three on next42) and landed later in the same run. The
+  cause is not known; the driver now logs the step and the error.
+
+Seen besides: 1 of 67 forced stops of a compute queue timed out, with turns off,
+and cost its account one GPU reset.
+
+**Work lost to a reset its account did not owe.** An app behind another's stuck
+job, or with copies in flight, can still lose work to that reset. Such a job
+fails with `ECANCELED`, not `EIO`; it is counted (`spared_jobs`), its account is
+neither charged nor banned, and its queue is not lost, so the app can submit
+again. `EIO` stays for every queue of the account that owed the reset (the same
+jail or uid, as for a ban). A reset nobody is charged for spares everyone but the
+queue that stuck. When the driver cannot tell any more (more than four such
+ranges on one queue; a copy queue keeps only the newest) it says `EIO`, never the
+reverse. A closed queue's jobs read `ECANCELED` too, as before; those are not
+counted in `spared_jobs`, and the reset's log line names each queue whose jobs are. Tests: `turninno` (another account's stuck
+job), `turnasked` (a reset root asked for), and `turnlost` as the control (one
+account: `EIO`, nothing counted). `copyspare` does the same for
+copies, with turns off, the culprit's own copies as its control.
+Review made this a condition of merging. Before `turns` is on by default,
+measure how often the kill alone is enough (its count is logged) and how often an
+innocent app loses. This part is not compiled or run yet.
+
+*The proposal.* Its microcode is loaded and `gq_me_start` clears its
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
 today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses
 it. *Not known:* whether the ME and PFP run with it halted, and whether the
@@ -723,7 +876,33 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
    interleaved.
 1 has a kit of its own, first; 2 to 4 share a boot, each with its own verdict.
 
-**Settled in review:** the constant engine is halted, on the test above. An
+**The tests (commit 4, `si_leftover`; passed in kit next58):**
+- `SI_TURN_FAMILY=gfx` runs the turn modes of boot 1 on graphics queues: 9.4's
+  rows, the order, and `turnslots` with 15 queues for apps.
+- `turndraw`: three accounts, 50 draws each, all three submitted before any is
+  waited for; every pixel and word right, the log in order.
+- `turnstate` (item 5): eight registers and predication, first within one
+  account (what does not stay there is reported as not shown), then across.
+  Controls: `turns_test` 0x20, 0x40 and 0x80.
+- `turnce`: the constant engine from a client: A's words in its RAM stay for A
+  and read zero for B; counters left unlike, and an endless wait, cost only A,
+  an engine left waiting after A's job landed (`turnce-spin`) too.
+  Control: `turns_test` 0x100.
+- `turnring` (item 1, inject 8), `turnfree` (1b), `turnabab` (4), and
+  `turnlost`, which is `ringfail` for one owner's two clients. `ringfail`'s
+  control has no counterpart: a virtual queue's fence is no longer the ring's.
+- After the first review (passed in kit next58): `turnswhang` (a sequence that hangs
+  is charged to the client before it), `turnbase` (`SET_BASE` left by another
+  owner; control 0x80), `turndummy` (item 6, a draw as the writer; control
+  inject 0x100), `perfleft` (control 0x800), `gdsreg` (with and without
+  `clean_gds`), and `drawexcl`, drawing with turns off, and the constant
+  engine's RAM from one owner to the next there.
+- *Not written:* item 3, since the fourth kill bans the account, so five need
+  the driver's self-test. It can wait (review). `SET_BASE` for dispatches on the
+  graphics ring is put back but not tested.
+
+**Settled in review:** the constant engine was to be halted, on the test above;
+it failed (above), so its RAM is cleared. An
 idle mapped ring is normal for GFXOFF; check that the sequence assumes no
 state survives a GFXOFF exit, and that a doorbell wakes it. The switch
 sequence is where no client can write or skip it, and runs before the new

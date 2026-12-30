@@ -40,6 +40,12 @@
 /* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
 #define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
 #define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
+/*
+ * Virtual graphics queues (rdna2_fe.c), numbered after the hardware's slots:
+ * more than there are client VMIDs is no use.
+ */
+#define RDNA2_VQ_N		16
+#define RDNA2_HQ_ALL		(RDNA2_HQ_SLOTS + RDNA2_VQ_N)
 
 #define RDNA2_IP_NBASE	8
 /* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
@@ -89,6 +95,15 @@ struct rdna2_cq_track {
 	bool		any;		/* `last` is set */
 	bool		dead;		/* [dead_lo, dead_hi] is set */
 	uint32_t	dead_lo, dead_hi;
+	/*
+	 * `owes`: the next reset is this queue's own account's doing. The
+	 * newest reset that was not dropped [spare_lo, spare_hi], which reads
+	 * RDNA2_FE_CQ_SPARED, not DEAD.
+	 */
+	int32_t		blame;		/* the queue's, fixed when made */
+	uint32_t	blame_uid;
+	bool		owes, spare;
+	uint32_t	spare_lo, spare_hi;
 };
 
 /*
@@ -155,8 +170,9 @@ struct rdna2_softc {
 	u_int			ih_sdma_traps;	/* SDMA0 TRAP entries seen */
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
+	u_int			safe_depth;	/* rdna2_rlc_safe_mode; hq_mtx */
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
-	struct rdna2_hq		*hq_live[RDNA2_HQ_SLOTS];
+	struct rdna2_hq		*hq_live[RDNA2_HQ_ALL];
 	/*
 	 * The graphics side (rdna2_hq.c): the ME runs (me_on), the KIQ that
 	 * maps its queue, the clear-state page RLC_CSIB names (kept until
@@ -171,11 +187,46 @@ struct rdna2_softc {
 	/*
 	 * Sharing (kenv hw.atrium_rdna2.gfx_share at attach only, read-only
 	 * sysctl gfx_share; off by default, untested): client graphics queues are virtual queues on one kernel
-	 * ring, gq_ring, made for the first and stopped after the last
-	 * (gq_users); gq_making while it is made. hq_mtx.
+	 * ring, gq_ring, made for the first client and kept until detach;
+	 * gq_making while it is made. gq_vslots: the virtual queues' slots in
+	 * use, bit 0 slot RDNA2_HQ_SLOTS. hq_mtx.
 	 */
 	bool			gq_share;
-	u_int			gq_gen;	/* shared rings given up so far; hq_mtx */
+	uint32_t		gq_vslots;
+	/*
+	 * The switch sequence (rdna2_switch.c), made at attach; switch_dw 0:
+	 * there is none, so no virtual queue. gq_valid: the ring's state is
+	 * what gq_kind, gq_state_owner's last job left; else the sequence goes
+	 * before the next job. hq_mtx.
+	 */
+	void			*switch_page;
+	u_int			switch_dw;
+	void			*ce_page;	/* rdna2_ce_prepare; ce_dw 0: none */
+	u_int			ce_dw;
+	u_int			switches;	/* sequences written */
+	bool			gq_valid;
+	uint32_t		gq_kind;
+	uint64_t		gq_state_owner;
+	/*
+	 * Whose work the ring ran last: a switch sequence that hangs met what
+	 * that client left, and is charged to it. 0: nobody's since the ring
+	 * was made or the GPU reset. hq_mtx.
+	 */
+	int32_t			gq_blame;
+	uint32_t		gq_blame_uid;
+	u_int			switch_hangs;	/* sequences that stuck the ring */
+	bool			clean_gds;	/* kenv clean_gds, at attach */
+	/*
+	 * GDS holds what was there before attach or a GPU reset, because the job
+	 * that zeroes it failed (gds_owed). With clean_gds the next clean does
+	 * it, or fails. Without, the job is tried once more at the next handover,
+	 * and after a second failure never again (gds_zero_bad), unless a client
+	 * may have a range (gds_reach): then no handover until it works.
+	 */
+	bool			gds_owed;
+	bool			gds_zero_bad;
+	bool			gds_reach;	/* a client VMID may have a GDS range */
+	u_int			gds_zero_failed;
 	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
 	 * by default): excl_owner holds excl_n live client shader queues. hq_mtx.
@@ -225,6 +276,7 @@ struct rdna2_softc {
 	u_int			clean_faults;	/* since attach, for the log */
 	sbintime_t		clean_fault_at[3];
 	bool			clean_owed;
+	u_int			clean_refused_gen; /* gpu_resets + 1 when last said */
 	bool			clean_reset;
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
@@ -245,8 +297,6 @@ struct rdna2_softc {
 	u_int			excl_n;
 	bool			gq_making;
 	struct rdna2_hq		*gq_ring;
-	u_int			gq_users;
-	LIST_HEAD(, rdna2_hq)	gq_vqs;	/* its virtual queues; hq_mtx */
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -254,7 +304,7 @@ struct rdna2_softc {
 	 * in the slot's GART window on its first use and kept until detach,
 	 * so the window never points at freed memory (rdna2_hq.c).
 	 */
-	void			*hq_page[RDNA2_HQ_SLOTS][4];
+	void			*hq_page[RDNA2_HQ_ALL][4];
 	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
 	bool			fe_on;
 	struct cdev		*fe_cdev;
@@ -291,6 +341,7 @@ struct rdna2_softc {
 	 */
 	struct mtx		gl2_mtx;
 	struct sx		kiq_sx;		/* making the KIQ */
+	struct sx		gds_sx;		/* gds_job's page; after reset_sx */
 	u_int			gl2_started;
 	u_int			gl2_done;
 	bool			gl2_busy;
@@ -305,12 +356,28 @@ struct rdna2_softc {
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
 	 */
 	bool			gfxoff_on;
+	bool			gfx_lost;	/* no answer after a wake: no GC again */
+	u_int			pings, ping_max_us;	/* wakes the KIQ answered */
+	u_int			hq_maps, hq_map_us;	/* by the KIQ; slowest */
+	u_int			hq_unmaps, hq_unmap_us;
+	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
+	bool			kiq_mute;	/* TURN_TEST_KIQ: its doorbell skipped */
 	int			gfxoff_cg;	/* clock gating with it */
-	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
+	/*
+	 * The SMU may have GFX powered down: true from attach until it has
+	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
+	 * until the next such answer. A GC register access meanwhile can hang
+	 * the machine (the SMU and fabric are the host CPU's too), so gc_r,
+	 * gc_w and the GFX hub's refuse it (rdna2_gfx_rreg). gfx_sx once
+	 * GFXOFF is on.
+	 */
+	volatile bool		gfx_off;
+	volatile u_int		gfx_refused;	/* accesses refused */
 	u_int			gfx_holds;	/* gfx_sx */
 	struct sx		gfx_sx;
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
+	u_int			gfxoff_allow_skips;	/* a reset was owed */
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
@@ -344,6 +411,7 @@ struct rdna2_softc {
 	u_int			fault_other;	/* another VMID's, left to fe_task */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
+	u_int			spared_jobs;	/* failed ECANCELED: another's reset */
 	uint32_t		charge_uid;	/* the last of either's uid */
 	u_int			gq_close;	/* RDNA2_GQCLOSE_* */
 	sbintime_t		mint_paused_at;	/* 0: not paused */
@@ -516,6 +584,8 @@ struct rdna2_softc {
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
+/* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping). */
+#define RDNA2_INJECT_PING_LOST	0x80000000u
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
  * waves went (rdna2_hq_stop). 0: none yet.
@@ -565,7 +635,12 @@ int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
-int	rdna2_gfxoff_probe(struct rdna2_softc *sc);
+int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+bool	rdna2_reset_owed(struct rdna2_softc *sc);
+bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
+int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
+uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
+void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
 void	rdna2_gfx_put(struct rdna2_softc *sc);
@@ -607,6 +682,7 @@ struct rdna2_hq_own {
 	uint32_t	seq;
 	int32_t		blame;
 	uint32_t	uid;
+	bool		sw;	/* the switch sequence, after that owner's */
 };
 
 /* Submissions lo to hi, both included. */
@@ -644,13 +720,11 @@ struct rdna2_hq {
 	bool		live;
 	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
 	/*
-	 * A client's virtual graphics queue (sc->gq_share): the kernel ring
-	 * its work runs on, else NULL. Its seq is the ring fence of its newest
-	 * submission (hq_mtx); it has no pages, HQD or slot of its own.
+	 * A client's virtual graphics queue (turns or gq_share): the kernel ring
+	 * its work runs on, else NULL. Its fence page, numbers and dead ranges
+	 * are its own, as a hardware queue's are; it has no ring page or HQD.
 	 */
 	struct rdna2_hq	*ring;
-	u_int		ring_gen;	/* sc->gq_gen when it joined the ring */
-	LIST_ENTRY(rdna2_hq) vq_link;	/* sc->gq_vqs, while live */
 	uint32_t	owner_kind;	/* rdna2_fe_q_new's; held: counted in excl_n */
 	uint64_t	owner;
 	bool		held;
@@ -672,12 +746,20 @@ struct rdna2_hq {
 	u_int		ndead;
 	struct rdna2_hq_range dead[RDNA2_HQ_DEAD_N];
 	/*
+	 * Of those, the ones a GPU reset dropped that this queue's account did
+	 * not owe: they read SPARED, not DEAD (rdna2_fe.h). Past
+	 * RDNA2_HQ_DEAD_N ranges the oldest is forgotten and reads DEAD, never
+	 * the reverse. owes: the next GPU reset is this account's doing.
+	 * hq_mtx.
+	 */
+	u_int		nspared;
+	struct rdna2_hq_range spared[RDNA2_HQ_DEAD_N];
+	bool		owes;
+	/*
 	 * Submissions not finished when another queue's stop or reset killed
 	 * the waves of their VMID: their fences still land, and then they read
 	 * failed, never done. Not before: until its fence lands the GPU may
-	 * still run one, and its memory must stay. A virtual queue keeps its
-	 * own, never on the ring: a range may span other clients' numbers. One
-	 * range a kill, given up once older than the job asked about; past
+	 * still run one, and its memory must stay. One range a kill, given up once older than the job asked about; past
 	 * RDNA2_HQ_DEAD_N of them the two oldest merge, which can only fail
 	 * this queue's landed work the front end has not retired. hq_mtx.
 	 */
@@ -696,18 +778,20 @@ struct rdna2_hq {
 	 * and again after (as the old code read it), for the self-test.
 	 */
 	uint32_t	rst_fence_pre, rst_fence_post;
+	uint32_t	eop_was[2];	/* EOP_RPTR, _WPTR found when programmed */
+	uint32_t	eop_made;	/* EOP_RPTR read back once active */
 	/*
 	 * Stopped: the last fence that landed by itself. The queue's state is
 	 * read from here and its own dead range, not from the hardware queue:
 	 * a wave kill at the stop can push the fence past work that never
-	 * finished, and the shared ring may be gone. hq_mtx.
+	 * finished. hq_mtx.
 	 */
 	bool		ended;
 	uint32_t	end_fence;
 };
 uint32_t rdna2_hq_landed(const struct rdna2_hq *q);
-void	rdna2_hq_end(struct rdna2_hq *q, const struct rdna2_hq *hw,
-	    uint32_t fence);
+void	rdna2_hq_end(struct rdna2_hq *q, uint32_t fence);
+int	rdna2_vq_page(struct rdna2_softc *sc, struct rdna2_hq *q, u_int slot);
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_hq_dead_add(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t lo, uint32_t hi);
@@ -720,6 +804,7 @@ int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
 int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
+int	rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us);
 void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -735,6 +820,9 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
+void	rdna2_gds_zero(struct rdna2_softc *sc, const char *when);
+int	rdna2_gds_retry(struct rdna2_softc *sc);
+int	rdna2_gds_word(struct rdna2_softc *sc, uint32_t *v, bool set);
 /*
  * With turns on two MEC slots are set aside: the cleaner's (pipe 3 queue 3),
  * and one only the client node, the compositor's, may take (pipe 2 queue 3),
@@ -750,6 +838,27 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_MARK	0x4	/* a kill marks jobs that wait, too */
 #define RDNA2_TURN_TEST_STUCK	0x8	/* one app's close that kills is stuck */
 #define RDNA2_TURN_TEST_ORDER	0x10	/* the oldest job next, whoever's */
+/* The switch sequence (rdna2_switch.c) without one of its parts. */
+#define RDNA2_TURN_TEST_SW_CONTEXT 0x20
+#define RDNA2_TURN_TEST_SW_REGS	0x40
+#define RDNA2_TURN_TEST_SW_CP	0x80
+#define RDNA2_TURN_TEST_CE	0x100	/* the constant engine's RAM is kept */
+#define RDNA2_TURN_TEST_LATCH	0x200	/* a virtual queue's fault stays */
+#define RDNA2_TURN_TEST_SW_HANG	0x400	/* one switch after an app's work hangs */
+#define RDNA2_TURN_TEST_PERF	0x800	/* a handover leaves the counters on */
+#define RDNA2_TURN_TEST_GDS_FAIL 0x1000	/* rdna2_gds_zero's job is not run */
+#define RDNA2_TURN_TEST_GDS_ONCE 0x2000	/* the first time only */
+#define RDNA2_TURN_TEST_CE_HALT	0x4000	/* the constant engine stays halted */
+#define RDNA2_TURN_TEST_CE_IB	0x8000	/* clients' graphics IBs go to it */
+#define RDNA2_TURN_TEST_KIQ	0x10000	/* one app's unmap: the KIQ is silent */
+int	rdna2_ce_prepare(struct rdna2_softc *sc);
+u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
+int	rdna2_switch_prepare(struct rdna2_softc *sc);
+void	rdna2_switch_free(struct rdna2_softc *sc);
+int	rdna2_switch_put(struct rdna2_softc *sc, const struct rdna2_hq *q);
+uint32_t rdna2_me_cntl(struct rdna2_softc *sc);
+u_int	rdna2_csb_copy(uint32_t *p, u_int cap);
+void	rdna2_hq_fault_unlatch(struct rdna2_softc *sc, u_int vmid);
 u_int	rdna2_turn_log(struct rdna2_softc *sc, struct rdna2_turn_ent *out);
 void	rdna2_turn_check(struct rdna2_softc *sc);
 void	rdna2_turn_run(struct rdna2_softc *sc);
@@ -759,13 +868,16 @@ bool	rdna2_turn_state(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq, int *state);
 void	rdna2_turn_drop(struct rdna2_softc *sc, struct rdna2_hq *q, bool stop);
 void	rdna2_turn_release(struct rdna2_softc *sc, const struct rdna2_hq *q);
-bool	rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q);
+bool	rdna2_turn_beside(struct rdna2_softc *sc, const struct rdna2_hq *q);
+bool	rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q,
+	    bool beside);
 int	rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	    uint32_t dw, u_int vmid, uint32_t *seq);		/* hq_mtx */
 int	rdna2_fe_handover(struct rdna2_softc *sc);
 bool	rdna2_fe_clean_limited(struct rdna2_softc *sc);		/* hq_mtx */
 bool	rdna2_hq_busy(const struct rdna2_hq *q);		/* hq_mtx */
 bool	rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n);
+bool	rdna2_hq_slot_ok(const struct rdna2_softc *sc, u_int slot);
 u_int	rdna2_hq_queues(const struct rdna2_softc *sc);
 int	rdna2_hq_slots_check(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -774,7 +886,10 @@ int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 int	rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq,
 	    struct rdna2_hq *vq);
-bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
+#define RDNA2_FENCE_NONE	0
+#define RDNA2_FENCE_WAIT	1
+#define RDNA2_FENCE_REFUSE	2
+int	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);
 int	rdna2_clean_prepare(struct rdna2_softc *sc);
@@ -792,7 +907,8 @@ uint64_t rdna2_ban_until_ns(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 /* q's waves were killed (a hang, or its close) and no GPU reset is owed for
  * it: counted, and past RDNA2_KILL_FREE a minute charged. hq_mtx. */
-void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
+void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q,
+	    bool beside);
 /*
  * A copy queue's work hung the copy engine. Reset (wedged false): charged
  * now to the queue's jail and uid, if minted. Wedged: the GFX reset it
@@ -801,6 +917,12 @@ void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
 void	rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 	    bool wedged);
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
+/* Of a dead one: dropped by a GPU reset another account (or no one) owed? */
+bool	rdna2_hq_spared(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t seq);
+/* One account, as bans see it: the same jail or uid; jail 0 only by both. */
+bool	rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
+	    uint32_t uid_b);
 bool	rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);
@@ -882,6 +1004,30 @@ static inline void
 rdna2_wreg(struct rdna2_softc *sc, bus_size_t off, uint32_t v)
 {
 	bus_write_4(sc->regs, off, v);
+}
+
+/*
+ * GC registers go through these: nothing reaches the bus while GFX may be
+ * powered down. A refused read is all ones, as from a device that is gone.
+ */
+static inline uint32_t
+rdna2_gfx_rreg(struct rdna2_softc *sc, bus_size_t off)
+{
+	if (__predict_false(sc->gfx_off)) {
+		rdna2_gfx_refused_say(sc, off, false);
+		return (0xffffffff);
+	}
+	return (rdna2_rreg(sc, off));
+}
+
+static inline void
+rdna2_gfx_wreg(struct rdna2_softc *sc, bus_size_t off, uint32_t v)
+{
+	if (__predict_false(sc->gfx_off)) {
+		rdna2_gfx_refused_say(sc, off, true);
+		return;
+	}
+	rdna2_wreg(sc, off, v);
 }
 
 #endif

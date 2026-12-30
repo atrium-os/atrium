@@ -116,9 +116,12 @@ emit_write(uint32_t *ring, u_int *w, uint64_t addr, uint32_t v)
 	ring[(*w)++] = v;
 }
 
-/* MEC1 (compute), pipe 0, queue 0: the HQD registers, by GRBM_GFX_CNTL. */
+/*
+ * MEC1 (compute), pipe 3, queue 0: the HQD registers, by GRBM_GFX_CNTL. Not
+ * pipe 0, whose queue 0 is the KIQ: the fault levels leave their queue hung.
+ */
 #define MEC_ME			1
-#define MEC_PIPE		0
+#define MEC_PIPE		3
 #define MEC_QUEUE		0
 #define CP_EOP_GART		0x00102000ull
 #define CP_MQD_GART		0x00103000ull
@@ -191,6 +194,10 @@ rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid)
  * owner put there the next would read. At attach and after every GPU reset,
  * before a client can run. A range that does not read back closed fails the
  * caller. The registers are not selected by GRBM_GFX_CNTL.
+ *
+ * gds_reach says whether a client may have a range. Whoever gives one out
+ * must go through rdna2_gds_open: while it is set, no owner follows another
+ * until GDS has been zeroed (rdna2_gds_retry).
  */
 int
 rdna2_gds_close(struct rdna2_softc *sc)
@@ -202,6 +209,7 @@ rdna2_gds_close(struct rdna2_softc *sc)
 	if ((sc->inject & RDNA2_INJECT_GDS_OPEN) != 0) {
 		device_printf(sc->dev, "gds: inject: clients' ranges left as "
 		    "the reset gave them\n");
+		sc->gds_reach = true;
 		return (0);
 	}
 	for (v = 1; v < 16; v++) {
@@ -221,6 +229,7 @@ rdna2_gds_close(struct rdna2_softc *sc)
 		    "size %#x gws %#x oa %#x\n", v, base, size, gws, oa);
 		err = EIO;
 	}
+	sc->gds_reach = err != 0;
 	return (err);
 }
 
@@ -230,6 +239,7 @@ rdna2_gds_open(struct rdna2_softc *sc, u_int vmids)
 {
 	u_int v;
 
+	sc->gds_reach = true;
 	for (v = 1; v < 16; v++) {
 		if ((vmids & (1u << v)) == 0)
 			continue;
@@ -497,10 +507,12 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	gc_w(sc, 0x0da0, (gc_r(sc, 0x0da0) & ~0xffu) | 0xff);
 	mec_report(sc, "before");
 
-	/* gfx_v10_0_kiq_setting: tell RLC which queue is the KIQ. */
-	v = rdna2_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
-	rdna2_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v | (MEC_ME << 5) |
-	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
+	/* gfx_v10_0_kiq_setting: tell RLC which queue is the KIQ, if none is. */
+	if (sc->kiq == NULL) {
+		v = rdna2_gfx_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
+		rdna2_gfx_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v |
+		    (MEC_ME << 5) | (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
+	}
 
 	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
 	mtx_lock(&sc->hq_mtx);
@@ -546,7 +558,8 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 
 	/* gfx_v10_0_set_compute_eop_interrupt_state(1, 0, enable). */
 	if (level >= 3)
-		gc_w(sc, CP_ME1_PIPE0_INT_CNTL, gc_r(sc, CP_ME1_PIPE0_INT_CNTL) |
+		gc_w(sc, CP_ME1_PIPE0_INT_CNTL + MEC_PIPE,
+		    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + MEC_PIPE) |
 		    TIME_STAMP_INT_ENABLE);
 
 	/* gfx_v10_0_cp_compute_enable(true). */
@@ -683,7 +696,7 @@ vmt_clear_out(u_int k)
 
 /*
  * Stage 5b (level 6, after the level-5 control): two queues of their own
- * (rdna2_hq.c), queue A on pipe 0 and queue B on pipe 1. B runs VM B's
+ * (rdna2_hq.c), queue A on pipe 2 and queue B on pipe 1. B runs VM B's
  * faulting IB and A runs VM A's clean one at the same time: A's fence
  * lands, B's does not, and GCVM names VMID 2. Then B alone is reset; after
  * that B runs VM B's clean IB and A runs on, with no fault and no whole-GPU
@@ -701,7 +714,7 @@ rdna2_hq_test(struct rdna2_softc *sc)
 
 	if (vmt[0].vm.vmid == 0 || vmt[1].vm.vmid == 0)
 		return (ENXIO);
-	if ((err = rdna2_hq_create(sc, qa, 0, 1)) != 0 ||
+	if ((err = rdna2_hq_create(sc, qa, 2, 0)) != 0 ||
 	    (err = rdna2_hq_create(sc, qb, 1, 0)) != 0) {
 		device_printf(sc->dev, "hq: queue create: %d\n", err);
 		return (err);

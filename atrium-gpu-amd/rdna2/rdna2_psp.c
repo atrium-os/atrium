@@ -519,10 +519,36 @@ rdna2_psp_reload(struct rdna2_softc *sc)
 	return (err);
 }
 
+/*
+ * Was the PSP's last ring command a destroy? The driver sends one only with GFX
+ * held on: at a detach, and for a moment in a bring-up or recovery. A cold start
+ * and a guest powered off without a detach read otherwise. No GC access.
+ */
+bool
+rdna2_psp_ring_gone(struct rdna2_softc *sc)
+{
+	uint64_t byte;
+	uint32_t v;
+
+	return (rdna2_reg(&sc->ip.mp0, 0, PSP_C2PMSG_64, &byte) &&
+	    rdna2_read_any(sc, byte, &v) &&
+	    (v & (PSP_TOS_RESP | 0xff0000u)) ==
+	    (PSP_TOS_RESP | PSP_CTRL_DESTROY_RINGS));
+}
+
 /* Leave the PSP as the platform left it: no ring of ours. */
 void
 rdna2_psp_stop(struct rdna2_softc *sc)
 {
+	/*
+	 * With GFX possibly down the ring stays: a destroyed one tells the next
+	 * attach that GC registers are safe to touch (rdna2_psp_ring_gone).
+	 */
+	if (sc->psp_ring && sc->gfx_off) {
+		device_printf(sc->dev, "psp: GFX may be down; the ring is left "
+		    "for the next attach to see\n");
+		sc->psp_ring = false;
+	}
 	if (sc->psp_ring && sc->tmr_set)
 		(void)psp_destroy_tmr(sc);
 	if (sc->psp_ring) {

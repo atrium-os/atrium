@@ -69,7 +69,6 @@
 #define GL2C_PERFCOUNTER1_LO	0x3382
 #define GL2C_PERFCOUNTER0_SELECT 0x3b80
 #define GL2C_PERFCOUNTER1_SELECT 0x3b82
-#define CP_PERFMON_CNTL		0x3808
 #define RLC_PERFMON_CLK_CNTL	0x3ce4
 #define GL2C_SEL_REQ		0x3
 #define GL2C_SEL_MISS		0x2b
@@ -202,7 +201,7 @@ gl2t_run(struct rdna2_softc *sc, struct gl2t_vm *v, u_int dw, bool wait)
 		st = rdna2_fe_q_state(sc, v->q, seq);
 		if (st == RDNA2_FE_CQ_DONE)
 			return (0);
-		if (st == RDNA2_FE_CQ_DEAD)
+		if (st == RDNA2_FE_CQ_DEAD || st == RDNA2_FE_CQ_SPARED)
 			return (EIO);
 		pause("rdna2gt", 1);
 	}

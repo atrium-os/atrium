@@ -103,6 +103,23 @@
  *          with kenv gfx_share 1: the shared ring's last client);
  *   hangother: a graphics queue closed under an endless job, then another
  *          account's: its job runs and it is not charged;
+ *   copyspare: (kenv copy 1, turns 0, turns_test 8) copies of two accounts in
+ *          flight at a GPU reset the first owes: EIO and ECANCELED;
+ *   copyhang: (kenv copy 1, inject 16) the same for a hung copy engine, with
+ *          the culprit's copies as the control: EIO;
+ *   killbusy: (turns 0) SI_STOPS busy apps killed; counts the stops that did
+ *          not take; wakejob: (kenv gfxoff 1) counts first jobs that fail
+ *          after GFX was off;
+ *   wakefirst: (kenv gfxoff 1) the first compute job since an attach;
+ *   idlejob: (kenv gfxoff 0) kernel GDS jobs after idle gaps of 0.1 ms to
+ *          1 s: every fence lands and GDS keeps its word. SI_IDLE_N of each
+ *          gap, 20 if not set; SI_IDLE_BAD=1 expects a wrong word (the
+ *          control: idlejob-kept must fail);
+ *   handtime: (turns 0) what a change of owner costs, SI_HANDS of them;
+ *   gdsblock: (turns 0, turns_test 0x1000) a GDS that is never zeroed, with
+ *          the clients' ranges closed, or open (inject 0x2000);
+ *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
+ *          the stops that did not take;
  *   stuckclose: (inject 0x1000000 or 0x2000000; SI_CLOSE_WANT the
  *          RDNA2_GQCLOSE_* bits, 35 or 37) as hangother, but the close
  *          leaves a GPU reset owed: one reset, charged to A alone. With
@@ -1223,9 +1240,9 @@ hang_close(int fd, uint32_t family, const char *what)
 /*
  * kenv excl=0 gfx_share=1, inject 0x400008: A's endless job on the shared
  * ring, B's behind it, both minted. A's hang resets the ring; that fails
- * too, and the fence was pushed past both jobs just before the wave
- * kill (0x400000). B's job never ran, so it must read EIO, not done, after
- * the GPU reset. The control 0xc00008 takes the fence from after the kill:
+ * too, and each fence is pushed past the jobs before the GPU reset
+ * (0x400000). B's job never ran, so it must read ECANCELED, not done, after
+ * that reset. The control 0xc00008 takes the fences from after the push:
  * there B's job reads done.
  */
 static int
@@ -1260,7 +1277,8 @@ ring_fail(void)
 	    "was reset", "gpu_resets %ld -> %ld", r0, r1);
 	check(ra == EIO, "ringfail: A's endless job fails", "%s", ra == 0 ?
 	    "DONE" : strerror(ra));
-	check(rb == EIO, "ringfail: B's job, dropped behind it, fails", "%s",
+	check(rb == ECANCELED, "ringfail: B's job, dropped behind it, fails as "
+	    "another account's doing", "%s",
 	    rb == 0 ? "DONE" : strerror(rb));
 	cl_close(&a);
 	cl_close(&b);
@@ -1922,6 +1940,10 @@ gfx_hang(int fault)
  */
 #define UID_T		60100u
 
+/* SI_TURN_FAMILY=gfx: the turn modes' queues are graphics queues. */
+static uint32_t tc_family = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+static int gfx_turn_modes(const char *mode);
+
 static void
 cl_none(struct cl *c)
 {
@@ -1929,7 +1951,7 @@ cl_none(struct cl *c)
 	c->dev = c->vm = c->q = c->so = c->code = c->ib = c->dst = -1;
 }
 
-/* A minted client of `uid` (0: the client node) with a compute queue. */
+/* A minted client of `uid` (0: the client node) with a tc_family queue. */
 static int
 tc_open(struct cl *c, uint32_t uid)
 {
@@ -1938,7 +1960,7 @@ tc_open(struct cl *c, uint32_t uid)
 	cl_none(c);
 	if (d < 0)
 		return (errno);
-	if (cl_open(c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+	if (cl_open(c, d, tc_family) != 0) {
 		r = errno;
 		cl_close(c);
 		if (uid != 0)
@@ -2041,7 +2063,9 @@ turn_leak(void)
  * "fault" it stores to an unmapped address; "close" its queue is closed under
  * it; "reset" (kenv turns_test 8) the same, and the close leaves a GPU reset owed;
  * "hang" B's job comes in the last moments of A's 4 s hang, so the hang check
- * finds it with somebody waiting: the one kill that is charged at once.
+ * finds it with somebody waiting: the one kill that is charged at once;
+ * "ring" (SI_TURN_FAMILY=gfx, inject 8) the kill leaves the waves, so the shared
+ * ring is stuck: one GPU reset, charged to A, and B's waiting job runs after it.
  */
 static void
 turn_wrong(const char *how, uint32_t uid)
@@ -2054,6 +2078,7 @@ turn_wrong(const char *how, uint32_t uid)
 	const int fault = strcmp(how, "fault") == 0;
 	const int reset = strcmp(how, "reset") == 0;
 	const int hang = strcmp(how, "hang") == 0;
+	const int ring = strcmp(how, "ring") == 0;
 	const struct kind *k0;
 	long r0, r1, c0, c1, h0, h1, o0, o1, ms = -1;
 	int r, ja = -1, jb = -1, jn = -1, mint, want, wreset, ok;
@@ -2082,7 +2107,7 @@ turn_wrong(const char *how, uint32_t uid)
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	if (r == 0)
 		r = cl_pass(&b, 1, 0x7a220003u, 0);
-	if (r == 0 && !limit && !comp && !fault && !hang) {
+	if (r == 0 && !limit && !comp && !fault && !hang && !ring) {
 		close(a.q);
 		a.q = -1;
 	}
@@ -2101,8 +2126,8 @@ turn_wrong(const char *how, uint32_t uid)
 	tc_close(&b);
 	/* limit: 250 ms, the 100 ms tick, the kill and a clean. */
 	want = comp ? env_int("SI_TURN_COMP_WANT", 450) : limit ?
-	    env_int("SI_TURN_WANT", 600) : reset ? 3000 : 1500;
-	wreset = reset ? 1 : 0;
+	    env_int("SI_TURN_WANT", 600) : reset || ring ? 3000 : 1500;
+	wreset = reset || ring ? 1 : 0;
 	printf("RESULT: turn%s: setup %d; A's job %d, B's %d after %ld ms (at "
 	    "most %d), B's next %d; gpu_resets +%ld, hang_kills +%ld, overruns "
 	    "+%ld, charges +%ld, A's mint %d\n", how, r, ja, jb, ms, want, jn,
@@ -2113,16 +2138,17 @@ turn_wrong(const char *how, uint32_t uid)
 	snprintf(tok, sizeof(tok), "turn%s-b", how);
 	gate(tok, ok);
 	ok = r == 0 && r0 >= 0 && r1 - r0 == wreset &&
-	    ja == (limit || comp || fault || hang ? EIO : ECANCELED);
+	    ja == (limit || comp || fault || hang || ring || reset ? EIO :
+	    ECANCELED);	/* reset: its own reset dropped it before the close did */
 	check(ok, "turns: A's job fails, never done, with the GPU resets meant",
 	    "%s: %d, +%ld", how, ja, r1 - r0);
 	snprintf(tok, sizeof(tok), "turn%s-a", how);
 	gate(tok, ok);
 	/* Charged at once: a 4 s hang with others waiting, or a reset owed. */
-	if (hang || reset)
+	if (hang || reset || ring)
 		ok = c1 == c0 + 1 && mint == EBUSY &&
 		    dev_sysctl("charge_uid") == (long)uid &&
-		    h1 - h0 == (reset ? 0 : 1);
+		    h1 - h0 == (reset || ring ? 0 : 1);
 	else
 		ok = c1 == c0 && mint == 0 && h1 == h0 + 1 &&
 		    o1 - o0 == (limit || comp ? 1 : 0);
@@ -2213,7 +2239,7 @@ turn_sib(void)
 		cl_none(&b);
 		if ((r = tc_open(&a, UID_T + 94 + 2 * k)) == 0 &&
 		    (r = tc_open(&b, UID_T + 95 + 2 * k)) == 0)
-			r = sib_open(&a, &s, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+			r = sib_open(&a, &s, tc_family);
 		if (r == 0 && cl_clear(&a) != 0)
 			r = errno;
 		/* They share the IB: the endless job must have started. */
@@ -2292,7 +2318,7 @@ static int
 turn_order(int comp, uint32_t u, int n)
 {
 	struct turn_ent e[256];
-	uint32_t seq[32] = { 0 };
+	uint32_t seq[64] = { 0 };	/* virtual queues follow the hardware's */
 	size_t len = sizeof(e);
 	uint64_t app = 0, a;
 	int i, m;
@@ -2302,7 +2328,7 @@ turn_order(int comp, uint32_t u, int n)
 		return (-2);
 	for (i = 0; i < 3 * n; i++) {
 		a = e[m + i].acct;
-		if (e[m + i].slot >= 32 || (i > 0 && e[m + i].no !=
+		if (e[m + i].slot >= 64 || (i > 0 && e[m + i].no !=
 		    e[m + i - 1].no + 1))
 			return (-2);
 		if (seq[e[m + i].slot] != 0 && e[m + i].seq !=
@@ -2511,13 +2537,15 @@ turn_overlap(void)
 
 /*
  * The slots with turns on: 16, less the kernel's, the cleaner's and the one
- * kept for the client node. So two apps get 13 between them and then EBUSY, the
+ * kept for the client node. So two apps get 10 between them and then EBUSY, the
  * node still gets its queue and runs a job on it, and there is no GPU reset.
+ * Graphics queues: 16 virtual ones, one kept for the node, so 15.
  */
 static void
 turn_slots(void)
 {
 	long r0 = dev_sysctl("gpu_resets"), r1;
+	const int all = tc_family == ATRIUM_GPU_QUEUE_FAMILY_GFX ? 15 : 10;
 	int i, k, n = 0, r, e = 0, jobs = 0, node, more, ok;
 	struct cl a[2], s[20], c, d;
 
@@ -2530,8 +2558,7 @@ turn_slots(void)
 		jobs += cl_pass(&a[k], 1, 0, 1) == 0;
 	for (n = 0; r == 0 && n < 20; n++) {
 		k = n >= 7;		/* 8 queues each at most */
-		if ((e = sib_open(&a[k], &s[n],
-		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)) != 0)
+		if ((e = sib_open(&a[k], &s[n], tc_family)) != 0)
 			break;
 		jobs += cl_pass(&s[n], 1, 0, 1) == 0;
 	}
@@ -2552,7 +2579,7 @@ turn_slots(void)
 	printf("RESULT: turnslots: setup %d; two apps had %d queues, %d ran a "
 	    "job, the next %d; the client node's then %d, a third app's %d; "
 	    "gpu_resets +%ld\n", r, n + 2, jobs, e, node, more, r1 - r0);
-	ok = r == 0 && n + 2 == 13 && jobs == 13 && e == EBUSY && node == 0 &&
+	ok = r == 0 && n + 2 == all && jobs == all && e == EBUSY && node == 0 &&
 	    more == EBUSY && r0 >= 0 && r1 == r0;
 	check(ok, "turnslots: apps can't take the client node's slot", NULL);
 	gate("turnslots", ok);
@@ -2601,6 +2628,10 @@ turn_time(void)
 static int
 turn_modes(const char *mode)
 {
+	const char *fam = getenv("SI_TURN_FAMILY");
+
+	if (fam != NULL && strcmp(fam, "gfx") == 0)
+		tc_family = ATRIUM_GPU_QUEUE_FAMILY_GFX;
 	if (strcmp(mode, "turnleak") == 0)
 		turn_leak();
 	else if (strcmp(mode, "turnlimit") == 0)
@@ -2613,6 +2644,8 @@ turn_modes(const char *mode)
 		turn_wrong("close", UID_T + 16);
 	else if (strcmp(mode, "turnreset") == 0)
 		turn_wrong("reset", UID_T + 18);
+	else if (strcmp(mode, "turnring") == 0)
+		turn_wrong("ring", UID_T + 22);
 	else if (strcmp(mode, "turnhang") == 0)
 		turn_wrong("hang", UID_T + 20);
 	else if (strcmp(mode, "turndodge") == 0)
@@ -2635,15 +2668,86 @@ turn_modes(const char *mode)
 		turn_slots();
 	else if (strcmp(mode, "turntime") == 0)
 		turn_time();
-	else
+	else if (!gfx_turn_modes(mode))
 		return (0);
 	printf("si_leftover %s: %s\n", mode, bad ? "FAIL" : inconclusive ?
 	    "INCONCLUSIVE" : "PASS");
 	return (1);
 }
 
+static int
+us_cmp(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return (x < y ? -1 : x > y);
+}
+
 /*
- * Every compute slot there is (SI_SLOTS, 15): each queue runs a job, one more
+ * (turns 0) What a change of owner costs an app: two accounts in turn make a
+ * queue (the cleaner runs), run one job and close it. Times only; it runs on
+ * main's driver too. SI_HANDS changes, 100 if not set.
+ */
+static void
+hand_time(void)
+{
+	int n = env_int("SI_HANDS", 100), i, d[2], r = 0, waits = 0;
+	struct timespec t0, t1, t2;
+	double *op, *all;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	if (n < 1)
+		n = 1;
+	op = calloc(n, sizeof(*op));
+	all = calloc(n, sizeof(*all));
+	d[0] = mint_uid(UID_T + 90);
+	d[1] = mint_uid(UID_T + 91);
+	if (op == NULL || all == NULL || d[0] < 0 || d[1] < 0)
+		r = ENXIO;
+	for (i = 0; i < n && r == 0; i++) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while (cl_open(&c, d[i & 1], ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
+		    != 0) {
+			r = errno;
+			cl_close(&c);
+			if (r != EUSERS || ++waits > 1000)
+				break;
+			r = 0;
+			usleep(100);
+		}
+		if (r != 0)
+			break;
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		r = cl_pass(&c, 1, 0, 1);
+		cl_close(&c);
+		clock_gettime(CLOCK_MONOTONIC, &t2);
+		op[i] = (t1.tv_sec - t0.tv_sec) * 1e6 +
+		    (t1.tv_nsec - t0.tv_nsec) / 1e3;
+		all[i] = (t2.tv_sec - t0.tv_sec) * 1e6 +
+		    (t2.tv_nsec - t0.tv_nsec) / 1e3;
+	}
+	if (r == 0) {
+		qsort(op, n, sizeof(*op), us_cmp);
+		qsort(all, n, sizeof(*all), us_cmp);
+		printf("RESULT: handtime: %d changes of owner, %d waits; opening "
+		    "%.0f us median, %.0f longest; open, job and close %.0f us "
+		    "median, %.0f longest\n", n, waits, op[n / 2], op[n - 1],
+		    all[n / 2], all[n - 1]);
+	} else
+		printf("RESULT: handtime: change %d: error %d\n", i, r);
+	check(r == 0, "handtime ran", NULL);
+	gate("handtime", r == 0);
+	free(op);
+	free(all);
+	for (i = 0; i < 2; i++)
+		if (d[i] >= 0)
+			close(d[i]);
+}
+
+/*
+ * Every compute slot there is (SI_SLOTS, 12): each queue runs a job, one more
  * is refused with EBUSY and no GPU reset, and a slot given back is usable
  * again. Before the fix the 16th cost a reset charged to no one.
  */
@@ -2982,7 +3086,7 @@ gds_hang(void)
 static void
 slots(void)
 {
-	const int want = env_int("SI_SLOTS", 15);
+	const int want = env_int("SI_SLOTS", 12);
 	long r0 = dev_sysctl("gpu_resets"), r1;
 	int i, n, e = 0, jobs = 0, again = -1, ok;
 	struct cl s[20];
@@ -3696,7 +3800,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, idlejob, handtime, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -3811,6 +3915,9 @@ g_f(float f)
 	memcpy(&u, &f, 4);
 	return (u);
 }
+
+/* 1: the draw has the predicate bit, so predication left on applies to it. */
+static uint32_t g_pred;
 
 /*
  * One draw: VS at vs_va (vs_vgprs, exporting `params` parameters, user
@@ -3966,7 +4073,7 @@ g_build(struct gx *g, uint32_t *w, uint64_t vs_va, u_int vs_vgprs,
 	g_put(&p, 4);				/* DI_PT_TRILIST */
 	g_put(&p, G_PKT3(0x2fu, 1));		/* NUM_INSTANCES */
 	g_put(&p, 1);
-	g_put(&p, G_PKT3(0x2du, 2));		/* DRAW_INDEX_AUTO */
+	g_put(&p, G_PKT3(0x2du, 2) | g_pred);	/* DRAW_INDEX_AUTO */
 	g_put(&p, 3);
 	g_put(&p, 2);
 	return (p.n);
@@ -4054,6 +4161,31 @@ gx_compute(struct gx *g, int writer, uint32_t mark)
 	return (r);
 }
 
+/* Submit `n` dwords of `ib` on the client's queue; 0 or an errno. */
+static int
+gx_ib(struct gx *g, const uint32_t *ib, u_int n)
+{
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+
+	if (n > G_IB_DW)
+		return (E2BIG);
+	if (bo_xfer(g->c.dev, g->gib, __DECONST(void *, ib), n * 4, 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = g->gib_va;
+	s.blob_size = n * 4;
+	pt.syncobj_fd = g->c.so;
+	pt.value = ++g->c.value;
+	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(g->c.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (0);
+}
+
 /*
  * 'w' the writer (VS and PS), 'L' it with 32 KiB of the PS's LDS too, 'A'
  * it with the PS reading all 32 parameters (SPI puts them in its LDS), 'v'
@@ -4061,10 +4193,8 @@ gx_compute(struct gx *g, int writer, uint32_t mark)
  * writer's VS (its own 32 parameters the marker: the positive control).
  */
 static int
-gx_draw(struct gx *g, int what, uint32_t mark)
+gx_draw_start(struct gx *g, int what, uint32_t mark)
 {
-	struct atrium_gpu_queue_submit s;
-	struct atrium_gpu_syncobj_point pt;
 	uint32_t ib[G_IB_DW];
 	u_int n;
 
@@ -4082,22 +4212,15 @@ gx_draw(struct gx *g, int what, uint32_t mark)
 		n = g_build(g, ib, g->gcode_va + G_VSR, 16, 1, 0,
 		    g->gcode_va + (what == 'v' ? G_PSR : G_PSP),
 		    what == 'v' ? 0 : 32, G_CAP, 0);
-	if (n > G_IB_DW)
-		return (E2BIG);
-	if (bo_xfer(g->c.dev, g->gib, ib, n * 4, 0, 1) != 0)
-		return (errno);
-	memset(&s, 0, sizeof(s));
-	memset(&pt, 0, sizeof(pt));
-	s.struct_size = sizeof(s);
-	s.blob_va = g->gib_va;
-	s.blob_size = n * 4;
-	pt.syncobj_fd = g->c.so;
-	pt.value = ++g->c.value;
-	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
-	s.out_dep_count = 1;
-	if (ioctl(g->c.q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
-		return (errno);
-	return (cl_wait(&g->c, 5000));
+	return (gx_ib(g, ib, n));
+}
+
+static int
+gx_draw(struct gx *g, int what, uint32_t mark)
+{
+	int r = gx_draw_start(g, what, mark);
+
+	return (r != 0 ? r : cl_wait(&g->c, 5000));
 }
 
 /*
@@ -4390,6 +4513,2139 @@ g_cases(void)
 	g_param_positive();
 	g_draw_reader(1, 1, 'p');
 	g_draw_reader(0, rounds, 'p');
+}
+
+/*
+ * --- drawing by turns (design note §9.5 items 1, 1b, 4 and 5, §9.8) ---
+ */
+#define G_BLANK		0x55555555u	/* the target before a draw */
+
+/* A minted client of `uid` that draws. */
+static int
+tg_open(struct gx *g, uint32_t uid)
+{
+	int d = mint_uid(uid), r;
+
+	memset(g, 0, sizeof(*g));
+	cl_none(&g->c);
+	g->gcode = g->gib = g->gdst = g->cb = g->cq = -1;
+	if (d < 0)
+		return (errno);
+	if (gx_open(g, d, 0) != 0) {
+		r = errno;
+		gx_close(g);
+		close(d);
+		g->c.dev = -1;
+		return (r);
+	}
+	return (0);
+}
+
+static void
+tg_close(struct gx *g)
+{
+	int d = g->c.dev;
+
+	gx_close(g);
+	if (d >= 0)
+		close(d);
+	g->c.dev = -1;
+}
+
+/*
+ * What one 'q' draw left: the marker's words, those not 0, all words of its
+ * waves, and the target's pixels. Every covered pixel stores its 128 registers,
+ * all the marker. A wave's other lanes store nothing and read 0, and how many
+ * there are is the packing's: `words` is more than G_HITS and says nothing.
+ */
+#define G_HITS		((long)G_W * G_H * 128)
+struct g_seen {
+	long hits, nz, words, px;
+	uint32_t at[G_CB / 4 / 32];	/* which pixels, a bit each */
+};
+
+static int
+tg_blank(struct gx *g)
+{
+	uint32_t *w;
+	size_t i;
+	int r;
+
+	if (gx_clear(g) != 0 || (w = malloc(G_CB)) == NULL)
+		return (EIO);
+	for (i = 0; i < G_CB / 4; i++)
+		w[i] = G_BLANK;
+	r = bo_xfer(g->c.dev, g->cb, w, G_CB, 0, 1) != 0 ? errno : 0;
+	free(w);
+	return (r);
+}
+
+static int
+tg_seen(struct gx *g, uint32_t mark, struct g_seen *n)
+{
+	struct cus m = { { 0 } };
+	uint32_t *w;
+	size_t i;
+
+	memset(n, 0, sizeof(*n));
+	if ((n->hits = gx_count(g, 128, mark, &n->words, &n->nz, &m)) < 0 ||
+	    (w = malloc(G_CB)) == NULL)
+		return (EIO);
+	if (bo_xfer(g->c.dev, g->cb, w, G_CB, 0, 0) != 0) {
+		free(w);
+		return (EIO);
+	}
+	for (i = 0; i < G_CB / 4; i++)
+		if (w[i] != G_BLANK) {
+			n->px++;
+			n->at[i / 32] |= 1u << (i % 32);
+		}
+	free(w);
+	return (0);
+}
+
+/* The reference's pixels, each with all its words this draw's, and no others. */
+static int
+tg_exact(const struct g_seen *n, const struct g_seen *ref)
+{
+	return (n->hits == G_HITS && n->nz == G_HITS && n->px == ref->px &&
+	    memcmp(n->at, ref->at, sizeof(n->at)) == 0);
+}
+
+/* One draw by a client alone, and what it leaves: the reference. */
+static int
+tg_ref(struct gx *g, uint32_t mark, struct g_seen *ref)
+{
+	int r;
+
+	memset(ref, 0, sizeof(*ref));
+	if ((r = tg_blank(g)) == 0 && (r = gx_draw(g, 'q', mark)) == 0)
+		r = tg_seen(g, mark, ref);
+	if (r == 0 && (ref->px == 0 || !tg_exact(ref, ref)))
+		r = ENOATTR;
+	if (r != 0)
+		printf("RESULT: the reference draw: error %d (%d: it ran, and "
+		    "is not whole): %ld words the marker, %ld not 0, of %ld (want "
+		    "%ld); %ld pixels\n", r, ENOATTR, ref->hits, ref->nz,
+		    ref->words, G_HITS, ref->px);
+	return (r);
+}
+
+/*
+ * Three accounts draw, all three submitted before any is waited for, over and
+ * over: every draw is exact, in order (the driver's log: each queue's numbers
+ * rise by one, no job left out), and none ran with another's on the hardware.
+ */
+static void
+turn_draw(void)
+{
+	int rounds = env_int("SI_TURN_DRAWS", 50), i, k, r = 0, exact = 0, ok;
+	long r0 = dev_sysctl("gpu_resets"), o0 = dev_sysctl("turn_overlap");
+	long s0 = dev_sysctl("switches"), s1, o1, r1;
+	struct turn_ent e[256];
+	uint32_t seq[64] = { 0 };
+	size_t len = sizeof(e);
+	struct g_seen ref, n;
+	struct gx g[3];
+	uint32_t mark;
+	int order = 1, m, from;
+
+	for (k = 0; k < 3; k++)
+		cl_none(&g[k].c);
+	for (k = 0; k < 3 && r == 0; k++)
+		r = tg_open(&g[k], UID_T + 110 + k);
+	if (r == 0)
+		r = tg_ref(&g[0], 0x1e700000u, &ref);
+	for (i = 0; i < rounds && r == 0; i++) {
+		for (k = 0; k < 3 && r == 0; k++)
+			r = tg_blank(&g[k]);
+		for (k = 0; k < 3 && r == 0; k++)
+			r = gx_draw_start(&g[k], 'q', 0x1e700000u |
+			    (uint32_t)(i + 1) << 8 | (uint32_t)(k + 1) << 5);
+		for (k = 0; k < 3 && r == 0; k++) {
+			mark = 0x1e700000u | (uint32_t)(i + 1) << 8 |
+			    (uint32_t)(k + 1) << 5;
+			if ((r = cl_wait(&g[k].c, 10000)) == 0 &&
+			    (r = tg_seen(&g[k], mark, &n)) == 0)
+				exact += tg_exact(&n, &ref);
+		}
+	}
+	s1 = dev_sysctl("switches");
+	o1 = dev_sysctl("turn_overlap");
+	r1 = dev_sysctl("gpu_resets");
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.turn_log", e, &len, NULL,
+	    0) != 0)
+		order = 0;
+	m = order ? (int)(len / sizeof(e[0])) : 0;
+	from = m > 3 * rounds ? m - 3 * rounds : 0;
+	order = order && m >= 3 * rounds;
+	for (i = from; i < m && order; i++) {
+		if (e[i].slot >= 64 || (i > from && e[i].no != e[i - 1].no + 1) ||
+		    (seq[e[i].slot] != 0 && e[i].seq != seq[e[i].slot] + 1))
+			order = 0;
+		else
+			seq[e[i].slot] = e[i].seq;
+	}
+	for (k = 0; k < 3; k++)
+		if (g[k].c.dev >= 0)
+			tg_close(&g[k]);
+	printf("RESULT: turndraw: error %d, %d of %d draws exact (%ld pixels, "
+	    "%ld words each, the first in %ld), the log %s; switches +%ld, "
+	    "overlap +%ld, gpu_resets +%ld\n", r, exact, 3 * rounds,
+	    r ? 0 : ref.px, r ? 0 : ref.hits, r ? 0 : ref.words,
+	    order ? "in order" : "out of order", s1 - s0,
+	    o1 - o0, r1 - r0);
+	ok = r == 0 && exact == 3 * rounds;
+	check(ok, "turndraw: three accounts' draws are all exact", NULL);
+	gate("turndraw-exact", ok);
+	ok = r == 0 && order && o0 >= 0 && o1 == o0 && r0 >= 0 && r1 == r0;
+	check(ok, "turndraw: in order, one owner at a time", NULL);
+	gate("turndraw-order", ok);
+	ok = r == 0 && s0 >= 0 && s1 - s0 >= 3L * rounds - 2;
+	check(ok, "turndraw: the state is put back at every handover", "+%ld",
+	    s1 - s0);
+	gate("turndraw-switches", ok);
+}
+
+/* State one owner can leave, by the part of the switch that clears it. */
+static const struct {
+	const char *name;
+	uint32_t reg;
+	int part;		/* 0 context, 1 SH and uconfig */
+} g_left[] = {
+	{ "line-stipple-scale", 0x28828u, 0 },
+	{ "point-x-rad", 0x287d4u, 0 },
+	{ "ps-user-data-31", 0xb0acu, 1 },
+	{ "gs-user-data-31", 0xb2acu, 1 },
+	{ "compute-user-data-15", 0xb93cu, 1 },
+	{ "scratch-0", 0x30100u, 1 },
+	{ "instance-base", 0x30968u, 1 },
+	{ "user-vgpr-1", 0x30970u, 1 },
+};
+#define G_NLEFT		(sizeof(g_left) / sizeof(g_left[0]))
+#define G_LEFT_MARK	0x3e5a5a5au
+#define G_READ_OFF	0x40u		/* in gdst, past nothing a draw left */
+#define G_NEVER		0x77777777u	/* a word no job wrote */
+
+/* The registers above set to the marker. */
+static void
+g_left_set(struct g_pm4 *p)
+{
+	const uint32_t v = G_LEFT_MARK;
+	size_t i;
+
+	for (i = 0; i < G_NLEFT; i++) {
+		g_regs(p, g_left[i].reg, &v, 1);
+		if (g_left[i].reg >= 0xb800u && g_left[i].reg < 0xc000u &&
+		    p->n <= p->max)
+			p->w[p->n - 3] |= 2;	/* compute's */
+	}
+}
+
+/* And read back into gdst: COPY_DATA, register to memory, confirmed. */
+static void
+g_left_get(struct gx *g, struct g_pm4 *p)
+{
+	uint64_t to = g->gdst_va + G_READ_OFF;
+	size_t i;
+
+	for (i = 0; i < G_NLEFT; i++, to += 4) {
+		g_put(p, G_PKT3(0x40u, 5));
+		g_put(p, 0u | 5u << 8 | 1u << 20);
+		g_put(p, g_left[i].reg >> 2);
+		g_put(p, 0);
+		g_put(p, (uint32_t)to);
+		g_put(p, (uint32_t)(to >> 32));
+	}
+}
+
+/* Predication on, on a zero: a draw with the predicate bit is skipped. */
+static void
+g_left_pred(struct gx *g, struct g_pm4 *p)
+{
+	uint64_t at = g->gdst_va + G_DST - 64;	/* cleared, and no draw's */
+
+	g_put(p, G_PKT3(0x20u, 3));		/* SET_PREDICATION */
+	g_put(p, 3u << 16 | 1u << 8);		/* BOOL64, draw if not 0 */
+	g_put(p, (uint32_t)at);
+	g_put(p, (uint32_t)(at >> 32));
+}
+
+static int
+g_run(struct gx *g, struct g_pm4 *p)
+{
+	int r;
+
+	while (p->n % 8 != 0)
+		g_put(p, 0xffff1000u);
+	if (p->n > p->max)
+		return (E2BIG);
+	r = gx_ib(g, p->w, p->n);
+	return (r != 0 ? r : cl_wait(&g->c, 5000));
+}
+
+/*
+ * What A leaves in the ring's registers and in the CP. First within A, from
+ * one job to its next: what does not stay there can't be tested. Then A
+ * leaves it all and B, another account, reads the registers and draws with the
+ * predicate bit. The controls (turns_test 0x20, 0x40, 0x80, one part of the
+ * switch left out each) want turnstate-<part>-left.
+ */
+static void
+turn_state(void)
+{
+	static const char *part[3] = { "context", "regs", "cp" };
+	int rounds = 3, i, r, stays[3] = { 0 }, left[3] = { 0 }, exact = 0, ok;
+	uint32_t ib[G_IB_DW], got[G_NLEFT];
+	struct g_pm4 p = { ib, 0, G_IB_DW };
+	struct g_seen ref, n;
+	struct gx a, b;
+	char tok[48];
+	size_t k;
+
+	cl_none(&b.c);
+	if ((r = tg_open(&a, UID_T + 120)) == 0)
+		r = tg_open(&b, UID_T + 121);
+	if (r == 0)
+		r = tg_ref(&b, 0x1e710000u, &ref);
+	/* Within A. */
+	if (r == 0 && (r = tg_blank(&a)) == 0) {
+		g_left_set(&p);
+		if ((r = g_run(&a, &p)) == 0) {
+			p.n = 0;
+			g_left_get(&a, &p);
+			r = g_run(&a, &p);
+		}
+	}
+	if (r == 0 && bo_xfer(a.c.dev, a.gdst, got, sizeof(got), G_READ_OFF,
+	    0) != 0)
+		r = errno;
+	for (k = 0; k < G_NLEFT && r == 0; k++) {
+		printf("  turnstate: %s within A: %#x\n", g_left[k].name,
+		    got[k]);
+		stays[g_left[k].part] += got[k] == G_LEFT_MARK;
+	}
+	if (r == 0 && (r = tg_blank(&a)) == 0) {
+		p.n = 0;
+		g_left_pred(&a, &p);
+		if ((r = g_run(&a, &p)) == 0) {
+			g_pred = 1;
+			r = gx_draw(&a, 'q', 0x1e710100u);
+			g_pred = 0;
+		}
+		if (r == 0 && (r = tg_seen(&a, 0x1e710100u, &n)) == 0)
+			stays[2] = n.px == 0 && n.words == 0;
+	}
+	/* From A to B. */
+	for (i = 0; i < rounds && r == 0; i++) {
+		uint32_t mark = 0x1e720000u | (uint32_t)(i + 1) << 8;
+
+		if ((r = tg_blank(&a)) != 0 || (r = tg_blank(&b)) != 0)
+			break;
+		p.n = 0;
+		g_left_set(&p);
+		g_left_pred(&a, &p);
+		if ((r = g_run(&a, &p)) != 0)
+			break;
+		for (k = 0; k < G_NLEFT; k++)
+			got[k] = G_NEVER;
+		if (bo_xfer(b.c.dev, b.gdst, got, sizeof(got), G_READ_OFF,
+		    1) != 0) {
+			r = errno;
+			break;
+		}
+		p.n = 0;
+		g_left_get(&b, &p);
+		if ((r = g_run(&b, &p)) != 0)
+			break;
+		if (bo_xfer(b.c.dev, b.gdst, got, sizeof(got), G_READ_OFF,
+		    0) != 0) {
+			r = errno;
+			break;
+		}
+		for (k = 0; k < G_NLEFT; k++) {
+			if (got[k] == G_LEFT_MARK)
+				printf("  turnstate: B read A's %s\n",
+				    g_left[k].name);
+			left[g_left[k].part] += got[k] == G_LEFT_MARK;
+			if (got[k] == G_NEVER) {
+				printf("  turnstate: B's read of %s never "
+				    "came\n", g_left[k].name);
+				r = EIO;	/* nothing read proves nothing */
+			}
+		}
+		if (r != 0 || (r = tg_blank(&b)) != 0)
+			break;
+		g_pred = 1;
+		r = gx_draw(&b, 'q', mark);
+		g_pred = 0;
+		if (r == 0 && (r = tg_seen(&b, mark, &n)) == 0) {
+			exact += tg_exact(&n, &ref);
+			left[2] += n.px == 0 && n.words == 0;
+		}
+	}
+	tg_close(&a);
+	tg_close(&b);
+	printf("RESULT: turnstate: error %d; within A %d context and %d other "
+	    "registers stay, predication %s; B read %d and %d of them in %d "
+	    "rounds, %d of its draws were skipped, %d exact\n", r, stays[0],
+	    stays[1], stays[2] ? "stays" : "does not", left[0], left[1], rounds,
+	    left[2], exact);
+	for (i = 0; i < 3; i++) {
+		if (stays[i] == 0)
+			printf("  turnstate: nothing of the %s part stays within "
+			    "one owner: not shown either way\n", part[i]);
+		ok = r != 0 ? 0 : stays[i] == 0 ? -1 : left[i] == 0;
+		check(ok != 0, "turnstate: B sees none of what A left", "%s: %d",
+		    part[i], left[i]);
+		snprintf(tok, sizeof(tok), "turnstate-%s", part[i]);
+		gate(tok, ok);
+		snprintf(tok, sizeof(tok), "turnstate-%s-left", part[i]);
+		gate(tok, r == 0 && left[i] > 0);	/* the control's */
+	}
+	ok = r == 0 && exact == rounds;
+	check(ok, "turnstate: B's draws are exact after A left everything bad",
+	    "%d of %d", exact, rounds);
+	gate("turnstate-exact", ok);
+}
+
+/*
+ * The constant engine's RAM: `mark` (not 0) into its first and last 16 bytes,
+ * then both dumped to the client's dst, 8 words. A dump can land after the job
+ * does, so the caller waits, runs another job (its fence writes the caches
+ * back) and reads then. The words are G_NEVER before.
+ */
+#define CE_TOP		0xfff0u
+static int ce_raw;		/* the IB is the engine's (turns_test 0x8000) */
+static int
+ce_job(struct gx *g, uint32_t mark, int *ja)
+{
+	uint32_t ib[8], ce[40], w[8];
+	struct g_pm4 p = { ib, 0, 8 }, q = { ce, 0, 40 };
+	static const uint32_t at[2] = { 0, CE_TOP };
+	uint64_t to;
+	int i, k, r;
+
+	for (i = 0; i < 8; i++)
+		w[i] = G_NEVER;
+	if (bo_xfer(g->c.dev, g->c.dst, w, sizeof(w), 0, 1) != 0)
+		return (errno);
+	for (i = 0; i < 2 && mark != 0; i++) {
+		g_put(&q, G_PKT3(0x81u, 5));		/* WRITE_CONST_RAM */
+		g_put(&q, at[i]);
+		for (k = 0; k < 4; k++)
+			g_put(&q, mark);
+	}
+	for (i = 0; i < 2; i++) {
+		to = g->c.dst_va + 16 * (uint64_t)i;
+		g_put(&q, G_PKT3(0x83u, 4));		/* DUMP_CONST_RAM */
+		g_put(&q, at[i]);
+		g_put(&q, 4);
+		g_put(&q, (uint32_t)to);
+		g_put(&q, (uint32_t)(to >> 32));
+	}
+	while (q.n % 8 != 0)
+		g_put(&q, 0xffff1000u);
+	if (ce_raw) {
+		if ((r = gx_ib(g, ce, q.n)) != 0)
+			return (r);
+		*ja = cl_wait(&g->c, 15000);
+		usleep(300000);
+		return (0);
+	}
+	/* After the shaders in the code BO, which end sooner. */
+	if (bo_xfer(g->c.dev, g->gcode, ce, q.n * 4, G_CODE - 256, 1) != 0)
+		return (errno);
+	to = g->gcode_va + G_CODE - 256;
+	g_put(&p, G_PKT3(0x33u, 3));		/* INDIRECT_BUFFER_CONST */
+	g_put(&p, (uint32_t)to);
+	g_put(&p, (uint32_t)(to >> 32) & 0xffff);
+	g_put(&p, q.n);
+	while (p.n % 8 != 0)
+		g_put(&p, 0xffff1000u);
+	if ((r = gx_ib(g, ib, p.n)) != 0)
+		return (r);
+	*ja = cl_wait(&g->c, 15000);
+	usleep(300000);
+	return (0);
+}
+
+static int
+ce_same(const uint32_t *w, uint32_t v)
+{
+	return (w[0] == v && w[1] == v && w[2] == v && w[3] == v);
+}
+
+/*
+ * A's constant engine IB waits for good after A's own job has landed; then B,
+ * another account, draws until the ring has gone round more than once. Either
+ * nothing sticks, or one GPU reset is charged to A and one of B's draws at most
+ * is lost with it; B's last ten are exact whatever happened. If the engine is
+ * still stuck, B's dump of its RAM may never come, but must not bring the words
+ * A left there. The last case of turnce, since it may leave the engine stuck.
+ */
+#define CE_SPIN_DRAWS	100
+static void
+ce_spin(void)
+{
+	uint32_t ib[8], ce[24], gb[8];
+	struct g_pm4 p = { ib, 0, 8 }, q = { ce, 0, 24 };
+	const uint32_t left = 0x4ce00003u;
+	int i, k, r, jd = -1, dumped, leak, ja = -1, exact = 0, bad = 0, first = -1, tail = 0, ok;
+	long r0, r1, c0, c1, h0, h1, uid;
+	const uint32_t acct = UID_T + 138;
+	struct g_seen ref, n;
+	struct gx a, b;
+	uint32_t mark;
+	uint64_t to;
+
+	cl_none(&b.c);
+	if ((r = tg_open(&a, acct)) == 0)
+		r = tg_open(&b, acct + 1);
+	if (r == 0 && (r = tg_ref(&b, 0x1e780000u, &ref)) == 0)
+		r = tg_blank(&a);
+	r0 = dev_sysctl("gpu_resets");
+	c0 = dev_sysctl("reset_charges");
+	h0 = dev_sysctl("switch_hangs");
+	for (i = 0; i < 2; i++) {
+		g_put(&q, G_PKT3(0x81u, 5));	/* WRITE_CONST_RAM */
+		g_put(&q, i == 0 ? 0 : CE_TOP);
+		for (k = 0; k < 4; k++)
+			g_put(&q, left);
+	}
+	for (i = 0; i < 2; i++) {
+		g_put(&q, G_PKT3(0x84u, 1));	/* INCREMENT_CE_COUNTER */
+		g_put(&q, 1);
+	}
+	g_put(&q, G_PKT3(0x88u, 1));		/* WAIT_ON_DE_COUNTER_DIFF */
+	g_put(&q, 1);				/* the DE never counts */
+	while (q.n % 8 != 0)
+		g_put(&q, 0xffff1000u);
+	if (r == 0 && bo_xfer(a.c.dev, a.gcode, ce, q.n * 4, G_CODE - 256,
+	    1) != 0)
+		r = errno;
+	if (r == 0) {
+		to = a.gcode_va + G_CODE - 256;
+		g_put(&p, G_PKT3(0x33u, 3));	/* INDIRECT_BUFFER_CONST */
+		g_put(&p, (uint32_t)to);
+		g_put(&p, (uint32_t)(to >> 32) & 0xffff);
+		g_put(&p, q.n);
+		while (p.n % 8 != 0)
+			g_put(&p, 0xffff1000u);
+		if ((r = gx_ib(&a, ib, p.n)) == 0)
+			ja = cl_wait(&a.c, 15000);
+	}
+	for (i = 0; i < CE_SPIN_DRAWS && r == 0; i++) {
+		mark = 0x1e780000u | (uint32_t)(i + 1) << 5;
+		if (tg_blank(&b) == 0 && gx_draw(&b, 'q', mark) == 0 &&
+		    tg_seen(&b, mark, &n) == 0 && tg_exact(&n, &ref)) {
+			exact++;
+			tail++;
+			continue;
+		}
+		if (bad++ == 0)
+			first = i;
+		tail = 0;
+		usleep(500000);			/* the reset, if one is owed */
+		if (bad > 5)
+			break;
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	h1 = dev_sysctl("switch_hangs");
+	uid = dev_sysctl("charge_uid");
+	/* What B reads of the engine's RAM: nothing, or zeros, never A's. */
+	for (i = 0; i < 8; i++)
+		gb[i] = G_NEVER;
+	if (r == 0) {
+		r = ce_job(&b, 0, &jd);
+		(void)gx_draw(&b, 'q', 0x1e790000u);	/* writes caches back */
+		if (bo_xfer(b.c.dev, b.c.dst, gb, sizeof(gb), 0, 0) != 0)
+			r = errno;
+	}
+	dumped = gb[0] != G_NEVER || gb[4] != G_NEVER;
+	for (leak = 0, i = 0; i < 8; i++)
+		leak |= gb[i] == left;
+	printf("RESULT: turnce spin: B's dump of the engine's RAM (job %d) %s: "
+	    "%#x, top %#x; gpu_resets +%ld by then\n", jd, dumped ? "came" :
+	    "NEVER came", gb[0], gb[4], dev_sysctl("gpu_resets") - r0);
+	tg_close(&a);
+	tg_close(&b);
+	printf("RESULT: turnce spin: error %d, A's job %d; then %d of %d of B's "
+	    "draws exact, %d not (the first: %d), the last %d in a row; gpu_resets "
+	    "+%ld, reset_charges +%ld (uid %ld, A is %u), switch_hangs +%ld\n",
+	    r, ja, exact, CE_SPIN_DRAWS, bad, first, tail, r1 - r0, c1 - c0,
+	    uid, acct, h1 - h0);
+	ok = r == 0 && (ja == 0 || ja == EIO) && r0 >= 0 && c0 >= 0 &&
+	    r1 - r0 <= 1 && c1 - c0 == r1 - r0 &&
+	    (r1 == r0 || uid == (long)acct) && bad <= r1 - r0 && tail >= 10 &&
+	    !leak;
+	check(ok, "turnce: an engine that waits for good costs only its client",
+	    NULL);
+	gate("turnce-spin", ok);
+}
+
+/* One raw job (ce_job), one of no-ops behind it, and what the first dumped. */
+static int
+ce_raw_job(struct gx *g, uint32_t mark, uint32_t got[8])
+{
+	uint32_t nop[8];
+	int i, j = -1, r;
+
+	for (i = 0; i < 8; i++)
+		nop[i] = 0xffff1000u;
+	if ((r = ce_job(g, mark, &j)) != 0 || (r = j) != 0 ||
+	    (r = gx_ib(g, nop, 8)) != 0 || (r = cl_wait(&g->c, 5000)) != 0)
+		return (r);
+	return (bo_xfer(g->c.dev, g->c.dst, got, 32, 0, 0) != 0 ? errno : 0);
+}
+
+/*
+ * (turns_test 0x8000) The kernel gives each client's IB to the constant engine
+ * itself, as no client can ask it to: A writes its RAM and reads it back, twice;
+ * B, the next owner, reads it. That A's words come is the control for mode
+ * turnce's, where the packets sit in an ordinary IB. B's zeros show the kernel's
+ * clear; the control, 0x8100, brings A's words.
+ */
+static void
+turn_ceraw(void)
+{
+	uint32_t ga[8] = { 0 }, gs[8] = { 0 }, gb[8] = { 0 };
+	const uint32_t mark = 0x4ce00004u;
+	struct gx a, b;
+	int r, ok;
+
+	ce_raw = 1;
+	cl_none(&b.c);
+	if ((r = tg_open(&a, UID_T + 170)) == 0 &&
+	    (r = ce_raw_job(&a, mark, ga)) == 0)
+		r = ce_raw_job(&a, 0, gs);
+	/* Turns off: one account at a time, so B's ring is a new one. */
+	if (dev_sysctl("turns") != 1)
+		tg_close(&a);
+	if (r == 0 && (r = tg_open(&b, UID_T + 171)) == 0)
+		r = ce_raw_job(&b, 0, gb);
+	tg_close(&a);
+	tg_close(&b);
+	ce_raw = 0;
+	printf("RESULT: turnceraw: error %d; A dumped %#x, top %#x; at its next "
+	    "job %#x, %#x; B dumped %#x, %#x\n", r, ga[0], ga[4], gs[0], gs[4],
+	    gb[0], gb[4]);
+	ok = r == 0 && ce_same(ga, mark) && ce_same(ga + 4, mark) &&
+	    ce_same(gs, mark) && ce_same(gs + 4, mark);
+	gate("turnceraw-ran", ok);
+	check(ok && ce_same(gb, 0) && ce_same(gb + 4, 0), "turnceraw: the next "
+	    "owner finds the engine's RAM at zero", NULL);
+	gate("turnceraw-clear", ok && ce_same(gb, 0) && ce_same(gb + 4, 0));
+	gate("turnceraw-left", ok && ce_same(gb, mark) && ce_same(gb + 4, mark));
+}
+
+/*
+ * The constant engine from a client, an account a case, each with another
+ * account after. "ram": A writes the engine's RAM and dumps it (turnce-ran);
+ * its next job, a dump alone, still finds it (turnce-stays); B's dump, before
+ * any write of its own, reads zeros (turnce-clear; the control, turns_test
+ * 0x100, reads A's mark: turnce-left). The other cases leave the engines' two
+ * counters unlike, or wait for good: the job may land or be killed, a GPU reset
+ * it needs is charged to it, never to nobody. The next draw is always exact.
+ */
+static void
+turn_ce(void)
+{
+	static const char *name[4] = { "ram", "wait", "count", "both" };
+	uint32_t ga[8] = { 0 }, gs[8] = { 0 }, gb[8] = { 0 }, ib[8];
+	const uint32_t mark = 0x4ce00001u;
+	struct g_pm4 p = { ib, 0, 8 };
+	int i, r, ja, js, jb, ok, ran = 0, stays = 0, clear = 0, left = 0;
+	long r0, r1, c0, c1, m;
+	struct g_seen ref, n;
+	struct gx a, b;
+	char tok[32];
+
+	for (i = 0; i < 4; i++) {
+		const uint32_t uid = UID_T + 130 + 2 * (uint32_t)i;
+
+		ja = js = jb = -1;
+		memset(&n, 0, sizeof(n));
+		cl_none(&b.c);
+		if ((r = tg_open(&a, uid)) == 0)
+			r = tg_open(&b, uid + 1);
+		if (r == 0 && (r = tg_ref(&b, 0x1e730000u, &ref)) == 0)
+			r = tg_blank(&a);
+		r0 = dev_sysctl("gpu_resets");
+		c0 = dev_sysctl("reset_charges");
+		p.n = 0;
+		if (r == 0 && i == 0) {
+			if ((r = ce_job(&a, mark, &ja)) == 0 &&
+			    (r = gx_draw(&a, 'q', 0x1e730020u)) == 0 &&
+			    bo_xfer(a.c.dev, a.c.dst, ga, sizeof(ga), 0, 0) != 0)
+				r = errno;
+			if (r == 0 && (r = ce_job(&a, 0, &js)) == 0 &&
+			    (r = gx_draw(&a, 'q', 0x1e730040u)) == 0 &&
+			    bo_xfer(a.c.dev, a.c.dst, gs, sizeof(gs), 0, 0) != 0)
+				r = errno;
+			if (r == 0)
+				r = ce_job(&b, 0, &jb);
+		}
+		if (i == 1 || i == 3) {
+			g_put(&p, G_PKT3(0x86u, 1));	/* WAIT_ON_CE_COUNTER */
+			g_put(&p, 1);
+		}
+		if (i == 2 || i == 3) {
+			g_put(&p, G_PKT3(0x85u, 1));	/* INCREMENT_DE_COUNTER */
+			g_put(&p, 0);
+		}
+		if (r == 0 && i != 0) {
+			while (p.n % 8 != 0)
+				g_put(&p, 0xffff1000u);
+			if ((r = gx_ib(&a, ib, p.n)) == 0) {
+				ja = cl_wait(&a.c, 15000);
+				usleep(300000);	/* a reset it owes is done */
+			}
+		}
+		if (r == 0 && (r = tg_blank(&b)) == 0 &&
+		    (r = gx_draw(&b, 'q', 0x1e730100u)) == 0)
+			r = tg_seen(&b, 0x1e730100u, &n);
+		if (r == 0 && i == 0 && bo_xfer(b.c.dev, b.c.dst, gb,
+		    sizeof(gb), 0, 0) != 0)
+			r = errno;
+		r1 = dev_sysctl("gpu_resets");
+		c1 = dev_sysctl("reset_charges");
+		m = dev_sysctl("me_cntl");
+		tg_close(&a);
+		tg_close(&b);
+		if (i == 0) {
+			ran = r == 0 && ja == 0 && ce_same(ga, mark);
+			stays = r == 0 && js == 0 && ce_same(gs, mark);
+			clear = r == 0 && jb == 0 && ce_same(gb, 0) &&
+			    ce_same(gb + 4, 0);
+			left = r == 0 && jb == 0 && ce_same(gb, mark);
+			printf("RESULT: turnce ram: A dumped %#x, top %#x; at its "
+			    "next job %#x, %#x; B (job %d) dumped %#x, %#x\n",
+			    ga[0], ga[4], gs[0], gs[4], jb, gb[0], gb[4]);
+		}
+		printf("RESULT: turnce %s: error %d, A's job %d; gpu_resets +%ld, "
+		    "reset_charges +%ld; me_cntl %#lx; B's draw %s\n", name[i],
+		    r, ja, r1 - r0, c1 - c0, m,
+		    r == 0 && tg_exact(&n, &ref) ? "exact" : "WRONG");
+		ok = r == 0 && (ja == 0 || ja == EIO) && r0 >= 0 && c0 >= 0 &&
+		    r1 - r0 == c1 - c0 && (r1 == r0 ||
+		    dev_sysctl("charge_uid") == (long)uid) &&
+		    tg_exact(&n, &ref);
+		check(ok, "turnce: only A pays, and the next draw is exact", "%s",
+		    name[i]);
+		snprintf(tok, sizeof(tok), "turnce-%s", name[i]);
+		gate(tok, ok);
+	}
+	/* Did the packets in an ordinary IB reach the engine at all? */
+	gate("turnce-reach", ran);
+	check(!left, "turnce: B reads none of A's words", NULL);
+	gate("turnce-stays", ran ? stays : -1);
+	gate("turnce-clear", ran ? clear : -1);
+	gate("turnce-left", ran ? left : -1);	/* the control's */
+	ce_spin();
+}
+
+/*
+ * One owner, two clients on the one ring (nobody else waits, so all four are on
+ * it at once): A, B, A, B, and A's second never ends. The hang check kills it:
+ * B's two read done, with their words there, and so does A's first.
+ */
+static const char *ab_name[3] = { "alone", "behind", "first" };
+static void
+turn_abab_one(int v)
+{
+	uint32_t ids[2 * 16];
+	struct cl c[4];
+	long r0 = dev_sysctl("gpu_resets"), r1, h[4] = { 0 };
+	const int bad = v == 2 ? 0 : 2;		/* whose job never ends */
+	const int n = v == 0 ? 3 : v == 1 ? 4 : 2;
+	int d, i, k, r, j[4] = { -1, -1, -1, -1 }, ok;
+	char tok[32];
+
+	K = &kinds[2];
+	nwg = 16;
+	for (k = 0; k < 4; k++)
+		cl_none(&c[k]);
+	r = (d = mint_uid(UID_T + 180 + (uint32_t)v)) < 0 ? errno : 0;
+	/* Each client has a VM and an IB of its own, all of one owner. */
+	for (k = 0; k < n && r == 0; k++)
+		if (cl_open(&c[k], d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+		    cl_clear(&c[k]) != 0)
+			r = errno;
+	for (k = 0; k < n && r == 0; k++)
+		r = k == bad ? cl_endless(&c[k]) :
+		    cl_pass(&c[k], 1, 0x7a770001u + (uint32_t)k, 0);
+	for (k = 0; k < n && r == 0; k++) {
+		j[k] = cl_wait(&c[k], 10000);
+		if (k != bad && bo_xfer(d, c[k].dst, ids, sizeof(ids), IDS_OFF,
+		    0) == 0)
+			for (i = 0; i < 32; i++)
+				h[k] += ids[i] != 0;
+	}
+	r1 = dev_sysctl("gpu_resets");
+	ok = r == 0 && r0 >= 0 && r1 == r0;
+	for (k = 0; k < n; k++)
+		ok = ok && (k == bad ? j[k] == EIO : j[k] == 0 && h[k] > 0);
+	for (k = 0; k < 4; k++)
+		cl_close(&c[k]);
+	if (d >= 0)
+		close(d);
+	printf("RESULT: turnabab %s: setup %d; %d clients, number %d never ends; "
+	    "jobs %d, %d, %d, %d; words %ld, %ld, %ld, %ld; gpu_resets +%ld\n",
+	    ab_name[v], r, n, bad + 1, j[0], j[1], j[2], j[3], h[0], h[1], h[2],
+	    h[3], r1 - r0);
+	check(ok, "turnabab: a kill leaves the other clients' jobs on the ring "
+	    "done", "%s", ab_name[v]);
+	snprintf(tok, sizeof(tok), "turnabab-%s", ab_name[v]);
+	gate(tok, ok);
+}
+
+/* The third of three with nothing behind it, with one behind it, the first. */
+static void
+turn_abab(void)
+{
+	int v;
+
+	for (v = 0; v < 3; v++)
+		turn_abab_one(v);
+}
+
+/* A failed syncobj keeps its error: a new one, from 0. 0 or an errno. */
+static int
+cl_fresh_so(struct cl *c)
+{
+	close(c->so);
+	return (cl_new_so(c) != 0 ? errno : 0);
+}
+
+#define CS_BO	(16u << 20)
+#define CS_OPS	16			/* 256 MiB a submission */
+
+/* One submission of fills, or EAGAIN while the queue is full. */
+static int
+cs_fill(struct cl *c, uint64_t va)
+{
+	struct atrium_gpu_copy_op o[CS_OPS];
+	struct atrium_gpu_queue_submit sb;
+	struct atrium_gpu_syncobj_point pt;
+	int i;
+
+	memset(o, 0, sizeof(o));
+	for (i = 0; i < CS_OPS; i++) {
+		o[i].op = ATRIUM_GPU_COPY_OP_FILL;
+		o[i].dst_va = va;
+		o[i].size = CS_BO;
+		o[i].value = 0x1d0d5c71u;
+	}
+	memset(&sb, 0, sizeof(sb));
+	memset(&pt, 0, sizeof(pt));
+	sb.struct_size = sizeof(sb);
+	sb.blob_va = (uint64_t)(uintptr_t)o;
+	sb.blob_size = sizeof(o);
+	pt.syncobj_fd = c->so;
+	pt.value = c->value + 1;
+	sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	sb.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0)
+		return (errno);
+	c->value++;
+	return (0);
+}
+
+/*
+ * (kenv copy 1, turns 0, turns_test 8) Copies of two accounts are kept in
+ * flight while an endless compute job of the first is closed and its queue
+ * does not stop: one GPU reset, charged to that account. The other's copies
+ * read ECANCELED and its queue runs on. The culprit's read EIO, or are done:
+ * it is banned before the reset, and what it had sent may finish until then.
+ * copyhang is the case where the culprit's are sure to be lost.
+ */
+static void
+copy_spare(void)
+{
+	const uint32_t uid = UID_T + 210;
+	long r0 = dev_sysctl("gpu_resets"), c0 = dev_sysctl("reset_charges");
+	long s0 = dev_sysctl("spared_jobs"), r1, c1, s1;
+	int bo[2] = { -1, -1 }, e[2] = { -1, -1 }, i, r, x, jn = -1, mb, st = 0;
+	int sent[2] = { 0, 0 }, ok;
+	uint64_t va[2] = { 0, 0 };
+	struct timespec t0;
+	struct cl c[2], n;
+	pid_t child;
+
+	for (i = 0, r = 0; i < 2; i++) {	/* 0: the culprit's, 1: B's */
+		cl_none(&c[i]);
+		if (r == 0 && ((c[i].dev = mint_uid(uid + (uint32_t)i)) < 0 ||
+		    cl_open(&c[i], c[i].dev, ATRIUM_GPU_QUEUE_FAMILY_COPY) != 0 ||
+		    (bo[i] = bo_alloc(c[i].dev, CS_BO)) < 0 ||
+		    vm_bind(c[i].dev, c[i].vm, bo[i], 0, &va[i]) != 0))
+			r = errno != 0 ? errno : EINVAL;
+	}
+	fflush(stdout);
+	if (r == 0 && (child = fork()) == 0) {
+		K = &kinds[2];
+		nwg = 16;
+		tc_family = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+		if (tc_open(&n, uid) != 0 || cl_endless(&n) != 0)
+			_exit(1);
+		usleep(300000);
+		close(n.q);		/* its stop fails: the reset is owed */
+		_exit(0);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (r == 0 && dev_sysctl("gpu_resets") == r0 && ms_since(&t0) < 15000) {
+		for (i = 0; i < 2; i++)
+			while ((x = cs_fill(&c[i], va[i])) == 0)
+				sent[i]++;
+		usleep(1000);
+	}
+	if (r == 0)
+		(void)waitpid(child, &st, 0);
+	/*
+	 * The reset is over. The culprit's last copy: it landed before the
+	 * reset (0) or was lost to it (EIO). B's: a value never submitted, so
+	 * the syncobj's error, if any job of it was lost.
+	 */
+	for (i = 0; i < 2 && r == 0; i++) {
+		uint64_t v = c[i].value;
+
+		if (i == 1)
+			c[i].value += 1000000;
+		e[i] = cl_wait(&c[i], 5000);
+		c[i].value = v;
+	}
+	mb = mint_err(uid + 1);
+	if (r == 0 && (jn = cl_fresh_so(&c[1])) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((jn = cs_fill(&c[1], va[1])) == EAGAIN &&
+		    ms_since(&t0) < 5000)
+			usleep(1000);
+		if (jn == 0)
+			jn = cl_wait(&c[1], 5000);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	s1 = dev_sysctl("spared_jobs");
+	printf("RESULT: copyspare: setup %d, child %d; %d and %d submissions "
+	    "sent; the culprit's copies %d, B's %d, B's next on that queue %d; "
+	    "gpu_resets +%ld, reset_charges +%ld, spared_jobs +%ld, B's mint "
+	    "%d\n", r, st, sent[0], sent[1], e[0], e[1], jn, r1 - r0, c1 - c0,
+	    s1 - s0, mb);
+	for (i = 0; i < 2; i++) {
+		if (bo[i] >= 0)
+			close(bo[i]);
+		x = c[i].dev;
+		cl_close(&c[i]);
+		if (x >= 0)
+			close(x);
+	}
+	ok = r == 0 && st == 0 && r1 == r0 + 1 && c1 == c0 + 1 && s1 > s0 &&
+	    dev_sysctl("charge_uid") == (long)uid && (e[0] == EIO ||
+	    e[0] == 0) && e[1] == ECANCELED && jn == 0 && mb == 0;
+	check(ok, "copies lost to another account's reset read ECANCELED, never "
+	    "the culprit's own", NULL);
+	gate("copyspare", ok);
+}
+
+/* One fill of 4 KiB at va; `value` RDNA2_INJECT_SDMA_MARK hangs with inject 16. */
+static int
+cs_one(struct cl *c, uint64_t va, uint32_t value)
+{
+	struct atrium_gpu_copy_op o;
+	struct atrium_gpu_queue_submit sb;
+	struct atrium_gpu_syncobj_point pt;
+
+	memset(&o, 0, sizeof(o));
+	o.op = ATRIUM_GPU_COPY_OP_FILL;
+	o.dst_va = va;
+	o.size = 4096;
+	o.value = value;
+	memset(&sb, 0, sizeof(sb));
+	memset(&pt, 0, sizeof(pt));
+	sb.struct_size = sizeof(sb);
+	sb.blob_va = (uint64_t)(uintptr_t)&o;
+	sb.blob_size = sizeof(o);
+	pt.syncobj_fd = c->so;
+	pt.value = ++c->value;
+	sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	sb.out_dep_count = 1;
+	return (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0 ? errno : 0);
+}
+
+/*
+ * (kenv copy 1, inject 16) A's copy hangs the engine; behind it wait a copy of
+ * another client of A's uid and one of B's. The engine alone is reset, charged
+ * to A: both of A's read EIO, B's ECANCELED, and B's queue runs on.
+ */
+static void
+copy_hang(void)
+{
+	const uint32_t uid = UID_T + 220;
+	long r0 = dev_sysctl("gpu_resets"), s0 = dev_sysctl("spared_jobs"), r1, s1;
+	long c0 = dev_sysctl("copy_charges"), c1;
+	int e[3] = { -1, -1, -1 }, i, r = 0, jn = -1, mb, ok;
+	struct cl c[3];			/* A, A's other client, B */
+
+	tc_family = ATRIUM_GPU_QUEUE_FAMILY_COPY;
+	for (i = 0; i < 3; i++) {
+		cl_none(&c[i]);
+		if (r == 0)
+			r = tc_open(&c[i], uid + (i == 2));
+	}
+	for (i = 0; i < 3 && r == 0; i++)
+		r = cs_one(&c[i], c[i].dst_va, i == 0 ? 0x4a4e4721u : 0x55u);
+	for (i = 0; i < 3 && r == 0; i++)
+		e[i] = cl_wait(&c[i], 15000);
+	mb = mint_err(uid + 1);
+	if (r == 0 && (jn = cl_fresh_so(&c[2])) == 0 &&
+	    (jn = cs_one(&c[2], c[2].dst_va, 0x56u)) == 0)
+		jn = cl_wait(&c[2], 5000);
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("copy_charges");
+	s1 = dev_sysctl("spared_jobs");
+	for (i = 0; i < 3; i++)
+		tc_close(&c[i]);
+	printf("RESULT: copyhang: setup %d; A's hung copy %d, its other client's "
+	    "%d, B's %d, B's next on that queue %d; gpu_resets +%ld, "
+	    "copy_charges +%ld, spared_jobs +%ld, B's mint %d\n", r, e[0], e[1],
+	    e[2], jn, r1 - r0, c1 - c0, s1 - s0, mb);
+	ok = r == 0 && r0 >= 0 && r1 == r0 && c1 == c0 + 1 && s1 == s0 + 1 &&
+	    e[0] == EIO && e[1] == EIO && e[2] == ECANCELED && jn == 0 && mb == 0;
+	check(ok, "a copy lost to another account's engine reset reads "
+	    "ECANCELED, every one of the culprit's account EIO", NULL);
+	gate("copyhang", ok);
+}
+
+/*
+ * (turns 0) excl's last step many times: an app with 16 passes in flight is
+ * killed. How often does its queue not stop? A count, as stopmany.
+ */
+static void
+kill_busy(void)
+{
+	const char *e = getenv("SI_STOPS");
+	int n = e != NULL ? atoi(e) : 40, i, r = 0, st, pfd[2];
+	long r0 = dev_sysctl("gpu_resets"), last = r0, now = r0;
+	pid_t child;
+	char go;
+
+	for (i = 0; i < n && now - r0 < 3; i++) {
+		if (pipe(pfd) != 0) {
+			r = errno;
+			break;
+		}
+		if ((child = fork()) == 0) {
+			struct cl a;
+			int d = mint_uid(UID_T + 2000 + (uint32_t)i);
+
+			close(pfd[0]);
+			if (d < 0 || cl_open(&a, d,
+			    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+				_exit(2);
+			for (int k = 0; k < 16; k++)
+				(void)cl_pass(&a, 1, 0x1ecc0000u, 0);
+			(void)write(pfd[1], "g", 1);
+			for (;;)
+				pause();
+		}
+		close(pfd[1]);
+		r = child < 0 ? errno : read(pfd[0], &go, 1) == 1 ? 0 : ECHILD;
+		close(pfd[0]);
+		if (child > 0) {
+			kill(child, SIGKILL);
+			(void)waitpid(child, &st, 0);
+		}
+		if (r != 0)
+			break;
+		usleep(400000);		/* the stop, and a reset if it is owed */
+		if ((now = dev_sysctl("gpu_resets")) != last) {
+			printf("RESULT: killbusy: kill %d: the queue did not "
+			    "stop, a GPU reset\n", i + 1);
+			last = now;
+			usleep(500000);
+		}
+	}
+	printf("RESULT: killbusy: %d kills, %ld GPU resets, error %d\n", i,
+	    now - r0, r);
+	check(r == 0 && r0 >= 0 && (i == n || now - r0 >= 3), "killbusy ran",
+	    NULL);
+	gate("killbusy-ran", r == 0 && r0 >= 0 && (i == n || now - r0 >= 3));
+}
+
+/*
+ * (kenv gfxoff 1) The first job after GFX was let off for a second, five ways
+ * by turns: a client's on a queue it had already; on a new queue; a new
+ * owner's, behind the cleaner's job; the driver's GDS read (sysctl gds_word);
+ * and that read 20 ms after something else woke GFX. Counts, not a pass: next43
+ * and next44 saw the GDS read not land. A driver without gds_word and me_cntl
+ * (main's) runs the first three. SI_WAKES of each, 8 if not set.
+ */
+static void
+wake_job(void)
+{
+	static const char *const how[] = { "a queue made before", "a new queue",
+	    "a new owner", "GDS read", "GDS read 20 ms after the wake" };
+	const char *e = getenv("SI_WAKES");
+	int n = e != NULL ? atoi(e) : 8, i, k, d, r = 0, setup = 0;
+	int kinds_n = dev_sysctl("me_cntl") >= 0 ? 5 : 3, bad[5] = { 0 };
+	int ran[5] = { 0 };
+	long a0, r0 = dev_sysctl("gpu_resets"), c0;
+	uint32_t v;
+	size_t len;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	for (i = 0; i < n * kinds_n && setup == 0; i++) {
+		const int w = i % kinds_n;
+
+		if (dev_sysctl("gpu_resets") - r0 >= 3)
+			break;
+		if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			setup = errno;
+			cl_close(&c);
+			break;
+		}
+		if (w != 0)
+			cl_close(&c);
+		a0 = dev_sysctl("gfxoff_allows");
+		for (k = 0; dev_sysctl("gfxoff_allows") == a0 && k < 50; k++)
+			usleep(100000);
+		if (k == 50) {
+			setup = ETIMEDOUT;
+			if (w == 0)
+				cl_close(&c);
+			break;
+		}
+		usleep(1000000);
+		ran[w]++;
+		c0 = dev_sysctl("cleans");
+		if (w < 3) {
+			d = w == 2 ? mint_uid(UID_T + 2400 + (uint32_t)i) : fd;
+			r = 0;
+			if (d < 0 || (w != 0 && cl_open(&c, d,
+			    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0))
+				r = errno;
+			if (r == 0)
+				r = cl_pass(&c, 1, 0x1ecc0000u, 1);
+			if (d >= 0)
+				cl_close(&c);
+			if (w == 2 && d >= 0)
+				close(d);
+			if (w == 2 && r == 0 && dev_sysctl("cleans") == c0)
+				setup = EDOOFUS;	/* no handover ran */
+		} else {
+			if (w == 4) {
+				(void)dev_sysctl("me_cntl");
+				usleep(20000);
+			}
+			len = sizeof(v);
+			r = sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_word",
+			    &v, &len, NULL, 0) != 0 ? errno : 0;
+		}
+		if (r != 0) {
+			bad[w]++;
+			printf("RESULT: wakejob: %s, try %d: %d\n", how[w],
+			    ran[w], r);
+		}
+	}
+	for (i = 0; i < kinds_n; i++)
+		printf("RESULT: wakejob: first job after GFX was off, %s: %d of "
+		    "%d failed\n", how[i], bad[i], ran[i]);
+	printf("RESULT: wakejob: setup %d, gpu_resets +%ld\n", setup,
+	    dev_sysctl("gpu_resets") - r0);
+	check(setup == 0, "wakejob ran", NULL);
+	gate("wakejob-ran", setup == 0);
+}
+
+/*
+ * Graphics alone: SI_GFXJOB rounds (4) of a second's idle and one job on a queue
+ * kept open; then on a new queue each time on the same VM, a second after the
+ * last one closed; then on a new VM and queue. No compute work, no kill.
+ */
+static void
+gfx_job(void)
+{
+	static const char *const how[] = { "a queue kept open",
+	    "a new queue on its VM", "a new VM and queue" };
+	struct atrium_gpu_queue_create qc;
+	const char *e = getenv("SI_GFXJOB");
+	int n = e != NULL ? atoi(e) : 4, i, w, r, bad[3] = { 0, 0, 0 };
+	long r0 = dev_sysctl("gpu_resets");
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	for (w = 0; w < 3; w++) {
+		r = 0;
+		if (w == 0 && cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+			r = errno;
+		for (i = 0; i < n; i++) {
+			if (w != 1)
+				usleep(1000000);
+			if (w == 1 && c.vm >= 0) {
+				close(c.q);
+				c.q = -1;
+				usleep(1000000);
+				memset(&qc, 0, sizeof(qc));
+				qc.struct_size = sizeof(qc);
+				qc.family_id = ATRIUM_GPU_QUEUE_FAMILY_GFX;
+				if (ioctl(c.vm, ATRIUM_GPU_IOC_QUEUE_CREATE,
+				    &qc) != 0)
+					r = errno;
+				else
+					c.q = qc.out_queue_fd;
+			}
+			if (w == 2)
+				r = cl_open(&c, fd,
+				    ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ?
+				    errno : 0;
+			if (r == 0)
+				r = cl_pass(&c, 1, 0x1ecc0000u, 1);
+			if (w == 2)
+				cl_close(&c);
+			if (r != 0) {
+				bad[w]++;
+				break;
+			}
+		}
+		if (w == 1)
+			cl_close(&c);
+		printf("RESULT: gfxjob: %s: %d of %d ran, then %s\n", how[w], i,
+		    n, r == 0 ? "done" : strerror(r));
+	}
+	printf("RESULT: gfxjob: gpu_resets +%ld\n",
+	    dev_sysctl("gpu_resets") - r0);
+	check(bad[0] + bad[1] + bad[2] == 0, "gfxjob: graphics alone, after idle", NULL);
+	gate("gfxjob", bad[0] + bad[1] + bad[2] == 0);
+}
+
+/*
+ * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
+ * first compute job since the attach. Prints 0, or 60 if it never landed.
+ */
+static void
+wake_first(void)
+{
+	struct cl c;
+	const char *u = getenv("SI_MINT");	/* an account of its own */
+	int d, r;
+
+	K = &kinds[2];
+	nwg = 1;
+	d = u != NULL ? mint_uid(UID_T + 2300 + (uint32_t)atoi(u)) : fd;
+	r = d < 0 || cl_open(&c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+	    1000 + errno : cl_pass(&c, 1, 0x1ecc0000u, 1);
+	if (d >= 0)
+		cl_close(&c);
+	if (u != NULL && d >= 0)
+		close(d);
+	printf("wakefirst: error %d\n", r);
+	printf("RESULT: wakefirst: %d\n", r == EIO ? ETIMEDOUT : r);
+	check(r == 0 || r == EIO || r == ETIMEDOUT, "wakefirst ran", NULL);
+}
+
+/*
+ * (turns 0, turns_test 0x1000: GDS is never zeroed) An owner, then another.
+ * SI_GDS_WANT=blocked (inject 0x2000: a client may have a range): the second
+ * gets no queue in 3 s. Not set (ranges closed): it gets one and runs.
+ */
+static void
+gds_block(void)
+{
+	const char *e = getenv("SI_GDS_WANT");
+	int want = e != NULL && strcmp(e, "blocked") == 0, first, r, last = 0;
+	int got = 0, d, ok;
+	long z0 = dev_sysctl("gds_zero_failed");
+	struct timespec t0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	first = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? errno :
+	    cl_pass(&c, 1, 0x1ecc0000u, 1);
+	cl_close(&c);
+	if ((d = mint_uid(UID_T + 230)) < 0)
+		last = errno;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (d >= 0 && !got && ms_since(&t0) < 3000) {
+		r = cl_open(&c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+		    errno : 0;
+		if (r == 0) {
+			got = 1;
+			r = cl_pass(&c, 1, 0x1ecc0000u, 1);
+		}
+		last = r;
+		cl_close(&c);
+		usleep(50000);
+	}
+	if (d >= 0)
+		close(d);
+	printf("RESULT: gdsblock: want %s; first owner %d; second %s, last "
+	    "error %d; gds_zero_failed %ld -> %ld\n", want ? "blocked" : "made",
+	    first, got ? "made" : "not made", last, z0,
+	    dev_sysctl("gds_zero_failed"));
+	ok = d >= 0 && z0 >= 1 && dev_sysctl("gds_zero_failed") > z0 &&
+	    (want ? !got && last != 0 : got && last == 0);
+	check(ok, "GDS that could not be zeroed holds up the next owner only "
+	    "where a client may read it", NULL);
+	gate("gdsblock", ok);
+}
+
+/*
+ * (turns 0) How often does a compute queue not stop under an endless job?
+ * SI_STOPS closes, each by an account of its own. A count, not a pass: each
+ * failure shows as a GPU reset. Ends early at three.
+ */
+static void
+stop_many(void)
+{
+	const char *e = getenv("SI_STOPS");
+	int n = e != NULL ? atoi(e) : 100, i, r = 0;
+	long r0 = dev_sysctl("gpu_resets"), last = r0, now = r0;
+	struct cl a;
+
+	K = &kinds[2];
+	nwg = 16;
+	tc_family = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+	for (i = 0; i < n && now - r0 < 3; i++) {
+		if ((r = tc_open(&a, UID_T + 1000 + (uint32_t)i)) != 0)
+			break;
+		if ((r = cl_endless(&a)) == 0)
+			usleep(5000);
+		tc_close(&a);
+		if (r != 0)
+			break;
+		if ((now = dev_sysctl("gpu_resets")) != last) {
+			printf("RESULT: stopmany: stop %d did not take: a GPU "
+			    "reset\n", i + 1);
+			last = now;
+		}
+	}
+	usleep(1500000);		/* the last stop's reset, if any */
+	now = dev_sysctl("gpu_resets");
+	printf("RESULT: stopmany: %d stops, %ld GPU resets, error %d\n", i,
+	    now - r0, r);
+	check(r == 0 && r0 >= 0 && (i == n || now - r0 >= 3), "stopmany ran",
+	    NULL);
+	gate("stopmany-ran", r == 0 && r0 >= 0 && (i == n || now - r0 >= 3));
+}
+
+/*
+ * Work lost to a reset its account did not owe: ECANCELED, counted, nobody of
+ * that account charged or banned, and the same queue takes new work.
+ * turninno (inject 8, turns_test 1): B's job is written behind A's endless one,
+ * whose kill does not help; A reads EIO and is charged. turnasked: root asks
+ * for a reset under one endless job; no one is charged.
+ */
+static void
+turn_inno(int asked)
+{
+	const uint32_t uid = UID_T + 200 + 2 * (uint32_t)asked;
+	long r0 = dev_sysctl("gpu_resets"), c0 = dev_sysctl("reset_charges");
+	long s0 = dev_sysctl("spared_jobs"), r1, c1, s1;
+	int r, ja = -1, jb = -1, jn = -1, ma, mb, one = 1, ok;
+	struct cl a, b;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&a);
+	r = tc_open(&b, uid + 1);
+	if (asked) {
+		if (r == 0 && (r = cl_endless(&b)) == 0) {
+			usleep(20000);
+			if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover",
+			    NULL, NULL, &one, sizeof(one)) != 0)
+				r = errno;
+		}
+	} else {
+		if (r == 0)
+			r = tc_open(&a, uid);
+		if (r == 0 && (r = cl_endless(&a)) == 0) {
+			usleep(20000);
+			r = cl_pass(&b, 1, 0x7a990001u, 0);
+		}
+	}
+	if (r == 0) {
+		jb = cl_wait(&b, 15000);
+		if (!asked)
+			ja = cl_wait(&a, 5000);
+		if ((jn = cl_fresh_so(&b)) == 0)
+			jn = cl_pass(&b, 1, 0x7a990002u, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	s1 = dev_sysctl("spared_jobs");
+	ma = mint_err(uid);
+	mb = mint_err(uid + 1);
+	tc_close(&a);
+	tc_close(&b);
+	printf("RESULT: %s: setup %d; A's job %d, B's %d, B's next on that queue "
+	    "%d; gpu_resets +%ld, reset_charges +%ld, spared_jobs +%ld; A's mint "
+	    "%d, B's %d\n", asked ? "turnasked" : "turninno", r, ja, jb, jn,
+	    r1 - r0, c1 - c0, s1 - s0, ma, mb);
+	ok = r == 0 && r0 >= 0 && s0 >= 0 && jb == ECANCELED && jn == 0 &&
+	    r1 == r0 + 1 && s1 == s0 + 1 && mb == 0 && (asked ? c1 == c0 :
+	    ja == EIO && c1 == c0 + 1 && ma == EBUSY &&
+	    dev_sysctl("charge_uid") == (long)uid);
+	check(ok, "a job lost to a reset its account did not owe reads ECANCELED "
+	    "and costs its account nothing else", NULL);
+	gate(asked ? "turnasked" : "turninno", ok);
+}
+
+/*
+ * (inject 8) turnabab's ring, stuck: the kill leaves the waves. The job behind
+ * the endless one never ran, so it reads EIO after the GPU reset, never done.
+ */
+static void
+turn_lost(void)
+{
+	long r0 = dev_sysctl("gpu_resets"), s0 = dev_sysctl("spared_jobs"), r1;
+	int d, r, ja = -1, jb = -1, ok;
+	struct timespec t0;
+	struct cl a, b;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&a);
+	cl_none(&b);
+	r = (d = mint_uid(UID_T + 142)) < 0 ? errno : 0;
+	if (r == 0 && (cl_open(&a, d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    cl_open(&b, d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0))
+		r = errno;
+	if (r == 0 && (r = cl_endless(&a)) == 0) {
+		usleep(500000);		/* A's hang check comes first */
+		r = cl_pass(&b, 1, 0, 0);
+	}
+	if (r == 0) {
+		ja = cl_wait(&a, 30000);
+		jb = cl_wait(&b, 30000);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while ((r1 = dev_sysctl("gpu_resets")) == r0 && ms_since(&t0) < 20000)
+		usleep(100000);
+	cl_close(&a);
+	cl_close(&b);
+	if (d >= 0)
+		close(d);
+	printf("RESULT: turnlost: setup %d, the endless job %d, the one behind "
+	    "it %d, gpu_resets +%ld\n", r, ja, jb, r1 - r0);
+	ok = r == 0 && ja == EIO && jb == EIO && r1 == r0 + 1 &&
+	    s0 >= 0 && dev_sysctl("spared_jobs") == s0;	/* one account */
+	check(ok, "turnlost: a job the stuck ring dropped reads EIO", NULL);
+	gate("turnlost", ok);
+}
+
+/*
+ * A hangs on the graphics ring while B, another account, frees memory over and
+ * over (each free flushes GL2 and the TLB), three accounts in turn: no flush
+ * times out, so no GPU reset, charged or not.
+ */
+static void
+turn_free(void)
+{
+	long r0 = dev_sysctl("gpu_resets"), r1, frees = 0;
+	struct timespec t0;
+	struct cl a, b;
+	uint64_t va;
+	int i, r = 0, bo, ja = 0, ok;
+
+	K = &kinds[2];
+	nwg = 1;
+	for (i = 0; i < 3 && r == 0; i++) {
+		cl_none(&b);
+		if ((r = tc_open(&a, UID_T + 144 + (uint32_t)i)) == 0 &&
+		    (r = tc_open(&b, UID_T + 147)) == 0)
+			r = cl_endless(&a);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while (r == 0 && ms_since(&t0) < 3000) {
+			if ((bo = bo_alloc(b.dev, 65536)) < 0 ||
+			    vm_bind(b.dev, b.vm, bo, 0, &va) != 0)
+				r = errno;
+			if (bo >= 0)
+				close(bo);
+			frees++;
+		}
+		if (r == 0)
+			ja = cl_wait(&a, 10000);
+		if (ja != EIO && r == 0)
+			r = EIO;
+		tc_close(&a);
+		tc_close(&b);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	printf("RESULT: turnfree: error %d, %ld buffers freed beside three "
+	    "hangs, gpu_resets +%ld\n", r, frees, r1 - r0);
+	ok = r == 0 && frees > 100 && r0 >= 0 && r1 == r0;
+	check(ok, "turnfree: freeing memory beside a hang resets nothing", NULL);
+	gate("turnfree", ok);
+}
+
+/* Submit `n` dwords as `c`'s IB and wait; 0 or an errno. */
+static int
+cl_ib(struct cl *c, uint32_t *w, u_int n)
+{
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+
+	while (n % 8 != 0)
+		w[n++] = 0xffff1000u;
+	if (bo_xfer(c->dev, c->ib, w, n * 4, 0, 1) != 0)
+		return (errno);
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = c->ib_va;
+	s.blob_size = n * 4;
+	pt.syncobj_fd = c->so;
+	pt.value = ++c->value;
+	s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	s.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s) != 0)
+		return (errno);
+	return (cl_wait(c, 10000));
+}
+
+/* A register (byte address) into `va`; `perf`: a performance counter. */
+static void
+g_get(struct g_pm4 *p, uint32_t reg, int perf, uint64_t va)
+{
+	g_put(p, G_PKT3(0x40u, 5));		/* COPY_DATA */
+	g_put(p, (perf ? 4u : 0u) | 5u << 8 | 1u << 20);
+	g_put(p, reg >> 2);
+	g_put(p, 0);
+	g_put(p, (uint32_t)va);
+	g_put(p, (uint32_t)(va >> 32));
+}
+
+static void
+g_mem(struct g_pm4 *p, uint64_t va, uint32_t v)
+{
+	g_put(p, G_PKT3(0x37u, 4));		/* WRITE_DATA */
+	g_put(p, 5u << 8 | 1u << 20);
+	g_put(p, (uint32_t)va);
+	g_put(p, (uint32_t)(va >> 32));
+	g_put(p, v);
+}
+
+#define R_GDS_RD_ADDR		0x31000u
+#define R_GDS_RD_DATA		0x31004u
+#define R_GDS_WR_ADDR		0x31014u
+#define R_GDS_WR_DATA		0x31018u
+#define R_GRBM_PERF0_LO		0x34100u
+#define R_GRBM_PERF0_SELECT	0x36100u
+#define R_CP_PERFMON_CNTL	0x36020u
+
+/* An IB on `c` that ends at dst: words 0..3, G_NEVER where nothing came. */
+static int
+g_words(struct cl *c, struct g_pm4 *p, uint32_t got[4])
+{
+	uint32_t w[4] = { G_NEVER, G_NEVER, G_NEVER, G_NEVER };
+	int r;
+
+	memcpy(got, w, sizeof(w));
+	if (bo_xfer(c->dev, c->dst, w, sizeof(w), 0, 1) != 0)
+		return (errno);
+	r = cl_ib(c, p->w, p->n);
+	if (bo_xfer(c->dev, c->dst, got, sizeof(w), 0, 0) != 0)
+		return (errno);
+	return (r);
+}
+
+static u_int
+gds_word(const uint32_t *set)
+{
+	uint32_t v = G_NEVER;
+	size_t n = sizeof(v);
+
+	if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_word", &v, &n, set,
+	    set != NULL ? sizeof(*set) : 0) != 0)
+		return (G_NEVER);
+	return (v);
+}
+
+/*
+ * gdsreg: GDS's registers (GDS_RD_ADDR, GDS_WR_DATA and their pairs) are in the
+ * uconfig range a client's IB may set, and no VMID's range is asked for there.
+ * Root plants and reads by a kernel job (sysctl gds_word), and says whether the
+ * kernel's own register read finds the word (gds_word_reg). Then A reads root's
+ * word and writes its own; then B, another account, reads.
+ *   gdsreg-method  root writes the word and reads it back
+ *   gdsreg-reach   A read root's word, or root read A's: reachable
+ *   gdsreg-crossed B, or root after the handover to B, read what was there
+ * On the family of SI_TURN_FAMILY. With kenv clean_gds nothing crosses.
+ */
+static void
+gds_reg(void)
+{
+	uint32_t ib[256], ga[4], gb[4], x, y, v, left, after;
+	struct g_pm4 p = { ib, 0, 256 };
+	long r0 = dev_sysctl("gpu_resets"), r1, regs;
+	int r, ra = -1, rb = -1, method, reach, crossed, seen;
+	struct cl a, b;
+
+	do {
+		x = arc4random();
+		y = arc4random();
+	} while (x == y || x == 0 || y == 0 || x == G_NEVER || y == G_NEVER);
+	memset(ga, 0, sizeof(ga));
+	memset(gb, 0, sizeof(gb));
+	left = after = 0;
+	cl_none(&b);
+	r = tc_open(&a, UID_T + 150);
+	/* A's first job brings its handover; root's word goes in after it. */
+	if (r == 0)
+		r = cl_write_data(&a, a.dst_va, 1);
+	(void)gds_word(&x);
+	v = gds_word(NULL);
+	method = v == x;
+	regs = dev_sysctl("gds_word_reg");
+	if (r == 0) {
+		g_mem(&p, a.dst_va, 0xa1);
+		v = 0;
+		g_regs(&p, R_GDS_RD_ADDR, &v, 1);
+		g_get(&p, R_GDS_RD_DATA, 0, a.dst_va + 4);
+		g_regs(&p, R_GDS_WR_ADDR, &v, 1);
+		g_regs(&p, R_GDS_WR_DATA, &y, 1);
+		g_mem(&p, a.dst_va + 8, 0xa2);
+		ra = g_words(&a, &p, ga);
+		left = gds_word(NULL);
+	}
+	reach = ga[1] == x || left == y;
+	if (left == 0 || left == G_NEVER) {	/* a GPU reset: plant again */
+		(void)gds_word(&x);
+		left = gds_word(NULL);
+	}
+	tc_close(&a);
+	if (r == 0 && (r = tc_open(&b, UID_T + 151)) == 0 &&
+	    (r = cl_write_data(&b, b.dst_va, 1)) == 0) {
+		after = gds_word(NULL);
+		p.n = 0;
+		g_mem(&p, b.dst_va, 0xb1);
+		v = 0;
+		g_regs(&p, R_GDS_RD_ADDR, &v, 1);
+		g_get(&p, R_GDS_RD_DATA, 0, b.dst_va + 4);
+		g_mem(&p, b.dst_va + 8, 0xb2);
+		rb = g_words(&b, &p, gb);
+	}
+	tc_close(&b);
+	r1 = dev_sysctl("gpu_resets");
+	/* Not crossed counts only if a word was there and root read after. */
+	seen = left != 0 && left != G_NEVER && after != G_NEVER;
+	crossed = after == left || gb[1] == left;
+	printf("RESULT: gdsreg: setup %d; root's word %s, by the kernel's "
+	    "registers %#lx; A's job %d: began %d, "
+	    "read %#x (root's %#x), went on %d, then root read %#x (A's %#x); "
+	    "after the handover root read %#x; B's job %d read %#x, went on %d; "
+	    "gpu_resets +%ld\n", r, method ? "reads back" : "does NOT read back",
+	    regs, ra, ga[0] == 0xa1, ga[1], x, ga[2] == 0xa2, left, y, after, rb,
+	    gb[1], gb[2] == 0xb2, r1 - r0);
+	if (r != 0 || !method)
+		inconclusive = 1;
+	gate("gdsreg-method", r == 0 && method);
+	gate("gdsreg-reach", r != 0 || !method ? -1 : reach);
+	gate("gdsreg-crossed", r != 0 || !method || !seen ? -1 : crossed);
+}
+
+static double
+us_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ((t.tv_sec - t0->tv_sec) * 1e6 +
+	    (t.tv_nsec - t0->tv_nsec) / 1e3);
+}
+
+/*
+ * (kenv gfxoff 0) gfx1036 is reported to lose GPU writes after some 0.2 ms of
+ * idle where the RLC may power-gate it. After each gap a kernel job on a new
+ * queue reads the word an earlier job left in GDS, then one writes the next.
+ * Gaps under 1 ms are spun, for a sleep overshoots them.
+ *   idlejob-off     RLC power gating off and GFXOFF never allowed throughout
+ *   idlejob-landed  every job's fence landed, with no GPU reset
+ *   idlejob-kept    every word read back as written
+ */
+static void
+idle_job(void)
+{
+	static const int gap[] = { 100, 200, 300, 400, 600, 1000, 2000, 5000,
+	    10000, 20000, 50000, 100000, 200000, 500000, 1000000 };
+	const int ng = (int)(sizeof(gap) / sizeof(gap[0]));
+	const char *e = getenv("SI_IDLE_N"), *b = getenv("SI_IDLE_BAD");
+	const uint32_t flip = b != NULL && atoi(b) != 0;
+	int n = e != NULL ? atoi(e) : 20, i, g, off, err, done = 0;
+	int lost = 0, wrong = 0, late = 0;
+	long pg0 = dev_sysctl("pg_cntl"), al0 = dev_sysctl("gfxoff_allows");
+	long r0 = dev_sysctl("gpu_resets"), pg1, al1, r1;
+	const char *node = "dev.atrium_gpu_amd_rdna2.0.gds_word";
+	uint32_t want, v;
+	struct timespec t0;
+	double us;
+	size_t len;
+
+	want = arc4random();
+	err = sysctlbyname(node, NULL, NULL, &want, sizeof(want)) != 0 ?
+	    errno : 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	/* Each round goes over every gap, so a drift does not hit one alone. */
+	for (i = 0; i < n && err == 0 && lost < 5; i++)
+		for (g = 0; g < ng && lost < 5; g++) {
+			if (gap[g] >= 1000)
+				usleep((useconds_t)gap[g]);
+			while ((us = us_since(&t0)) < gap[g])
+				;
+			late += us > gap[g] * 1.5 + 100;
+			v = ~want;
+			len = sizeof(v);
+			if (sysctlbyname(node, &v, &len, NULL, 0) != 0) {
+				lost++;
+				printf("RESULT: idlejob: read after %.0f us, "
+				    "round %d: %d\n", us, i, errno);
+			} else if (v != (want ^ flip)) {
+				if (wrong++ < 5)
+					printf("RESULT: idlejob: after %.0f us "
+					    "read %#x, not %#x\n", us, v, want);
+			}
+			want = arc4random();
+			if (sysctlbyname(node, NULL, NULL, &want,
+			    sizeof(want)) != 0) {
+				lost++;
+				printf("RESULT: idlejob: write after the read, "
+				    "gap %d, round %d: %d\n", gap[g], i, errno);
+				want = 0;	/* what GDS holds is unknown */
+				if (sysctlbyname(node, NULL, NULL, &want,
+				    sizeof(want)) != 0)
+					lost++;
+			}
+			done++;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+		}
+	pg1 = dev_sysctl("pg_cntl");
+	al1 = dev_sysctl("gfxoff_allows");
+	r1 = dev_sysctl("gpu_resets");
+	off = pg0 >= 0 && pg1 >= 0 && ((pg0 | pg1) & 1) == 0 && al0 == 0 &&
+	    al1 == 0;
+	printf("RESULT: idlejob: (a queue is made after each gap, so the real "
+	    "idle is a little longer) setup %d; %d of %d gaps, %d lost, %d wrong, "
+	    "%d gaps ran long; RLC_PG_CNTL %#lx -> %#lx; gfxoff_allows %ld -> "
+	    "%ld; gpu_resets +%ld\n", err, done, n * ng, lost, wrong, late, pg0,
+	    pg1, al0, al1, r1 - r0);
+	if (err != 0 || !off || late > done / 10)
+		inconclusive = 1;
+	gate("idlejob-off", off);
+	gate("idlejob-landed", err == 0 && n > 0 && done == n * ng &&
+	    lost == 0 && r0 >= 0 && r1 == r0);
+	gate("idlejob-kept", err != 0 || done == 0 ? -1 : wrong == 0);
+}
+
+/*
+ * perfleft: A sets a counter counting (every cycle graphics is busy) and
+ * leaves it. Within A it still counts at the next job; B, another account, must
+ * find the counters stopped and at 0. The control, turns_test 0x800.
+ */
+static void
+perf_left(void)
+{
+	uint32_t ib[256], ga[4], gb[4];
+	struct g_pm4 p = { ib, 0, 256 };
+	int r, stays, none;
+	struct cl a, b;
+	uint32_t v;
+
+	memset(ga, 0, sizeof(ga));
+	memset(gb, 0, sizeof(gb));
+	cl_none(&b);
+	if ((r = tc_open(&a, UID_T + 152)) == 0)
+		r = tc_open(&b, UID_T + 153);
+	if (r == 0) {
+		v = 0;
+		g_regs(&p, R_CP_PERFMON_CNTL, &v, 1);
+		v = 2;				/* GUI_ACTIVE */
+		g_regs(&p, R_GRBM_PERF0_SELECT, &v, 1);
+		v = 1;				/* start */
+		g_regs(&p, R_CP_PERFMON_CNTL, &v, 1);
+		r = cl_ib(&a, ib, p.n);
+	}
+	if (r == 0) {
+		p.n = 0;
+		g_get(&p, R_CP_PERFMON_CNTL, 0, a.dst_va);
+		g_get(&p, R_GRBM_PERF0_LO, 1, a.dst_va + 4);
+		r = g_words(&a, &p, ga);
+	}
+	if (r == 0) {
+		p.n = 0;
+		g_get(&p, R_CP_PERFMON_CNTL, 0, b.dst_va);
+		g_get(&p, R_GRBM_PERF0_LO, 1, b.dst_va + 4);
+		r = g_words(&b, &p, gb);
+	}
+	tc_close(&a);
+	tc_close(&b);
+	stays = r == 0 && (ga[0] & 0xf) == 1;
+	none = r == 0 && gb[0] != G_NEVER && (gb[0] & 0xff) == 0 && gb[1] == 0;
+	printf("RESULT: perfleft: error %d; at A's next job CP_PERFMON_CNTL %#x, "
+	    "the counter %#x; at B's %#x, %#x\n", r, ga[0], ga[1], gb[0],
+	    gb[1]);
+	gate("perfleft-stays", stays);
+	check(none, "perfleft: B finds the counters stopped and at 0", NULL);
+	gate("perfleft-none", none);
+}
+
+/*
+ * (turns_test 0x400) The switch before B's draw hangs, after A's work: one GPU
+ * reset, charged to A and counted (switch_hangs). B is not banned, and draws
+ * exactly after.
+ */
+static void
+turn_swhang(void)
+{
+	long r0, c0, h0, r1 = 0, c1 = 0, h1 = 0, uid = -1;
+	int r, jb = -1, ma = -1, mb = -1, ok;
+	struct g_seen ref, n;
+	struct timespec t0;
+	struct gx a, b;
+
+	memset(&n, 0, sizeof(n));
+	cl_none(&b.c);
+	r0 = dev_sysctl("gpu_resets");
+	c0 = dev_sysctl("reset_charges");
+	h0 = dev_sysctl("switch_hangs");
+	if ((r = tg_open(&a, UID_T + 154)) == 0)
+		r = tg_open(&b, UID_T + 155);
+	/* The first switch has nobody's work before it, so it does not hang. */
+	if (r == 0)
+		r = tg_ref(&a, 0x1e740000u, &ref);
+	if (r == 0 && (r = tg_blank(&b)) == 0 &&
+	    (r = gx_draw_start(&b, 'q', 0x1e740100u)) == 0) {
+		jb = cl_wait(&b.c, 15000);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((r1 = dev_sysctl("gpu_resets")) == r0 &&
+		    ms_since(&t0) < 10000)
+			usleep(50000);
+		usleep(300000);
+		/* Its queue is lost with the job: B opens another. */
+		tg_close(&b);
+		if ((r = tg_open(&b, UID_T + 155)) == 0 &&
+		    (r = tg_blank(&b)) == 0 &&
+		    (r = gx_draw(&b, 'q', 0x1e740200u)) == 0)
+			r = tg_seen(&b, 0x1e740200u, &n);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	h1 = dev_sysctl("switch_hangs");
+	uid = dev_sysctl("charge_uid");
+	ma = mint_err(UID_T + 154);
+	mb = mint_err(UID_T + 155);
+	tg_close(&a);
+	tg_close(&b);
+	ok = r == 0 && jb == EIO && r0 >= 0 && r1 == r0 + 1 && c1 == c0 + 1 &&
+	    h0 >= 0 && h1 == h0 + 1 && uid == (long)UID_T + 154 &&
+	    ma == EBUSY && mb == 0 && tg_exact(&n, &ref);
+	printf("RESULT: turnswhang: error %d, B's job %d; gpu_resets +%ld, "
+	    "reset_charges +%ld to uid %ld (A is %u), switch_hangs +%ld; A's mint "
+	    "%d, B's %d; B's next draw %s\n", r, jb, r1 - r0, c1 - c0, uid,
+	    UID_T + 154, h1 - h0, ma, mb, r == 0 && tg_exact(&n, &ref) ?
+	    "exact" : "WRONG");
+	check(ok, "turnswhang: the client before the switch pays, once", NULL);
+	gate("turnswhang", ok);
+}
+
+/*
+ * A draw with its count from memory, at the indirect base an earlier job set
+ * (SET_BASE index 1; `base` 0: this IB sets none) and offset 0.
+ */
+static int
+gx_draw_base(struct gx *g, uint32_t mark, uint64_t base)
+{
+	uint32_t ib[G_IB_DW];
+	struct g_pm4 p = { ib, 0, G_IB_DW };
+
+	if (base != 0) {
+		g_put(&p, G_PKT3(0x11u, 3));
+		g_put(&p, 1);
+		g_put(&p, (uint32_t)base);
+		g_put(&p, (uint32_t)(base >> 32));
+		return (g_run(g, &p));
+	}
+	p.n = g_build(g, ib, g->gcode_va + G_VSW, 256, 32, mark,
+	    g->gcode_va + G_PSP, 32, G_CAP, 0);
+	if (p.n < 3 || p.n + 2 > G_IB_DW)
+		return (E2BIG);
+	p.n -= 3;				/* its DRAW_INDEX_AUTO */
+	g_put(&p, G_PKT3(0x24u, 4));		/* DRAW_INDIRECT */
+	g_put(&p, 0);
+	/* First vertex and instance go to user SGPRs the VS does not have. */
+	g_put(&p, (R10_SPI_SHADER_USER_DATA_GS_0 + 8 - 0xb000u) >> 2);
+	g_put(&p, (R10_SPI_SHADER_USER_DATA_GS_0 + 12 - 0xb000u) >> 2);
+	g_put(&p, 2);
+	return (g_run(g, &p));
+}
+
+/*
+ * SET_BASE left by another owner. The arguments of an exact draw are in both
+ * clients' VMs. A sets the base to them; within A the next job, which sets
+ * none, draws. A sets B's address and leaves; B's job that sets none must not
+ * draw (its base is 0, where nothing is bound, so it may be killed). The
+ * control: turns_test 0x80.
+ */
+static void
+turn_base(void)
+{
+	const uint32_t arg[4] = { 3, 1, 0, 0 };
+	int r, ra = -1, rb = -1, stays = 0, none = 0, ok = 0;
+	struct g_seen ref, n;
+	struct gx a, b;
+
+	memset(&n, 0, sizeof(n));
+	cl_none(&b.c);
+	if ((r = tg_open(&a, UID_T + 156)) == 0)
+		r = tg_open(&b, UID_T + 157);
+	if (r == 0 && (bo_xfer(a.c.dev, a.gcode, __DECONST(void *, arg),
+	    sizeof(arg), G_CODE - 256, 1) != 0 ||
+	    bo_xfer(b.c.dev, b.gcode, __DECONST(void *, arg), sizeof(arg),
+	    G_CODE - 256, 1) != 0))
+		r = errno;
+	if (r == 0 && (r = tg_ref(&b, 0x1e750000u, &ref)) == 0 &&
+	    (r = tg_blank(&a)) == 0 &&
+	    (r = gx_draw_base(&a, 0, a.gcode_va + G_CODE - 256)) == 0) {
+		ra = gx_draw_base(&a, 0x1e750100u, 0);
+		if ((r = tg_seen(&a, 0x1e750100u, &n)) == 0)
+			stays = ra == 0 && tg_exact(&n, &ref);
+	}
+	printf("RESULT: turnbase: within A: job %d, %ld pixels of %ld\n", ra,
+	    n.px, r ? 0 : ref.px);
+	if (r == 0 && (r = tg_blank(&b)) == 0 &&
+	    (r = gx_draw_base(&a, 0, b.gcode_va + G_CODE - 256)) == 0) {
+		rb = gx_draw_base(&b, 0x1e750200u, 0);
+		if ((r = tg_seen(&b, 0x1e750200u, &n)) == 0)
+			none = n.px == 0;
+		printf("RESULT: turnbase: B by A's base: job %d, %ld pixels\n",
+		    rb, n.px);
+	}
+	/* Killed for that job, B lost its queue and may be banned: another draws. */
+	if (r == 0 && rb != 0) {
+		usleep(500000);			/* a reset it owes is done */
+		tg_close(&b);
+		r = tg_open(&b, UID_T + 172);
+	}
+	if (r == 0 && (r = tg_blank(&b)) == 0 &&
+	    (r = gx_draw(&b, 'q', 0x1e750300u)) == 0 &&
+	    (r = tg_seen(&b, 0x1e750300u, &n)) == 0)
+		ok = tg_exact(&n, &ref);
+	tg_close(&a);
+	tg_close(&b);
+	printf("RESULT: turnbase: error %d, the next ordinary draw %s\n", r,
+	    ok ? "exact" : "WRONG");
+	gate("turnbase-stays", stays);
+	check(r != 0 || none, "turnbase: B does not draw by A's base", NULL);
+	gate("turnbase-none", r != 0 ? -1 : none);
+	check(ok, "turnbase: the next ordinary draw is exact", NULL);
+	gate("turnbase-next", ok);
+}
+
+/*
+ * The dummy page with a draw as its writer: A's pixel shader stores where no
+ * buffer is bound, and its target is there too. That the draw got there is a
+ * fault, or its landing with the page written (turndummy-ran). B's load through
+ * an unmapped address must bring none of A's marker (turndummy-none); if it
+ * brings nothing at all, since the fault may lose it, that shows nothing. Whether the store reached the page at all
+ * (dummy_dirty, turndummy-written) is reported: a compute store does not
+ * (case 8). If it does, the control, inject 0x100 (no clean), must bring A's
+ * marker (turndummy-crossed). That the handover finds and zeroes a written page
+ * is mode plant's to show.
+ */
+static void
+turn_dummy(void)
+{
+	static const struct kind dk = { "dummy", left_duw, left_dur,
+	    sizeof(left_duw), sizeof(left_dur), DUW_OFF, DUR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const uint32_t mark = 0x1e760100u;
+	const uint64_t nowhere = 3ull << 32;	/* past every BO, as case 8's */
+	const struct kind *k0 = K;
+	long d0, d1, f0, f1, hits = 0, nz = 0, came = 0;
+	int ran;
+	int i, r, ra = -1, rb = -1;
+	uint64_t dst, cb;
+	uint32_t *w;
+	struct gx a;
+	struct cl b;
+
+	nwg = 16;			/* sizes B's dst */
+	cl_none(&b);
+	if ((r = tg_open(&a, UID_T + 158)) == 0)
+		r = tc_open(&b, UID_T + 159);
+	if (r == 0 && (w = malloc(4096)) != NULL) {
+		for (i = 0; i < 1024; i++)
+			w[i] = G_NEVER;
+		if (cl_clear(&b) != 0 || bo_xfer(b.dev, b.dst, w, 4096, 0,
+		    1) != 0)
+			r = errno;
+		free(w);
+	}
+	f0 = dev_sysctl("ih_faults");
+	d0 = dev_sysctl("dummy_dirty");
+	if (r == 0) {
+		dst = a.gdst_va;
+		cb = a.cb_va;
+		a.gdst_va += nowhere;
+		a.cb_va += nowhere;
+		ra = gx_draw(&a, 'q', mark);	/* the fault may lose it */
+		f1 = dev_sysctl("ih_faults");
+		a.gdst_va = dst;
+		a.cb_va = cb;
+		K = &dk;
+		rb = cl_pass(&b, 0, 0, 1);
+		K = k0;
+	} else
+		f1 = f0;
+	d1 = dev_sysctl("dummy_dirty");
+	if (r == 0 && (w = malloc(4096)) != NULL) {
+		if (bo_xfer(b.dev, b.dst, w, 4096, 0, 0) != 0)
+			r = errno;
+		for (i = 0; i < 1024 && r == 0; i++) {
+			hits += (w[i] & ~0x1fu) == mark;
+			nz += w[i] != 0 && w[i] != G_NEVER;
+			came += w[i] != G_NEVER;
+		}
+		free(w);
+	}
+	tg_close(&a);
+	tc_close(&b);
+	/* Landing alone proves nothing: a draw that stored nothing lands too. */
+	ran = r == 0 && ((f0 >= 0 && f1 > f0) || (ra == 0 && d0 >= 0 &&
+	    d1 > d0));
+	printf("RESULT: turndummy: error %d; A's draw %d (faults +%ld), B's load "
+	    "%d: %ld of 1024 words came, %ld A's marker, %ld not 0; dummy_dirty "
+	    "+%ld\n", r, ra, f1 - f0, rb, came, hits, nz, d1 - d0);
+	check(ran, "turndummy: A's draw reached the unmapped address", NULL);
+	gate("turndummy-ran", ran);
+	gate("turndummy-written", r == 0 && d0 >= 0 && d1 > d0);
+	check(r == 0 && nz == 0, "turndummy: B reads zeros where A's draw stored",
+	    "%ld", nz);
+	if (r == 0 && came == 0)
+		printf("  turndummy: nothing read: not shown either way\n");
+	gate("turndummy-none", r == 0 && nz == 0 && came == 0 ? -1 :
+	    r == 0 && nz == 0);
+	gate("turndummy-crossed", hits > 0);	/* the control's */
+}
+
+/*
+ * drawexcl (turns off): three accounts draw, each opening after the one before
+ * has closed, on a graphics queue of its own as before turns: every draw exact.
+ * The first leaves a mark in the constant engine's RAM; the second finds zeros
+ * there (drawexcl-ce; the control, turns_test 0x100: drawexcl-ce-left).
+ */
+static void
+draw_excl(void)
+{
+	int rounds = env_int("SI_TURN_DRAWS", 10), i, j, r = 0, exact = 0, all = 0;
+	struct g_seen ref, n;
+	struct gx g;
+	uint32_t mark, ga[8] = { 0 }, gb[8] = { 0 };
+	int ja = -1, jb = -1, ok;
+
+	memset(&ref, 0, sizeof(ref));
+	for (i = 0; i < 6 && r == 0; i++) {
+		if ((r = tg_open(&g, UID_T + 160 + (uint32_t)(i % 3))) == 0 &&
+		    i == 0)
+			r = tg_ref(&g, 0x1e770000u, &ref);
+		if (r == 0 && i < 2)
+			r = ce_job(&g, i == 0 ? 0x4ce00002u : 0,
+			    i == 0 ? &ja : &jb);
+		for (j = 0; j < rounds && r == 0; j++, all++) {
+			mark = 0x1e770000u | (uint32_t)(all + 1) << 5;
+			if ((r = tg_blank(&g)) == 0 &&
+			    (r = gx_draw(&g, 'q', mark)) == 0 &&
+			    (r = tg_seen(&g, mark, &n)) == 0)
+				exact += tg_exact(&n, &ref);
+		}
+		if (r == 0 && i < 2 && bo_xfer(g.c.dev, g.c.dst, i == 0 ? ga :
+		    gb, sizeof(ga), 0, 0) != 0)
+			r = errno;
+		tg_close(&g);
+	}
+	printf("RESULT: drawexcl: error %d, %d of %d draws exact (%ld pixels)\n",
+	    r, exact, 6 * rounds, ref.px);
+	check(r == 0 && exact == 6 * rounds, "drawexcl: one owner after another, "
+	    "every draw exact", NULL);
+	gate("drawexcl", r == 0 && exact == 6 * rounds);
+	printf("RESULT: drawexcl: the constant engine's RAM: the first (job %d) "
+	    "dumped %#x, top %#x; the second (job %d) %#x, %#x\n", ja, ga[0],
+	    ga[4], jb, gb[0], gb[4]);
+	ok = r == 0 && ja == 0 && jb == 0 && ce_same(ga, 0x4ce00002u);
+	if (r == 0 && ja == 0 && ce_same(ga, G_NEVER)) {
+		printf("  drawexcl: packets in an ordinary IB never reached the "
+		    "engine: not shown either way (turnceraw does)\n");
+		gate("drawexcl-ce", -1);
+		return;
+	}
+	check(ok && ce_same(gb, 0) && ce_same(gb + 4, 0), "drawexcl: the next "
+	    "owner finds the constant engine's RAM at zero", NULL);
+	gate("drawexcl-ce", ok && ce_same(gb, 0) && ce_same(gb + 4, 0));
+	gate("drawexcl-ce-left", ok && ce_same(gb, 0x4ce00002u));
+}
+
+/* 0: not one of these modes. */
+static int
+gfx_turn_modes(const char *mode)
+{
+	K = &kinds[2];			/* gx_count goes by it: not an LDS kind */
+	mark_mask = ~0x1fu;		/* a 'q' word's low bits: the parameter */
+	if (strcmp(mode, "turndraw") == 0)
+		turn_draw();
+	else if (strcmp(mode, "turnstate") == 0)
+		turn_state();
+	else if (strcmp(mode, "turnce") == 0)
+		turn_ce();
+	else if (strcmp(mode, "turnceraw") == 0)
+		turn_ceraw();
+	else if (strcmp(mode, "turnabab") == 0)
+		turn_abab();
+	else if (strcmp(mode, "copyspare") == 0)
+		copy_spare();
+	else if (strcmp(mode, "copyhang") == 0)
+		copy_hang();
+	else if (strcmp(mode, "killbusy") == 0)
+		kill_busy();
+	else if (strcmp(mode, "wakejob") == 0)
+		wake_job();
+	else if (strcmp(mode, "stopmany") == 0)
+		stop_many();
+	else if (strcmp(mode, "turninno") == 0)
+		turn_inno(0);
+	else if (strcmp(mode, "turnasked") == 0)
+		turn_inno(1);
+	else if (strcmp(mode, "turnlost") == 0)
+		turn_lost();
+	else if (strcmp(mode, "turnfree") == 0)
+		turn_free();
+	else if (strcmp(mode, "turnswhang") == 0)
+		turn_swhang();
+	else if (strcmp(mode, "turnbase") == 0)
+		turn_base();
+	else if (strcmp(mode, "turndummy") == 0)
+		turn_dummy();
+	else if (strcmp(mode, "drawexcl") == 0)
+		draw_excl();
+	else if (strcmp(mode, "gfxjob") == 0)
+		gfx_job();
+	else if (strcmp(mode, "wakefirst") == 0)
+		wake_first();
+	else if (strcmp(mode, "idlejob") == 0)
+		idle_job();
+	else if (strcmp(mode, "handtime") == 0)
+		hand_time();
+	else if (strcmp(mode, "gdsblock") == 0)
+		gds_block();
+	else if (strcmp(mode, "gdsreg") == 0)
+		gds_reg();
+	else if (strcmp(mode, "perfleft") == 0)
+		perf_left();
+	else
+		return (0);
+	return (1);
 }
 
 /*
