@@ -94,6 +94,8 @@ Where these registers are, a device says in its configuration space, which the d
 2. The driver with the service, and the boot. *Done.*
 3. What a call costs, and what four in a row cost, on a real processor when we may run there. That number decides about more requests at a time and about shared memory.
 
+   The boot tells it in counts of the time counter (`COLUMEN-TEST root trial c`, four words, each the middle one of 101 and above bit 32 the least): a call that the driver answers by itself, a read of one sector and of three, a write of three.
+
 ## 9. What the review said
 
 The design had no High. (1) To begin with the bytes in the message is right. (2) Not answer first: §5 as it is now. (3) The disk by its place is right for a system. Also: look before the first write (§7), one client (§3), three sectors may tear (§2), the checked address (§6), late writes to `in` (§4). Of the code: no High either; a device that counts too few bytes goes on (§4), the ring's entries are written each time instead of being taken to be nought, and the log says why the driver stopped (§5).

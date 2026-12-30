@@ -267,6 +267,11 @@ mod program {
                     Ok(new) => (new, 0),
                     Err(wrong) => (false, wrong),
                 };
+                if wrong == 0 {
+                    let costs = blocks.costs().unwrap_or([0; 4]);
+                    let [a, b, c, d] = costs;
+                    call(&k, witness, TELL, &[COSTS.into(), a, b, c, d]).ok()?;
+                }
                 // Nothing is written to a disk that is not the one.
                 let (mut at, mut lost) = (0, 0u64);
                 loop {
@@ -385,6 +390,31 @@ mod program {
             is(wrote.is_ok() && last == wrote, 14)?;
             is(self.disk.flush(k, counter()) == wrote, 15)?;
             Ok(are == Some(Are::Made))
+        }
+
+        /// What calls cost, in counts of the time counter.
+        fn costs(&self) -> Option<[u64; 4]> {
+            const THREE: usize = 3 * SECTOR_WORDS;
+            let (k, disk) = (&self.k, self.disk);
+            let mut three: [u64; THREE] = sectors(WRITTEN, Are::Written);
+            let mut one = [0; SECTOR_WORDS];
+            let each = |does: &mut dyn FnMut() -> bool| {
+                let mut counts = [0u64; COSTED];
+                for count in &mut counts {
+                    let before = counter();
+                    if !does() {
+                        return None;
+                    }
+                    *count = counter().saturating_sub(before);
+                }
+                Some(cost(&mut counts))
+            };
+            Some([
+                each(&mut || disk.size(k, counter()).is_ok())?,
+                each(&mut || disk.read(k, 0, &mut one, counter()).is_ok())?,
+                each(&mut || disk.read(k, WRITTEN, &mut three, counter()).is_ok())?,
+                each(&mut || disk.write(k, WRITTEN, &three, counter()).is_ok())?,
+            ])
         }
 
         /// Write the sector of this epoch, and read that and what was
