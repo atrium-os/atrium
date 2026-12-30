@@ -5,7 +5,7 @@
 use super::*;
 use crate::commit::Desk;
 use crate::pens::{Draft, Pen};
-use columen_files::How;
+use columen_files::{Damage, How};
 use std::collections::HashMap;
 use tessera_decode::codec::off;
 
@@ -119,6 +119,8 @@ struct Platter {
     count: u64,
     /// The blocks that a state needs which a superblock may name.
     needed: Blocks,
+    /// It is a volume where that can be found out.
+    is_good: bool,
     /// The packs that were found good.
     good: BTreeSet<Vec<u8>>,
     /// After so many more transfers.
@@ -133,20 +135,7 @@ struct Paper(Rc<RefCell<Platter>>);
 
 impl Paper {
     fn new(certain: Picture) -> Paper {
-        let needed = needs(&certain);
-        Paper(Rc::new(RefCell::new(Platter {
-            now: certain.clone(),
-            certain,
-            did: Vec::new(),
-            memory: vec![0; 1 << 16],
-            epoch: 1,
-            count: 0,
-            needed,
-            good: BTreeSet::new(),
-            fault: None,
-            later: None,
-            faults: 0,
-        })))
+        Paper(Rc::new(RefCell::new(Platter::of(certain, true))))
     }
 
     /// What was done since the last time, and what there was then for
@@ -157,6 +146,30 @@ impl Paper {
 }
 
 impl Platter {
+    /// This one. Whether what it needs is to be found out: that can't be if
+    /// it is no good volume.
+    fn of(certain: Picture, good: bool) -> Platter {
+        let needed = if good {
+            needs(&certain)
+        } else {
+            Blocks::of(&certain)
+        };
+        Platter {
+            now: certain.clone(),
+            certain,
+            did: Vec::new(),
+            memory: vec![0; 1 << 16],
+            epoch: 1,
+            count: 0,
+            needed,
+            is_good: good,
+            good: BTreeSet::new(),
+            fault: None,
+            later: None,
+            faults: 0,
+        }
+    }
+
     /// Whether something goes wrong now.
     fn fails(&mut self) -> Option<Fault> {
         self.count += 1;
@@ -224,7 +237,7 @@ impl Disk for Paper {
         }
         let bytes = all.memory[..count as usize * 512].to_vec();
         all.now = laid(&all.now, [(first, &bytes[..])].into_iter());
-        if first < 16 {
+        if first < 16 && all.is_good {
             assert_eq!(count, 8, "both superblocks at once");
             packs_are_good(&all.now, first / 8, &mut all.good);
             // The one before this may be there still, or this.
@@ -246,7 +259,9 @@ impl Disk for Paper {
             return None;
         }
         all.certain = all.now.clone();
-        all.needed = needs(&all.now);
+        if all.is_good {
+            all.needed = needs(&all.now);
+        }
         all.did.push(Did::Flush);
         fault.is_none().then_some(all.epoch)
     }
@@ -1187,4 +1202,196 @@ fn a_disk_that_fails_at_any_time_with_the_other_hash() {
 #[test]
 fn a_disk_that_fails_at_other_times() {
     with_a_failing_disk(0x73, "blake3", 400);
+}
+
+/// Files until there is no room: then it says so, all is as it was, and
+/// everything can be deleted still.
+#[test]
+fn a_full_disk() {
+    let random = &mut Random(0x81);
+    let (picture, mut tree) = beginning(random, "blake3");
+    let disk = Paper::new(picture);
+    let mut table = Table::new();
+    let store = &mut table.open(&disk);
+    let mut time = 1;
+    let mut full = 0;
+    for n in 0..1000 {
+        time += 1;
+        // Smaller ones when there is no room for large ones.
+        let size = [3_000_000, 70_000, 1][full];
+        let path = format!("tree/full {n}").into_bytes();
+        let all = vec![Edit::Write(0, random.bytes(size))];
+        let act = Act::Keep(path, false, all, How::New, false);
+        match does(store, &disk, &act, time) {
+            Ok(()) => tree = model(&tree, &act, time).unwrap(),
+            Err(wrong) => {
+                assert_eq!(wrong, Wrong::NoRoom);
+                full += 1;
+                if full == 3 {
+                    break;
+                }
+            }
+        }
+        disk.takes();
+    }
+    assert_eq!(full, 3);
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &tree);
+    others_agree(&disk.0.borrow().certain, &tree);
+    // The deepest first.
+    let paths: Vec<Vec<u8>> = tree.keys().filter(|p| !p.is_empty()).cloned().collect();
+    for path in paths.into_iter().rev().take(20) {
+        time += 1;
+        let act = Act::Remove(path);
+        assert_eq!(does(store, &disk, &act, time), Ok(()), "{act:?}");
+        tree = model(&tree, &act, time).unwrap();
+        disk.takes();
+    }
+    let (all, _) = look(store, &disk, 100);
+    same(&all, &tree);
+    others_agree(&disk.0.borrow().certain, &tree);
+}
+
+/// A block of a picture as something else.
+fn changed(picture: &Picture, at: u64, change: impl FnOnce(&mut [u8; BLOCK])) -> Picture {
+    let mut block = picture.block(at);
+    change(&mut block);
+    laid(picture, [(at * 8, &block[..])].into_iter())
+}
+
+/// Both superblocks changed, and good for whoever looks at them alone.
+fn says(picture: &Picture, change: impl Fn(&mut [u8; BLOCK])) -> Picture {
+    (0..2).fold(picture.clone(), |picture, at| {
+        changed(&picture, at, |block| {
+            change(block);
+            let sum = crc32(&block[..4060]);
+            block[4060..4064].copy_from_slice(&sum.to_le_bytes());
+        })
+    })
+}
+
+fn puts_long(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Volumes whose tables don't fit together. Nothing on them is changed, and
+/// they are read as before.
+#[test]
+fn a_volume_that_contradicts_itself_is_not_written() {
+    let random = &mut Random(0x82);
+    let (picture, tree) = beginning(random, "blake3");
+    let first = picture.block(0);
+    let root = |at: usize| long(&first, at);
+    let free = root(112);
+    let (inodes, packs, blobs) = (root(80), root(96), root(2336));
+    let (_, entries) = node_of(&picture.block(free));
+    let start = long(&entries[0].0, 0);
+    let pack = {
+        let (leaf, all) = node_of(&picture.block(packs));
+        assert!(leaf);
+        long(&all[0].1, 16)
+    };
+    // The first entry of the table of free blocks.
+    let run = |start: u64, length: u64| {
+        changed(&picture, free, |block| {
+            puts_long(block, 64, start);
+            puts_long(block, 72, length);
+        })
+    };
+    let journal = root(64);
+    let zone = root(128);
+    let end = zone + root(136);
+    let damage = |what| Wrong::Damaged(Damage { what, at: 0 });
+    let closed = |what| Wrong::ReadOnly(Damage { what, at: 0 });
+    let all = [
+        (
+            "nothing to do for a kernel",
+            changed(&picture, journal, |block| {
+                let head = off::JH_HEAD_BLOCK;
+                let more = long(block, head) + 1;
+                puts_long(block, head, more);
+                let sum = crc32(&block[..off::JH_CRC32]);
+                block[off::JH_CRC32..][..4].copy_from_slice(&sum.to_le_bytes());
+            }),
+            closed("a volume that was not closed properly"),
+        ),
+        (
+            "a journal that is none",
+            changed(&picture, journal, |block| block[0] ^= 1),
+            closed("a volume that was not closed properly"),
+        ),
+        (
+            "nothing is free",
+            says(&picture, |block| puts_long(block, 112, 0)),
+            closed("no table of free blocks"),
+        ),
+        (
+            "a backup",
+            says(&picture, |block| block[16] |= 1 << 4),
+            closed("a backup of others"),
+        ),
+        (
+            "a pack is free",
+            run(pack, 1),
+            damage("a pack in free blocks"),
+        ),
+        ("before the zone", run(zone - 1, 9), damage("free blocks")),
+        ("behind it", run(end - 1, 2), damage("free blocks")),
+        ("without end", run(start, u64::MAX), damage("free blocks")),
+        (
+            "one tree for two",
+            says(&picture, |block| puts_long(block, 2336, inodes)),
+            damage("a node of two trees"),
+        ),
+        (
+            "a table where files are",
+            says(&picture, |block| puts_long(block, 240, zone + 1)),
+            damage("a root"),
+        ),
+        (
+            "a table in a table",
+            changed(&picture, inodes, |block| {
+                assert_ne!(block[off::BH_NODE_KIND], 0);
+                puts_long(block, 64 + 4, blobs);
+            }),
+            damage("a table of inodes"),
+        ),
+        (
+            "an inode's number twice",
+            says(&picture, |block| puts_long(block, 144, 12)),
+            damage("the next inode is there"),
+        ),
+        (
+            "the root's number",
+            says(&picture, |block| puts_long(block, 144, 1)),
+            damage("the next inode is there"),
+        ),
+    ];
+    for (name, picture, wanted) in all {
+        // The two superblocks are allowed to become one here.
+        let disk = Paper(Rc::new(RefCell::new(Platter::of(picture.clone(), false))));
+        let mut table = Table::new();
+        let store = &mut table.open(&disk);
+        for _ in 0..2 {
+            let act = Act::Directory(b"new".to_vec());
+            let wrong = does(store, &disk, &act, 1).unwrap_err();
+            let without_place = |wrong| match wrong {
+                Wrong::Damaged(is) => Wrong::Damaged(Damage { at: 0, ..is }),
+                Wrong::ReadOnly(is) => Wrong::ReadOnly(Damage { at: 0, ..is }),
+                other => other,
+            };
+            assert_eq!(without_place(wrong), wanted, "{name}");
+        }
+        for did in disk.takes() {
+            if let Did::Write(at, _) = did {
+                assert!(at < 16 && name.contains("number"), "{name}: {at}");
+            }
+        }
+        if name != "a table in a table" {
+            let (all, wrong) = look(store, &disk, 100);
+            assert_eq!(wrong, BTreeMap::new(), "{name}");
+            same(&all, &tree);
+        }
+    }
 }

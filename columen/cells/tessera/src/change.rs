@@ -157,6 +157,10 @@ impl<D: Disk> Tessera<'_, D> {
             next.next = next.next.saturating_add(1);
             Ok(number)
         })?;
+        // The root has the number 2, and what is there is not written over.
+        if number <= 2 || self.record(number.into())?.is_some() {
+            return Err(damaged("the next inode is there", number.into()));
+        }
         let mut record = [0; 144];
         put(&mut record, at::NUMBER, &number.to_le_bytes())?;
         put(&mut record, at::MODE, &mode.to_le_bytes())?;
