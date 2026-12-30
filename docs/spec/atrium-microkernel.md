@@ -3203,6 +3203,8 @@ likes, and a supervisor that acknowledges at once hears its device's refusals as
 once in a millisecond for long, whoever is told and whatever they answer. Beyond that its interrupt is switched off, and every group with a handler is signalled once with the mark that
 something may be missing. The first question or acknowledgement after time has given all of it back (at most 32 ms) switches it on; until then the answer says that the unit cannot interrupt.
 The kernel sets no timer for it: a supervisor that wants to hear again asks again. The bound holds whatever the unit makes of the bit in its table.
+**A storm behind one group can so hush the others of its unit** (C-RF-5): a device that is refused as fast as it can, with a supervisor that acknowledges at once, uses up what the unit may.
+Supervisors of devices that behave are told so by the marks and ask from time to time while it lasts; it costs them prompt notice and nothing else. The remedy is the device manager's: stop the device that storms.
 
 **Whose event it is.** The group of the function whose number is in the event. When the kernel issues a group's Device it reads the log to its
 end and forgets what it had noted of that group, so nothing logged for an earlier holder is told to the next. What is logged while a handler is switched off is nobody's.
