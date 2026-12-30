@@ -120,6 +120,7 @@ psp_ring_destroy(struct rdna2_softc *sc)
 {
 	int err;
 
+	RDNA2_STEP("psp ring destroy", 0, 0);
 	rdna2_wreg(sc, psp_reg(sc, PSP_C2PMSG_64), PSP_CTRL_DESTROY_RINGS);
 	DELAY(20000);
 	err = psp_wait(sc, PSP_C2PMSG_64, PSP_TOS_MASK, PSP_TOS_RESP);
@@ -196,6 +197,7 @@ psp_cmd(struct rdna2_softc *sc, uint32_t cmd_id, const uint32_t *args,
 	bus_write_region_1(sc->vram, PSP_RING_OFF + slot * RB_FRAME_LEN,
 	    frame, sizeof(frame));
 	rdna2_hdp_flush(sc);
+	RDNA2_STEP("psp>", cmd_id, fence);
 	rdna2_wreg(sc, psp_reg(sc, PSP_C2PMSG_67),
 	    (wptr + RB_FRAME_LEN / 4) % (PSP_RING_SIZE / 4));
 
@@ -206,6 +208,7 @@ psp_cmd(struct rdna2_softc *sc, uint32_t cmd_id, const uint32_t *args,
 	}
 	*status = bus_read_4(sc->vram, PSP_CMD_OFF + GFX_CMD_OFF_RESP +
 	    GFX_RESP_OFF_STATUS);
+	RDNA2_STEP("psp<", cmd_id, *status);
 	if (us >= PSP_CMD_WAIT_US) {
 		device_printf(sc->dev, "psp: command %#x timed out (wptr %#x, "
 		    "fence %#x, want %#x)\n", cmd_id, wptr,

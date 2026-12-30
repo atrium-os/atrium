@@ -964,15 +964,42 @@ int	rdna2_psp_reload(struct rdna2_softc *sc);
 int	rdna2_recover(struct rdna2_softc *sc, const char *why);
 bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
 
+/*
+ * kenv hw.atrium_rdna2.trail, to find what the driver was doing when the host
+ * hung (amd64 guests): lines written straight to COM1 before the thing they
+ * name is done, so the last line in the VM's console file is the one that
+ * never came back. 1: steps (SMU and PSP messages, doorbells); 2: every
+ * register access too ("r off", then "." once the read returned; "w off val").
+ * The same access again and again is said once. Off (0) it is one test.
+ */
+extern int rdna2_trail;
+void	rdna2_trail_reg(char op, bus_size_t off, uint32_t v);
+void	rdna2_trail_back(void);
+void	rdna2_trail_step(const char *what, uint32_t a, uint32_t b);
+#define RDNA2_STEP(what, a, b)	do {				\
+	if (__predict_false(rdna2_trail != 0))				\
+		rdna2_trail_step(what, a, b);				\
+} while (0)
+
 static inline uint32_t
 rdna2_rreg(struct rdna2_softc *sc, bus_size_t off)
 {
+	uint32_t v;
+
+	if (__predict_false(rdna2_trail > 1)) {
+		rdna2_trail_reg('r', off, 0);
+		v = bus_read_4(sc->regs, off);
+		rdna2_trail_back();
+		return (v);
+	}
 	return (bus_read_4(sc->regs, off));
 }
 
 static inline void
 rdna2_wreg(struct rdna2_softc *sc, bus_size_t off, uint32_t v)
 {
+	if (__predict_false(rdna2_trail > 1))
+		rdna2_trail_reg('w', off, v);
 	bus_write_4(sc->regs, off, v);
 }
 

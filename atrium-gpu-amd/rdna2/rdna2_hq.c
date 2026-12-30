@@ -451,6 +451,8 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	uint32_t v;
 	int err;
 
+	RDNA2_STEP("program pipe.queue", q->pipe, q->queue);
+
 	memset(q->page[HQ_RING], 0, PAGE_SIZE);
 	wb[WB_RPTR / 4] = 0;
 	wb[WB_WPTR / 4] = 0;
@@ -969,6 +971,7 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 	wb[WB_WPTR / 4] = q->wptr;
 	if (sc->db_on) {
 		wmb();
+		RDNA2_STEP("doorbell", q->db, q->wptr);
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0)
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);

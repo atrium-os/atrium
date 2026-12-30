@@ -22,6 +22,8 @@
 
 #include <sys/priv.h>
 #include <sys/sysctl.h>
+#include <machine/cpu.h>
+#include <machine/cpufunc.h>
 
 /* SOC15 fixed offsets, needed before discovery (bytes in BAR5). */
 #define MM_INDEX		0x0
@@ -54,6 +56,82 @@ rdna2_is_amd_display(device_t dev)
 {
 	return (pci_get_vendor(dev) == 0x1002 &&
 	    pci_get_class(dev) == PCIC_DISPLAY);
+}
+
+int rdna2_trail;
+static int trail_us;			/* kenv trail_us: after each step */
+static volatile u_int trail_lock;
+static char trail_op;			/* under trail_lock */
+static bus_size_t trail_off;
+static bool trail_said;
+
+/* Any context, interrupts off: no console lock, no sleep. */
+static void
+trail_out(const char *s)
+{
+#ifdef __amd64__
+	for (; *s != '\0'; s++)
+		outb(0x3f8, *s);
+#endif
+}
+
+static void
+trail_enter(void)
+{
+	spinlock_enter();
+	while (atomic_cmpset_acq_int(&trail_lock, 0, 1) == 0)
+		cpu_spinwait();
+}
+
+static void
+trail_exit(void)
+{
+	atomic_store_rel_int(&trail_lock, 0);
+	spinlock_exit();
+}
+
+void
+rdna2_trail_reg(char op, bus_size_t off, uint32_t v)
+{
+	char b[48];
+
+	trail_enter();
+	trail_said = op != trail_op || off != trail_off;
+	if (trail_said) {
+		trail_op = op;
+		trail_off = off;
+		if (op == 'w')
+			snprintf(b, sizeof(b), "\n@w%jx %x", (uintmax_t)off, v);
+		else
+			snprintf(b, sizeof(b), "\n@r%jx", (uintmax_t)off);
+		trail_out(b);
+	}
+	trail_exit();
+}
+
+void
+rdna2_trail_back(void)
+{
+	trail_enter();
+	if (trail_said)
+		trail_out(".");
+	trail_said = false;
+	trail_exit();
+}
+
+void
+rdna2_trail_step(const char *what, uint32_t a, uint32_t b)
+{
+	char l[96];
+
+	trail_enter();
+	trail_op = 0;			/* the next access is said */
+	snprintf(l, sizeof(l), "\n@s %ju cpu%d %s %x %x\n",
+	    (uintmax_t)(sbinuptime() / SBT_1US), curcpu, what, a, b);
+	trail_out(l);
+	trail_exit();
+	if (trail_us > 0)
+		DELAY(MIN(trail_us, 20000));
 }
 
 /*
@@ -690,6 +768,8 @@ rdna2_detach(device_t dev)
 {
 	struct rdna2_softc *sc = device_get_softc(dev);
 
+	RDNA2_STEP("detach", 0, 0);
+
 	/* Clients still hold VMs, BOs or queues: keep the device. */
 	if (rdna2_fe_stop(sc) != 0) {
 		device_printf(dev, "fe: client objects still open; detach "
@@ -758,6 +838,11 @@ rdna2_attach(device_t dev)
 	sx_init(&sc->gds_sx, "rdna2 gds");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail", &rdna2_trail);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
+	if (rdna2_trail != 0)
+		device_printf(dev, "trail %d, %d us a step: TEST BEHAVIOUR\n",
+		    rdna2_trail, trail_us);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);

@@ -75,11 +75,13 @@ rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 		    msg, err);
 		return (err);
 	}
+	RDNA2_STEP("smu>", msg, arg);
 	if (!rdna2_write_any(sc, rresp, 0) ||
 	    !rdna2_write_any(sc, rarg, arg) ||
 	    !rdna2_write_any(sc, rmsg, msg))
 		return (ENXIO);
 	err = smu_wait(sc, rresp, resp);
+	RDNA2_STEP("smu<", msg, *resp);
 	if (err != 0)
 		device_printf(sc->dev, "smu: no answer to message %u (%d)\n",
 		    msg, err);
