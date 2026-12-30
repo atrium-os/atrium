@@ -7254,8 +7254,7 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   of three cores compares the two paths in all cores' timers and queues (`the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores`:
   of 1,303 answers another core had to be told after 367, where the long walks had 14 answers with a reserve elsewhere and never one that told);
   and each such step is taken out of the short path alone, which a test notices every time (core spec, §4v).
-- **C-D9, owed:** the measurement under KVM that decides
-  whether it stays.
+- **C-D9, decided (2026-12-30):** the measurement under KVM: a switch costs the kernel proper 50,282 counts with it and 89,081 without, 44% less where 25% was asked (core spec §4v). It stays, and is on main.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
   a short path for calls (in work, on the branch) cut a program's index as the general path does.
   The general path did not: a slot's
@@ -7650,7 +7649,8 @@ Asked for by the cells thread, for the device manager. The first note bound a no
 - **A device still writing when its group is issued again.** The boot test does that: the new handler hears of nothing from before. What the device does afterwards is told, so the device manager stops the device first: said in the spec, to be built with the manager.
 - **Where the wait for the entry is.** There is none: a refusal judged by the old entry is noted for nobody or not told, and neither is wrong. The reads are bounded.
 - **The stamp is looked at before the signal,** and a planted fault shows that the walk finds it missing.
-- **256 events in one hold** of the lock go into the table of longest holds with the first timing under KVM. **Open.**
+- **256 events in one hold** of the lock. Under KVM (828df6a11, three runs of the smoke, 2026-12-30) every check passed, with the unit's own interrupt and the endless storm of refused interrupts. The longest hold in the boots with the IOMMU was 430,672 to 431,420 counts, 98 µs, below the 150 µs asked; the boots without it had 297,308 to 330,264.
+  The latest end of a wait there was 29 and 30 µs late in two runs and 0.67 ms in one. **Open:** whether that one was the host or the storm: more boots.
 - **C-RF-1 (Medium), built:** the unit must be told of every change of the bit that holds events back, and a storm must be bounded even if the bit never takes. The command was posted already, and a test looks for it. The bound is new (C-RF-4).
 - **C-RF-2 (Medium, found by the author after the review), built:** the bit does not hold back refused interrupt requests and malformed ones, so any device could keep the unit interrupting for nobody. The same bound ends it.
 - **C-RF-4 (Medium), built:** the first bound counted interrupts in a row that told nobody anything. A supervisor that answers at once began the count anew each time, and the work is charged to nobody. The bound is now by time:

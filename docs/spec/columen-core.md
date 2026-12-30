@@ -1627,7 +1627,7 @@ That is why a plant that charges the bound context changes nothing.
   is said for a wait that begins twice or ends without having begun, for a core that takes a
   thread while it waits, and for more waited than the time that is counted with it.
 
-## 4v. Decision C-D9 (agreed with the reviewer, being built): the short path of a call and its answer
+## 4v. Decision C-D9 (agreed with the reviewer, measured and kept 2026-12-30): the short path of a call and its answer
 
 **Why.** A switch between two cells costs 18 µs under KVM; 6 of them are the predictor barrier
 and what it leaves cold, and most of the rest is 46 KiB of kernel code met cold (hardware layer
@@ -1748,6 +1748,20 @@ own never asks for it: its time limit is nought, and that is seen before a name 
 it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
 without it, as C-D8 was, and its code is counted beside it (bytes, and cache lines met), so the reason
 is seen and not only the time. Otherwise it is dropped and the measurement kept.
+
+**It stays** (2026-12-30, 828df6a11 under KVM on a Ryzen 9 9900X, 4.4 GHz, one guest at a time, load 1 to 2.5; the cells' boot test
+eight times, with it and without it in turn; the kernel proper's part of a trap that goes on to another thread, means of the boots):
+
+| trap | general path | with the short path | |
+|---|---|---|---|
+| a `Call` | 90,352 counts, 20.5 µs | 49,942, 11.4 µs | 45% off |
+| a `ReplyRecv` | 87,864, 20.0 µs | 50,618, 11.5 µs | 42% off |
+| all that go on to another thread | 89,081, 20.2 µs | 50,282, 11.4 µs | 44% off |
+
+The boots of one kind lie within 1.5% of each other. In the boots with it 1.4 million calls and as many answers went by it, and the ones it sent
+away were mostly for a message that is not in registers. In the same minute the programs made 1.6 times as many switches. The test for a
+cut call failed in all eight, with it and without it: its cut comes after fewer counts than one switch takes on this processor, which is the test's.
+
 ## 4x. Who pays for a call that was cut (2026-12-29; kernel spec §6.2e)
 
 - **Words.** `thread::CUT_FOR` (140, 141): the context a server goes on for on its reserve, by address and stamp. `sched::CUT_LEFT` (bits 48 to 63 of `TIMER`): how much more reserves may
