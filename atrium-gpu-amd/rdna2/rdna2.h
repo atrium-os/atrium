@@ -976,6 +976,7 @@ bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
 extern int rdna2_trail;
 void	rdna2_trail_reg(char op, bus_size_t off, uint32_t v);
 void	rdna2_trail_back(void);
+void	rdna2_trail_wake(bool open);
 void	rdna2_trail_step(const char *what, uint32_t a, uint32_t b);
 #define RDNA2_STEP(what, a, b)	do {				\
 	if (__predict_false(rdna2_trail != 0))				\

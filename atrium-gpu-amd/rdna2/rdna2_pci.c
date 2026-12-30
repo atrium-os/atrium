@@ -59,6 +59,7 @@ rdna2_is_amd_display(device_t dev)
 }
 
 int rdna2_trail;
+static bool trail_window;		/* kenv trail=3 */
 static int trail_us;			/* kenv trail_us: after each step */
 static volatile u_int trail_lock;
 static char trail_op;			/* under trail_lock */
@@ -124,6 +125,13 @@ rdna2_trail_back(void)
 }
 
 void
+rdna2_trail_wake(bool open)
+{
+	if (trail_window)
+		rdna2_trail = open ? 2 : 1;
+}
+
+void
 rdna2_trail_step(const char *what, uint32_t a, uint32_t b)
 {
 	char l[96];
@@ -145,6 +153,11 @@ trail_load(void *arg __unused)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail", &rdna2_trail);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
 	RDNA2_STEP("load", rdna2_trail, trail_us);
+	/* 3: steps, and every register from a GFXOFF wake to the next doorbell. */
+	if (rdna2_trail == 3) {
+		trail_window = true;
+		rdna2_trail = 1;
+	}
 }
 SYSINIT(rdna2_trail_load, SI_SUB_KLD, SI_ORDER_ANY, trail_load, NULL);
 
@@ -852,8 +865,6 @@ rdna2_attach(device_t dev)
 	sx_init(&sc->gds_sx, "rdna2 gds");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
-	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail", &rdna2_trail);
-	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
 	RDNA2_STEP("attach", 0, 0);
 	if (rdna2_trail != 0)
 		device_printf(dev, "trail %d, %d us a step: TEST BEHAVIOUR\n",

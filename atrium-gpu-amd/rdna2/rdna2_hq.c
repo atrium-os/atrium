@@ -975,6 +975,7 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0)
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
+		rdna2_trail_wake(false);
 	} else if (q->gfx) {
 		grbm_select(sc, 0, 0, 0, 0);
 		gc_w(sc, CP_GFX_HQD_WPTR, q->wptr);

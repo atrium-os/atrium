@@ -218,6 +218,7 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfx_holds++ == 0 && sc->gfx_allowed) {
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
+		rdna2_trail_wake(true);
 		if (gfx_msg(sc, PPSMC_MSG_DisallowGfxOff) == 0)
 			sc->gfxoff_wakes++;
 		sc->gfx_allowed = false;
