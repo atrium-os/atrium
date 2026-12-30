@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 10 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 11 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1267,7 +1267,10 @@ POLICY
         # what draws, so the screen is judged later and by itself.
         sleep 20
         ps -axo jid,uid,ucomm >"$output/processes-newgame.txt"
-        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" newgame >"$output/keep-newgame.txt" 2>&1 || true
+        # Its title page first: Enter plays.
+        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --press "$output/run" enter >"$output/keep-newgame.txt" 2>&1 || true
+        sleep 10
+        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" newgame >>"$output/keep-newgame.txt" 2>&1 || true
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" newgame >>"$output/keep-newgame.txt" 2>&1 || true
         check "the game and the worker limend started for it are in jails of their own, as users of their own" ok "$(awk -v limen="$limen_uid" '
             $3 == "ludus-worker" { wj = $1; wu = $2; workers++ }
@@ -1307,8 +1310,18 @@ POLICY
         done
         sleep 30
         ps -axo jid,uid,ucomm >"$output/processes-lamplighter.txt"
-        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" lamplighter >"$output/keep-lamplighter.txt" 2>&1 || true
-        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" lamplighter >>"$output/keep-lamplighter.txt" 2>&1 || true
+        at_screen() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host "$1" "$output/run" "$2" >>"$output/keep-lamplighter.txt" 2>&1 || true; }
+        at_screen --keep lamplightertitle
+        at_screen --press enter
+        sleep 10
+        at_screen --keep lamplighter
+        at_screen --push lamplighter
+        # A pause, seen twice: nothing moves in it.
+        at_screen --press escape
+        sleep 10
+        at_screen --keep lamplighterpause
+        sleep 5
+        at_screen --keep lamplighterstill
         if [ "$sound" = 1 ]; then
             # What the device was handed since the game was started that is not
             # silence.
@@ -1325,6 +1338,15 @@ POLICY
             }' "$output/processes-lamplighter.txt")"
         check "the screen was kept while its figure stood and while it walked" "1 10" \
             "$(ls "$output/run/screen-lamplighter.png" 2>/dev/null | wc -l | tr -d ' ') $(ls "$output"/run/pushed-lamplighter-*.png 2>/dev/null | wc -l | tr -d ' ')"
+        # Up from the first line of its menu is the last: Quit.
+        at_screen --press up
+        at_screen --press enter
+        waited=0
+        while pgrep -x lamplighter >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "Quit in Lamplighter's menu ends it" 0 "$(pgrep -x lamplighter 2>/dev/null | wc -l | tr -d ' ')"
         pkill -x lamplighter || true
         waited=0
         while pgrep -x 'ludus-worker|lamplighter' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do

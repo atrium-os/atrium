@@ -72,6 +72,8 @@ struct Voice {
     /// Where in the clip the next output frame reads, in clip frames.
     at: f64,
     gain: f32,
+    /// It is the menu's, and sounds while the game's are held.
+    menu: bool,
 }
 
 /// The game's mixer.
@@ -79,6 +81,8 @@ pub struct Mixer {
     output: Box<dyn Output>,
     voices: Vec<Voice>,
     scratch: Vec<f32>,
+    volume: f32,
+    held: bool,
     /// Frames written since the mixer was made.
     pub written: u64,
 }
@@ -88,11 +92,28 @@ const MAX_PUMP: usize = 48_000;
 
 impl Mixer {
     pub fn new(output: Box<dyn Output>) -> Self {
-        Self { output, voices: Vec::new(), scratch: Vec::new(), written: 0 }
+        Self { output, voices: Vec::new(), scratch: Vec::new(), volume: 1.0, held: false, written: 0 }
+    }
+
+    /// How loud all of it is, 0 to 1, from the next [`Mixer::pump`] on.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    /// Hold what sounds where it is, or let it go on. The output still gets
+    /// its silence.
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// Start `clip` now, at `gain` (0 to 1; anything else is held to that).
     pub fn play(&mut self, clip: &Clip, gain: f32) {
+        self.start(clip, gain, false);
+    }
+    /// As [`Mixer::play`], and heard while the rest is held: a menu's.
+    pub fn play_over(&mut self, clip: &Clip, gain: f32) {
+        self.start(clip, gain, true);
+    }
+    fn start(&mut self, clip: &Clip, gain: f32, menu: bool) {
         let gain = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 0.0 };
         if self.voices.len() == VOICES {
             // The one with the least left to say gives way.
@@ -101,7 +122,7 @@ impl Mixer {
                 self.voices.swap_remove(least);
             }
         }
-        self.voices.push(Voice { clip: clip.clone(), at: 0.0, gain });
+        self.voices.push(Voice { clip: clip.clone(), at: 0.0, gain, menu });
     }
 
     /// How many clips are sounding.
@@ -118,7 +139,8 @@ impl Mixer {
         let rate = f64::from(self.output.rate().max(1));
         self.scratch.clear();
         self.scratch.resize(frames * channels, 0.0);
-        for voice in &mut self.voices {
+        let held = self.held;
+        for voice in self.voices.iter_mut().filter(|voice| voice.menu || !held) {
             let step = f64::from(voice.clip.rate) / rate;
             let samples = &voice.clip.samples;
             for frame in self.scratch.chunks_exact_mut(channels) {
@@ -136,7 +158,7 @@ impl Mixer {
         }
         self.voices.retain(|v| v.at < v.clip.samples.len() as f64);
         for sample in &mut self.scratch {
-            *sample = sample.clamp(-1.0, 1.0);
+            *sample = sample.clamp(-1.0, 1.0) * self.volume;
         }
         self.output.write(&self.scratch);
         self.written += frames as u64;
@@ -272,6 +294,27 @@ mod tests {
         assert_eq!(*heard.lock().unwrap(), [1.0; 4]);
         mix.play(&loud, f32::NAN);
         assert_eq!(mix.sounding(), VOICES);
+    }
+
+    #[test]
+    fn what_is_held_goes_on_where_it_stopped_and_the_volume_is_over_all() {
+        let (mut mix, heard) = mixer(48_000, 2);
+        let next = |mix: &mut Mixer| {
+            mix.pump();
+            std::mem::take(&mut *heard.lock().unwrap())
+        };
+        mix.play(&Clip::from_pcm(48_000, vec![0.1, 0.2, 0.3, 0.4]).unwrap(), 1.0);
+        assert_eq!(next(&mut mix), [0.1, 0.2]);
+        mix.hold(true);
+        assert_eq!(next(&mut mix), [0.0, 0.0]);
+        mix.play_over(&Clip::from_pcm(48_000, vec![0.8; 2]).unwrap(), 1.0);
+        mix.set_volume(0.5);
+        assert_eq!(next(&mut mix), [0.4, 0.4]);
+        mix.hold(false);
+        assert_eq!(next(&mut mix), [0.15, 0.2]);
+        mix.play(&Clip::from_pcm(48_000, vec![0.8; 2]).unwrap(), 1.0);
+        mix.set_volume(f32::NAN);
+        assert_eq!(next(&mut mix), [0.0, 0.0]);
     }
 
     #[test]

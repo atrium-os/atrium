@@ -312,6 +312,32 @@ fn no_step_runs_before_the_level_is_on_show() {
 }
 
 #[test]
+fn a_game_that_stands_still_draws_on_and_makes_up_for_none_of_it() {
+    let store = Store::new("still");
+    let index = level(store.put(&cube()));
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &index, Clock::Wall).unwrap();
+    // A quarter of a second of frames: the game's time in them, and the
+    // wall's.
+    let mut run = |still: bool| {
+        game.stand_still(still);
+        let time = |game: &Game| game.app.world().resource::<Time<Fixed>>().elapsed_secs();
+        let (was, start) = (time(&game), std::time::Instant::now());
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(16));
+            game.frame().unwrap();
+        }
+        (time(&game) - was, start.elapsed().as_secs_f32())
+    };
+    assert!(run(false).0 > 0.1);
+    for _ in 0..3 {
+        assert_eq!(run(true).0, 0.0);
+    }
+    let (time, wall) = run(false);
+    assert!(time > 0.1 && time < wall + 0.05, "{time} s of the game in {wall} s");
+}
+
+#[test]
 fn a_lost_worker_ends_the_game_with_an_error() {
     let store = Store::new("lost");
     let geometry = store.put(&cube());
