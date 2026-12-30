@@ -25,7 +25,7 @@ state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PC
 # come up, 7 for the reboot, 8 for the runs, 1 to go down, and some copying.
 LIMIT=${LIMIT:-9000}; GUEST_MAX=1500
 # number, module, trail, runs, arm. The arm with the wait first: it is the one expected to pass.
-while read -r n m t r a <&3; do
+while read -r n m t r a <&3; do [ $n -ge ${FROM:-1} ] || continue	# FROM=2: go on after guest 1
   [ $((SECONDS + GUEST_MAX)) -le $LIMIT ] || { say "guest $n: not started, $((SECONDS / 60)) min gone and a guest can take $((GUEST_MAX / 60)): stopped cleanly"; exit 1; }
   w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mkdir $R; say "guest $n: $m trail $t, $a x $r: start"
   $G up $R $w || { say "guest $n did not start"; $G down $R; exit 1; }
@@ -42,7 +42,7 @@ while read -r n m t r a <&3; do
   # And the steps of the run itself: SMU messages, PSP commands and doorbells.
   if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; [ $t != 3 ] || echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
     [ "${DRY:-}" = 1 ] || ! echo " $X " | grep -q ' 0 ' || { say "guest $n: a kind of trail line is missing: stopped"; $G down $R; exit 1; }
-    [ $a != try2d ] || [ "${DRY:-}" = 1 ] || grep -a -q '^@s .* waited us 10000' $R/trail.log || { say "guest $n: the wait never ran: stopped"; $G down $R; exit 1; }; fi
+    [ $a != try2d ] || [ "${DRY:-}" = 1 ] || grep -a -q '^@s .* waited us 2710 ' $R/trail.log || { say "guest $n: the wait never ran: stopped"; $G down $R; exit 1; }; fi
   say "$($G down $R)"; [ $rc = 0 ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }; state "after guest $n"; health $n
 done 3< <([ "${DRY:-}" = 1 ] && echo "1 mod-trail3.ko 3 3 try2d" || cat <<L
 1 mod-trail3.ko 3 20 try2d
