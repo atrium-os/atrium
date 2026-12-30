@@ -1,5 +1,7 @@
 //! The level on show: what the person does over it, and what is marked.
 
+use std::collections::HashSet;
+
 use ludus::bevy_math::Mat4;
 use ludus::prelude::*;
 use ludus::{Lamps, Scene, Textures};
@@ -524,8 +526,11 @@ impl Editor {
     }
 
     /// For each piece and each light of `level`, the thing that is it, or
-    /// can be: that of its name, else one the level has no more, which is
-    /// how a new name keeps its thing. No thing is two.
+    /// can be: that of its name and kind, else one of its kind that the
+    /// level has no more, which is how a new name keeps its thing. No thing
+    /// is two. A piece of a kind that was never cooked is shown as its name
+    /// was until a cook. A thing that is away is taken before a new one is
+    /// made, so there are never more than the most that stood at once.
     fn matched(&self, level: &Level) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
         let mut names: std::collections::HashMap<(&str, bool), Vec<usize>> = std::collections::HashMap::new();
         for (i, thing) in self.things.iter().enumerate() {
@@ -535,12 +540,8 @@ impl Editor {
         let mut take = |i: usize| free.get_mut(i).is_some_and(std::mem::take);
         let mut by_name = |name: &str, of: Option<&Kind>| {
             let all = names.get(&(name, of.is_none())).map(Vec::as_slice).unwrap_or_default();
-            let thing = |i: &&usize| self.things.get(**i);
-            // One whose file or node changed is shown as it was until a
-            // cook, but not brought back so.
-            let same = |i: &&usize| thing(i).is_some_and(|thing| thing.of.as_ref() == of);
-            let found = all.iter().find(same).or(all.iter().find(|i| thing(i).is_some_and(|thing| !thing.away)));
-            found.copied().filter(|i| take(*i))
+            let same = |i: &&usize| self.things.get(**i).is_some_and(|thing| thing.of.as_ref() == of);
+            all.iter().find(same).copied().filter(|i| take(*i))
         };
         let kinds: Vec<Kind> = level.pieces.iter().map(kind).collect();
         let mut pieces: Vec<_> = level.pieces.iter().zip(&kinds).map(|(piece, of)| by_name(&piece.name, Some(of))).collect();
@@ -560,6 +561,14 @@ impl Editor {
         }
         for light in &mut lights {
             *light = light.or_else(|| rest.get_mut(&None)?.pop());
+        }
+        let left: HashSet<usize> = rest.into_values().flatten().collect();
+        let known: HashSet<&Kind> = self.things.iter().filter_map(|thing| thing.of.as_ref()).collect();
+        for ((piece, i), of) in level.pieces.iter().zip(&mut pieces).zip(&kinds) {
+            if i.is_none() && !known.contains(of) {
+                let all = names.get(&(piece.name.as_str(), false)).map(Vec::as_slice).unwrap_or_default();
+                *i = all.iter().copied().find(|i| left.contains(i) && self.things.get(*i).is_some_and(|thing| !thing.away));
+            }
         }
         (pieces, lights)
     }
@@ -859,6 +868,8 @@ impl Editor {
                 Heard::Pointer { x, y } => self.point(Vec2::new(x, y))?,
                 Heard::Scroll { dy, .. } => self.eye().approach((dy.clamp(-500.0, 500.0) * 0.004).exp()),
                 Heard::Key { usage: LEFT_CTRL | RIGHT_CTRL, pressed, .. } => self.free = pressed,
+                // Held down, a key undoes on and on, and does all else once.
+                Heard::Key { usage, pressed: true, repeat: true, modifiers } if modifiers & CTRL == 0 || !matches!(usage, Z | Y) => (),
                 Heard::Key { usage, pressed: true, modifiers, .. } if modifiers & CTRL != 0 => match usage {
                     Z if modifiers & SHIFT != 0 => did.push(Did::Redo),
                     Z => did.push(Did::Undo),

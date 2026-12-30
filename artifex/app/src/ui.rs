@@ -581,13 +581,17 @@ fn level_key(ev: &Event, typing: bool) -> Option<Act> {
     if !kind.pressed() {
         return None;
     }
+    // Held down, a key undoes on and on, and does all else once.
+    let again = *kind == KeyEventKind::Repeat;
     match key {
         Key::Char if modifiers.ctrl || modifiers.meta => (),
+        _ if again => return None,
         Key::Delete if !typing => return Some(Act::LevelRemove),
         Key::End if !typing => return Some(Act::LevelAsk(ludus_edit::Ask::Down)),
         _ => return None,
     }
     match chars.to_lowercase().as_str() {
+        "s" | "r" | "d" if again => None,
         "s" => Some(Act::LevelSave),
         "r" => Some(Act::Run),
         "d" if !typing => Some(Act::LevelAsk(ludus_edit::Ask::Copy)),
@@ -1805,6 +1809,18 @@ mod tests {
 
     fn m(ctrl: bool, shift: bool) -> Modifiers {
         Modifiers { ctrl, shift, ..Modifiers::default() }
+    }
+
+    #[test]
+    fn a_key_held_down_over_a_level_undoes_on_and_on_and_does_all_else_once() {
+        let press = |kind, key, chars: &str| {
+            let modifiers = Modifiers { ctrl: !chars.is_empty(), ..Modifiers::default() };
+            level_key(&Event::Key { kind, key, modifiers, chars: chars.into() }, false).is_some()
+        };
+        for (key, chars) in [(Key::Delete, ""), (Key::End, ""), (Key::Char, "d"), (Key::Char, "s"), (Key::Char, "z")] {
+            assert!(press(KeyEventKind::Down, key, chars), "{chars}");
+            assert_eq!(press(KeyEventKind::Repeat, key, chars), chars == "z", "{chars}");
+        }
     }
 
     #[test]

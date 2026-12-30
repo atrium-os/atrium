@@ -1,6 +1,7 @@
 //! A whole table of a level put in its text or taken out of it: a piece, a
 //! light, the sun, the first view; and a new value.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use toml_edit::{ImDocument, Item, Table, TableLike};
@@ -24,8 +25,8 @@ pub enum New<'a> {
 /// A name no piece or light of `level` has: `like` itself, or `like` with
 /// the next number after it.
 pub fn free_name(level: &Level, like: &str) -> String {
-    let taken = |name: &str| level.placing(name).is_some();
-    if !taken(like) {
+    let names: HashSet<&str> = level.pieces.iter().map(|p| p.name.as_str()).chain(level.lights.iter().map(|l| l.name.as_str())).collect();
+    if !names.contains(like) {
         return like.to_owned();
     }
     let stem = like.rsplit_once('-').filter(|(stem, n)| !stem.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -37,12 +38,13 @@ pub fn free_name(level: &Level, like: &str) -> String {
         stem = chars.as_str();
     }
     // One more than there are names is enough to find one that is free.
-    let most = level.pieces.len() + level.lights.len() + 2;
-    (2..=most).map(|n| format!("{stem}-{n}")).find(|name| !taken(name)).unwrap_or_else(|| format!("{stem}-{}", most + 1))
+    let most = names.len() + 2;
+    (2..=most).map(|n| format!("{stem}-{n}")).find(|name| !names.contains(name.as_str())).unwrap_or_else(|| format!("{stem}-{}", most + 1))
 }
 
 /// What gives a level's text a second `name`, called `new`, which stands at
-/// `to` and is the first in all else. It comes right after it.
+/// `to` and is the first in all else. It comes right after it. A comment
+/// above the first speaks of the first, and is not said twice.
 pub fn copy(text: &str, name: &str, new: &str, to: &Placing) -> Result<Vec<Edit>, Error> {
     let level = Level::parse(text)?;
     if level.placing(new).is_some() {
@@ -396,6 +398,8 @@ mod tests {
         let out = edited(TABLES, &copy(TABLES, "a", "c", &at(2.0)).unwrap()).unwrap();
         let second = "[[piece]]\r\nname = \"c\" # its name\r\nat = [2, 0.5, -1]\r\nfile = \"f\"\r\n[piece.materials.red]\r\ncolour = [1, 0, 0]\r\n# Of b.\r\n";
         assert!(out.contains(second), "{out}");
+        let out = edited(TABLES, &copy(TABLES, "b", "c", &at(2.0)).unwrap()).unwrap();
+        assert!(out.matches("# Of b.").count() == 1 && out.contains("# Of b.\r\n[[piece]]\r\nfile = \"f\"\r\nname = \"b\"\r\n"), "{out}");
     }
 
     #[test]

@@ -564,6 +564,9 @@ fn what_is_new_or_gone_in_a_level_is_shown_as_its_cook_shows_it_and_undone_is_as
     let bare = did(&text, remove(&text, Of::Sun));
     let blind = did(&text, remove(&text, Of::View));
     let empty = level.pieces.iter().fold(text.clone(), |text, piece| did(&text, remove(&text, Of::Named(&piece.name))));
+    let swapped = text.replace("name = \"ball\"", "name = \"t\"").replace("name = \"crate-a\"", "name = \"ball\"").replace("name = \"t\"", "name = \"crate-a\"");
+    let boxed = text.replace("node = \"ball\"", "node = \"cube\"").replace("shape = \"ball\"", "shape = \"box\"");
+    assert!(swapped != text && boxed != text);
     let all = [
         ("a copy", copied.clone()),
         ("a turned copy with other colours", green(&did(&text, copy(&text, "crate-c", "x", &to("crate-c", [1.5, 1.5, 2.0]))), "x")),
@@ -571,6 +574,8 @@ fn what_is_new_or_gone_in_a_level_is_shown_as_its_cook_shows_it_and_undone_is_as
         ("one removed", did(&text, remove(&text, Of::Named("crate-b")))),
         ("one of a kind removed", did(&text, remove(&text, Of::Named("ball")))),
         ("another name", did(&text, set(&text, Of::Named("ball"), &[(&["name"], Some(Value::Text("sphere".into())))]))),
+        ("names of two kinds swapped", swapped),
+        ("a piece of another's kind", boxed),
         ("a light more", did(&text, add(&text, &New::Light { name: "l", at: [2.0, 2.0, 2.0] }))),
         ("no light", did(&text, remove(&text, Of::Named("lamp")))),
         ("no sun", bare.clone()),
@@ -585,7 +590,7 @@ fn what_is_new_or_gone_in_a_level_is_shown_as_its_cook_shows_it_and_undone_is_as
         let now = shown.now();
         let looks = differ(&plain, &now);
         // The template's sun is the one a new one is.
-        assert!(if ["another name", "a new sun"].contains(what) { looks == 0 } else { looks > 20 }, "{what}: {looks} pixels changed");
+        assert!(if ["another name", "names of two kinds swapped", "a new sun"].contains(what) { looks == 0 } else { looks > 20 }, "{what}: {looks} pixels changed");
         let (_dir, other, cooked) = open_text("new-again", new);
         let off = apart(&now, &cooked.now());
         assert!(off <= 12, "{what}: {off} pixels are not the cooked level's");
@@ -671,6 +676,9 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     editor.arrange(&level).unwrap();
     editor.choose(Some("crate-a")).unwrap();
     assert_eq!(editor.act(&[ctrl_d]).unwrap(), [Did::Copy("crate-a".into(), Placing { at: [4.0, 0.5, 0.0], ..stands("crate-a") })]);
+    // A key held down does it once.
+    let held = |usage, modifiers| Heard::Key { usage, pressed: true, repeat: true, modifiers };
+    assert_eq!(editor.act(&[held(0x07, 1), held(0x4d, 0), held(0x4c, 0), held(0x1d, 1)]).unwrap(), [Did::Undo]);
     let mut two = level.clone();
     let mut second = level.pieces[2].clone();
     (second.name, second.at) = ("x".into(), [4.0, 0.5, 0.0]);
