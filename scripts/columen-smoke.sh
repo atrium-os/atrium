@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 257; else gate_begin columen-smoke 251; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 289; else gate_begin columen-smoke 283; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -60,10 +60,13 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 # The images the Ubuntu box boots under KVM are other builds than the
 # ones booted here, and each is held to the same bounds on its own
-# (a frame that fits in one build was too large in another).
-sh "$ROOT/scripts/columen-image.sh" --test > /dev/null \
+# (a frame that fits in one build was too large in another). The
+# ordinary image, which has nothing of a test in it, is booted
+# nowhere yet and is built here for the same reason.
+sh "$ROOT/scripts/columen-image.sh" > /dev/null \
+    && sh "$ROOT/scripts/columen-image.sh" --test > /dev/null \
     && sh "$ROOT/scripts/columen-image.sh" --test-no-iommu > /dev/null \
-    || gate_abort "the test images that run under KVM did not build"
+    || gate_abort "the ordinary image or the test images that run under KVM did not build"
 LOADER="$(sh "$ROOT/scripts/columen-image.sh" --smoke)" || gate_abort "the images did not build"
 # What the linker made: no part of the kernel's image may be written
 # (it has no writable data in H2), so none is both written and run.
@@ -302,14 +305,16 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     sysenter user-gs-base call-with-nested-task-flag entries-with-access-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
-    same-core-yield-wait other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own wait-deadline-passed \
-    signal-before-deadline other-core-times-out budget-ends other-core-budget call-answered long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
-    fault-mended fault-never-answered fault-nowhere fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted receive-hears-bits receive-woken-by-signal receive-unbound endpoint-deleted notification-deleted \
+    same-core-yield-wait higher-thread-takes-the-core other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own port-read-back port-range-holds port-kept port-revoked wait-deadline-passed \
+    signal-before-deadline other-core-times-out budget-ends tiny-budget-runs second-budget-goes-on other-core-budget call-answered lower-server-answers long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
+    foreign-calls-reach-the-entry foreign-call-in-single-steps foreign-program-ended fault-mended fault-never-answered fault-nowhere called-by-and-for-whom fault-in-the-kernels-half-made-again fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted receive-hears-bits receive-woken-by-signal receive-unbound endpoint-deleted notification-deleted \
     last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
 # With no IOMMU there is no group of devices, and the program is told
 # so when it asks for the first one's.
+check "the three uses of ports the kernel keeps were counted" 1 \
+    "$(has '^columen: TEST 3 accesses to ports the kernel keeps were asked for, on one core at most$')"
 check "with no IOMMU no device is given out" 1 "$(has '^COLUMEN-TEST device-attach none-to-give  *[0-9a-f][0-9a-f]*$')"
 check "and there is no device for the program to drive" 1 "$(has '^COLUMEN-TEST device-dma none-to-drive$')"
 # A thread of the program's on a second core: its time is on that
@@ -325,6 +330,11 @@ check "the kernel says how threads get a core" 1,1 \
 # took away in between.
 check "time without an end is counted for each core, and only the program's own is left" 1 \
     "$(has '^columen: TEST time without an end is in 1 on core 0; no more$')"
+# One call of the test is made to a server of a level below its
+# caller's, and the kernel counts the calls that meet one (kernel spec
+# 8.3): it, and no other.
+check "calls that met a server below their own level are counted, the one there is" 1 \
+    "$(has '^columen: TEST calls that met a server of a lower level: 1$')"
 # Under a hypervisor a timer may come a little before its count, and
 # the kernel sets it again; early by a part of the wait is a timer
 # that runs at another rate than the kernel believes.
@@ -335,7 +345,7 @@ check "no interrupt of a timer came before the count it was set for by more than
 # How late the kernel ended a wait or a budget at most (review finding
 # C-T-6): said in every run, and a number only where a processor ran it.
 check "the kernel says how late the latest end of a wait or a budget came" 1 \
-    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count$')"
+    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count, on core [0-9][0-9]*$')"
 ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | sed 's/^columen: TEST //')"
 # What the kernel did in its longest hold of the lock (review finding
 # C-T-11), and the most it zeroed for any one entry: the largest frame
@@ -355,8 +365,22 @@ ok "hold: $(line '^columen: TEST the kernel.s lock was held for at most ' | sed 
 # finding C-R-2); the kernel stops the machine if it ever runs with it.
 check "the program entered the kernel each way with its access flag set" 1 \
     "$(has '^columen: TEST the program had its flag for reaching its memory set at [1-9][0-9]* calls, [1-9][0-9]* faults and [1-9][0-9]* interrupts$')"
+# How far ahead a timer is set at the least (review finding C-B-16).
+check "the kernel says how far ahead a timer is set at the least" 1 \
+    "$(has '^columen: a core.s timer is set for [1-9][0-9]* counts ahead at the least$')"
+ok "least: $(line '^columen: a core.s timer is set for ' | sed 's/^columen: //')"
 check "the kernel says how far a budget was run past its end" 1 \
     "$(has '^columen: TEST a budget was run past its end by [0-9][0-9]* counts at most$')"
+# Of one run past a budget no more than the bound is owed (review
+# finding C-B-14): the bound is told, and is not none.
+check "the kernel says what budgets were run past and nobody owes" 1 \
+    "$(has '^columen: TEST of what budgets were run past their ends, [0-9][0-9]* counts are owed by nobody, and [1-9][0-9]\{3,8\} at most of one run$')"
+# The bound is no less than the longest work of the kernel's own, a
+# whole step of zeroing, as this machine takes for it, or a thread
+# could have the difference for nothing.
+check "a whole step's hold is within what a run past a budget costs" 1 \
+    "$(has '^columen: TEST a whole step is held for [1-9][0-9]* counts at least, and [0-9][0-9]* holds were longer than the [1-9][0-9]* a run past a budget costs$')"
+ok "step: $(line '^columen: TEST a whole step is held for ' | sed 's/^columen: TEST //'); $(line '^columen: a step of zeroing takes ' | sed 's/^columen: //')"
 ok "overrun: $(line '^columen: TEST a budget was run past its end by ' | sed 's/^columen: TEST //')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
@@ -384,6 +408,9 @@ check "the longest hold of the kernel's lock by one entry was said" 1 \
     "$(has "^columen: TEST the kernel's lock was held for at most [1-9][0-9]* counts of the time counter by one entry from the program\$")"
 check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"
 check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
+check "calls and answers went by the short path" 1,1 \
+    "$(has '^columen: TEST short path: a call [1-9][0-9]*$'),$(has '^columen: TEST short path: an answer [1-9][0-9]*$')"
+check "what the short path takes for granted was so at every call" 1 "$(has "^columen: TEST short path: no: the kernel's own 0\$")"
 # A processor reports the step of the call made with the trap flag
 # at the first instruction of the kernel's entry, once; this
 # emulator does not report it at all. The kernel goes on either way,
@@ -433,7 +460,9 @@ rm -f "$TRACE"
 # `edu` keeps 28 bits of an address unless told: the test has it
 # write where message interrupts are written, which is above them.
 MACHINE="--amd-iommu=pins --edu dma_mask=0xffffffff"
-MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff"
+# In this boot there are two of them, each in a group of its own
+# (Vaahana from PR 190 on): one storms and the other behaves.
+MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff --edu dma_mask=0xffffffff"
 EXTRA="$MACHINE_TRACED" boot "$LOADER" "$LOG.iommu"
 traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
 # A line is `amdvi-ir unit=N device=XXXX address=0x.. data=0x..`
@@ -491,6 +520,17 @@ check "the device was told to interrupt twice, and the program ran on" 1 \
     "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
 check "each kind of message the device sent reached the IOMMU under the device's number" 1,1,1,1,1,1,1 \
     "$(sent 0xfee00000 0xb1 "$EDU"),$(sent 0xfee00000 0x1b1 "$EDU"),$(sent 0xfee00000 0x2b1 "$EDU"),$(sent 0xfee00000 0x4b1 "$EDU"),$(sent 0xfee00000 0x5b1 "$EDU"),$(sent 0xfee00000 0x7b1 "$EDU"),$(sent 0xfee00010 0xb5 "$EDU")"
+# The unit's own interrupt, at the vector for it, tells the program
+# that holds the group's Device; one nobody answers for goes quiet.
+check "what the IOMMU refused the device was told to the program that listens for its group" 1 \
+    "$(has '^COLUMEN-TEST device-refused told ok$')"
+check "the IOMMU's interrupts for refused interrupts that nobody is told of were switched off in the storm" 1 \
+    "$(has '^COLUMEN-TEST device-refused storm-ended ok$')"
+check "that storm was one: the IOMMU refused the device's interrupts by the hundred" 1 \
+    "$([ "$(sent 0xfee00000 0xb6 "$EDU")" -ge 100 ] && echo 1 || echo 0)"
+ok "endless storm: $(sent 0xfee00000 0xb6 "$EDU") messages; $(sed -n "s/^columen: TEST the kernel's lock \(was held for at most [0-9]* counts\).*/longest hold: \1/p" "$LOG.iommu" | tail -1); $(sed -n 's/^columen: TEST \(the latest end of a wait.*\)$/\1/p' "$LOG.iommu" | tail -1)"
+check "whoever holds another device of the unit's was told, and heard in the storm what its own was refused" 1 \
+    "$(has '^COLUMEN-TEST device-refused heard-in-anothers-storm ok$')"
 # The pin's message carries the level bit, and the device raises
 # its pin again whenever its status stands with messages switched
 # off, as a real one does: once at least.
@@ -677,6 +717,22 @@ check "one stop is one report: the cores that were told said nothing" 1 "$(has '
 check "the core that stops says so before it tells the others" 1 \
     "$(has_before '^columen: the machine is stopped by core 0$' '^columen: STOP other cores did not forget')"
 
+# A kernel that asks of its whole state whether it is whole, at every
+# sixty-fourth entry from a program and once at the end (core design
+# §4w); and the control: one with a bit of the first program's thread
+# changed on the way, which the next sweep finds and names (rule 20 of
+# the design's table, a level that its time does not give).
+SWEEP="$(sh "$ROOT/scripts/columen-image.sh" --smoke-sweep)" || gate_abort "the images did not build"
+boot "$SWEEP" "$LOG.sweep"
+check "a kernel that checks its whole state: the run ended through the exit port, booted" 33 "$code"
+check "it was swept more than nine times, and was whole" 1,0,0 \
+    "$(has '^columen: TEST the state was swept [0-9]\{2,\} times and is whole: '),$(has '^columen: the sweep found'),$(has '^columen: STOP')"
+DAMAGED="$(sh "$ROOT/scripts/columen-image.sh" --smoke-sweep-damaged)" || gate_abort "the images did not build"
+boot "$DAMAGED" "$LOG.damaged"
+check "the same with one bit changed: the run ended through the exit port, stopped" 35 "$code"
+check "the sweep named the rule, and the machine stopped" 1,1 \
+    "$(has '^columen: the sweep found rule 20 broken at [1-9]'),$(has "^columen: STOP the kernel's state is not whole: ")"
+
 # A started core stops the machine while the boot core is starting
 # the next one. The boot core is sent the interrupt nothing holds
 # back and halts: the core that stopped waits two seconds before it
@@ -707,7 +763,7 @@ check "the first program was told which processor does not run, and why" 1 \
     "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 6$' || echo 0)"
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
-        && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
+        && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away, for at most [1-9][0-9]* counts; core 1 answered [1-9]' || echo 0)"
 
 # A processor whose time counter is truly out of step (review finding
 # C-T-14): the machine has the third processor's counter 2000000
@@ -804,7 +860,7 @@ OPEN="$(sh "$ROOT/scripts/columen-image.sh" --smoke-open)" || gate_abort "the im
 EXTRA="$MACHINE" boot "$OPEN" "$LOG.open"
 check "device tables that let interrupts through: the run ended through the exit port, stopped" 35 "$code"
 check "the image said what it did to the tables" 1 \
-    "$(has '^columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass$')"
+    "$(has '^columen: SMOKE: no entry of the device tables has a valid interrupt table: device interrupts pass$')"
 check "the device's interrupt arrived with its vector and the kernel stopped at it, before the test's line" 1,0 \
     "$(has '^columen: STOP an interrupt nothing asked for, while a program ran: vector 177 '),$(has '^COLUMEN-TEST device-interrupt')"
 echo "serial log: $LOG"

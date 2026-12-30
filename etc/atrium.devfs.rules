@@ -46,20 +46,19 @@ add include $devfsrules_unhide_basic
 add path 'atrium-gpu0' unhide
 add path 'atrium-gpu0' mode 0666
 
-# The jailed, NON-ROOT compositor (frescod): atrium_gpu plus the display. This
-# ruleset is frescod's alone: jaild.policy.toml pins id 23 to the frescod
-# service (jail atrium-frescod, /usr/local/bin/atrium-frescod, uid _frescod),
-# and the display driver additionally refuses any opener but the jail and uid
-# named in its lease, which jaild writes before frescod starts.
+# The jailed, NON-ROOT compositor (frescod): display + bootfb only (no raw GPU
+# node and no gpuNsched). frescod receives its minted GPU client fd from
+# atrium-gpu-brokerd over /var/run/atrium/gpu-broker-compositor/compositor.sock
+# (docs/spec/gpu-brokerd.md §3.2) and falls back to /dev/atrium-bootfb0 if the
+# broker is unavailable. jaild.policy.toml pins id 23 to atrium-frescod and
+# writes the display + compositor_lease sysctls before frescod starts.
 [atrium_display=23]
 add include $devfsrules_hide_all
 add include $devfsrules_unhide_basic
-add path 'atrium-gpu0' unhide
-add path 'atrium-gpu0' mode 0666
-add path 'atrium-gpu0sched' unhide
-add path 'atrium-gpu0sched' mode 0666
 add path 'atrium-display0' unhide
 add path 'atrium-display0' mode 0666
+add path 'atrium-bootfb0' unhide
+add path 'atrium-bootfb0' mode 0666
 
 # The jailed, NON-ROOT audio engine (lyrad, lyra-v1.md §3): the sound card
 # (dsp*, mixer*) and the deadline lane, openable inside this jail's own devfs.
@@ -224,17 +223,15 @@ add path 'vmm/*' unhide
 add path 'vmm.io' unhide
 add path 'vmm.io/*' unhide
 
-# The GPU broker (aqueduct-gpu-host, uid 65014 _aqueduct-gpu; ludus.md §9.12):
-# the basics plus the GPU's control node, owned by the broker's uid in this
-# mount only, so the broker can mint one client descriptor per app without
-# root. The driver lets a holder without PRIV_DRIVER do only CLIENT_OPEN and
-# QUERY_CAPS, and only when the opener's real uid is the caller's. This is the
-# ONLY ruleset that shows the control node, and it is the broker's alone:
-# jaild.policy.toml pins id 38 to that service. The host's node stays 0600
-# root:wheel. The client node atrium-gpu0 is NOT shown: the broker opens no
-# client of its own.
+# The GPU broker (atrium-gpu-brokerd, uid 65014 _gpu-broker; gpu-brokerd.md):
+# the basics plus all GPU control nodes (atrium-gpu0ctl..3ctl), owned by the
+# broker's uid in this mount only, so the broker can mint per-app and
+# compositor client descriptors without root. The kernel additionally enforces
+# dev.atrium_gpu_amd{,_rdna2}.<N>.broker_lease written by jaild before startup.
+# This is the ONLY ruleset that shows any control node, and jaild.policy.toml
+# pins id 38 exclusively to atrium-gpu-broker. No raw client node is shown.
 [atrium_gpu_broker=38]
 add include $devfsrules_hide_all
 add include $devfsrules_unhide_basic
-add path 'atrium-gpu0ctl' unhide
-add path 'atrium-gpu0ctl' mode 0600 user 65014
+add path 'atrium-gpu[0-9]*ctl' unhide
+add path 'atrium-gpu[0-9]*ctl' mode 0600 user 65014

@@ -77,7 +77,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
 g() { "$V" "$1" >/dev/null 2>&1; }
 put() { "$V" "cat > $2" < "$1"; }
-. "$ROOT/scripts/vm-fonts.sh"; vm_install_fonts
+. "$ROOT/scripts/vm-fonts.sh"; vm_install_fonts; vm_install_ui_font
 [ "$(got 'ls /usr/share/fonts/atrium/liberation | grep -c ttf')" -gt 0 ] || gate_abort "the font library did not reach the guest"
 
 "$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 frescod peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 fm/*
@@ -154,6 +154,39 @@ except Exception:
 print(sum(1 for i in range(0, len(d), 3) if abs(d[i]-r) <= tol and abs(d[i+1]-g) <= tol and abs(d[i+2]-b) <= tol))
 PY
 }
+# Interface text is thin and dark grey: 96 96 96 94 below is any grey from 2 to 190, which no
+# surface of the Light look is.
+# Its colour is neutral-600 (#5A636C) of the Light look (docs/design/atrium-visual-language.md;
+# grey_text in Vaahana's theme_draw.rs), blended with the surface at the edges.
+# pixels_any NAME X Y W H TOL R1 G1 B1 [R2 G2 B2 ...]: count pixels matching any target colour.
+pixels_any() {
+    _pa_p="$W/screen-$1.png"; shift
+    python3 -I - "$_pa_p" "$@" <<'PY'
+import sys
+from PIL import Image
+p = sys.argv[1]
+nums = list(map(int, sys.argv[2:]))
+x, y, w, h, tol = nums[:5]
+rest = nums[5:]
+if len(rest) < 3 or len(rest) % 3 != 0:
+    print(-1); raise SystemExit
+targets = [(rest[i], rest[i + 1], rest[i + 2]) for i in range(0, len(rest), 3)]
+try:
+    d = Image.open(p).convert('RGB').crop((x, y, x + w, y + h)).tobytes()
+except Exception:
+    print(-1); raise SystemExit
+n = 0
+for i in range(0, len(d), 3):
+    r, g, b = d[i], d[i + 1], d[i + 2]
+    for tr, tg, tb in targets:
+        if abs(r - tr) <= tol and abs(g - tg) <= tol and abs(b - tb) <= tol:
+            n += 1
+            break
+print(n)
+PY
+}
+# Atrium Light dialog surfaces: bg_elevated (#FFFFFF) / bg_canvas (#FAFBFC) and bg_surface (#F2F4F6).
+dialog_bg() { pixels_any "$1" "$2" "$3" "$4" "$5" 6 255 255 255 242 244 246; }
 atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 
 shot empty 1
@@ -164,7 +197,7 @@ shot empty 1
 t0=$(date +%s); i=0
 while [ $i -lt 20 ]; do
     shot open 1
-    [ "$(pixels open 18 26 22 22 0 255 0)" -ge 100 ] 2>/dev/null && [ "$(pixels open 22 146 82 14 0 0 0)" -ge 80 ] 2>/dev/null && break
+    [ "$(pixels open 18 26 22 22 0 255 0)" -ge 100 ] 2>/dev/null && [ "$(pixels open 22 146 82 14 96 96 96 94)" -ge 80 ] 2>/dev/null && break
     i=$((i+1)); sleep 2
 done
 echo "    window complete about $(( $(date +%s) - t0 + 8 )) s after the launch (emulated guest; not a product number)"
@@ -176,7 +209,7 @@ ADD=$(pixels open 18 26 22 22 0 255 0); DEL=$(pixels open 298 26 22 22 255 0 0)
 check "the File Manager's window is on the screen (toolbar pictures; none before the launch)" "1 1 0 0" \
     "$(atleast "$ADD" 100) $(atleast "$DEL" 80) $(pixels empty 18 26 22 22 0 255 0) $(pixels empty 298 26 22 22 255 0 0)"
 check "it draws text with the system font library (menu bar and folder names)" "1 1" \
-    "$(atleast "$(pixels open 4 2 248 14 0 0 0)" 60) $(atleast "$(pixels open 22 146 82 14 0 0 0)" 80)"
+    "$(atleast "$(pixels open 4 2 248 14 96 96 96 94)" 60) $(atleast "$(pixels open 22 146 82 14 96 96 96 94)" 80)"
 FM=$(got "cat $P/fm.mount")
 check "the font library is in the jail read-only, noexec and nosuid, and holds no symbolic link" "1 1 1 1 0" \
     "$(has "$FM" 'nullfs') $(has "$FM" 'read-only') $(has "$FM" 'noexec') $(has "$FM" 'nosuid') $(got 'find /usr/share/fonts/atrium -type l | wc -l' | tr -d ' ')"
@@ -187,17 +220,17 @@ inject "MOVE 60 153" "BTN 1 1" "BTN 1 0" "BTN 1 1" "BTN 1 0"; sleep 3
 # The picture can be caught while the window is still being drawn again (an emulated guest
 # takes seconds over it), so each picture below is taken again, a bounded number of times,
 # until it shows what is waited for.
-dialog_up() { [ "$(atleast "$(pixels dialog 0 0 384 120 240 240 240 4)" 20000) $(atleast "$(pixels dialog 12 12 70 12 0 0 0)" 20)" = "1 1" ]; }
+dialog_up() { [ "$(atleast "$(dialog_bg dialog 0 0 384 120)" 20000) $(atleast "$(pixels dialog 12 12 70 12 96 96 96 94)" 20)" = "1 1" ]; }
 key 0x40; n=0; while shot dialog 3; ! dialog_up && [ $n -lt 5 ]; do n=$((n+1)); done
 check "a double click opens Documents and F7 brings up the Create Folder dialog" "1 1" \
-    "$(atleast "$(pixels dialog 0 0 384 120 240 240 240 4)" 20000) $(atleast "$(pixels dialog 12 12 70 12 0 0 0)" 20)"
+    "$(atleast "$(dialog_bg dialog 0 0 384 120)" 20000) $(atleast "$(pixels dialog 12 12 70 12 96 96 96 94)" 20)"
 # Type a name after the one it offers and accept: the new folder is selected in the list.
 click 300 42; sleep 1
 key 0x10; key 0x04; key 0x07; key 0x08; sleep 1    # m a d e
-made_shown() { [ "$(atleast "$(pixels made 22 126 128 14 0 120 215)" 500)" = 1 ]; }
+made_shown() { [ "$(atleast "$(pixels_any made 22 126 128 14 16 244 222 192 158 102 40)" 500)" = 1 ]; }
 key 0x28; n=0; while shot made 3; ! made_shown && [ $n -lt 5 ]; do n=$((n+1)); done
 echo "    the new folder was on the picture after $(( (n + 1) * 3 )) s or so (emulated guest; not a product number)"
-check "typing a name and Enter makes the folder and selects it in the list" 1 "$(atleast "$(pixels made 22 126 128 14 0 120 215)" 500)"
+check "typing a name and Enter makes the folder and selects it in the list" 1 "$(atleast "$(pixels_any made 22 126 128 14 16 244 222 192 158 102 40)" 500)"
 N="New Foldermade"
 # (Earlier runs of this check left the same name in their own apps' data: those are not "elsewhere".)
 check "the folder is in the app's own data, and nowhere else in the guest" "1 0" \
@@ -215,16 +248,19 @@ until_procs() { i=0; while [ $i -lt 40 ] && [ "$(procs)" != "$1" ]; do sleep 1; 
 ONE=$(procs)
 click 29 37; shot add 12
 check "Add starts a second program in the same jail, and its Add to Archive dialog is on the screen" "1 2 1 1" \
-    "$ONE $(procs) $(atleast "$(pixels add 0 0 620 500 240 240 240 4)" 150000) $(atleast "$(pixels add 10 240 180 90 0 0 0)" 150)"
+    "$ONE $(procs) $(atleast "$(dialog_bg add 0 0 620 500)" 150000) $(atleast "$(pixels add 10 240 180 90 96 96 96 94)" 150)"
 click 348 480; until_file "-name '$N.7z' -size +0"; until_procs 1
 got "openssl base64 -A -in \"\$(find $D -name '$N.7z' | head -1)\"" | python3 -I -c 'import sys,base64; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.read()))' "$W/made.7z"
 check "OK writes the archive into the app's own data, the second program ends, and the archive holds the folder (read on the host)" "1 1 1" \
     "$(got "find $D -name '$N.7z' | wc -l" | tr -d ' ') $(procs) $(7z l "$W/made.7z" 2>/dev/null | grep -c "D\.\.\.\..* $N\$")"
 # View, Refresh shows the archive; select it and Extract: 7zG.exe again, with its Extract dialog.
-click 89 9; sleep 2; click 132 504; sleep 2
+# Each step waits, a bounded number of times, for the picture to show the one before it: the open
+# menu's Refresh, then the list's second row.
+click 89 9; n=0; while shot view 2; [ "$(atleast "$(pixels view 60 497 140 14 96 96 96 94)" 20)" != 1 ] && [ $n -lt 8 ]; do n=$((n+1)); done
+click 132 504; n=0; while shot refreshed 2; [ "$(atleast "$(pixels refreshed 22 146 128 14 96 96 96 94)" 80)" != 1 ] && [ $n -lt 8 ]; do n=$((n+1)); done
 click 60 153; sleep 1; click 84 37; shot extract 8
 check "the list shows the archive after a refresh, and Extract brings up the second program's dialog" "2 1" \
-    "$(procs) $(atleast "$(pixels extract 0 0 520 270 240 240 240 4)" 80000)"
+    "$(procs) $(atleast "$(dialog_bg extract 0 0 520 270)" 80000)"
 click 252 252; until_file "-type d -path '*/$N/$N'"; until_procs 1
 check "OK unpacks the archive: the folder is back, inside the folder Extract named; at most the last 7zG is still in the process table" "1 1 1" \
     "$(got "find $D -type d -path '*/$N/$N' | wc -l" | tr -d ' ') $(procs) $([ "$(dead)" -le 1 ] && echo 1 || echo 0)"

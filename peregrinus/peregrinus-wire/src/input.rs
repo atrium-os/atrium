@@ -8,6 +8,16 @@ pub const ACK_LEN: usize = 21;
 /// Maximum number of XInput gamepads (`0..MAX_PADS`).
 pub const MAX_PADS: u8 = 4;
 
+/// Focus transition cause matching `fresco_protocol::focus_cause::*`.
+pub mod focus_cause {
+    pub const UNKNOWN: u8 = 0;
+    pub const POINTER: u8 = 1;
+    pub const KEYBOARD: u8 = 2;
+    pub const PROGRAM: u8 = 3;
+    pub const REMOTE: u8 = 4;
+    pub const LAST: u8 = REMOTE;
+}
+
 /// Host-to-guest frame acknowledgement (`tag = 0x81`, 21 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ack {
@@ -107,6 +117,7 @@ pub enum InputEvent {
     Focus {
         window: u32,
         focused: bool,
+        cause: u8,
     },
     Resize {
         window: u32,
@@ -152,7 +163,12 @@ impl InputEvent {
                     return Err(WireError::InvalidField("Pad index >= MAX_PADS"));
                 }
             }
-            Self::Key { .. } | Self::Button { .. } | Self::Focus { .. } => {}
+            Self::Focus { cause, .. } => {
+                if cause > focus_cause::LAST {
+                    return Err(WireError::InvalidField("unknown focus cause"));
+                }
+            }
+            Self::Key { .. } | Self::Button { .. } => {}
         }
         Ok(())
     }
@@ -195,10 +211,17 @@ impl InputEvent {
                 b.extend_from_slice(&dx.to_le_bytes());
                 b.extend_from_slice(&dy.to_le_bytes());
             }
-            Self::Focus { window, focused } => {
+            Self::Focus {
+                window,
+                focused,
+                cause,
+            } => {
                 b.push(5);
                 b.extend_from_slice(&window.to_le_bytes());
                 b.push(u8::from(focused));
+                if cause != focus_cause::UNKNOWN {
+                    b.push(cause);
+                }
             }
             Self::Resize {
                 window,
@@ -297,9 +320,9 @@ impl InputEvent {
                 }
             }
             5 => {
-                if b.len() != 6 {
+                if b.len() != 6 && b.len() != 7 {
                     return Err(WireError::LengthMismatch {
-                        expected: 6,
+                        expected: 7,
                         actual: b.len(),
                     });
                 }
@@ -307,9 +330,15 @@ impl InputEvent {
                 if focused_u8 > 1 {
                     return Err(WireError::InvalidField("Focus flag must be 0 or 1"));
                 }
+                let cause = if b.len() == 7 {
+                    rd_u8(b, 6)?
+                } else {
+                    focus_cause::UNKNOWN
+                };
                 Self::Focus {
                     window: rd_u32(b, 1)?,
                     focused: focused_u8 == 1,
+                    cause,
                 }
             }
             6 => {

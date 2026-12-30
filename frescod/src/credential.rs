@@ -62,6 +62,12 @@ pub fn observe_frame_with(comp: &Mutex<Compositor>, layers: &[(u32, [i32; 4])], 
     let slots: Vec<(u32, u32, Option<[i32; 4]>, bool, bool)> = {
         let c = comp.lock().unwrap();
         let guards = c.windows.iter().filter_map(|(&id, w)| {
+            // What is under its parent is never seen whole, whatever the
+            // parent drew over it. It has a guard, asked for or not, so
+            // that not even a `LINK` press in it counts.
+            if w.slot.is_some_and(|s| s.kind == fresco_protocol::slot::kind::UNDER) {
+                return Some((id as u32 | GUARD, id as u32, None, false, false));
+            }
             let g = w.guard?;
             Some((id as u32 | GUARD, id as u32, Some(g), !w.hidden && g[2] as f32 >= MIN_W && g[3] as f32 >= MIN_H, false))
         });
@@ -275,6 +281,50 @@ mod tests {
         assert!(window_visible_for(sheet, t0 + 3000 * ms, t0 + 3000 * ms));
         assert!(!visible_for_purpose(fresco_protocol::activation::purpose::IDENTITY, sheet, t0 + 3000 * ms, t0 + 3000 * ms));
         assert!(visible_for_purpose(fresco_protocol::activation::purpose::APPROVE, sheet, t0 + 3000 * ms, t0 + 3000 * ms));
+    }
+
+    #[test]
+    fn a_press_under_a_window_is_never_on_something_seen() {
+        use fresco_protocol::{activation::purpose as p, slot::kind};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let comp = Arc::new(Mutex::new(Compositor::new()));
+        let (game, scene) = {
+            let mut c = comp.lock().unwrap();
+            let game = c.create(1, (800, 600));
+            let scene = c.create(2, (10, 10));
+            c.hide(scene);
+            (game, scene)
+        };
+        let ms = 1_000_000u64;
+        // `visible` as [`crate::activation::Table::consume`] asks it.
+        let seen = |window: u16, purpose: u8, t: u64| {
+            let window = u32::from(window);
+            visible_for_purpose(purpose, if matches!(purpose, p::PROMPT | p::LINK) { window | GUARD } else { window }, t, t)
+        };
+        let rect = Some([0.0, 0.0, 800.0, 600.0]);
+        let layer = |id: u16| (u32::from(id), [0, 30, 800, 630]);
+        let screen = [0, 24, 1280, 720];
+        // Even one that says it has a guard, and even with no parent drawn.
+        for (guard, layers, t0) in [
+            (None, vec![layer(scene), layer(game)], 20_000 * ms),
+            (Some([0, 0, 400, 100]), vec![layer(scene), layer(game)], 30_000 * ms),
+            (Some([0, 0, 400, 100]), vec![layer(scene)], 40_000 * ms),
+        ] {
+            {
+                let mut c = comp.lock().unwrap();
+                c.bind_slot(scene, game, kind::UNDER, rect, 0).unwrap();
+                assert!(c.set_guard(scene, 2, guard));
+            }
+            for t in [t0, t0 + 600 * ms] {
+                observe_frame(&comp, &layers, screen, t);
+            }
+            for purpose in [p::APPROVE, p::IDENTITY, p::FILL, p::PROMPT, p::LINK] {
+                assert!(!seen(scene, purpose, t0 + 600 * ms), "{purpose} {guard:?}");
+            }
+            let whole = layers.len() == 2;
+            assert_eq!(seen(game, p::APPROVE, t0 + 600 * ms), whole, "the game's own window is not covered by what is under it");
+            assert!(seen(game, p::LINK, t0 + 600 * ms));
+        }
     }
 
     #[test]

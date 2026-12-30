@@ -1,5 +1,6 @@
 //! What the root task's checks start in the memory manager's place, to
-//! see what it does about one that is late, silent or stops. Which it
+//! see what it does about one that is late, silent or stops; or a large
+//! program that does nothing, to measure the loader with. Which it
 //! is, `COLUMEN_STAND_IN` says when this is built.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -11,7 +12,7 @@ fn main() {}
 mod program {
     use columen_abi::FOREVER;
     use columen_memory::calls::READY;
-    use columen_rt::arch::x86_64::{counter, stop};
+    use columen_rt::arch::own::{counter, stop};
     use columen_rt::cap::{Cap, Kernel};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message};
@@ -34,11 +35,19 @@ mod program {
         Some(how) => match how.as_bytes() {
             b"late" => (SECOND / 10 * 45, false),
             b"silent" => (u64::MAX, false),
+            b"large" => (u64::MAX, false),
             b"stops" => (0, true),
-            _ => panic!("COLUMEN_STAND_IN is late, silent or stops"),
+            _ => panic!("COLUMEN_STAND_IN is late, silent, large or stops"),
         },
         None => (0, true),
     };
+
+    /// More than two of the loader's longest steps, only read, if it is to be large.
+    const WORDS: usize = match option_env!("COLUMEN_STAND_IN") {
+        Some(how) if matches!(how.as_bytes(), b"large") => 5 << 14,
+        _ => 1,
+    };
+    static LARGE: [u64; WORDS] = [0x5851_f42d_4c95_7f2d; WORDS];
 
     fn wait(counts: u64) {
         let from = counter();
@@ -52,6 +61,7 @@ mod program {
         let Some((parent, _)) = started.record.given(Given::Parent) else {
             stop()
         };
+        core::hint::black_box(&LARGE);
         let (late, stops) = HOW;
         wait(late);
         let ready = Message {

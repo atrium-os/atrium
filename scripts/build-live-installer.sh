@@ -23,11 +23,22 @@
 #   --from-stage <DIR>      Validate pre-staged DIR and assemble GPT disk image
 #   --dry-run               Stage into a temp dir, run all validations, clean up
 #   --esp-mib <N>           FAT32 ESP size in MiB (default: 512, minimum: 512)
-#   --root-mib <N>          Live root partition size in MiB (default: 1024)
+#   --no-gpu-shaders        Build without bundles/atrium-core's compiled shaders: the image
+#                           draws on the processor only
+#   --root-mib <N>          Live root partition size in MiB (default: 1024, or what the
+#                           stick's own system needs)
 #   --root-fs <ufs|tessera> Live root filesystem type (default: ufs for makefs -t ffs)
 #   --root-image <PATH>     Prebuilt root filesystem image (required with --root-fs tessera)
 #   --loader <PATH>         Override path to loader_lua.efi / loader.efi
 #   --payload-tar <PATH>    Use prebuilt base OS tarball for /atrium/install-payload
+#   --freebsd-base <TAR>    FreeBSD for the installed system (scripts/freebsd-base.sh pack): userland,
+#                           kernel and signed modules. Without it the payload has none, and the
+#                           stick has no system of its own either and starts nowhere
+#   --bundle <DIR>          A signed bundle the installed system installs at its first boot; may be
+#                           given again. Without org.atrium.fresco.renderer
+#                           (scripts/fresco-renderer-image-bundle.sh) it gets no login screen.
+#   --trust-dir <DIR>       Package trust for the installed system: DIR/root.toml (the catalog's
+#                           root) and DIR/publishers/*.pem. Without it no catalog is trusted
 #   --fabrica-bins <DIR>    Stage Fabrica-built userspace binaries from DIR (env: FABRICA_BINS)
 #   --build-fabrica         Build recipes/sets/live-installer.toml via Fabrica and stage from it
 #   -h, --help              Show this help text
@@ -57,9 +68,13 @@ ROOT_IMAGE=""
 LOADER_PATH="${LOADER_PATH:-}"
 PAYLOAD_TAR="${PAYLOAD_TAR:-}"
 PAYLOAD_TAR_SET=0
+TRUST_DIR=""
+FREEBSD_BASE=""
+BUNDLES=""
 FABRICA_BINS="${FABRICA_BINS:-}"
 FABRICA_BINS_FLAG_SET=0
 BUILD_FABRICA=0
+NO_GPU_SHADERS=0
 
 usage() {
     awk 'NR >= 2 && !/^#/ { exit } NR >= 2 { print }' "$0"
@@ -164,12 +179,34 @@ while [ "$#" -gt 0 ]; do
             PAYLOAD_TAR_SET=1
             shift
             ;;
+        --freebsd-base)
+            [ "$#" -ge 2 ] || die "--freebsd-base requires a file path"
+            [ -f "$2" ] || die "--freebsd-base: no such file: $2"
+            FREEBSD_BASE="$2"
+            shift
+            ;;
+        --bundle)
+            [ $# -ge 2 ] || die "--bundle requires a packed, signed bundle directory"
+            [ -f "$2/atrium.toml.sig" ] || die "--bundle: not a signed bundle: $2"
+            BUNDLES="$BUNDLES
+$2"
+            shift
+            ;;
+        --trust-dir)
+            [ "$#" -ge 2 ] || die "--trust-dir requires a directory path"
+            [ -f "$2/root.toml" ] || die "--trust-dir: no $2/root.toml"
+            TRUST_DIR="$2"
+            shift
+            ;;
         --fabrica-bins)
             [ "$#" -ge 2 ] || die "--fabrica-bins requires a directory path"
             [ -n "$2" ] || die "--fabrica-bins requires a non-empty directory path"
             FABRICA_BINS="$2"
             FABRICA_BINS_FLAG_SET=1
             shift
+            ;;
+        --no-gpu-shaders)
+            NO_GPU_SHADERS=1
             ;;
         --build-fabrica)
             BUILD_FABRICA=1
@@ -208,6 +245,9 @@ if [ "$FROM_STAGE_SET" -eq 1 ]; then
         || die "--from-stage cannot be combined with --stage-dir"
     [ "$PAYLOAD_TAR_SET" -eq 0 ] && [ -z "$PAYLOAD_TAR" ] \
         || die "--from-stage cannot be combined with --payload-tar"
+    [ -z "$FREEBSD_BASE" ] \
+        || die "--from-stage cannot be combined with --freebsd-base"
+    [ -z "$BUNDLES" ] || die "--from-stage cannot be combined with --bundle"
     [ "$BUILD_FABRICA" -eq 0 ] \
         || die "--from-stage cannot be combined with --build-fabrica"
     [ "$FABRICA_BINS_FLAG_SET" -eq 0 ] \
@@ -347,7 +387,7 @@ else
     mkdir -p \
         "$ESP_STAGE/EFI/BOOT" \
         "$ESP_STAGE/EFI/atrium" \
-        "$ESP_STAGE/efi/freebsd" \
+        "$ESP_STAGE/EFI/freebsd" \
         "$ROOT_STAGE/boot/kernel" \
         "$ROOT_STAGE/boot/lua" \
         "$ROOT_STAGE/etc/atrium" \
@@ -411,11 +451,11 @@ else
     die "UEFI loader_lua.efi / loader.efi not found (pass --loader PATH or use --dry-run)"
 fi
 
-cat > "$ESP_STAGE/efi/freebsd/loader.env" <<'EOF'
+cat > "$ESP_STAGE/EFI/freebsd/loader.env" <<'EOF'
 # Live installer ESP leaves rootdev/currdev unset so loader_lua.efi walks the
 # boot device's GPT partitions automatically regardless of USB/NVMe/VirtIO bus.
 EOF
-chmod 0644 "$ESP_STAGE/efi/freebsd/loader.env"
+chmod 0644 "$ESP_STAGE/EFI/freebsd/loader.env"
 
 # ── 2. Generate live loader.conf (Safe Graphics default, 5 s menu, zero atrium_gpu_*) ──
 cat > "$ROOT_STAGE/boot/loader.conf" <<EOF
@@ -427,7 +467,8 @@ module_path="/boot/kernel"
 console="comconsole,efi"
 autoboot_delay="5"
 boot_multicons="YES"
-loader_brand="atrium"
+loader_brand="none"
+loader_logo="none"
 loader_menu_title="Atrium OS Live Installer"
 vfs.root.mountfrom="${ROOT_FS}:/dev/gpt/atrium-live"
 kern.sched.name="Laminar"
@@ -489,7 +530,7 @@ local menu = require("menu")
 local conditor_entries = {
     {
         entry_type = core.MENU_ENTRY,
-        name = "Install Atrium (Safe Graphics - Default)",
+        name = "Install Atrium",
         func = function()
             loader.setenv("conditor.mode", "gui")
             loader.setenv("atrium_bootfb_load", "YES")
@@ -498,7 +539,7 @@ local conditor_entries = {
     },
     {
         entry_type = core.MENU_ENTRY,
-        name = "Install Atrium (Serial / Text Fallback)",
+        name = "Install in text mode",
         func = function()
             loader.setenv("console", "comconsole,efi")
             loader.setenv("conditor.mode", "tui")
@@ -507,7 +548,7 @@ local conditor_entries = {
     },
     {
         entry_type = core.MENU_ENTRY,
-        name = "Install Atrium (Verbose / Safe ACPI)",
+        name = "Install, verbose start",
         func = function()
             loader.setenv("boot_verbose", "YES")
             loader.setenv("debug.acpi.disabled", "thermal")
@@ -517,9 +558,11 @@ local conditor_entries = {
     },
 }
 
+-- menu.run() draws menu.default, which the menu module set to its own welcome.
 menu.welcome = {
     entries = conditor_entries,
 }
+menu.default = menu.welcome
 EOF
 chmod 0644 "$ROOT_STAGE/boot/lua/conditor-menu.lua"
 
@@ -687,8 +730,8 @@ for bundle_name in atrium-core atrium-text; do
     fi
     if [ "$nspv" -gt 0 ]; then
         cp -R "$bundle_src" "$ROOT_STAGE/usr/local/share/atrium/bundles/$bundle_name"
-    elif [ "$bundle_name" = "atrium-core" ] && [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
-        die "bundles/atrium-core has 0 compiled .spv shaders (build with bundles/atrium-core/build.sh); frescod requires them at startup"
+    elif [ "$bundle_name" = "atrium-core" ] && [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ] && [ "$NO_GPU_SHADERS" -eq 0 ]; then
+        die "bundles/atrium-core has 0 compiled .spv shaders (build with bundles/atrium-core/build.sh); frescod needs them to draw on a GPU (--no-gpu-shaders: an image that draws on the processor only)"
     fi
 done
 
@@ -744,6 +787,11 @@ verify_staged_elf_arch() {
     fi
 }
 
+# Where stage_bin and stage_kmod put files: the live root, or the installed
+# system's tree while the app platform is staged (section 7).
+BIN_DEST="$ROOT_STAGE/usr/local/bin"
+KMOD_DEST="$ROOT_STAGE/boot/kernel"
+
 stage_bin() {
     _name="$1"
     _legacy_src="$2"
@@ -782,8 +830,8 @@ stage_bin() {
         if [ "$_from_fabrica" -eq 1 ]; then
             verify_staged_elf_arch "$_chosen" "$_src_label"
         fi
-        cp "$_chosen" "$ROOT_STAGE/usr/local/bin/$_name"
-        chmod 0755 "$ROOT_STAGE/usr/local/bin/$_name"
+        cp "$_chosen" "$BIN_DEST/$_name"
+        chmod 0755 "$BIN_DEST/$_name"
         STAGED_BINS=$((STAGED_BINS + 1))
         if [ "$_from_fabrica" -eq 1 ]; then
             STAGED_FABRICA_BINS=$((STAGED_FABRICA_BINS + 1))
@@ -816,14 +864,20 @@ stage_bin "atrium-tpm"         "$ROOT/arca/atrium-tpm/target/$RUST_TARGET/releas
 stage_bin "arcad"              "$ROOT/arca/arcad/target/$RUST_TARGET/release/arcad"              0
 stage_bin "arca-probe"         "$ROOT/arca/arcad/target/$RUST_TARGET/release/arca-probe"         0
 
-# Stage tessera_fs.ko and atrium_ksig.ko into /boot/kernel when built on the host.
+# Stage tessera_fs.ko, atrium_ksig.ko and atrium_bootfb.ko into /boot/kernel when built on the host.
 stage_kmod() {
     _ko="$1"
     shift
     for _cand in "$@"; do
         if [ -f "$_cand" ]; then
-            cp "$_cand" "$ROOT_STAGE/boot/kernel/$_ko"
-            chmod 0555 "$ROOT_STAGE/boot/kernel/$_ko"
+            cp "$_cand" "$KMOD_DEST/$_ko"
+            chmod 0555 "$KMOD_DEST/$_ko"
+            # The signature the kernel asks for under kern.kld.require_sig=1
+            # (bootless-updates.md §S5.1), made with `atrium-klp sign --kind kmod`.
+            if [ -f "$_cand.sig" ]; then
+                cp "$_cand.sig" "$KMOD_DEST/$_ko.sig"
+                chmod 0444 "$KMOD_DEST/$_ko.sig"
+            fi
             return 0
         fi
     done
@@ -843,6 +897,190 @@ stage_kmod "tessera_fs.ko" \
 stage_kmod "atrium_ksig.ko" \
     "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${KLP_MACH_ARCH}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
     "$ROOT/atrium-ksig/kmod/atrium_ksig.ko"
+stage_kmod "atrium_bootfb.ko" \
+    "${BOOTFB_KO:-$ROOT/atrium-kmod/bootfb/out/${ARCH}-ATRIUM-NODEBUG/atrium_bootfb.ko}"
+
+# The app platform of the installed system (conditor.md §5.5 step 3): what makes
+# it able to install and run an app. All of it or none: a system with some of
+# these services would boot and then refuse every launch.
+PLATFORM_BINS="atrium-jaild atrium-volumes atrium-volumes-cli atrium-portcullisd-daemon portcullisd portcullis opifex opifexd opifex-check"
+APP_PLATFORM="none"
+LOGIN_SCREEN="none"
+KMODS_UNSIGNED=""
+# The programs of the login screen, the desktop behind it (Forum: windows, bar,
+# dock, notifications), sound, clipboard, links and the network, as "installed path, cargo target directory, program".
+LOGIN_BINS="usr/local/bin/atrium-portcullisd-bootstrap portcullis atrium-portcullisd-bootstrap
+usr/local/bin/atrium-ostiarius portcullis ostiarius
+usr/local/bin/atrium-frescod frescod frescod
+usr/local/bin/atrium-tactusd tactus tactusd
+usr/local/sbin/atrium-tactus-console tactus tactus-console
+usr/local/bin/atrium-arcad arca/arcad arcad
+usr/local/bin/atrium-lyrad lyra lyrad
+usr/local/bin/atrium-choragusd choragus choragusd
+usr/local/bin/atrium-monstratord monstrator monstratord
+usr/local/bin/atrium-tabulad tabula tabulad
+usr/local/bin/atrium-praecod praeco praecod
+usr/local/bin/atrium-net atrium-net atrium-net
+usr/local/bin/atrium-netconf atrium-net atrium-netconf
+usr/local/bin/atrium-netctl atrium-net atrium-netctl
+usr/local/libexec/atrium-lease atrium-net atrium-lease
+usr/local/libexec/atrium-probe atrium-net atrium-probe
+usr/local/libexec/atrium-mdns atrium-net atrium-mdns
+usr/local/share/atrium/apps/org.atrium.vestibulum/bin/vestibulum vestibulum vestibulum
+usr/local/share/atrium/apps/org.atrium.forum-wm/bin/forum-wm forum-wm forum-wm
+usr/local/share/atrium/apps/org.atrium.forum-bar/bin/forum-bar forum-bar forum-bar
+usr/local/share/atrium/apps/org.atrium.forum-dock/bin/forum-dock forum-dock forum-dock
+usr/local/share/atrium/apps/org.atrium.forum-shelf/bin/forum-shelf forum-shelf forum-shelf"
+
+# Vestibulum, and what starts, draws and signs in for it (conditor.md §5.8).
+stage_login_screen() {
+    _missing=""
+    while read -r _dest _crate _prog; do
+        [ -f "$ROOT/$_crate/target/$RUST_TARGET/release/$_prog" ] || _missing="$_missing $_prog"
+    done <<EOF
+$LOGIN_BINS
+EOF
+    _renderer=""
+    _ifs="$IFS"; IFS='
+'
+    for _b in $BUNDLES; do
+        [ "$(basename "$_b")" != org.atrium.fresco.renderer ] || _renderer="$_b"
+    done
+    IFS="$_ifs"
+    # frescod draws an app's window only through this bundle.
+    [ -n "$_renderer" ] || _missing="$_missing org.atrium.fresco.renderer(--bundle)"
+    # The screen as the firmware set it up: all there is without a graphics driver.
+    [ -f "$PAYLOAD_TREE/boot/kernel/atrium_bootfb.ko" ] || _missing="$_missing atrium_bootfb.ko(scripts/bootfb-kmod.sh)"
+    if [ -n "$_missing" ]; then
+        printf 'build-live-installer: warning: the installed system gets NO login screen; missing:%s\n' "$_missing" >&2
+        [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] || die "missing parts of the login screen for $ARCH"
+        return 0
+    fi
+    while read -r _dest _crate _prog; do
+        mkdir -p "$PAYLOAD_TREE/$(dirname "$_dest")"
+        cp "$ROOT/$_crate/target/$RUST_TARGET/release/$_prog" "$PAYLOAD_TREE/$_dest"
+        chmod 0755 "$PAYLOAD_TREE/$_dest"
+    done <<EOF
+$LOGIN_BINS
+EOF
+    _la="$PAYLOAD_TREE/usr/local/share/atrium"
+    for _c in vestibulum forum-wm forum-bar forum-dock forum-shelf; do
+        cp "$ROOT/$_c/atrium.toml" "$_la/apps/org.atrium.$_c/atrium.toml"
+    done
+    # frescod's own copy of the kernels its renderer bundle carries.
+    cp -R "$_renderer/usr/local/share/fresco-kernels" "$_la/fresco-kernels"
+    mkdir -p "$PAYLOAD_TREE/etc/atrium/session.d" "$PAYLOAD_TREE/usr/local/etc/pam.d" \
+        "$_la/platform/unbound"
+    for _f in lyra/etc/services.d/35-atrium-lyrad.toml choragus/etc/services.d/36-atrium-choragusd.toml \
+              monstrator/etc/services.d/38-atrium-monstratord.toml \
+              tabula/etc/services.d/43-atrium-tabulad.toml praeco/etc/services.d/44-atrium-praecod.toml \
+              tactus/etc/services.d/38-atrium-tactusd.toml frescod/etc/services.d/40-atrium-frescod.toml \
+              arca/arcad/etc/services.d/42-atrium-arcad.toml \
+              portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml; do
+        cp "$ROOT/$_f" "$PAYLOAD_TREE/etc/atrium/services.d/"
+    done
+    for _c in vestibulum forum-wm forum-bar forum-dock forum-shelf; do
+        cp "$ROOT/portcullis/ostiarius/etc/session.d/org.atrium.$_c.toml" "$PAYLOAD_TREE/etc/atrium/session.d/"
+    done
+    cp "$ROOT/portcullis/ostiarius/etc/pam.d/atrium-login" "$PAYLOAD_TREE/usr/local/etc/pam.d/"
+    cp "$ROOT/tactus/etc/devices.d/30-tactus.toml" "$ROOT/lyra/etc/devices.d/35-lyra.toml" "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d/"
+    cp "$ROOT/etc/policy.toml" "$PAYLOAD_TREE/etc/atrium/policy.toml"
+    cp "$ROOT/atrium-net/etc/unbound-atrium-tls.conf" "$_la/platform/unbound/atrium-tls.conf"
+    cp "$ROOT/atrium-net/etc/unbound-atrium-local.conf" "$_la/platform/unbound/atrium-local.conf"
+    for _prc in portcullis/portcullisd/etc/atrium-portcullisd-bootstrap atrium-net/etc/atrium-net \
+                atrium-net/etc/atrium-netconf tactus/etc/rc.d/atrium_tactus_console; do
+        cp "$ROOT/$_prc" "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+        chmod 0755 "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+    done
+    LOGIN_SCREEN="staged"
+}
+
+stage_app_platform() {
+    BIN_DEST="$PAYLOAD_TREE/usr/local/bin"
+    KMOD_DEST="$PAYLOAD_TREE/boot/kernel"
+    _missing_before="$MISSING_BINS"
+    for _pbin in $PLATFORM_BINS; do
+        stage_bin "$_pbin" "$ROOT/portcullis/target/$RUST_TARGET/release/$_pbin" 1
+    done
+    stage_bin "atrium-dispensatord" "$ROOT/dispensator/target/$RUST_TARGET/release/atrium-dispensatord" 1
+    # Makes each app its own volume: a person's app folder is encrypted, and
+    # there an app without its own volume is refused.
+    stage_bin "mkfs-tessera" "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/mkfs-tessera" 1
+    # The system call trap: without it the Windows and Hospes launchers refuse
+    # to start anything (peregrinus.md §10.11).
+    stage_kmod "hospes_trap.ko" \
+        "${HOSPES_TRAP_KO:-$ROOT/hospes/kmod/out/${ARCH}-ATRIUM-NODEBUG/hospes_trap.ko}"
+    BIN_DEST="$ROOT_STAGE/usr/local/bin"
+    KMOD_DEST="$ROOT_STAGE/boot/kernel"
+
+    if [ ! -f "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko" ]; then
+        MISSING_BINS="${MISSING_BINS} hospes_trap.ko"
+        [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] \
+            || die "missing hospes_trap.ko for $ARCH (TARGET=$ARCH sh scripts/hospes-kmod.sh, or HOSPES_TRAP_KO)"
+    fi
+    if [ "$MISSING_BINS" != "$_missing_before" ]; then
+        printf 'build-live-installer: warning: the installed system gets NO app platform; missing:%s\n' \
+            "${MISSING_BINS#"$_missing_before"}" >&2
+        for _pbin in $PLATFORM_BINS atrium-dispensatord mkfs-tessera; do
+            rm -f "$PAYLOAD_TREE/usr/local/bin/$_pbin"
+        done
+        rm -f "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko" "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko.sig"
+        return 0
+    fi
+
+    mkdir -p "$PAYLOAD_TREE/usr/local/etc/rc.d" "$PAYLOAD_TREE/usr/local/libexec" \
+        "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d" "$PAYLOAD_TREE/etc/atrium/services.d" \
+        "$PAYLOAD_TREE/etc/atrium/publishers" "$PAYLOAD_TREE/etc/atrium/opifex"
+    mv "$PAYLOAD_TREE/usr/local/bin/opifex-check" "$PAYLOAD_TREE/usr/local/libexec/opifex-check"
+    for _prc in portcullis/jaild/etc/atrium-jaild \
+                portcullis/atrium-volumes/etc/atrium-volumes \
+                portcullis/portcullisd/etc/atrium-portcullisd-daemon \
+                portcullis/portcullisd/install/portcullisd \
+                portcullis/opifex/etc/atrium-opifexd \
+                dispensator/etc/atrium-dispensatord \
+                platform/etc/rc.d/atrium-platform; do
+        cp "$ROOT/$_prc" "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+        chmod 0755 "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+    done
+    # The services' accounts and folders, and the signed bundles the image
+    # brings: applied at every boot (platform/README.md).
+    _pl="$PAYLOAD_TREE/usr/local/share/atrium/platform"
+    mkdir -p "$_pl/bundles"
+    cp "$ROOT/platform/etc/accounts" "$ROOT/platform/etc/jail-files" "$ROOT/platform/etc/atrium-platform.mtree" "$_pl/"
+    printf '%s\n' "$BUNDLES" | while IFS= read -r _b; do
+        [ -z "$_b" ] || cp -R "$_b" "$_pl/bundles/"
+    done
+    stage_login_screen
+    cp "$ROOT/etc/atrium.pf" "$PAYLOAD_TREE/usr/local/etc/atrium/pf.conf"
+    # jaild enforces memory limits here: an app that may start other programs
+    # is refused without one (jail-sysfil.md §5.4).
+    ALLOW_RCTL=true sh "$ROOT/scripts/jaild-policy-merge.sh" "$ROOT/etc/jaild.policy.toml" - \
+        > "$PAYLOAD_TREE/etc/atrium/jaild.policy.toml" 2>/dev/null \
+        || die "could not write jaild.policy.toml"
+    cp "$ROOT/etc/volumes.policy.toml" "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml"
+    # Any mention outside a comment, however it is written, except a plain false.
+    if grep -v '^[[:space:]]*#' "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml" | grep plain_app_data \
+        | grep -Evq '^plain_app_data = false$'; then
+        die "etc/volumes.policy.toml sets plain_app_data: an installed system must not"
+    fi
+    if [ -n "$TRUST_DIR" ]; then
+        cp "$TRUST_DIR/root.toml" "$PAYLOAD_TREE/etc/atrium/opifex/root.toml"
+        for _pem in "$TRUST_DIR"/publishers/*.pem; do
+            [ -f "$_pem" ] || continue
+            cp "$_pem" "$PAYLOAD_TREE/etc/atrium/publishers/"
+        done
+    fi
+    find "$PAYLOAD_TREE/etc/atrium" "$PAYLOAD_TREE/usr/local/etc/atrium" "$_pl/unbound" -type f \
+        -exec chmod 0644 {} + 2>/dev/null || :
+    find "$_pl/accounts" "$_pl/jail-files" "$_pl/atrium-platform.mtree" "$_pl/../fresco-kernels" "$PAYLOAD_TREE/usr/local/etc/pam.d" \
+        -type f -exec chmod 0644 {} + 2>/dev/null || :
+    for _pko in "$PAYLOAD_TREE"/boot/kernel/*.ko; do
+        [ -f "$_pko.sig" ] || KMODS_UNSIGNED="$KMODS_UNSIGNED $(basename "$_pko")"
+    done
+    [ -z "$KMODS_UNSIGNED" ] || printf 'build-live-installer: warning: modules without a signature (refused under kern.kld.require_sig=1):%s\n' \
+        "$KMODS_UNSIGNED" >&2
+    APP_PLATFORM="staged"
+}
 
 # ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
 # Target payload strictly excludes conditord and /etc/atrium/live-media* markers!
@@ -911,10 +1149,14 @@ else
         cp "$ROOT_STAGE/etc/rc.d/atrium-liveupd" "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
         chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
     fi
-    for target_kmod in tessera_fs.ko atrium_ksig.ko; do
+    for target_kmod in tessera_fs.ko atrium_ksig.ko atrium_bootfb.ko; do
         if [ -f "$ROOT_STAGE/boot/kernel/$target_kmod" ]; then
             cp "$ROOT_STAGE/boot/kernel/$target_kmod" "$PAYLOAD_TREE/boot/kernel/$target_kmod"
             chmod 0555 "$PAYLOAD_TREE/boot/kernel/$target_kmod"
+        fi
+        if [ -f "$ROOT_STAGE/boot/kernel/$target_kmod.sig" ]; then
+            cp "$ROOT_STAGE/boot/kernel/$target_kmod.sig" "$PAYLOAD_TREE/boot/kernel/$target_kmod.sig"
+            chmod 0444 "$PAYLOAD_TREE/boot/kernel/$target_kmod.sig"
         fi
     done
     for target_bin in atrium-oobe frescod tactusd atrium-liveupd klpctl atrium-tpm arcad arca-probe; do
@@ -924,17 +1166,136 @@ else
         fi
     done
 
-    if [ "$(uname -s)" = "Darwin" ]; then
-        COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
-    else
-        tar -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
-    fi
+    stage_app_platform
+
+    # Root's files, whoever builds the image: the services refuse a policy
+    # that another uid owns, and the installer unpacks owners as they are here.
+    case "$(tar --version 2>/dev/null)" in
+        *GNU*) _own="--owner=root:0 --group=wheel:0" ;;
+        *)     _own="--uid 0 --gid 0 --uname root --gname wheel" ;;
+    esac
+    [ "$(uname -s)" != "Darwin" ] || _own="$_own --no-xattrs --no-mac-metadata"
+    # shellcheck disable=SC2086
+    COPYFILE_DISABLE=1 tar $_own -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
     chmod 0644 "$PAYLOAD_STAGE/$PAYLOAD_NAME"
 fi
 
 PAYLOAD_SHA="$(sha256_file "$PAYLOAD_STAGE/$PAYLOAD_NAME")"
-printf '%s  %s\n' "$PAYLOAD_SHA" "$PAYLOAD_NAME" > "$PAYLOAD_STAGE/MANIFEST.sha256"
+: > "$PAYLOAD_STAGE/MANIFEST.sha256"
+if [ -n "$FREEBSD_BASE" ]; then
+    # First in the list: the installer unpacks in this order, so Atrium's own
+    # files win over FreeBSD's.
+    tar -tf "$FREEBSD_BASE" > "$IMG_WORK/base-toc.txt" || die "--freebsd-base: unreadable: $FREEBSD_BASE"
+    for _need in boot/kernel/kernel boot/loader.conf etc/master.passwd sbin/init bin/sh; do
+        grep -Eq "^(\./)?$_need\$" "$IMG_WORK/base-toc.txt" || die "--freebsd-base: no $_need in $FREEBSD_BASE"
+    done
+    cp "$FREEBSD_BASE" "$PAYLOAD_STAGE/00-freebsd.tar"
+    chmod 0644 "$PAYLOAD_STAGE/00-freebsd.tar"
+    printf '%s  00-freebsd.tar\n' "$(sha256_file "$PAYLOAD_STAGE/00-freebsd.tar")" >> "$PAYLOAD_STAGE/MANIFEST.sha256"
+fi
+printf '%s  %s\n' "$PAYLOAD_SHA" "$PAYLOAD_NAME" >> "$PAYLOAD_STAGE/MANIFEST.sha256"
 chmod 0644 "$PAYLOAD_STAGE/MANIFEST.sha256"
+
+# ── 7b. The stick's own system (docs/spec/conditor.md §2.5) ──
+# The installed system's files, with the installer where the login would be:
+# the same signed kernel, jail broker, input service and compositor.
+LIVE_SYSTEM="none"
+stage_live_system() {
+    if [ -z "$FREEBSD_BASE" ] || [ "$LOGIN_SCREEN" != staged ]; then
+        [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] \
+            || die "the stick needs --freebsd-base and the login screen's parts to start by itself"
+        return 0
+    fi
+    _mkdb="${PWD_MKDB:-$(command -v pwd_mkdb || :)}"
+    if [ -z "$_mkdb" ]; then
+        printf 'build-live-installer: warning: no pwd_mkdb (scripts/freebsd-base.sh tools, then PWD_MKDB): the stick gets NO system of its own\n' >&2
+        [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] || die "pwd_mkdb is needed"
+        return 0
+    fi
+    _lv="$ROOT/conditor/live"
+    _t="$IMG_WORK/live-tree"
+    mkdir -p "$_t"
+    tar -xf "$FREEBSD_BASE" -C "$_t" || die "--freebsd-base: could not unpack"
+    # A link to an absolute path would be followed on the host: the stick has the file itself.
+    rm -f "$_t/etc/termcap"
+    cp "$_t/usr/share/misc/termcap" "$_t/etc/termcap" || die "--freebsd-base: no termcap"
+    cp -R "$PAYLOAD_TREE/." "$_t/"
+    # Of the services only input and display; no login, no network.
+    mkdir -p "$_t/usr/local/lib"
+    rm -rf "$_t/usr/local/share/atrium/apps" \
+        "$_t/etc/atrium/session.d" "$_t/etc/atrium/opifex"
+    for _f in "$_t"/etc/atrium/services.d/*.toml; do
+        case "$_f" in *-atrium-tactusd.toml|*-atrium-frescod.toml) ;; *) rm -f "$_f" ;; esac
+    done
+    # The signed modules of the installed system win over the ones staged for the stick.
+    for _f in "$ROOT_STAGE"/boot/kernel/*; do
+        [ -e "$_f" ] || continue
+        [ ! -e "$_t/boot/kernel/$(basename "$_f")" ] || rm -f "$_f"
+    done
+    cp -R "$ROOT_STAGE/." "$_t/"
+    rm -rf "$ROOT_STAGE"
+    mv "$_t" "$ROOT_STAGE"
+
+    cp "$_lv/45-atrium-install.toml" "$ROOT_STAGE/etc/atrium/services.d/"
+    # What only the stick allows: the installer's account and socket.
+    _pol="$ROOT_STAGE/etc/atrium/jaild.policy.toml"
+    sed -e 's|^    "/atrium/sockets/fresco", .*|&\n    "/atrium/sockets/installer",|' \
+        -e 's|^    65010,   # _frescod.*|&\n    65067,   # _installer|' "$_pol" > "$IMG_WORK/live-policy"
+    # The account twice: in the list of users and in the list of groups.
+    for _need in '1 "/atrium/sockets/installer",' '2 65067,'; do
+        [ "$(grep -c "^    ${_need#* }" "$IMG_WORK/live-policy")" -eq "${_need%% *}" ] || die "etc/jaild.policy.toml: no place for ${_need#* }"
+    done
+    cat "$IMG_WORK/live-policy" > "$_pol"
+
+    cp "$_lv/rc.conf" "$ROOT_STAGE/etc/rc.conf"
+    cp "$_lv/local.lua" "$ROOT_STAGE/boot/lua/local.lua"
+    mkdir -p "$ROOT_STAGE/usr/local/libexec"
+    cp "$_lv/atrium-live-console" "$ROOT_STAGE/usr/local/libexec/"
+    chmod 0755 "$ROOT_STAGE/usr/local/libexec/atrium-live-console"
+    cat >> "$ROOT_STAGE/etc/gettytab" <<'EOF'
+
+# The installer's stick: no login, atrium-live-console in its place.
+atrium-live:\
+	:al=root:lo=/usr/local/libexec/atrium-live-console:ht:np:sp#115200:
+EOF
+    cat > "$ROOT_STAGE/etc/ttys" <<'EOF'
+console	none					unknown	off secure
+ttyv0	"/usr/libexec/getty atrium-live"	xterm	onifexists secure
+ttyu0	"/usr/libexec/getty atrium-live"	vt100	onifconsole secure
+EOF
+    cat > "$ROOT_STAGE/etc/fstab" <<EOF
+# The installer's stick: a read-only root, everything written is in memory.
+/dev/gpt/atrium-live	/			${ROOT_FS}	ro		0	0
+tmpfs			/tmp			tmpfs	rw,mode=1777	0	0
+tmpfs			/var			tmpfs	rw,mode=0755	0	0
+tmpfs			/atrium/sockets		tmpfs	rw,mode=0755	0	0
+EOF
+    # The accounts are made here: the root is read-only when it runs.
+    printf '_installer 65067 Atrium installer\n' | cat "$ROOT/platform/etc/accounts" - |
+    while read -r _n _uid _what; do
+        case "$_n" in ''|'#'*) continue ;; esac
+        printf '%s:*:%s:%s::0:0:%s:/nonexistent:/usr/sbin/nologin\n' "$_n" "$_uid" "$_uid" "$_what" >> "$ROOT_STAGE/etc/master.passwd"
+        printf '%s:*:%s:\n' "$_n" "$_uid" >> "$ROOT_STAGE/etc/group"
+    done
+    "$_mkdb" -p -d "$ROOT_STAGE/etc" "$ROOT_STAGE/etc/master.passwd" || die "pwd_mkdb"
+
+    # Modules signed as on the installed system; a module that is not there is not asked for.
+    _lc="$ROOT_STAGE/boot/loader.conf"
+    awk -v dir="$ROOT_STAGE/boot/kernel/" '
+        /^[a-z0-9_]+_load="YES"$/ { m = $0; sub(/_load=.*/, "", m); if ((getline l < (dir m ".ko")) < 0) next; close(dir m ".ko") }
+        { print }' "$_lc" > "$IMG_WORK/live-loader.conf"
+    { cat "$IMG_WORK/live-loader.conf"
+      printf '\n# A USB stick can take a while to answer.\nvfs.mountroot.timeout="30"\n# For the memory limit on each jailed renderer.\nkern.racct.enable="1"\natrium_ksig_load="YES"\n'
+      tar -xOf "$FREEBSD_BASE" ./boot/loader.conf 2>/dev/null || tar -xOf "$FREEBSD_BASE" boot/loader.conf; } > "$_lc"
+    cp "$_lc" "$ESP_STAGE/EFI/atrium/loader.conf"
+
+    # Nobody signs in on the stick, so nothing there needs to become root.
+    find "$ROOT_STAGE" -type f \( -perm -4000 -o -perm -2000 \) -exec chmod ug-s {} +
+    find "$ROOT_STAGE/var" "$ROOT_STAGE/tmp" -mindepth 1 -delete
+    LIVE_SYSTEM="staged"
+}
+stage_live_system
+PAYLOAD_STAGE="$ROOT_STAGE/atrium/install-payload"
 
 fi # end staging steps 1..7 (skipped in --from-stage mode)
 
@@ -1034,6 +1395,11 @@ staged_fabrica_binaries=${STAGED_FABRICA_BINS}
 staged_legacy_binaries=${STAGED_LEGACY_BINS}
 fabrica_bins_source=${FABRICA_BINS_SOURCE}
 missing_binaries=${MISSING_BINS:-none}
+app_platform=${APP_PLATFORM}
+login_screen=$LOGIN_SCREEN
+live_system=$LIVE_SYSTEM
+freebsd_base=$( [ -n "$FREEBSD_BASE" ] && printf '00-freebsd.tar' || printf 'none' )
+unsigned_kmods=${KMODS_UNSIGNED:-none}
 payload=${PAYLOAD_NAME}
 payload_sha256=${PAYLOAD_SHA}
 EOF
@@ -1049,6 +1415,10 @@ if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
     printf '  Payload:         %s (sha256=%s, verified)\n' "$PAYLOAD_NAME" "$PAYLOAD_SHA"
     printf '  Binaries staged: %s (fabrica=%s, legacy=%s, source=%s, missing:%s)\n' \
         "$STAGED_BINS" "$STAGED_FABRICA_BINS" "$STAGED_LEGACY_BINS" "$FABRICA_BINS_SOURCE" "${MISSING_BINS:- none}"
+    printf '  App platform:    %s\n' "$APP_PLATFORM"
+    printf '  Login screen:    %s\n' "$LOGIN_SCREEN"
+    printf '  Live system:     %s\n' "${LIVE_SYSTEM:-as staged}"
+    printf '  FreeBSD base:    %s\n' "$( [ -n "$FREEBSD_BASE" ] && printf 'staged' || printf 'none (the installed system would not start)' )"
     if [ -n "$STAGE_DIR" ]; then
         printf '  Stage directory: %s\n' "$STAGE"
     fi
@@ -1061,7 +1431,7 @@ fi
 # prebuilt Tessera image via `--root-fs tessera --root-image PATH`). Never write
 # an unbootable raw tar archive into a GPT filesystem partition.
 command -v makefs >/dev/null 2>&1 && command -v mkimg >/dev/null 2>&1 \
-    || die "makefs and mkimg are required to build a bootable GPT disk image (use --dry-run or --stage-dir DIR --stage-only on macOS/hosts without makefs+mkimg)"
+    || die "makefs and mkimg are required to build a bootable GPT disk image (use --dry-run or --stage-dir DIR --stage-only on hosts without them; scripts/freebsd-base.sh tools builds both)"
 
 mkdir -p "$(dirname "$OUTPUT")"
 ESP_IMG="$IMG_WORK/esp.img"
@@ -1074,7 +1444,16 @@ if [ "$ROOT_FS" = "ufs" ]; then
         [ -f "$ROOT_IMAGE" ] || die "--root-image not found: $ROOT_IMAGE"
         ROOT_IMG="$ROOT_IMAGE"
     else
-        makefs -t ffs -s "${ROOT_MIB}m" -o version=2 "$ROOT_IMG" "$ROOT_STAGE"
+        if [ "$ROOT_MIB_EXPLICIT" -eq 0 ]; then
+            _need="$(du -sk "$ROOT_STAGE" | awk '{ print int($1 / 1024 * 1.08) + 64 }')"
+            [ "$_need" -le "$ROOT_MIB" ] || ROOT_MIB="$_need"
+        fi
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -I "$ROOT/scripts/makefs-root-spec.py" "$ROOT_STAGE" > "$IMG_WORK/root.mtree" || die "listing the root"
+            makefs -t ffs -s "${ROOT_MIB}m" -o version=2 -F "$IMG_WORK/root.mtree" "$ROOT_IMG" "$ROOT_STAGE"
+        else
+            makefs -t ffs -s "${ROOT_MIB}m" -o version=2 "$ROOT_IMG" "$ROOT_STAGE"
+        fi
     fi
 elif [ "$ROOT_FS" = "tessera" ]; then
     [ -n "$ROOT_IMAGE" ] && [ -f "$ROOT_IMAGE" ] \

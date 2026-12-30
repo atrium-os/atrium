@@ -515,6 +515,80 @@ priv_bool_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+rdna2_lease_sysctl(struct rdna2_softc *sc, int *lease_set, uid_t *lease_uid,
+    char *lease_jail, size_t jail_sz, const char *label,
+    struct sysctl_oid *oidp, struct sysctl_req *req)
+{
+	char buf[MAXHOSTNAMELEN + 16];
+	char *colon, *end;
+	u_long uid;
+	int err;
+
+	if (req->newptr != NULL &&
+	    (err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+
+	mtx_lock(&sc->hq_mtx);
+	if (*lease_set)
+		snprintf(buf, sizeof(buf), "%s:%u", lease_jail,
+		    (unsigned)*lease_uid);
+	else
+		buf[0] = '\0';
+	mtx_unlock(&sc->hq_mtx);
+
+	err = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+
+	if (buf[0] == '\0') {
+		mtx_lock(&sc->hq_mtx);
+		*lease_set = 0;
+		lease_jail[0] = '\0';
+		*lease_uid = 0;
+		mtx_unlock(&sc->hq_mtx);
+		device_printf(sc->dev, "%s cleared (host only)\n", label);
+		return (0);
+	}
+	colon = strrchr(buf, ':');
+	if (colon == NULL || colon == buf ||
+	    (size_t)(colon - buf) >= jail_sz)
+		return (EINVAL);
+	*colon = '\0';
+	uid = strtoul(colon + 1, &end, 10);
+	if (end == colon + 1 || *end != '\0' || uid > UID_MAX)
+		return (EINVAL);
+
+	mtx_lock(&sc->hq_mtx);
+	strlcpy(lease_jail, buf, jail_sz);
+	*lease_uid = (uid_t)uid;
+	*lease_set = 1;
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "%s leased to jail %s uid %lu\n",
+	    label, buf, uid);
+	return (0);
+}
+
+static int
+rdna2_broker_lease_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+
+	return (rdna2_lease_sysctl(sc, &sc->broker_lease_set,
+	    &sc->broker_lease_uid, sc->broker_lease_jail,
+	    sizeof(sc->broker_lease_jail), "broker_lease", oidp, req));
+}
+
+static int
+rdna2_compositor_lease_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+
+	return (rdna2_lease_sysctl(sc, &sc->compositor_lease_set,
+	    &sc->compositor_lease_uid, sc->compositor_lease_jail,
+	    sizeof(sc->compositor_lease_jail), "compositor_lease", oidp, req));
+}
+
+static int
 recover_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	struct rdna2_softc *sc = arg1;
@@ -950,6 +1024,16 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "hq_unmap_us", CTLFLAG_RD, &sc->hq_unmap_us, 0,
 	    "the slowest unmap, us");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "broker_lease", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    sc, 0, rdna2_broker_lease_sysctl, "A",
+	    "GPU broker control-node lease (<jail>:<uid>, host-only)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "compositor_lease", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    sc, 0, rdna2_compositor_lease_sysctl, "A",
+	    "GPU compositor CRITICAL-priority lease (<jail>:<uid>, host-only)");
 	{
 		int share = 0;
 

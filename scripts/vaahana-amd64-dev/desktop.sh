@@ -50,12 +50,14 @@ if [ "$owner" = atriumdev ]; then
     # The authenticated, declared session component owns Chrome.
     answer=$(timeout 30 chroot -u _ostiarius -g _ostiarius -G _ostiarius / /usr/local/libexec/atrium/dev-session-client /atrium/sockets/portcullis/portcullis.sock launch app-org-atrium-forum-bar atriumdev)
     echo "$answer"
-    bar_pid=$(printf '%s\n' "$answer" | sed -nE 's/^SessionComponentLaunched \{ pid: ([1-9][0-9]*), jid: [0-9]+, jail_name: "app-org-atrium-forum-bar" \}$/\1/p')
+    # Its jail has the uid it runs as at the end of its name.
+    launched=$(printf '%s\n' "$answer" | sed -nE 's/^SessionComponentLaunched \{ pid: ([1-9][0-9]*), jid: [0-9]+, jail_name: "(app-org-atrium-forum-bar-[0-9]+)" \}$/\1 \2/p')
+    bar_pid=${launched% *} bar_jail=${launched#* }
     test -n "$bar_pid"
     # Exec jails report a zero JID sentinel. Resolve the jail and session owner
     # from the kernel and broker before starting the next desktop component.
     bar_ready() {
-        bar_jid=$(jls -j app-org-atrium-forum-bar jid 2>/dev/null) || return 1
+        bar_jid=$(jls -j "$bar_jail" jid 2>/dev/null) || return 1
         [ "$bar_jid" -gt 0 ] || return 1
         ps -p "$bar_pid" -o jid= -o uid= -o ruid= -o ucomm= | awk -v j="$bar_jid" '
             NR==FNR {if ($2=="atriumdev" && $3=="org.atrium.forum-bar" && $4=="session") marked[$1]=1; next}

@@ -16,6 +16,7 @@ path = "src/bin/peregrinus-mock-guest.rs"
 
 [dependencies]
 aqueduct = { path = "../../aqueduct" }
+forum-ctl = { path = "../../forum-ctl" }
 fresco-client = { path = "../../fresco-client" }
 fresco-protocol = { path = "../../fresco-protocol" }
 libc = "0.2"

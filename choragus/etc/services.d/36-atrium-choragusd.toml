@@ -17,6 +17,8 @@
 #     and refuses any uid the registry can't name;
 #   - reads each user's approved grants from /var/db/atrium/<user>/policy.toml
 #     (ro; the host identity key there is root 0600 and stays unreadable);
+#   - reads what a part of the desktop (the bar, the shelf) may do from its own
+#     manifest under /usr/local/share/atrium/apps (ro): those have no approval;
 #   - keeps each user's volumes in /var/db/choragus/<user>.toml (rw, _choragus 0700);
 #   - reads the seat's active session from /atrium/sockets/ostiarius/;
 #   - connects to lyrad at /atrium/sockets/lyrad/lyrad.sock (group _choragus).
@@ -60,6 +62,10 @@ kind   = "rw_nullfs"
 [[mounts]]
 source = "/var/db/atrium"                         # ro: users' approved grants
 dest   = "var/db/atrium"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/share/atrium"                # ro: what the desktop's own components may do
+dest   = "usr/local/share/atrium"
 kind   = "ro_nullfs"
 [[mounts]]
 source = "/var/db/choragus"                       # rw: users' volumes (owned _choragus, 0700)

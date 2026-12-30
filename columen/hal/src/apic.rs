@@ -23,6 +23,8 @@ pub mod msr {
     /// interrupts the processor has taken and not yet said were
     /// handled: 32 vectors each, the lowest in the lowest bit.
     pub const IN_SERVICE: u32 = 0x810;
+    /// The first of the eight that say which it has yet to take.
+    pub const REQUESTED: u32 = 0x820;
     /// The spurious vector, and the controller's software switch.
     pub const SPURIOUS: u32 = 0x80f;
     /// The timer's local vector.

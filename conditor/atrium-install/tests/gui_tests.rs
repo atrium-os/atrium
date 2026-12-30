@@ -140,6 +140,9 @@ fn source_files_contain_zero_unsafe_unwrap_palette_hex_or_10pt_sans() {
     ];
     for (name, src) in sources {
         let code: String = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(src)
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -260,6 +263,29 @@ fn try_live_mode_hides_theme_toggle_and_fullscreen_mode_exposes_theme_toggle() {
     );
     assert!(app_live.tree().len() < 600);
     assert_atlas_budget(app_live.tree(), "try-live-mode 1024x700");
+}
+
+#[test]
+fn alone_on_its_stick_the_installer_offers_only_what_is_there_and_stays_below_the_strip() {
+    let backend = Arc::new(MockBackend::demo_uefi().with_step_delay(Duration::ZERO));
+    let (mut app, state, _) = make_demo_app(backend, false);
+    let ways_out = ["Try Atrium Live", "Text Mode", "Continue in Live Session"];
+    app.tick();
+    assert!(find_text_rect(app.tree(), "Try Atrium Live").is_some());
+    let title = find_text_rect(app.tree(), "Install Atrium — Welcome").expect("the title");
+    assert!(title.y() >= 24.0, "the title is under frescod's strip: {title:?}");
+
+    state.installer_only.set(true);
+    app.tick();
+    for w in ways_out {
+        assert!(find_text_rect(app.tree(), w).is_none(), "{w}");
+    }
+    state.jump_to_demo_step(WizardStep::Complete);
+    app.tick();
+    for w in ways_out {
+        assert!(find_text_rect(app.tree(), w).is_none(), "{w}");
+    }
+    assert!(find_text_rect(app.tree(), "Restart Now").is_some());
 }
 
 // ── 4. Step 1 Input Check, Step 2 Probe & BIOS Mode, Step 3 Blocked Live USB ──

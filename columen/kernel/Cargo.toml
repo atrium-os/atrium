@@ -6,6 +6,15 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# A test image's measurement: how many calls and answers went by the
+# short path, and why the others did not. Never in a kernel that ships.
+measure = ["columen-hal/measure"]
+# The build that checks its own state: it keeps where the objects made
+# at boot are, which is where a sweep begins. Never in a kernel that
+# ships.
+checking = ["columen-core/checking"]
+
 [lints]
 workspace = true
 

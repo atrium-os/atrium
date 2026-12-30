@@ -31,7 +31,7 @@ use columen_abi::{Access, Error, ObjectType, Rights, MAX_FRAME_BITS, MAX_TABLE_L
 
 /// Where a frame of `2^bits` bytes goes: the level of its entries and
 /// how many there are.
-fn shape(bits: u8) -> Option<(u8, u64)> {
+pub(crate) fn shape(bits: u8) -> Option<(u8, u64)> {
     if bits == MAX_FRAME_BITS {
         return Some((pte::LARGE_LEVEL, 1));
     }

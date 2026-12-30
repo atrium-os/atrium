@@ -665,8 +665,17 @@ pub fn evict_low_vram(
     max_priority: u32,
     target_bytes: u64,
 ) -> Result<(u64, u32, u32)> {
+    evict_low_vram_for_jail(dev, max_priority, target_bytes, -1)
+}
+
+pub fn evict_low_vram_for_jail(
+    dev: Dev,
+    max_priority: u32,
+    target_bytes: u64,
+    target_jail: i32,
+) -> Result<(u64, u32, u32)> {
     let _evict_guard = EvictGuard::enter(dev);
-    let suspended = dev.uq_suspend_low(max_priority)?;
+    let suspended = dev.uq_suspend_low_jail(max_priority, target_jail)?;
     let mut freed_bytes = 0u64;
     let mut evicted_bos = 0u32;
     let mut cursor = u64::MAX;
@@ -694,6 +703,16 @@ pub fn evict_low_vram(
             {
                 continue;
             }
+            let account = {
+                let g = mtx_lock(&bo.charge);
+                g.as_ref().map(Quotas::charge_key)
+            };
+            let Some(acct) = account else {
+                continue;
+            };
+            if target_jail >= 0 && acct != AccountKey::Jail(target_jail) {
+                continue;
+            }
             let mut eligible = true;
             for entry in eb.entries.iter().flatten() {
                 // SAFETY: `entry.vm` holds a live reference on `Vm`.
@@ -706,13 +725,6 @@ pub fn evict_low_vram(
             if !eligible {
                 continue;
             }
-            let account = {
-                let g = mtx_lock(&bo.charge);
-                g.as_ref().map(Quotas::charge_key)
-            };
-            let Some(acct) = account else {
-                continue;
-            };
             let span = bo.span();
             let Ok(sys_charge) = dev.state().quotas.charge_for(dev, acct, false, span) else {
                 continue;

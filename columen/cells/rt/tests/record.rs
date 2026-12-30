@@ -129,3 +129,78 @@ fn what_is_no_record_is_not_written_and_not_read() {
     assert!(Record::read(&page[..9]).is_none());
     assert!(Record::read(&[]).is_none());
 }
+
+/// What the supervisor says of a server and of its clients
+/// (docs/spec/columen-supervisor.md §3) is what they go by.
+#[test]
+fn a_server_takes_what_it_was_told_to() {
+    use columen_abi::{buffer as at, ObjectType, Taking};
+    use columen_rt::buffer::{Buffer, WORDS};
+    use columen_rt::cap::Cap;
+    use columen_rt::start::Serving;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let of = |slots: u8, free: u32| {
+        let taking = Taking::new(slots, false, false, 1 << ObjectType::Frame.raw()).unwrap();
+        let given = [
+            (Given::Serves, 9, taking.raw()),
+            (Given::Free, 12, 12 + u64::from(free)),
+        ];
+        (taking, words(&write(&PLACES, &given).unwrap()))
+    };
+    for (count, free, is) in [(0, 0, true), (2, 2, true), (2, 1, false), (3, 4, true)] {
+        let (taking, page) = of(count, free.max(1));
+        let record = Record::read(&page).unwrap();
+        let mut slots: Slots<1> = Slots::of_record(&record).unwrap();
+        let serving = Serving::of_record(&record, &mut slots);
+        assert_eq!(serving.is_some(), is, "{count} of {free}");
+        let Some(serving) = serving else { continue };
+        assert_eq!(serving.endpoint, Cap::at(SlotAddr::root(9)));
+        let buffer = [const { AtomicU64::new(7) }; WORDS];
+        serving.say(Buffer::over(&buffer)).unwrap();
+        let word = |n: usize| buffer[n].load(Ordering::Relaxed);
+        assert_eq!(word(usize::from(at::TAKING)), taking.raw());
+        for n in 0..3 {
+            let slot = u32::try_from(n).unwrap() + 12;
+            let there = n < usize::from(count);
+            let landing = there.then(|| SlotAddr::root(slot));
+            assert_eq!(serving.landing(n), landing);
+            let said = landing.map_or(7, SlotAddr::raw);
+            assert_eq!(word(usize::from(at::TAKEN) + n), said);
+        }
+    }
+    // No server, and a word that is no filter.
+    for given in [(Given::Parent, 9, 0), (Given::Serves, 9, 0x10)] {
+        let page = words(&write(&PLACES, &[given, (Given::Free, 12, 20)]).unwrap());
+        let record = Record::read(&page).unwrap();
+        let mut slots: Slots<1> = Slots::of_record(&record).unwrap();
+        assert_eq!(Serving::of_record(&record, &mut slots), None);
+    }
+}
+
+#[test]
+fn a_service_is_waited_for_as_long_as_it_says() {
+    use columen_rt::cap::Cap;
+    use columen_rt::start::{service_number, Service};
+    for (patience, at_least) in [
+        (0, 0),
+        (1, 1 << 16),
+        (1 << 16, 1 << 16),
+        (12_000_000_001, 12_000_034_816),
+        (u64::MAX, 0xffff_ffff << 16),
+    ] {
+        let given = [
+            (Given::Service, 5, service_number(7, 99)),
+            (Given::Service, 6, service_number(u32::MAX, patience)),
+        ];
+        let page = words(&write(&PLACES, &given).unwrap());
+        let record = Record::read(&page).unwrap();
+        let service = Service::of_record(&record, u32::MAX).unwrap();
+        assert_eq!(service.way, Cap::at(SlotAddr::root(6)));
+        assert_eq!(service.patience, at_least);
+        assert_eq!(Service::of_record(&record, 8), None);
+        // The whole number counts.
+        assert_eq!(Service::of_record(&record, 0xff), None);
+        assert_eq!(Service::of_record(&record, 0x107), None);
+    }
+}

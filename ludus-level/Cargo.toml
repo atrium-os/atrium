@@ -1,0 +1,13 @@
+[package]
+name        = "ludus-level"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "A Ludus level as text: pieces of glTF files and where they stand, lights, the view and named values. Read by the cooker and the editor; no game links it."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml  = "0.8"
+# The reader under `toml`, for where in the text each key stands.
+toml_edit = "0.22"

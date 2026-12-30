@@ -3123,6 +3123,33 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Update only VS/PS user SGPRs for a consecutive draw that shares the
+    /// currently bound pipeline's static register state (same shaders, raster,
+    /// depth/stencil, blend, varyings, and user SGPR counts).
+    ///
+    /// Empty slices skip emitting that stage's `SET_SH_REG` packet. Overlapping
+    /// `base_vertex` / `base_instance` / `draw_id` dedup caches are invalidated
+    /// automatically via [`Self::set_vs_user_sgprs`].
+    pub fn update_user_sgprs(
+        &mut self,
+        vs_user_sgprs: &[u32],
+        ps_user_sgprs: &[u32],
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("update_user_sgprs requires an active render pass and bound pipeline");
+        }
+        if vs_user_sgprs.len() > MAX_USER_SGPRS || ps_user_sgprs.len() > MAX_USER_SGPRS {
+            return Err("user SGPR count exceeds 16");
+        }
+        if !vs_user_sgprs.is_empty() {
+            self.set_vs_user_sgprs(0, vs_user_sgprs)?;
+        }
+        if !ps_user_sgprs.is_empty() {
+            self.set_ps_user_sgprs(0, ps_user_sgprs)?;
+        }
+        Ok(self)
+    }
+
     /// Update the Multiview `gl_ViewIndex` (`BuiltIn::ViewIndex`) user SGPR(s)
     /// inside an active render pass with a bound pipeline.
     pub fn set_view_index(&mut self, view_index: u32) -> Result<&mut Self, &'static str> {
@@ -3375,7 +3402,6 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect requires an active render pass and bound pipeline");
         }
@@ -3453,7 +3479,6 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
         }
@@ -3641,7 +3666,6 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect_count requires an active render pass and bound pipeline");
         }
@@ -3676,7 +3700,6 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err(
                 "draw_indexed_indirect_count requires an active render pass and bound pipeline",
@@ -3750,6 +3773,45 @@ impl RenderPassBuilder {
             return Err("invalid dma_fill VA or byte size");
         }
         self.g.0.dma_fill(dst_va, bytes, value);
+        self.g.0.acquire_all();
+        Ok(self)
+    }
+
+    /// Expand a CPU-seeded prefix (`[va, va + seed_bytes)`) across `[va, va + total_bytes)`
+    /// using non-overlapping CP `DMA_DATA` doubling copies on the graphics queue.
+    ///
+    /// Emits `acquire_all()` before copying (so CPU-written seed bytes are visible
+    /// through L2) and `acquire_all()` after copying (so CB/DB sees the cleared
+    /// surface before `begin_render_pass`). Must be called before `begin_render_pass`.
+    pub fn dma_repeat_seed(
+        &mut self,
+        va: u64,
+        seed_bytes: u64,
+        total_bytes: u64,
+    ) -> Result<&mut Self, &'static str> {
+        if self.in_render_pass || self.pass_ended {
+            return Err("dma_repeat_seed must be called before begin_render_pass");
+        }
+        if seed_bytes < 4
+            || seed_bytes % 4 != 0
+            || total_bytes < seed_bytes
+            || total_bytes % 4 != 0
+            || !valid_va(va, 4, total_bytes)
+        {
+            return Err("invalid dma_repeat_seed VA or byte sizes");
+        }
+        self.g.0.acquire_all();
+        let mut filled = seed_bytes;
+        while filled < total_bytes {
+            let chunk = filled.min(total_bytes - filled);
+            let dst = va
+                .checked_add(filled)
+                .ok_or("dma_repeat_seed VA overflow")?;
+            self.g.0.dma_copy(dst, va, chunk);
+            filled = filled
+                .checked_add(chunk)
+                .ok_or("dma_repeat_seed size overflow")?;
+        }
         self.g.0.acquire_all();
         Ok(self)
     }
@@ -7673,5 +7735,98 @@ mod tests {
             op::SET_CONTEXT_REG,
             &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 2][..],
         )));
+    }
+
+    #[test]
+    fn update_user_sgprs_emits_sh_regs_only_and_invalidates_dedup() {
+        for gfx10 in [false, true] {
+            let mut rp = RenderPassBuilder::new();
+            rp.set_gfx10(gfx10);
+            rp.set_draw_state_dedup(true);
+            // Must reject outside render pass / before pipeline bind.
+            assert!(rp.update_user_sgprs(&[1], &[]).is_err());
+
+            let desc = base_render_pass(64, 64);
+            rp.begin_render_pass(&desc).unwrap();
+            assert!(rp.update_user_sgprs(&[1], &[]).is_err());
+
+            let mut pipe = base_pipeline();
+            pipe.vs_base_vertex_sgpr_offset = Some(2);
+            pipe.vs_user_sgprs = vec![0x10, 0x20, 0, 0, 0x30, 0x40];
+            pipe.ps_user_sgprs = vec![0x50, 0x60];
+            rp.set_pipeline(&pipe).unwrap();
+            rp.draw(3, 1, 0, 7).unwrap();
+
+            // Must reject >16 SGPRs.
+            assert!(rp.update_user_sgprs(&[0; 17], &[]).is_err());
+            assert!(rp.update_user_sgprs(&[], &[0; 17]).is_err());
+
+            let before = rp.g.0.dw.len();
+            // Overwrite VS SGPRs (including base_vertex/base_instance slot 2..4) and PS SGPRs.
+            rp.update_user_sgprs(&[0x10, 0x20, 0, 0, 0x99, 0xAA], &[0x77, 0x88])
+                .unwrap();
+            let delta = rp.g.0.dw.len() - before;
+            // Expect only 2 SET_SH_REG packets: (2+6) + (2+2) = 12 dwords!
+            assert_eq!(delta, 12, "gfx10={gfx10}: expected 12 dwords for VS+PS SGPR update");
+            // Because VS SGPRs overlapped base_vertex/base_instance (slot 2..4),
+            // dedup cache must have been invalidated so drawing with first_instance=7
+            // re-emits [0, 7] into slot 2..4.
+            assert!(rp.last_first_vertex.is_none());
+            assert!(rp.last_first_instance.is_none());
+            rp.draw(3, 1, 0, 7).unwrap();
+            assert_eq!(rp.last_first_instance, Some(7));
+
+            // Empty slices emit 0 dwords.
+            let before_empty = rp.g.0.dw.len();
+            rp.update_user_sgprs(&[], &[]).unwrap();
+            assert_eq!(rp.g.0.dw.len(), before_empty);
+
+            rp.end_render_pass().unwrap();
+            let dw = rp.into_dwords().unwrap();
+            assert!(!dw.is_empty());
+        }
+    }
+
+    #[test]
+    fn dma_repeat_seed_validates_and_emits_non_overlapping_doubling_copies() {
+        for gfx10 in [false, true] {
+            let mut bad = RenderPassBuilder::new();
+            bad.set_gfx10(gfx10);
+            assert!(bad.dma_repeat_seed(0x2000_0000, 0, 4096).is_err());
+            assert!(bad.dma_repeat_seed(0x2000_0000, 6, 4096).is_err());
+            assert!(bad.dma_repeat_seed(0x2000_0000, 4096, 2048).is_err());
+            assert!(bad.dma_repeat_seed(0x2000_0002, 4096, 8192).is_err());
+
+            let mut rp = RenderPassBuilder::new();
+            rp.set_gfx10(gfx10);
+            let va = 0x2000_0000u64;
+            let seed = 4096u64;
+            let total = 1920u64 * 1080 * 16; // 33,177,600 B
+            rp.dma_repeat_seed(va, seed, total).unwrap();
+            let desc = base_render_pass(64, 64);
+            rp.begin_render_pass(&desc).unwrap();
+            // Must reject inside render pass.
+            assert!(rp.dma_repeat_seed(va, seed, total).is_err());
+            rp.end_render_pass().unwrap();
+            let dw = rp.into_dwords().unwrap();
+
+            // Verify every DMA_DATA copy is non-overlapping and covers [seed..total) exactly.
+            let mut covered = seed;
+            let mut copies = 0usize;
+            for (opcode, body) in packets(&dw) {
+                if opcode == op::DMA_DATA {
+                    let src = u64::from(body[1]) | (u64::from(body[2]) << 32);
+                    let dst = u64::from(body[3]) | (u64::from(body[4]) << 32);
+                    let len = u64::from(body[5]);
+                    assert_eq!(src, va);
+                    assert_eq!(dst, va + covered);
+                    assert!(len <= covered, "DMA copy must be non-overlapping");
+                    covered += len;
+                    copies += 1;
+                }
+            }
+            assert_eq!(covered, total, "gfx10={gfx10}: must cover entire surface");
+            assert_eq!(copies, 13, "gfx10={gfx10}: 4 KiB -> 33.18 MB takes 13 doublings");
+        }
     }
 }

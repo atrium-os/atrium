@@ -64,8 +64,9 @@ pub mod status {
     /// The event log was full and an event was lost. Written as one
     /// to clear it.
     pub const OVERFLOW: u64 = 1 << 0;
-    /// An event was written and its interrupt is owed. The kernel
-    /// never enables that interrupt; written as one to clear it.
+    /// An event was written: the unit's own interrupt is sent when
+    /// this goes from nought to one, and written as one it is nought
+    /// again.
     pub const EVENT_INTERRUPT: u64 = 1 << 1;
     /// The event log is being written.
     pub const EVENTS_RUN: u64 = 1 << 3;
@@ -88,11 +89,13 @@ pub mod control {
     pub const COMMANDS: u64 = 1 << 12;
     /// The event log is written.
     pub const EVENTS: u64 = 1 << 2;
+    /// The unit interrupts when it has written to its event log, as
+    /// its own PCI function's message says (kernel spec §7.5).
+    pub const EVENT_INTERRUPT: u64 = 1 << 3;
     /// What the kernel writes, and reads back: on, commands read,
-    /// the event log written, and nothing else. No interrupts of
-    /// its own (the log is looked at, hardware layer design H5-10),
-    /// no guest translation, no page requests.
-    pub const VALUE: u64 = ON | COMMANDS | EVENTS;
+    /// the event log written and its interrupt sent, and nothing
+    /// else: no guest translation, no page requests.
+    pub const VALUE: u64 = ON | COMMANDS | EVENTS | EVENT_INTERRUPT;
 }
 
 /// Bytes of one device table entry.
@@ -133,6 +136,9 @@ mod entry {
     pub const LEVELS_SHIFT: u32 = 9;
     pub const READ: u64 = 1 << 61;
     pub const WRITE: u64 = 1 << 62;
+    /// In the second word (the entry's bit 98): nothing the unit
+    /// refuses the device is written to the log.
+    pub const QUIET: u64 = 1 << 34;
     /// In the third word: the interrupt table is valid.
     pub const INTERRUPTS_VALID: u64 = 1 << 0;
     /// In the third word: how many entries the interrupt table has,
@@ -196,12 +202,13 @@ pub fn interrupt_entry(processor: u32, vector: u8) -> Option<u32> {
 }
 
 /// The entry of a device that may do nothing: every read and write
-/// is refused, and every interrupt.
+/// is refused, and every interrupt, and the unit's log says nothing
+/// of it ([`second`]).
 #[must_use]
 pub const fn blocked() -> Entry {
     [
         entry::VALID | entry::TRANSLATION_VALID,
-        0,
+        entry::QUIET,
         entry::INTERRUPTS_VALID,
         0,
     ]
@@ -218,13 +225,30 @@ pub fn translating(root: u64, levels: u8, domain: u16) -> Option<Entry> {
         return None;
     }
     let levels = u64::from(levels).checked_shl(entry::LEVELS_SHIFT)?;
-    let [word, _, interrupts, _] = blocked();
+    let [word, quiet, interrupts, _] = blocked();
     Some([
         word | levels | root | entry::READ | entry::WRITE,
-        u64::from(domain),
+        u64::from(domain) | quiet,
         interrupts,
         0,
     ])
+}
+
+/// The second word of an entry, with the log told what the unit
+/// refuses the device, or not (kernel spec §7.5).
+#[must_use]
+pub const fn second(word: u64, told: bool) -> u64 {
+    match told {
+        true => word & !entry::QUIET,
+        false => word | entry::QUIET,
+    }
+}
+
+/// Where the interrupt table is that the third word of a device's
+/// entry names; nought for an entry that names none.
+#[must_use]
+pub const fn table_named(third: u64) -> u64 {
+    third & entry::INTERRUPT_TABLE
 }
 
 /// What goes into the device table register for a full table at
@@ -291,7 +315,8 @@ pub enum Kind {
 /// device's number in its lowest sixteen, an address in the second
 /// word) agree with two independent readings of AMD's specification,
 /// read for the fact and nothing taken: Linux's `amd_iommu_types.h`
-/// and QEMU's `amd_iommu.c`.
+/// and QEMU's `amd_iommu.c`. So do the two flags (bits 51 and 53),
+/// with the first of them and with Vaahana's unit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Event {
     /// Whose doing.
@@ -304,6 +329,11 @@ pub struct Event {
     /// The address the event is about: the one a device asked for,
     /// or where the unit read what it could not take.
     pub address: u64,
+    /// For a refused access: it was a write.
+    pub write: bool,
+    /// For a refused access: it was an interrupt's, or fell in the
+    /// addresses that are interrupts'.
+    pub interrupt: bool,
 }
 
 /// What two words of the log say.
@@ -322,6 +352,8 @@ pub fn event(words: [u64; 2]) -> Event {
         code,
         device: u16::try_from(first & 0xffff).unwrap_or(0),
         address,
+        write: first >> 53 & 1 == 1,
+        interrupt: first >> 51 & 1 == 1,
     }
 }
 
@@ -458,7 +490,7 @@ mod tests {
             passes: e[2] >> 56 & 0b1100_0111,
             rest: [
                 e[0] & !(3 | 7 << 9 | 0x000f_ffff_ffff_f000 | 3 << 61),
-                e[1] & !0xffff,
+                e[1] & !(0xffff | 1 << 34),
                 e[2] & !(1 | 0xf << 1 | 0x000f_ffff_ffff_ffc0 | 3 << 60),
                 e[3],
             ],
@@ -532,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_blocked_entry_is_valid_and_allows_nothing() {
-        assert_eq!(blocked(), [3, 0, 1, 0]);
+        assert_eq!(blocked(), [3, 1 << 34, 1, 0]);
         lawful(blocked());
         let s = seen(blocked());
         assert!(!s.read && !s.write && s.levels == 0 && s.domain == 0);
@@ -542,7 +574,7 @@ mod tests {
     fn every_entry_that_can_be_made_is_lawful_and_says_what_was_asked() {
         assert_eq!(
             translating(0x1234_5000, 4, 7),
-            Some([0x6000_0000_1234_5803, 7, 1, 0])
+            Some([0x6000_0000_1234_5803, 7 | 1 << 34, 1, 0])
         );
         let mut made = 0;
         for levels in 0..=255u8 {
@@ -583,10 +615,10 @@ mod tests {
         }
         assert_eq!(event_log(0x9000), Some(0x0800_0000_0000_9000));
         assert_eq!(event_log(0x9800), None);
-        // On, commands read, the event log written, and no bit the
-        // kernel has not decided: above all not the event interrupt
-        // (bit 3) or guest translation.
-        assert_eq!(control::VALUE, 0x1005);
+        // On, commands read, the event log written and its interrupt
+        // sent, and no bit the kernel has not decided: above all not
+        // guest translation.
+        assert_eq!(control::VALUE, 0x100d);
         // The exclusion range's enable is bit 0 of its base register,
         // which is written as zero.
         assert_eq!(register::EXCLUSION_BASE, 0x20);

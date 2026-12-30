@@ -51,6 +51,9 @@ pub fn spawn_worker(options: &WorkerOptions<'_>) -> io::Result<(Scene, Child)> {
         command.arg("--dump-last").arg(path);
     }
     let mut child = command.stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs))).spawn()?;
+    // Close the parent's copy of `theirs` held inside `command` before connecting so
+    // an immediate worker exit delivers EOF instead of stalling for STALL (90s).
+    drop(command);
     match Scene::connect(ours) {
         Ok(scene) => Ok((scene, child)),
         Err(e) => {
@@ -60,3 +63,36 @@ pub fn spawn_worker(options: &WorkerOptions<'_>) -> io::Result<(Scene, Child)> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn early_worker_exit_fails_fast_without_stall() {
+        let false_bin = if Path::new("/usr/bin/false").is_file() {
+            Path::new("/usr/bin/false")
+        } else {
+            Path::new("/bin/false")
+        };
+        let opts = WorkerOptions {
+            worker: false_bin,
+            shaders: Path::new("/nonexistent/shaders"),
+            assets: Path::new("/nonexistent/assets"),
+            width: 64,
+            height: 64,
+            scene_limit: 1024 * 1024,
+            dump_last: None,
+        };
+        let start = Instant::now();
+        let res = spawn_worker(&opts);
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "early worker exit must return Err");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "spawn_worker stalled on early worker exit: {elapsed:?}"
+        );
+    }
+}
+

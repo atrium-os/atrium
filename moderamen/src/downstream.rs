@@ -27,6 +27,11 @@ use crate::proto::{read_frame, write_frame, valid_jail_name, valid_owner, FocusL
 pub const DEFAULT_FRESCOD_GAMEMODE_SOCK: &str =
     "/var/run/atrium/fresco-gamemode/fresco-gamemode.sock";
 
+/// Default socket path for `atrium-gpu-brokerd`'s Focus Lease control endpoint
+/// (`docs/spec/gpu-brokerd.md` §5.2).
+pub const DEFAULT_GPU_BROKER_MODERAMEN_SOCK: &str =
+    "/var/run/atrium/gpu-broker-moderamen/moderamen.sock";
+
 /// Default socket path for `memfed`'s Game Mode control endpoint.
 pub const DEFAULT_MEMFED_SOCK: &str = "/var/run/atrium/memfed/memfed-ctl.sock";
 
@@ -1085,6 +1090,216 @@ impl DownstreamSink for ChoragusdClient {
     }
 }
 
+// ── GPU broker (`atrium-gpu-brokerd`, `moderamen.sock`, AGBP v1) ─────────────
+
+const AGBP_MAGIC: [u8; 4] = *b"AGBP";
+const AGBP_VERSION: u16 = 1;
+const AGBP_HEADER_LEN: usize = 12;
+const AGBP_MAX_FRAME: usize = 16 * 1024;
+const AGBP_OP_OK: u16 = 0x0001;
+const AGBP_OP_ERROR: u16 = 0x0002;
+const AGBP_OP_FOCUS_LEASE: u16 = 0x0201;
+const AGBP_OP_FOCUS_RELEASE: u16 = 0x0202;
+
+#[derive(Debug, Clone, Serialize)]
+struct GpuBrokerJailRef<'a> {
+    jail_name: &'a str,
+    jail_gen: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GpuBrokerFocusLease<'a> {
+    lease_id: u64,
+    ttl_ms: u32,
+    active_u0: Vec<GpuBrokerJailRef<'a>>,
+    companions_u1: Vec<GpuBrokerJailRef<'a>>,
+    occluded_u2: Vec<GpuBrokerJailRef<'a>>,
+    posture_hint: u8,
+    target_period_us: u64,
+    evict_background_vram_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GpuBrokerFocusRelease {
+    lease_id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GpuBrokerErrorReply {
+    code: u32,
+    #[serde(default)]
+    message: String,
+}
+
+fn write_agbp_frame<T: Serialize>(stream: &mut UnixStream, op: u16, msg: &T) -> io::Result<()> {
+    let body = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    if body.len() > AGBP_MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AGBP frame exceeds 16 KiB",
+        ));
+    }
+    let mut hdr = [0u8; AGBP_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&AGBP_MAGIC);
+    hdr[4..6].copy_from_slice(&AGBP_VERSION.to_le_bytes());
+    hdr[6..8].copy_from_slice(&op.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    stream.write_all(&hdr)?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
+fn read_agbp_ack(stream: &mut UnixStream) -> Result<(), RpcError> {
+    let mut hdr = [0u8; AGBP_HEADER_LEN];
+    stream.read_exact(&mut hdr).map_err(RpcError::Transport)?;
+    if hdr[0..4] != AGBP_MAGIC {
+        return Err(RpcError::Transport(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad AGBP magic",
+        )));
+    }
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let op = u16::from_le_bytes([hdr[6], hdr[7]]);
+    let len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if ver != AGBP_VERSION || len > AGBP_MAX_FRAME {
+        return Err(RpcError::Transport(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected AGBP reply header ver={ver} op=0x{op:04x} len={len}"),
+        )));
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut body).map_err(RpcError::Transport)?;
+    }
+    match op {
+        AGBP_OP_OK => Ok(()),
+        AGBP_OP_ERROR => {
+            let err: GpuBrokerErrorReply = serde_json::from_slice(&body).unwrap_or(
+                GpuBrokerErrorReply {
+                    code: 0,
+                    message: String::from_utf8_lossy(&body).into_owned(),
+                },
+            );
+            Err(RpcError::Policy(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("gpu-brokerd denied request (code={}): {}", err.code, err.message),
+            )))
+        }
+        other => Err(RpcError::Transport(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected AGBP reply opcode 0x{other:04x}"),
+        ))),
+    }
+}
+
+/// Persistent `AGBP` v1 client for `atrium-gpu-brokerd`'s `moderamen.sock`
+/// (`docs/spec/gpu-brokerd.md` §5.2, §6.1).
+///
+/// Replaces the retired `/dev/atrium-gpu0sched` path in `frescod`: sends
+/// `JailRef`-keyed `OP_FOCUS_LEASE` (`0x0201`) and `OP_FOCUS_RELEASE`
+/// (`0x0202`) directly to `gpu-brokerd`. Dropping the connection (`EOF`) or
+/// letting `ttl_ms` expire automatically reverts kernel GPU priority/weight
+/// overrides and releases the responsiveness lease.
+pub struct GpuBrokerClient {
+    sock_path: PathBuf,
+    conn: Option<UnixStream>,
+}
+
+impl GpuBrokerClient {
+    pub fn new(sock_path: impl Into<PathBuf>) -> Self {
+        Self {
+            sock_path: sock_path.into(),
+            conn: None,
+        }
+    }
+
+    fn send_focus_lease(&mut self, lease: &FocusLease, evict_bytes: u64) -> io::Result<()> {
+        let mut active_u0 = Vec::with_capacity(1 + lease.worker_jails.len());
+        active_u0.push(GpuBrokerJailRef {
+            jail_name: &lease.game_jail.0,
+            jail_gen: lease.game_jail.1,
+        });
+        for (name, gen) in &lease.worker_jails {
+            active_u0.push(GpuBrokerJailRef {
+                jail_name: name,
+                jail_gen: *gen,
+            });
+        }
+        let companions_u1 = lease
+            .companion_jails
+            .iter()
+            .map(|(name, gen)| GpuBrokerJailRef {
+                jail_name: name,
+                jail_gen: *gen,
+            })
+            .collect();
+        let occluded_u2 = lease
+            .background_jails
+            .iter()
+            .map(|(name, gen)| GpuBrokerJailRef {
+                jail_name: name,
+                jail_gen: *gen,
+            })
+            .collect();
+        let posture_hint = match lease.profile {
+            crate::proto::LeaseProfile::InteractiveRealtime => 9,
+            crate::proto::LeaseProfile::MediaPlayback => 5,
+        };
+        let req = GpuBrokerFocusLease {
+            lease_id: lease.lease_id,
+            ttl_ms: lease.ttl_ms.clamp(5_000, 10_000) as u32,
+            active_u0,
+            companions_u1,
+            occluded_u2,
+            posture_hint,
+            target_period_us: lease.target_period_us,
+            evict_background_vram_bytes: evict_bytes,
+        };
+        call_with_reconnect(
+            &mut self.conn,
+            || connect_unix(&self.sock_path),
+            |stream| {
+                write_agbp_frame(stream, AGBP_OP_FOCUS_LEASE, &req).map_err(RpcError::Transport)?;
+                read_agbp_ack(stream)
+            },
+        )
+    }
+}
+
+impl DownstreamSink for GpuBrokerClient {
+    fn apply(&mut self, lease: &FocusLease) {
+        if let Err(e) = self.send_focus_lease(lease, DEFAULT_VRAM_EVICT_TARGET_BYTES) {
+            eprintln!(
+                "moderamend: gpu-brokerd apply lease {} skipped: {e}",
+                lease.lease_id
+            );
+        }
+    }
+
+    fn refresh(&mut self, lease: &FocusLease) {
+        if let Err(e) = self.send_focus_lease(lease, 0) {
+            eprintln!(
+                "moderamend: gpu-brokerd refresh lease {} skipped: {e}",
+                lease.lease_id
+            );
+        }
+    }
+
+    fn revoke(&mut self, lease: &FocusLease) {
+        if let Some(mut stream) = self.conn.take() {
+            let _ = write_agbp_frame(
+                &mut stream,
+                AGBP_OP_FOCUS_RELEASE,
+                &GpuBrokerFocusRelease {
+                    lease_id: lease.lease_id,
+                },
+            );
+            let _ = read_agbp_ack(&mut stream);
+        }
+    }
+}
+
 // ── Composite fan-out ────────────────────────────────────────────────────────
 
 /// Composite downstream fan-out holding any number of subsystem sinks.
@@ -2020,5 +2235,58 @@ mod tests {
                 OpEvent::Apply(1),
             ]
         );
+    }
+
+    #[test]
+    fn gpu_broker_client_speaks_canonical_agbp_v1() {
+        let dir = std::env::temp_dir().join(format!("moderamen-gpu-broker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("moderamen.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; AGBP_HEADER_LEN];
+            conn.read_exact(&mut hdr).unwrap();
+            assert_eq!(&hdr[0..4], &AGBP_MAGIC);
+            assert_eq!(u16::from_le_bytes([hdr[4], hdr[5]]), AGBP_VERSION);
+            assert_eq!(u16::from_le_bytes([hdr[6], hdr[7]]), AGBP_OP_FOCUS_LEASE);
+            let len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["lease_id"], 77);
+            assert_eq!(v["active_u0"][0]["jail_name"], "app-game-77");
+            assert_eq!(v["active_u0"][0]["jail_gen"], 5);
+            assert_eq!(v["occluded_u2"][0]["jail_name"], "app-bg-1");
+            assert_eq!(v["evict_background_vram_bytes"], DEFAULT_VRAM_EVICT_TARGET_BYTES);
+
+            // Reply OP_OK (0x0001), 0-byte payload.
+            let mut ok = [0u8; AGBP_HEADER_LEN];
+            ok[0..4].copy_from_slice(&AGBP_MAGIC);
+            ok[4..6].copy_from_slice(&AGBP_VERSION.to_le_bytes());
+            ok[6..8].copy_from_slice(&AGBP_OP_OK.to_le_bytes());
+            conn.write_all(&ok).unwrap();
+
+            // Expect OP_FOCUS_RELEASE (0x0202).
+            conn.read_exact(&mut hdr).unwrap();
+            assert_eq!(u16::from_le_bytes([hdr[6], hdr[7]]), AGBP_OP_FOCUS_RELEASE);
+            let rlen = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            let mut rbody = vec![0u8; rlen];
+            conn.read_exact(&mut rbody).unwrap();
+            let rv: serde_json::Value = serde_json::from_slice(&rbody).unwrap();
+            assert_eq!(rv["lease_id"], 77);
+            conn.write_all(&ok).unwrap();
+        });
+
+        let mut lease = lease_with_id(77);
+        lease.game_jail = ("app-game-77".into(), 5);
+        lease.background_jails = vec![("app-bg-1".into(), 9)];
+        let mut client = GpuBrokerClient::new(&sock);
+        client.apply(&lease);
+        client.revoke(&lease);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

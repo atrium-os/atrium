@@ -43,6 +43,7 @@ MALLOC_DEFINE(M_RDNA2FE, "rdna2fe", "RDNA2 client node");
 /* The Rust front-end (fe/). */
 int	rdna2_rs_open(struct cdev *, int, int, struct thread *);
 int	rdna2_rs_ioctl(struct cdev *, u_long, caddr_t, int, struct thread *);
+int	rdna2_rs_ctl_open(struct cdev *, int, int, struct thread *);
 int	rdna2_rs_ctl_ioctl(struct cdev *, u_long, caddr_t, int, struct thread *);
 void	rdna2_rs_fe_service(struct rdna2_softc *, uint32_t);
 void	*rdna2_rs_fe_new(struct rdna2_softc *);
@@ -55,10 +56,11 @@ static struct cdevsw rdna2_cdevsw = {
 	.d_ioctl =	rdna2_rs_ioctl,
 };
 
-/* The control node: mints clients for a broker (root, PRIV_DRIVER). */
+/* The control node: mints clients and handles broker control ioctls. */
 static struct cdevsw rdna2_ctl_cdevsw = {
 	.d_version =	D_VERSION,
 	.d_name =	"atrium-gpuctl",
+	.d_open =	rdna2_rs_ctl_open,
 	.d_ioctl =	rdna2_rs_ctl_ioctl,
 };
 
@@ -74,6 +76,163 @@ int
 rdna2_fe_priv_driver(void)
 {
 	return (priv_check(curthread, PRIV_DRIVER));
+}
+
+static int
+rdna2_fe_lease_check_cur(struct rdna2_softc *sc, int *lease_set,
+    uid_t *lease_uid, char *lease_jail, size_t jail_sz,
+    int allow_host_priv_when_unset)
+{
+	char jail[MAXHOSTNAMELEN];
+	struct ucred *cr = curthread->td_ucred;
+	struct prison *pr = cr->cr_prison;
+	uid_t uid;
+	int set, match;
+
+	mtx_lock(&sc->hq_mtx);
+	set = *lease_set;
+	uid = *lease_uid;
+	strlcpy(jail, lease_jail, MIN(sizeof(jail), jail_sz));
+	mtx_unlock(&sc->hq_mtx);
+
+	if (!set)
+		return (allow_host_priv_when_unset ?
+		    priv_check(curthread, PRIV_DRIVER) : EPERM);
+	if (pr == &prison0 || cr->cr_uid != uid || cr->cr_ruid != uid)
+		return (EPERM);
+	prison_lock(pr);
+	match = (pr->pr_state == PRISON_STATE_ALIVE &&
+	    strcmp(pr->pr_name, jail) == 0);
+	prison_unlock(pr);
+	return (match ? 0 : EPERM);
+}
+
+int
+rdna2_fe_broker_lease_set(struct rdna2_softc *sc)
+{
+	int set;
+
+	mtx_lock(&sc->hq_mtx);
+	set = sc->broker_lease_set;
+	mtx_unlock(&sc->hq_mtx);
+	return (set);
+}
+
+int
+rdna2_fe_broker_lease_check(struct rdna2_softc *sc)
+{
+	return (rdna2_fe_lease_check_cur(sc, &sc->broker_lease_set,
+	    &sc->broker_lease_uid, sc->broker_lease_jail,
+	    sizeof(sc->broker_lease_jail), 1));
+}
+
+int
+rdna2_fe_compositor_lease_check_cur(struct rdna2_softc *sc)
+{
+	return (rdna2_fe_lease_check_cur(sc, &sc->compositor_lease_set,
+	    &sc->compositor_lease_uid, sc->compositor_lease_jail,
+	    sizeof(sc->compositor_lease_jail), 0));
+}
+
+int
+rdna2_fe_compositor_lease_check_target(struct rdna2_softc *sc,
+    int32_t jail_id, uint32_t owner_uid)
+{
+	char jail[MAXHOSTNAMELEN];
+	struct prison *pr;
+	uid_t uid;
+	int set, match = 0;
+
+	if (jail_id <= 0)
+		return (EPERM);
+	mtx_lock(&sc->hq_mtx);
+	set = sc->compositor_lease_set;
+	uid = sc->compositor_lease_uid;
+	strlcpy(jail, sc->compositor_lease_jail, sizeof(jail));
+	mtx_unlock(&sc->hq_mtx);
+
+	if (!set || owner_uid != (uint32_t)uid)
+		return (EPERM);
+	sx_slock(&allprison_lock);
+	pr = prison_find_child(&prison0, jail_id);
+	if (pr != NULL) {
+		match = (pr->pr_state == PRISON_STATE_ALIVE &&
+		    strcmp(pr->pr_name, jail) == 0);
+		prison_unlock(pr);
+	}
+	sx_sunlock(&allprison_lock);
+	return (match ? 0 : EPERM);
+}
+
+int
+rdna2_fe_is_compositor_jail(struct rdna2_softc *sc, int32_t jail_id)
+{
+	char jail[MAXHOSTNAMELEN];
+	struct prison *pr;
+	int set, match = 0;
+
+	if (jail_id <= 0)
+		return (0);
+	mtx_lock(&sc->hq_mtx);
+	set = sc->compositor_lease_set;
+	strlcpy(jail, sc->compositor_lease_jail, sizeof(jail));
+	mtx_unlock(&sc->hq_mtx);
+
+	if (!set)
+		return (0);
+	sx_slock(&allprison_lock);
+	pr = prison_find_child(&prison0, jail_id);
+	if (pr != NULL) {
+		match = (strcmp(pr->pr_name, jail) == 0);
+		prison_unlock(pr);
+	}
+	sx_sunlock(&allprison_lock);
+	return (match ? 1 : 0);
+}
+
+uint64_t
+rdna2_fe_monotonic_ns(void)
+{
+	struct timespec ts;
+
+	getnanouptime(&ts);
+	return ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
+}
+
+uint64_t
+rdna2_fe_ban_until_ns(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
+{
+	uint64_t out;
+
+	mtx_lock(&sc->hq_mtx);
+	out = rdna2_ban_until_ns(sc, jail, uid);
+	mtx_unlock(&sc->hq_mtx);
+	return (out);
+}
+
+int
+rdna2_fe_resp_lease_acquire(struct rdna2_softc *sc, uint64_t lease_id,
+    uint32_t ttl_ms)
+{
+	if (ttl_ms < ATRIUM_GPU_RESP_LEASE_MIN_MS ||
+	    ttl_ms > ATRIUM_GPU_RESP_LEASE_MAX_MS)
+		return (EINVAL);
+	mtx_lock(&sc->hq_mtx);
+	sc->resp_lease_id = lease_id;
+	sc->resp_lease_until = sbinuptime() + (sbintime_t)ttl_ms * SBT_1MS;
+	mtx_unlock(&sc->hq_mtx);
+	return (0);
+}
+
+void
+rdna2_fe_resp_lease_release(struct rdna2_softc *sc, uint64_t lease_id)
+{
+	mtx_lock(&sc->hq_mtx);
+	if (sc->resp_lease_id == lease_id) {
+		sc->resp_lease_id = 0;
+		sc->resp_lease_until = 0;
+	}
+	mtx_unlock(&sc->hq_mtx);
 }
 
 bool

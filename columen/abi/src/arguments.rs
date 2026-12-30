@@ -218,14 +218,16 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::ThreadConfigure),
     row(Method::ThreadSetSpace, Use, &[Slot(Use)]),
     row(Method::ThreadSetIpcBuffer, Use, &[Slot(Use)]),
-    // The address, from the thread's own root CNode, of the endpoint
-    // capability its faults are reported through, or all ones for
-    // none. It is kept as a number and looked up at each fault.
-    row(Method::ThreadSetFaultEndpoint, Use, &[Value]),
+    // The endpoint capability the thread gets a copy of to report its
+    // faults through, or all ones for none.
+    row(Method::ThreadSetFaultEndpoint, Use, &[SlotOrNone(Use)]),
     not_yet(Method::ThreadSetTimeoutEndpoint),
-    not_yet(Method::ThreadSetPriority),
+    // The level; the thread whose most it may not be above.
+    row(Method::ThreadSetPriority, Use, &[Value, Slot(Use)]),
     row(Method::ThreadBindSchedContext, Use, &[Slot(Use)]),
-    row(Method::ThreadBindNotification, Use, &[Value]),
+    // The notification the thread gets a copy of to listen to while it
+    // receives, or all ones for none.
+    row(Method::ThreadBindNotification, Use, &[SlotOrNone(Use)]),
     row(Method::ThreadResume, Use, &[]),
     row(Method::ThreadSuspend, Use, &[]),
     // No words: the registers are the first words of the caller's
@@ -236,7 +238,8 @@ pub const LAYOUTS: &[Layout] = &[
     row(Method::ThreadSetRoot, Use, &[Slot(Use)]),
     row(Method::ThreadReadFaults, Use, &[]),
     row(Method::ThreadSetReserve, Use, &[Slot(Use)]),
-    not_yet(Method::SchedContextConsumed),
+    // No words: three are written into the caller's message buffer.
+    row(Method::SchedContextConsumed, Use, &[]),
     not_yet(Method::SchedContextYieldTo),
     row(Method::SchedContextUnbind, Use, &[]),
     // From, to, the rights to keep.
@@ -270,6 +273,8 @@ pub const LAYOUTS: &[Layout] = &[
     // As `AddressSpace.MapTable`: the table; the address; the level.
     row(Method::DmaDomainMapTable, Use, &[Slot(Use), Value, Value]),
     row(Method::PageTableUnmap, Use, &[]),
+    row(Method::DeviceRefused, Use, &[]),
+    row(Method::DeviceRefusedAddress, Use, &[]),
     not_yet(Method::CoreSetOnline),
     not_yet(Method::CoreSetIdleLimit),
     not_yet(Method::CoreSetPerf),
@@ -310,6 +315,23 @@ pub const LAYOUTS: &[Layout] = &[
     ),
     // The core.
     row(Method::SchedControlInterruptTime, Use, &[Value]),
+    // The SchedContext; the level; the most.
+    row(
+        Method::SchedControlSetPriority,
+        Use,
+        &[Slot(Use), Value, Value],
+    ),
+    // The first SchedContext; the second, or none to end the link.
+    row(
+        Method::SchedControlSetSecond,
+        Use,
+        &[Slot(Use), SlotOrNone(Use)],
+    ),
+    row(Method::SchedControlSetNumber, Use, &[Slot(Use), Value]),
+    // The port; how many bytes.
+    row(Method::IoPortsRead, Use, &[Value, Value]),
+    // The port; how many bytes; what is written.
+    row(Method::IoPortsWrite, Use, &[Value, Value, Value]),
 ];
 
 /// How `method` is called.

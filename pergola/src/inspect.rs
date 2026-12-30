@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use crate::geom::{Point, Rect};
 use crate::node::{Node, NodeId, NodeTree};
 
-pub use atrium_inspect::{encode, Ask, Decoder, Item, Site, Tell, MAX_BOUNDS, MAX_FRAME, MAX_ITEMS};
+pub use atrium_inspect::{encode, Ask, Decoder, Item, Place, Site, Tell, Value, MAX_BOUNDS, MAX_FRAME, MAX_ITEMS};
 #[cfg(debug_assertions)]
 pub use atrium_inspect::Link;
 
@@ -78,6 +78,7 @@ pub fn describe(node: &Node) -> (&'static str, String) {
         Node::Fill(_) => ("Shape", "a filled path".into()),
         Node::Image { image, .. } => { let d = image.data(); ("Image", format!("{}×{} px", d.width, d.height)) }
         Node::ImageXf { image, opacity, .. } => { let d = image.data(); ("ImageXf", format!("{}×{} px op={opacity:.2}", d.width, d.height)) }
+        Node::ImagePersp { image, opacity, .. } => { let d = image.data(); ("ImagePersp", format!("{}×{} px op={opacity:.2}", d.width, d.height)) }
     }
 }
 

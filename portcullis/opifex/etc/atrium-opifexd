@@ -1,0 +1,39 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_opifexd
+# REQUIRE: FILESYSTEMS atrium_jaild
+# KEYWORD: shutdown
+#
+# opifexd, the installer of apps (docs/spec/opifex.md §7): root, unjailed. It
+# parses no archive itself (opifex-check does, sandboxed) and has no network.
+#
+# Add to /etc/rc.conf:
+#   atrium_opifexd_enable="YES"
+# Optional:
+#   atrium_opifexd_env="NAME=value ..."   settings from the head of opifexd.rs
+#   atrium_opifexd_logfile="/var/log/atrium/opifexd.log"
+
+. /etc/rc.subr
+
+name="atrium_opifexd"
+desc="Atrium app installer (Opifex)"
+rcvar="${name}_enable"
+
+load_rc_config "$name"
+
+: ${atrium_opifexd_enable:="NO"}
+: ${atrium_opifexd_logfile:="/var/log/atrium/opifexd.log"}
+
+pidfile="/var/run/atrium/opifexd.pid"
+procname="/usr/local/bin/opifexd"
+command="/usr/sbin/daemon"
+command_args="-c -f -p ${pidfile} -o ${atrium_opifexd_logfile} ${procname}"
+start_precmd="atrium_opifexd_prestart"
+
+atrium_opifexd_prestart()
+{
+    install -d -m 0755 -o root -g wheel /var/run/atrium /var/log/atrium \
+        /var/lib/atrium /var/lib/atrium/apps /var/db/atrium /atrium/sockets
+}
+
+run_rc_command "$1"

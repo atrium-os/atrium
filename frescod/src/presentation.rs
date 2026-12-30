@@ -84,7 +84,7 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let registry = comp.clone();
         let worker = std::thread::spawn(move || {
-            let _ = activation::conn_loop(server, 1001, None, false, &|_| true, None, &[], &registry);
+            let _ = activation::conn_loop(server, 1001, None, activation::Grants::Nobody, &|_| true, None, &[], &registry);
         });
         let mut conn = aqueduct::Connection::wrap(client).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

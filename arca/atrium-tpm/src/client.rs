@@ -13,7 +13,7 @@ use crate::wire::{
     build_command, decode_pcr_selection_list, encode_pcr_selection_list, parse_response, AuthCmd,
     CapabilityData, CreatedObject, CreatedPrimary, EcdsaSignature, NvPublic, PcrReadResult,
     PcrSelection, Reader, SensitiveBytes, SymDef, TpmContext, TpmTicket, TpmtPublic, Writer,
-    MAX_CAP_ITEMS, MAX_DIGEST_COUNT, MAX_DIGEST_SIZE, MAX_TPM2B_SIZE, TPMA_SESSION_CONTINUE_SESSION,
+    HEADER_SIZE, MAX_CAP_ITEMS, MAX_DIGEST_COUNT, MAX_DIGEST_SIZE, MAX_TPM2B_SIZE, TPMA_SESSION_CONTINUE_SESSION,
     TPMA_SESSION_DECRYPT, TPMA_SESSION_ENCRYPT, TPM_ALG_AES, TPM_ALG_CFB, TPM_ALG_NULL,
     TPM_ALG_SHA256, TPM_CAP_ALGS, TPM_CAP_HANDLES, TPM_CAP_PCRS, TPM_CAP_TPM_PROPERTIES,
     TPM_CC_CONTEXT_LOAD, TPM_CC_CONTEXT_SAVE, TPM_CC_CREATE, TPM_CC_CREATE_PRIMARY,
@@ -21,7 +21,7 @@ use crate::wire::{
     TPM_CC_LOAD_EXTERNAL, TPM_CC_NV_DEFINE_SPACE, TPM_CC_NV_INCREMENT, TPM_CC_NV_READ,
     TPM_CC_PCR_READ, TPM_CC_POLICY_AUTHORIZE, TPM_CC_POLICY_AUTH_VALUE, TPM_CC_POLICY_GET_DIGEST,
     TPM_CC_POLICY_PCR, TPM_CC_SIGN, TPM_CC_START_AUTH_SESSION, TPM_CC_UNSEAL,
-    TPM_CC_VERIFY_SIGNATURE, TPM_RH_NULL, TPM_SE_HMAC, TPM_SE_POLICY, TPM_SE_TRIAL,
+    TPM_CC_VERIFY_SIGNATURE, TPM_RC_RETRY, TPM_RH_NULL, TPM_SE_HMAC, TPM_SE_POLICY, TPM_SE_TRIAL,
 };
 
 const NONCE_SIZE: usize = 32;
@@ -127,6 +127,9 @@ impl PrimaryKeyPin {
     }
 }
 
+/// Waits between sends of a command the TPM did not start: about 2.5 s in all.
+const RETRY_WAITS_MS: [u64; 9] = [5, 10, 20, 40, 80, 160, 320, 640, 1280];
+
 /// Pure-Rust TPM 2.0 client over any [`TpmTransport`].
 pub struct TpmClient<T: TpmTransport> {
     transport: T,
@@ -149,6 +152,21 @@ impl<T: TpmTransport> TpmClient<T> {
         self.transport
     }
 
+    /// Send a command, again for as long as the TPM says it did not start it
+    /// (`TPM_RC_RETRY`): the first use of an object with dictionary-attack
+    /// protection after a TPM start answers that, on software and real TPMs.
+    /// Nothing ran and no nonce moved, so the same bytes are right.
+    fn submit(&mut self, cmd: &[u8]) -> Result<Vec<u8>> {
+        for wait in RETRY_WAITS_MS {
+            let raw = self.transport.transmit(cmd)?;
+            if raw.get(6..HEADER_SIZE) != Some(&TPM_RC_RETRY.to_be_bytes()[..]) {
+                return Ok(raw);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+        }
+        self.transport.transmit(cmd)
+    }
+
     /// Send a sessionless (`0x8001`) command and decode its response.
     fn exec_no_sessions(
         &mut self,
@@ -158,7 +176,7 @@ impl<T: TpmTransport> TpmClient<T> {
         expected_resp_handles: usize,
     ) -> Result<(Vec<u32>, Vec<u8>)> {
         let cmd = build_command(cc, handles, &[], params)?;
-        let raw = self.transport.transmit(&cmd)?;
+        let raw = self.submit(&cmd)?;
         let resp = parse_response(&raw, expected_resp_handles)?;
         if !resp.auth_resps.is_empty() {
             return Err(TpmError::Framing("unexpected session area in 0x8001 response"));
@@ -186,7 +204,7 @@ impl<T: TpmTransport> TpmClient<T> {
         match auth {
             Auth::Password(pw) => {
                 let cmd = build_command(cc, &all_handles, &[AuthCmd::password(pw)], params)?;
-                let raw = self.transport.transmit(&cmd)?;
+                let raw = self.submit(&cmd)?;
                 let resp = parse_response(&raw, expected_resp_handles)?;
                 if resp.auth_resps.len() != 1 {
                     return Err(TpmError::Framing("expected 1 auth response for TPM_RS_PW"));
@@ -263,7 +281,7 @@ impl<T: TpmTransport> TpmClient<T> {
                 };
 
                 let cmd = build_command(cc, &all_handles, &[auth_cmd], &wire_params)?;
-                let raw = self.transport.transmit(&cmd)?;
+                let raw = self.submit(&cmd)?;
                 let mut resp = parse_response(&raw, expected_resp_handles)?;
                 if resp.auth_resps.len() != 1 {
                     return Err(TpmError::Framing("expected 1 auth response in 0x8002 reply"));

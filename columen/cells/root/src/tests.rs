@@ -9,13 +9,15 @@
     clippy::arithmetic_side_effects
 )]
 
+use crate::devices::DeviceBox;
 use crate::grants::Grants;
 use crate::memory::{bytes_for, MANAGER, STACK_BITS};
+use crate::scheduler::Control;
 use crate::starting::{Plan, Time};
 use crate::{Own, Root, KEPT_BITS, MOST_CELLS};
 use columen_abi::{Access, Error as Status, MessageInfo, Method, ObjectType, SlotAddr, Trap};
 use columen_place::{Image, Segment};
-use columen_rt::arch::x86_64::Seed;
+use columen_rt::arch::own::Seed;
 use columen_rt::buffer::{self, Buffer};
 use columen_rt::cap::{Cap, Frame, Kernel};
 use columen_rt::ipc::Nobody;
@@ -169,16 +171,18 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
         own: Own {
             root: Cap::at(at(10)),
             thread: Cap::at(at(11)),
-            sched_control: Cap::at(at(12)),
             exec: Cap::at(at(13)),
             iommu: Cap::at(at(14)),
             irq: Cap::at(at(15)),
+            ports: None,
             trap_page: Cap::at(at(16)),
             core: 0,
         },
         slots,
         memory: Untypeds::of_record(&Record::read(&words).unwrap(), Given::Memory).unwrap(),
         rest: None,
+        control: Some(Control::of(Cap::at(at(12)))),
+        cores: crate::Cores { count: 1, left: 0 },
         space: Space::new(Cap::at(at(17))),
         grants: Grants::over(18).unwrap(),
         endpoint: Cap::at(at(19)),
@@ -187,6 +191,7 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
         seed: Seed::of([0; 4]),
         clock: None,
         unsettled: 0,
+        devices: DeviceBox::nowhere(),
         cells: [None; MOST_CELLS],
     }
 }
@@ -216,9 +221,11 @@ fn takes(image: &Image<'_>, slot_bits: u8, memory_bits: u8) -> Result<u64, Error
     let mut block = 0;
     root.make_cell(MANAGER, memory_bits, slot_bits, |root, new| {
         block = new.memory.blocks().next().unwrap().0.slot().raw();
-        let (k, exec) = (root.k, root.own.exec);
-        new.images(&k, exec, &mut root.grants, &mut Nowhere(&books), &plan)?;
-        new.beside(root, &plan)
+        let (k, page, program) = (root.k, root.own.trap_page, plan.program());
+        let mut ledger = root.ledger(MANAGER);
+        new.images(&k, &mut ledger, &mut Nowhere(&books), &program)?;
+        let ready = new.beside(&k, &mut ledger, page, &program)?;
+        Ok((ready, plan.time))
     })?;
     let memory = books.memory.borrow()[&block];
     Ok(memory.mark + memory.headers)
@@ -280,4 +287,46 @@ fn what_a_cell_is_given_is_enough() {
     }
     // The books do count: something came near to it.
     assert!(most > 50, "{most}");
+}
+
+/// Each server's reserve is on a core that runs, on as many as there
+/// are, and the parts that are told the scheduler are where they are.
+#[test]
+fn reserves_are_on_different_cores() {
+    use crate::{loader::LOADER, memory::MANAGER, scheduler::SCHEDULER};
+    let books = Books {
+        buffer: [const { AtomicU64::new(0) }; buffer::WORDS],
+        memory: RefCell::default(),
+        tables: RefCell::default(),
+    };
+    let mut root = root(&books, 20);
+    for count in 1..=6u32 {
+        for (own, left) in (0..count).flat_map(|own| (0..1u64 << count).map(move |l| (own, l))) {
+            if left >> own & 1 == 1 {
+                continue;
+            }
+            root.own.core = own;
+            root.cores = crate::Cores { count, left };
+            let running = count - left.count_ones();
+            let on = [SCHEDULER, MANAGER, LOADER].map(|server| root.reserve_core(server));
+            assert_eq!(on[0], own);
+            assert!(on.iter().all(|core| *core < count && left >> core & 1 == 0));
+            let mut different = on.to_vec();
+            different.sort_unstable();
+            different.dedup();
+            assert_eq!(
+                different.len(),
+                usize::try_from(running.min(3)).unwrap(),
+                "{count} {left:b} {own}"
+            );
+            // 7 for the scheduler and 13 for each of the others.
+            for core in 0..count {
+                let parts = [7, 13, 13];
+                let there = on.iter().zip(parts).filter(|(at, _)| **at == core);
+                let there: u32 = there.map(|(_, parts)| parts).sum();
+                let whole = left >> core & 1 == 1;
+                assert_eq!(root.out_on(core), if whole { 100 } else { there });
+            }
+        }
+    }
 }

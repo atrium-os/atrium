@@ -110,15 +110,16 @@ fn dispatch_indirect_emits_mec_and_gfx_forms_and_validates() {
     assert_eq!(bc.dw[n - 2], 0x2);
     assert_ne!(bc.dw[n - 1] & (1 << 15), 0); // CS_W32_EN
 
-    // Graphics queue: SET_BASE(1, indirect_va) followed by DISPATCH_INDIRECT(0, initiator).
+    // Graphics queue: compute SET_SH_REG, compute SET_BASE(1, indirect_va), then compute DISPATCH_INDIRECT(0, initiator).
     let mut bg = Blob::default();
     dispatch_indirect(&mut bg, &ind).unwrap();
     let ng = bg.dw.len();
-    assert_eq!(bg.dw[ng - 7], bg.header(op::SET_BASE, 3));
+    assert_ne!(bg.dw[0] & (1 << 1), 0, "SET_SH_REG must set shader_type=1 on GFX ring");
+    assert_eq!(bg.dw[ng - 7], Blob::compute().header(op::SET_BASE, 3));
     assert_eq!(bg.dw[ng - 6], 1);
     assert_eq!(bg.dw[ng - 5], 0x0000_1000);
     assert_eq!(bg.dw[ng - 4], 0x2);
-    assert_eq!(bg.dw[ng - 3], bg.header(op::DISPATCH_INDIRECT, 2));
+    assert_eq!(bg.dw[ng - 3], Blob::compute().header(op::DISPATCH_INDIRECT, 2));
     assert_eq!(bg.dw[ng - 2], 0);
 
     // Reject unaligned indirect VA or shader VA.

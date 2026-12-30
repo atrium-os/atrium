@@ -467,6 +467,20 @@ struct rdna2_softc {
 	/* The cleaner (rdna2_clean.c): its code pages, and the runs that landed. */
 	void			*clean_page[3];
 	u_int			cleans;
+	/*
+	 * Kernel-enforced GPU broker & compositor leases (docs/spec/gpu-brokerd.md
+	 * §2.3, §4.1): host-only sysctls dev.atrium_gpu_amd_rdna2.N.{broker_lease,
+	 * compositor_lease} ("<jail>:<uid>" or ""). Guarded by hq_mtx.
+	 */
+	int			broker_lease_set;
+	uid_t			broker_lease_uid;
+	char			broker_lease_jail[MAXHOSTNAMELEN];
+	int			compositor_lease_set;
+	uid_t			compositor_lease_uid;
+	char			compositor_lease_jail[MAXHOSTNAMELEN];
+	/* cdevpriv-scoped responsiveness lease state (hq_mtx). */
+	uint64_t		resp_lease_id;
+	sbintime_t		resp_lease_until;
 };
 
 /*
@@ -904,6 +918,7 @@ int	rdna2_clean_prepare(struct rdna2_softc *sc);
 	((at) != 0 && (now) - (at) < (sbintime_t)(s) * SBT_1S)
 /* Banned: the jail or the uid was charged in the last minute. hq_mtx. */
 bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
+uint64_t rdna2_ban_until_ns(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 /* q's waves were killed (a hang, or its close) and no GPU reset is owed for
  * it: counted, and past RDNA2_KILL_FREE a minute charged. hq_mtx. */

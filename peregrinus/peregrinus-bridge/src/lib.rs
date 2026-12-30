@@ -5,18 +5,26 @@
 
 pub mod cli;
 pub mod error;
+pub mod forum_menu;
 pub mod fresco;
 pub mod lyra;
 pub mod mock_guest;
 pub mod monstrator;
 pub mod pixel;
+pub mod scene_v2;
 pub mod shm;
 pub mod tabula;
+pub mod text;
 
 pub use cli::{run_cli_bundle, CliGuestBackend};
 pub use error::BridgeError;
+pub use forum_menu::{default_socket_path as default_forum_menu_socket, ForumMenuClient};
 pub use fresco::{
     ClipboardOutcome, FrescoBridge, FrescoBridgeConfig, GuestMemoryReader, SliceGuestMemory,
+};
+pub use scene_v2::{
+    MAX_V2_FONTS_PER_CONN, MAX_V2_GROUPS_PER_WINDOW, MAX_V2_GROUP_DEPTH,
+    MAX_V2_NODES_PER_WINDOW, MAX_V2_POPUPS_PER_CONN,
 };
 pub use lyra::{
     default_lyra_socket, encode_vaud, open_lyra_sink_if_granted, pump_vaud_stream,
@@ -32,8 +40,8 @@ pub use monstrator::{
     validate_http_url, JAILED_MONSTRATOR_SOCKET, MAX_URL_LEN, MONSTRATOR_SOCKET_ENV,
 };
 pub use pixel::{
-    convert_to_rgba8, extract_subrect_rgba8, plan_horizontal_bands, HorizontalBand, TextureBudget,
-    MAX_BAND_BYTES, MAX_TEXTURE_BYTES,
+    convert_to_rgba8, extract_subrect_r8, extract_subrect_rgba8, plan_horizontal_bands,
+    HorizontalBand, TextureBudget, MAX_BAND_BYTES, MAX_TEXTURE_BYTES,
 };
 pub use shm::{
     validate_shm_fd_metadata, SealedShmBuffer, ShmSlotRing, MAX_RING_BUFFERS, MIN_RING_BUFFERS,

@@ -265,7 +265,7 @@ pub fn uses(dir: &Path, needle: &str) -> Vec<(String, usize, String)> {
     out
 }
 
-fn json(buf: &[u8]) -> Result<serde_json::Value, String> {
+pub(crate) fn json(buf: &[u8]) -> Result<serde_json::Value, String> {
     // The last line that is a JSON object (cargo may print before it).
     let text = String::from_utf8_lossy(buf);
     let line = text.lines().rev().find(|l| l.trim_start().starts_with('{'))
@@ -289,7 +289,7 @@ fn report(v: &serde_json::Value) -> IconReport {
     }
 }
 
-fn error_of(v: &serde_json::Value) -> Option<String> {
+pub(crate) fn error_of(v: &serde_json::Value) -> Option<String> {
     v.get("error").and_then(|x| x.as_str()).map(str::to_string)
 }
 

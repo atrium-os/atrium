@@ -36,6 +36,10 @@ fresco-vulkan = { path = "../fresco-vulkan" }
 ash = "0.38"
 
 [[example]]
+name = "seed_kernels"
+required-features = ["cranelift"]
+
+[[example]]
 name = "rdna4_regs"
 required-features = ["rdna4"]
 

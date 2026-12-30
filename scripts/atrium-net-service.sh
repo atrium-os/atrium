@@ -48,7 +48,7 @@ fi
 # system's bundle inside its chroot.
 if [ -f "$D/unbound-atrium-tls.conf" ] && [ -s /etc/ssl/cert.pem ]; then
     install -d /var/unbound/conf.d
-    install -m 0644 /etc/ssl/cert.pem /var/unbound/atrium-ca.pem
+    install -m 0644 /etc/ssl/cert.pem /var/unbound/conf.d/atrium-ca.pem
     install -m 0644 "$D/unbound-atrium-tls.conf" /var/unbound/conf.d/atrium-tls.conf
 fi
 if [ -f "$D/unbound-atrium-local.conf" ]; then

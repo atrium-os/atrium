@@ -1,0 +1,107 @@
+# The yard of make-yard.py (--fountain --toon --lit), written as a level:
+# the same pieces, view and lights, in the same order, and values for the
+# game. tests/level.rs holds the two to the same cooked scene.
+format = 1
+sky = [0.25, 0.3, 0.4]
+
+[view]
+at = [0, 4, 11]
+# 0.3 radians down from level, ten metres on.
+look_at = [0, 1.0447979, 1.4466351]
+field_of_view = 40.107046
+
+[sun]
+from = [0.4145781, 0.8291562, 0.375]
+irradiance = [3, 3, 3]
+
+[[piece]]
+name = "ground"
+file = "yard.gltf"
+node = "ground"
+at = [0, -0.5, 0]
+
+[[piece]]
+name = "ball"
+file = "yard.gltf"
+node = "ball"
+at = [0, 3, 0]
+
+[[piece]]
+name = "crate-a"
+file = "yard.gltf"
+node = "crate-a"
+at = [3, 0.5, 0]
+
+# The same crate again, three quarters of its size.
+[[piece]]
+name = "crate-b"
+file = "yard.gltf"
+node = "crate-a"
+at = [3, 2.5, 0]
+scale = 0.75
+
+[[piece]]
+name = "post"
+file = "yard.gltf"
+node = "post"
+at = [-4, 1.5, -3]
+
+[[piece]]
+name = "goal"
+file = "yard.gltf"
+node = "goal"
+at = [-5, 0.02, 5]
+
+# The post again, which is no body in its file, laid down as a wall and as
+# a ramp.
+[[piece]]
+name = "wall"
+file = "yard.gltf"
+node = "post"
+at = [-2, 0.3, 2.5]
+scale = [8, 0.2, 0.6]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "ramp"
+file = "yard.gltf"
+node = "goal"
+at = [-5.25, 0.1, 2.5]
+turn = [-11.459156, 0, 0]
+scale = [1, 5, 1]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "fountain"
+file = "yard.gltf"
+node = "fountain"
+at = [5.5, 0.1, 2]
+
+[[piece]]
+name = "orb"
+file = "yard.gltf"
+node = "orb"
+at = [2, 0.5, 4]
+
+[[light]]
+name = "lamp"
+at = [-5.25, 1.5, 2.5]
+power = [300, 240, 180]
+range = 6
+
+[[light]]
+name = "spot"
+at = [5.5, 3.5, 2]
+power = [350, 425, 500]
+range = 8
+spot = { towards = [0, -1, 0], cone = [17.188734, 28.64789], shadow = true }
+
+[values]
+# How hard a held direction pushes the ball each step, in newton seconds.
+push = 0.05
+par = 45
+night = false
+title = "The yard"
+start = [0, 3, 0]

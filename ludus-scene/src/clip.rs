@@ -1,6 +1,7 @@
 //! A cooked animation clip: what `ludus-cook` writes for a glTF animation
-//! of one skin, and what a game reads to play it. It holds keys for joints
-//! and nothing of a mesh; the worker never sees one.
+//! of one skin or of one mesh's morph targets, and what a game reads to
+//! play it. It holds keys for joints or for weights and nothing of a mesh;
+//! the worker never sees one.
 //!
 //! Like the scene index it comes from the title's signed bundle and is
 //! read as if it did not: every count is bounded by the bytes that are
@@ -11,16 +12,17 @@
 //!
 //! ```text
 //! "LUDUSCLP"  u32 format
-//! u32 joints of the skin it moves (1 to 256)
+//! u32 joints of the skin it moves, or targets of the morph (1 to 256)
 //! f32 duration in seconds (above 0, at most 3600)
 //! u32 tracks
-//! tracks × { u16 joint, u8 path (0 translation, 1 rotation, 2 scale),
+//! tracks × { u16 joint or target,
+//!            u8 path (0 translation, 1 rotation, 2 scale, 3 weight),
 //!            u8 mode (0 step, 1 linear), u32 keys (1 to 65,536),
 //!            keys × f32 time, keys × value }
 //! ```
 //!
-//! A value is three floats, or four for a rotation (a unit quaternion,
-//! x y z w). A track's times rise strictly from 0 or later to the duration
+//! A value is three floats, four for a rotation (a unit quaternion,
+//! x y z w) or one for a weight. A clip with a weight has nothing else. A track's times rise strictly from 0 or later to the duration
 //! or earlier. A joint has at most one track for each path, and tracks
 //! stand in order of joint, then path.
 
@@ -36,6 +38,19 @@ pub enum Path {
     Translation,
     Rotation,
     Scale,
+    /// The weight of a morph target.
+    Weight,
+}
+
+impl Path {
+    /// Numbers a key.
+    fn width(self) -> usize {
+        match self {
+            Path::Rotation => 4,
+            Path::Weight => 1,
+            Path::Translation | Path::Scale => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,25 +62,28 @@ pub enum Mode {
     Linear,
 }
 
-/// The keys of one joint's translation, rotation or scale.
+/// The keys of one joint's translation, rotation or scale, or of one
+/// target's weight.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
+    /// The joint, or the target of a weight.
     pub joint: u16,
     pub path: Path,
     pub mode: Mode,
     pub times: Vec<f32>,
-    /// Three numbers a key, or four for a rotation, key after key.
+    /// [`Track::width`] numbers a key, key after key.
     pub values: Vec<f32>,
 }
 
 impl Track {
     /// Numbers a key.
     pub fn width(&self) -> usize {
-        if self.path == Path::Rotation { 4 } else { 3 }
+        self.path.width()
     }
 
     /// The track's value at `time`: the first key's before it, the last
-    /// key's after it. Padded with a zero where the path has three numbers.
+    /// key's after it. Padded with zeros where the path has fewer numbers
+    /// than four.
     pub fn at(&self, time: f32) -> [f32; 4] {
         let width = self.width();
         let key = |i: usize| -> [f32; 4] {
@@ -155,8 +173,8 @@ impl Clip {
             return Err("clip duration is out of range");
         }
         let tracks = r.u32()?;
-        // A joint has three paths, and a track is at least 24 bytes.
-        if tracks > joints * 3 || usize::try_from(tracks).map_or(true, |n| n.saturating_mul(24) > r.0.len()) {
+        // A joint has three paths, and a track is at least 16 bytes.
+        if tracks > joints * 3 || usize::try_from(tracks).map_or(true, |n| n.saturating_mul(16) > r.0.len()) {
             return Err("clip holds too many tracks");
         }
         let mut out = Clip { joints, duration, tracks: Vec::new() };
@@ -171,6 +189,7 @@ impl Clip {
                 0 => Path::Translation,
                 1 => Path::Rotation,
                 2 => Path::Scale,
+                3 => Path::Weight,
                 _ => return Err("track path is not known"),
             };
             let mode = match head[3] {
@@ -192,8 +211,7 @@ impl Clip {
             if times[0] < 0.0 || times.windows(2).any(|pair| pair[0] >= pair[1]) || times[keys - 1] > duration {
                 return Err("a track's times do not rise within the clip");
             }
-            let width = if path == Path::Rotation { 4 } else { 3 };
-            let values = r.floats(keys * width)?;
+            let values = r.floats(keys * path.width())?;
             match path {
                 Path::Rotation => {
                     if values.chunks_exact(4).any(|q| (q.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() > 1e-3) {
@@ -205,7 +223,15 @@ impl Clip {
                         return Err("a scale key is flat");
                     }
                 }
+                Path::Weight => {
+                    if values.iter().any(|w| w.abs() > fresco_3d::MAX_WEIGHT) {
+                        return Err("a weight key is out of range");
+                    }
+                }
                 Path::Translation => {}
+            }
+            if out.tracks.first().is_some_and(|first| (first.path == Path::Weight) != (path == Path::Weight)) {
+                return Err("a clip moves joints or weights, not both");
             }
             out.tracks.push(Track { joint, path, mode, times, values });
         }
@@ -232,6 +258,7 @@ impl Clip {
                 Path::Translation => 0,
                 Path::Rotation => 1,
                 Path::Scale => 2,
+                Path::Weight => 3,
             });
             out.push(match track.mode {
                 Mode::Step => 0,
@@ -324,7 +351,8 @@ mod tests {
 
         // Counts far above what the bytes could hold allocate nothing.
         let mut greedy = bytes.clone();
-        greedy[20..24].copy_from_slice(&9u32.to_le_bytes());
+        greedy[12..16].copy_from_slice(&4u32.to_le_bytes());
+        greedy[20..24].copy_from_slice(&12u32.to_le_bytes());
         assert_eq!(Clip::decode(&greedy), Err("clip holds too many tracks"));
         let mut greedy = bytes.clone();
         greedy[28..32].copy_from_slice(&MAX_KEYS.to_le_bytes());
@@ -334,8 +362,39 @@ mod tests {
         assert_eq!(Clip::decode(&other), Err("clip format is not known"));
         for (at, why) in [(26, "track path is not known"), (27, "track mode is not known")] {
             let mut bad = bytes.clone();
-            bad[at] = 3;
+            bad[at] = 4;
             assert_eq!(Clip::decode(&bad), Err(why));
+        }
+    }
+
+    #[test]
+    fn a_clip_of_weights_reads_back_and_goes_straight_between_its_keys() {
+        let clip = Clip {
+            joints: 2,
+            duration: 2.0,
+            tracks: vec![
+                Track { joint: 0, path: Path::Weight, mode: Mode::Linear, times: vec![0.0, 2.0], values: vec![1.0, -0.5] },
+                Track { joint: 1, path: Path::Weight, mode: Mode::Step, times: vec![1.0], values: vec![0.25] },
+            ],
+        };
+        let bytes = clip.encode().unwrap();
+        assert_eq!(Clip::decode(&bytes).unwrap(), clip);
+        assert_eq!(clip.tracks[0].at(1.0), [0.25, 0.0, 0.0, 0.0]);
+        let refused = |change: &dyn Fn(&mut Clip)| {
+            let mut clip = clip.clone();
+            change(&mut clip);
+            clip.encode().unwrap_err()
+        };
+        assert_eq!(refused(&|c| c.tracks[0].values[1] = 16.5), "a weight key is out of range");
+        assert_eq!(refused(&|c| c.tracks[1].values.push(0.0)), "a track's keys and values differ in number");
+        for at in [0, 1] {
+            assert_eq!(
+                refused(&|c| {
+                    c.tracks[at].path = Path::Translation;
+                    c.tracks[at].values = vec![0.0; 3 * c.tracks[at].times.len()];
+                }),
+                "a clip moves joints or weights, not both"
+            );
         }
     }
 

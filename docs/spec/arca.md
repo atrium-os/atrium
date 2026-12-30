@@ -166,6 +166,36 @@ second channel scheme only Arca uses.
 The Navigator's broker, converter, document worker and island engines are ordinary clients.
 They hold no item values at all. Their requests go through couriers (§8).
 
+#### 4.2.1 The passcode check, and the limit on guesses (as built 2026-12-28)
+
+`V_VERIFY` tells Ostiarius whether a passcode is a person's: yes, no, or that they have no store. It opens
+nothing and leaves every lock as it is. Login, the lock screen and Sigillum's "use your passcode" all ask it
+(`ostiarius::check_passcode`).
+
+An op that takes a passcode's key is a way to guess the passcode, so arcad limits all of them together
+(`V_UNLOCK`, `V_VERIFY`, `V_REWRAP`; `arcad/src/guess.rs`). After five wrong ones in a row the store refuses to
+look at any for a minute, then two, doubling up to an hour. A right one resets it.
+
+- It counts per store, not per caller, and in arcad: whoever takes over Vestibulum or Ostiarius is held to it.
+- The count is in the store's folder and is raised before a guess is tried. A restart, or a kill in the middle,
+  gives no free guess. No wall clock is involved: after a restart the whole wait for that count runs again.
+- What stops a check before the passcode is used is found first and not counted: the TPM isn't ready, the store is
+  an older copy, a change of passcode on a locked store. After that, everything but the right passcode is counted,
+  a fault too: one that can be provoked must not give a free guess.
+- If the count can't be written (a full disk), no passcode is tried. Open: nothing keeps room for that file, so a
+  person whose disk is full can't sign in until something else frees space.
+- The right passcode sets the count back to nothing, and so does a new one set with the recovery key.
+
+The TPM's own lockout (tpm-boot.md §4) applies as well, where the store uses one.
+
+`V_KDF` answers for a name without a store too, and keeps nothing for it: the salt comes from the name and
+random bytes of this machine's (`salt-seed`), so it is the same at the next ask and after a restart. It is
+written beside the store when the store is made. The seed is made and synced at arcad's first start, before it
+answers anything, and never made again: one that is damaged stops new stores, not the ones there. A person
+deleted and made again on one machine gets the same salt, so somebody holding both old and new headers can
+test one guess against the two at once. Before, the first ask made the person's folder, and a store
+brought back by a restore refuses a folder that is there: no restore through a real sign-in could work.
+
 ### 4.3 Three handover classes for bearer secrets, strongest first
 
 1. **courier-attached** (default). The secret goes only into a connection the courier

@@ -12,7 +12,7 @@ fn main() {
     let req = match a[2].as_str() {
         "verify" => Request::VerifyCredential { user: a[3].clone(), password: a[4].clone() },
         "teardown" => Request::TeardownSessionComponent { jail_name: a[3].clone() },
-        _ => Request::LaunchSessionComponent { component_id: a[3].clone(), owner_name: a[4].clone() },
+        _ => Request::LaunchSessionComponent { component_id: a[3].clone(), owner_name: a[4].clone(), for_person: None },
     };
     let r: Response = round_trip(&mut s, &req).unwrap();
     println!("{r:?}");

@@ -169,6 +169,19 @@ pub enum Node {
         opacity: f32,
         clip: Option<[f32; 4]>,
     },
+    /// A bitmap drawn under a 3×3 planar homography, normalised UV sub-rect,
+    /// straight-alpha opacity, and optional clip (`ATRIUM_CORE_TEXTURE_PERSP`).
+    /// `homography` is row-major `[h00, h01, h02, h10, h11, h12, h20, h21, h22]`
+    /// mapping normalised `[0, 1]^2` into homogeneous logical points `(X, Y, W)`
+    /// in the node's group (`x = X/W, y = Y/W`).
+    /// Absolutely positioned; layout doesn't move it.
+    ImagePersp {
+        image: Image,
+        homography: [f32; 9],
+        uv_rect: [f32; 4],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    },
 }
 
 /// A [`Node::Glyphs`] turn rotating the run clockwise on screen by
@@ -313,6 +326,44 @@ fn image_xf_bounds(t: [f32; 6], w: f32, h: f32, clip: Option<[f32; 4]>) -> Rect 
     }
 }
 
+/// The bounds of a normalised `[0, 1]^2` quad under row-major 3×3 homography `h`
+/// and optional `clip`. Returns an empty rect if any entry or clip coordinate is
+/// non-finite or any corner lies at/behind the vanishing plane (`W < 1e-3`).
+pub(crate) fn image_persp_bounds(h: [f32; 9], clip: Option<[f32; 4]>) -> Rect {
+    if !h.iter().all(|v| v.is_finite()) {
+        return Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let (mut x0, mut y0, mut x1, mut y1) =
+        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (qx, qy) in [(0.0f64, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let x = f64::from(h[0]) * qx + f64::from(h[1]) * qy + f64::from(h[2]);
+        let y = f64::from(h[3]) * qx + f64::from(h[4]) * qy + f64::from(h[5]);
+        let w = f64::from(h[6]) * qx + f64::from(h[7]) * qy + f64::from(h[8]);
+        if !w.is_finite() || w < 1e-3 {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let (u, v) = ((x / w) as f32, (y / w) as f32);
+        if !u.is_finite() || !v.is_finite() {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        x0 = x0.min(u);
+        y0 = y0.min(v);
+        x1 = x1.max(u);
+        y1 = y1.max(v);
+    }
+    let r = Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+    match clip {
+        Some([a, b, c, d]) => {
+            if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+                return Rect::new(0.0, 0.0, 0.0, 0.0);
+            }
+            let (l, tp, rr, bb) = (r.x().max(a), r.y().max(b), (r.x() + r.w()).min(c), (r.y() + r.h()).min(d));
+            Rect::new(l, tp, (rr - l).max(0.0), (bb - tp).max(0.0))
+        }
+        None => r,
+    }
+}
+
 /// The bounds of `points` under `t` (`[a, b, c, d, e, f]`).
 fn fill_bounds(p: &fresco_protocol::FillParams) -> Rect {
     let t = p.transform;
@@ -364,6 +415,27 @@ impl Node {
                     transform: [a, b, c, d, e * s + tx, f * s + ty],
                     w: *w * s,
                     h: *h * s,
+                    uv_rect: *uv_rect,
+                    opacity: *opacity,
+                    clip: clip.map(|[x0, y0, x1, y1]| [x0 * s + tx, y0 * s + ty, x1 * s + tx, y1 * s + ty]),
+                }
+            }
+            Node::ImagePersp { image, homography, uv_rect, opacity, clip } => {
+                let h = homography.map(f64::from);
+                let (sf, txf, tyf) = (f64::from(s), f64::from(tx), f64::from(ty));
+                Node::ImagePersp {
+                    image: image.clone(),
+                    homography: [
+                        (sf * h[0] + txf * h[6]) as f32,
+                        (sf * h[1] + txf * h[7]) as f32,
+                        (sf * h[2] + txf * h[8]) as f32,
+                        (sf * h[3] + tyf * h[6]) as f32,
+                        (sf * h[4] + tyf * h[7]) as f32,
+                        (sf * h[5] + tyf * h[8]) as f32,
+                        homography[6],
+                        homography[7],
+                        homography[8],
+                    ],
                     uv_rect: *uv_rect,
                     opacity: *opacity,
                     clip: clip.map(|[x0, y0, x1, y1]| [x0 * s + tx, y0 * s + ty, x1 * s + tx, y1 * s + ty]),
@@ -440,6 +512,7 @@ impl Node {
             Node::Fill(p) => fill_bounds(p),
             Node::Image { rect, .. } => *rect,
             Node::ImageXf { transform, w, h, clip, .. } => image_xf_bounds(*transform, *w, *h, *clip),
+            Node::ImagePersp { homography, clip, .. } => image_persp_bounds(*homography, *clip),
             Node::Glyphs { origin, size, glyphs, turn, .. } => {
                 let end = glyphs.iter().map(|g| g.dx).fold(0.0f32, f32::max) + size;
                 let up = Rect::new(origin.x, origin.y - 0.8 * size, end, 1.05 * size);
@@ -455,7 +528,7 @@ impl Node {
         match self {
             Node::Rect { rect, .. } | Node::Text { rect, .. } | Node::Stack { rect, .. } | Node::Scroll { rect, .. } => *rect = r,
             Node::Image { rect, .. } => *rect = r,
-            Node::Path { .. } | Node::Glyphs { .. } | Node::Fill(_) | Node::ImageXf { .. } => {} // absolutely positioned — layout doesn't move it
+            Node::Path { .. } | Node::Glyphs { .. } | Node::Fill(_) | Node::ImageXf { .. } | Node::ImagePersp { .. } => {} // absolutely positioned — layout doesn't move it
         }
     }
 
@@ -497,6 +570,22 @@ impl Node {
                     (d - origin.y) * scale,
                 ]);
             }
+            Node::ImagePersp { homography, clip, .. } => {
+                let h = homography.map(f64::from);
+                let (ox, oy, sc) = (f64::from(origin.x), f64::from(origin.y), f64::from(scale));
+                homography[0] = ((h[0] - ox * h[6]) * sc) as f32;
+                homography[1] = ((h[1] - ox * h[7]) * sc) as f32;
+                homography[2] = ((h[2] - ox * h[8]) * sc) as f32;
+                homography[3] = ((h[3] - oy * h[6]) * sc) as f32;
+                homography[4] = ((h[4] - oy * h[7]) * sc) as f32;
+                homography[5] = ((h[5] - oy * h[8]) * sc) as f32;
+                *clip = clip.map(|[a, b, c, d]| [
+                    (a - origin.x) * scale,
+                    (b - origin.y) * scale,
+                    (c - origin.x) * scale,
+                    (d - origin.y) * scale,
+                ]);
+            }
             Node::Glyphs { origin: o, size, glyphs, .. } => {
                 let (x, y) = map(o.x, o.y);
                 *o = crate::geom::Point::new(x, y);
@@ -517,7 +606,7 @@ impl Node {
         match self {
             Node::Rect { rect, .. } | Node::Stack { rect, .. } | Node::Scroll { rect, .. } => rect.size,
             Node::Text { content, style, .. } => Self::measure_text(content, style),
-            Node::Path { .. } | Node::Glyphs { .. } | Node::Fill(_) | Node::Image { .. } | Node::ImageXf { .. } => self.rect().size,
+            Node::Path { .. } | Node::Glyphs { .. } | Node::Fill(_) | Node::Image { .. } | Node::ImageXf { .. } | Node::ImagePersp { .. } => self.rect().size,
         }
     }
 

@@ -1,0 +1,7 @@
+# System policy of an installed Atrium: /etc/atrium/policy.toml.
+
+# frescod asks portcullisd for a renderer per client; it never runs as frescod.
+[workers."org.atrium.fresco.renderer"]
+callers    = ["_frescod"]
+run_as     = "_fresco-render"
+concurrent = 255

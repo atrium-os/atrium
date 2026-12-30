@@ -70,6 +70,9 @@ ro_paths = [
     # The system trust store (public certificates only), for the WebDAV
     # share server (network-shares.md S2).
     "/etc/ssl",
+    # A copy of its cert.pem alone, which portcullisd keeps for every app with
+    # a full network (portcullis-mounts, trust_store.rs).
+    "/var/run/atrium/ssl",
 
     # Per-capability service-socket directories. Each grants the
     # jail rendezvous with one Atrium service. Bootstrap derives
@@ -116,6 +119,7 @@ ro_paths = [
     "/var/run/atrium/moderamen-status", # memoryd / opifexd / forum-bar read-only Game Mode status subscriber
     "/var/run/atrium/moderamen-power",  # session components / curia read-only nullfs reach to moderamend-power.sock
     "/var/run/atrium/fresco-stats",     # forum-wm / atrium-stutter read-only frame stutter telemetry
+    "/var/run/atrium/gpu-broker-status", # opifexd / forum-bar read-only GPU broker status subscriber
 ]
 rw_paths = [
     # Aqueduct service-socket directory (all jails that talk to
@@ -139,6 +143,9 @@ rw_paths = [
     # socket tree.
     "/var/db/arca",
     "/atrium/sockets/arca",
+    # The first-boot marker (0700 _ostiarius): Ostiarius shows the passcode
+    # screen while it is there, and removes it (conditor.md §6.2).
+    "/var/db/atrium/oobe",
     # arcad's setup socket dir (backup.md §15.8); [arca_setup] keeps every
     # other jail from mounting it or a directory above it.
     "/var/run/arca-setup",
@@ -166,16 +173,22 @@ rw_paths = [
     "/atrium/sockets/clipboard",
     # The install sheet's: monstratord, for atrium-app: links (L5).
     "/atrium/sockets/opifex-sheet",
+    "/atrium/sockets/opifex",         # the sheet connects to opifexd
     "/atrium/sockets/limen",
     "/atrium/sockets/audio-attribution",
     "/atrium/sockets/audio-gamemode", # choragusd / moderamend audio lease socket
     "/atrium/sockets/notify",         # praecod / moderamend DND deferral socket
+    "/atrium/sockets/praeco-alarm",   # praecod's alarm socket (clock.md §5)
     "/var/run/atrium/fresco-gamemode", # frescod / moderamend keep-screen-on & activity socket
     "/var/run/atrium/fresco-stats",    # frescod atomic stutter.json export directory
     "/var/run/atrium/memfed",         # memfed / moderamend tier-weight lease socket
     "/var/run/atrium/moderamen-wm",   # moderamend binds moderamend-wm.sock
     "/var/run/atrium/moderamen-status", # moderamend binds moderamend-status.sock
     "/var/run/atrium/moderamen-power",  # moderamend binds moderamend-power.sock
+    "/var/run/atrium/gpu-broker-compositor", # gpu-brokerd <-> frescod compositor minting
+    "/var/run/atrium/gpu-broker-moderamen",  # gpu-brokerd <-> moderamend FocusLease GPU actuation
+    "/var/run/atrium/gpu-broker-memfed",     # gpu-brokerd <-> memfed/memoryd GPU memory accounting & quotas
+    "/var/run/atrium/gpu-broker-status",     # gpu-brokerd -> opifexd/forum-bar read-only status events
 
     # vinculumd's sockets (bluetooth.md §5, §10, §13): the controller
     # transport, the trusted UI's control socket and HID devices for tactusd,
@@ -359,16 +372,29 @@ allowed = [
 allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37, 38]
 
 # The display belongs to frescod. Only the frescod service may mount the
-# ruleset that shows /dev/atrium-display0, and before it starts jaild writes
-# the display lease (dev.atrium_gpu_amd_display.N.lease = "atrium-frescod:65010"),
-# so the driver refuses every other opener, root on the host included, even
-# while frescod restarts. ISOLATION.md "Display lease".
+# ruleset that shows /dev/atrium-display0 (+ /dev/atrium-bootfb0 for safe-mode
+# fallback), and before it starts jaild writes both the display lease and the
+# GPU compositor_lease sysctls (docs/spec/gpu-brokerd.md §3.2), so no other
+# jail can receive an ATRIUM_GPU_CLIENT_COMPOSITOR fd or CRITICAL queue.
 [[devfs_rulesets.pinned]]
 id        = 23
 jail_name = "atrium-frescod"
 exec_path = "/usr/local/bin/atrium-frescod"
 uid       = 65010
-leases    = ["dev.atrium_gpu_amd_display.0.lease"]
+leases    = [
+    "dev.atrium_gpu_amd_display.0.lease",
+    "dev.atrium_gpu_amd_display.1.lease",
+    "dev.atrium_gpu_amd_display.2.lease",
+    "dev.atrium_gpu_amd_display.3.lease",
+    "dev.atrium_gpu_amd.0.compositor_lease",
+    "dev.atrium_gpu_amd.1.compositor_lease",
+    "dev.atrium_gpu_amd.2.compositor_lease",
+    "dev.atrium_gpu_amd.3.compositor_lease",
+    "dev.atrium_gpu_amd_rdna2.0.compositor_lease",
+    "dev.atrium_gpu_amd_rdna2.1.compositor_lease",
+    "dev.atrium_gpu_amd_rdna2.2.compositor_lease",
+    "dev.atrium_gpu_amd_rdna2.3.compositor_lease",
+]
 
 # The sound card belongs to lyrad (lyra-v1.md §3): only the lyrad service may
 # mount the ruleset that shows /dev/dsp*. Apps reach audio through choragusd.
@@ -441,14 +467,24 @@ jail_name = "atrium-aura-keys"
 exec_path = "/usr/local/bin/atrium-aura-keys"
 uid       = 65032
 
-# The GPU's control node belongs to the GPU broker (ludus.md §9.12): only the
-# atrium-aqueduct-gpu service may mount the ruleset that shows
-# /dev/atrium-gpu0ctl, which lets its uid mint one client descriptor per app.
+# The GPU control nodes belong exclusively to atrium-gpu-brokerd (uid 65014,
+# _gpu-broker; docs/spec/gpu-brokerd.md): jaild writes broker_lease before
+# startup so no other jail or host process can open or invoke control ioctls.
 [[devfs_rulesets.pinned]]
 id        = 38
-jail_name = "atrium-aqueduct-gpu"
-exec_path = "/usr/local/bin/atrium-aqueduct-gpu"
+jail_name = "atrium-gpu-broker"
+exec_path = "/usr/local/bin/atrium-gpu-brokerd"
 uid       = 65014
+leases    = [
+    "dev.atrium_gpu_amd.0.broker_lease",
+    "dev.atrium_gpu_amd.1.broker_lease",
+    "dev.atrium_gpu_amd.2.broker_lease",
+    "dev.atrium_gpu_amd.3.broker_lease",
+    "dev.atrium_gpu_amd_rdna2.0.broker_lease",
+    "dev.atrium_gpu_amd_rdna2.1.broker_lease",
+    "dev.atrium_gpu_amd_rdna2.2.broker_lease",
+    "dev.atrium_gpu_amd_rdna2.3.broker_lease",
+]
 
 # Backups belong to horreumd (backup.md §13.11): only the horreumd service
 # may mount the ruleset that shows /dev/tessera_backup.
@@ -752,6 +788,16 @@ allowed_keys = [
     "FRESCOD_PEER_ARCA_UI_UID",
     "FRESCOD_PEER_SIGILLUM_UI_UID",
     "FRESCOD_PEER_PORTCULLIS_UID",
+    # praecod: where its socket and frescod's are, and the system services
+    # that post to everyone's shelf (`uid:name`, tabula.md §5).
+    "PRAECO_SOCKET",
+    "PRAECO_FRESCOD_ACTIVATION",
+    "PRAECO_SYSTEM_POSTERS",
+    # gpu-brokerd: peer service UIDs resolved by the launcher (docs/spec/gpu-brokerd.md §2.2).
+    "GPU_BROKER_FRESCOD_UID",
+    "GPU_BROKER_MODERAMEN_UID",
+    "GPU_BROKER_MEMFED_UID",
+    "GPU_BROKER_MEMORYD_UID",
 ]
 allowed_prefixes = [
     "ATRIUM_",        # all Atrium-namespaced vars
@@ -794,6 +840,7 @@ allowed_system_uids = [
     65016,   # _lyra: the audio engine, lyrad (lyra-service.sh creates it)
     65017,   # _choragus: the audio policy daemon, choragusd
     65018,   # _tactus: the input service, tactusd (tactus-service.sh creates it)
+    65019,   # _praeco: the notifications service, praecod (tabula.md §5)
     65020,   # _arca: the secret store (docs/spec/arca.md)
     65022,   # _limen: the embed broker, limend (docs/spec/limen.md); choragusd
              # knows it by this uid (--limen-uid) for embedded players' audio tickets
@@ -825,6 +872,7 @@ allowed_system_uids = [
              # monstrator-service.sh creates it)
     # 65041 = _opifex          (opifexd's archive worker, opifex-check: chroot +
     #                           setuid by opifexd itself, no jail; opifex.md §7.2)
+    65039,   # _tabula: the clipboard, tabulad (tabula.md §3)
     65042,   # _opifexsheet: the install sheet, opifex-sheetd (opifex.md §7.1;
              # opifex-sheet-service.sh creates it)
     65044,   # _egress: a `registries` workspace's proxy, nuntius-egress, one
@@ -862,6 +910,7 @@ allowed_system_gids = [
     65016,   # _lyra
     65017,   # _choragus
     65018,   # _tactus
+    65019,   # _praeco
     65020,   # _arca
     65022,   # _limen
     65023,   # _nuntius
@@ -878,6 +927,7 @@ allowed_system_gids = [
     65035,   # _navpage
     65037,   # _navui
     65038,   # _monstrator
+    65039,   # _tabula
     65042,   # _opifexsheet
     65044,   # _egress
     65045,   # _share
@@ -889,9 +939,11 @@ allowed_system_gids = [
 # Memory locking (allow.mlock), allowlisted per jail. Arca keeps every
 # clear secret in mlocked memory so none reaches swap or the zram
 # compressor (docs/spec/arca.md §6.3), and refuses to serve without it.
+# Ostiarius and the first-boot screen it runs hold the passcode's key the same
+# way while they hand it to Arca, and can't sign anyone in without it.
 # ---------------------------------------------------------------
 [mlock]
-allow_jails = ["atrium-arcad", "atrium-ssh-agent"]
+allow_jails = ["atrium-arcad", "atrium-ssh-agent", "atrium-ostiarius"]
 
 
 # ---------------------------------------------------------------
@@ -1300,7 +1352,10 @@ ioctls = [
     "0xc010414d",   # BO_IMPORT_SHARE
     "0xc018414f",   # QUEUE_CREATE
     "0xc0404153",   # QUEUE_SUBMIT
+    "0xc0304158",   # QUERY_TELEMETRY (ABI v3 thermal tier + own-jail busy ns)
+    "0xc0204159",   # CLOCK_CALIBRATE (ABI v3 GPU/CPU timestamp correlation)
     "0xc0104160",   # BO_EXPORT_MAP (a map fd of the client's own buffer)
+    "0xc0184164",   # QUERY_CAPS_V3 (ABI v3 TLV capabilities query)
 ]
 
 # The per-app GPU executor that drives the device itself
@@ -1309,6 +1364,15 @@ ioctls = [
 # gpu-client is.
 [sysfil.profiles.gpu-device-executor]
 include = ["renderer", "gpu-client"]
+
+# One-shot shader compiler jail (atrium-shader-compile,
+# docs/design/native-graphics-compute-stack.md §1.1): compiles untrusted
+# SPIR-V from stdin into a bounded ISA binary + manifest on stdout and exits.
+# Base syscalls only (launcher + Rust std + setrlimit/cap_enter): no GPU
+# ioctls, no network families beyond unix, no fork/vfork/pdfork/rfork.
+# Enters Capsicum before reading a byte of untrusted SPIR-V.
+[sysfil.profiles.shader-compiler]
+include = ["base"]
 
 # Per-device drivers (sigillum.md §4): Sigillum's FIDO driver. base plus the
 # read-only hidraw ioctls it uses; no network families beyond unix (it
@@ -1552,6 +1616,7 @@ fenestrad = 2
 fuse-server = 2
 networked = 2
 renderer = 2
+shader-compiler = 2
 share-server = 2
 terminal = 2
 usb-driver = 2

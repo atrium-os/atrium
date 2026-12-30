@@ -15,3 +15,17 @@ vm_install_fonts() {
     rm -rf "$_t"
     g "rm -rf /usr/share/fonts/atrium && mkdir -p /usr/share/fonts/atrium && tar -xzf /tmp/atrium-fonts.tgz -C /usr/share/fonts/atrium && chmod -R a+rX,go-w /usr/share/fonts/atrium && echo $_stamp > /usr/share/fonts/atrium/.stamp && rm /tmp/atrium-fonts.tgz"
 }
+
+# The interface fonts, laid out as scripts/build-live-installer.sh ("Stage fonts") does and nowhere
+# else: change both together, so that
+# a check fails when an installed system's frescod would not find them. Call it after
+# vm_install_fonts. A copy in /usr/local, left by another check, would hide that: it goes, in a
+# disposable guest.
+vm_install_ui_font() {
+    g "test -f /etc/atrium-disposable-guest && rm -rf /usr/local/share/fonts/ibm-plex /usr/local/share/fonts/phosphor"
+    g "mkdir -p /usr/share/fonts/atrium/ibm-plex /usr/share/fonts/atrium/phosphor"
+    for _f in "$ROOT"/fonts/ibm-plex/*.ttf "$ROOT"/fonts/phosphor/Phosphor.ttf; do
+        put "$_f" "/usr/share/fonts/atrium/$(basename "$(dirname "$_f")")/$(basename "$_f")"
+    done
+    g "chmod -R a+rX,go-w /usr/share/fonts/atrium"
+}

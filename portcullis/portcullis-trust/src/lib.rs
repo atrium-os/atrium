@@ -58,6 +58,23 @@ pub const DEV_PUBLISHER_DIR: &str = "/var/db/atrium/dev-publisher";
 /// catalog's publishers as this machine replayed them from its log.
 pub const OPIFEX_STATE: &str = "/var/db/atrium/opifex";
 
+/// Where the platform's own components are (the dock, the bar, the login
+/// screen), one directory per id. No installer writes there.
+pub const COMPONENTS_DIR: &str = "/usr/local/share/atrium/apps";
+
+/// Is `app_id` one of the platform's components? The id is then the
+/// platform's alone: what an app may do is decided by its id, so no package
+/// may be installed, launched or read under it.
+pub fn is_component(app_id: &str) -> bool { component_in(Path::new(COMPONENTS_DIR), app_id) }
+
+/// Anything but a plain "not there" counts as one.
+fn component_in(dir: &Path, app_id: &str) -> bool {
+    match std::fs::symlink_metadata(dir.join(app_id).join("atrium.toml")) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+    }
+}
+
 /// App ids of dev bundles: `dev.<workspace>.<the manifest's id>`.
 pub const DEV_PREFIX: &str = "dev.";
 
@@ -80,6 +97,7 @@ pub struct Trust {
     require_signatures: bool,
     dev_dir: PathBuf,
     opifex_state: PathBuf,
+    components_dir: PathBuf,
 }
 
 impl Default for Trust {
@@ -91,13 +109,27 @@ impl Trust {
     /// when a caller already knows its policy.
     pub fn new(publishers_dir: impl Into<PathBuf>, require_signatures: bool) -> Self {
         Trust { publishers_dir: publishers_dir.into(), require_signatures, dev_dir: PathBuf::from(DEV_PUBLISHER_DIR),
-                opifex_state: PathBuf::from(OPIFEX_STATE) }
+                opifex_state: PathBuf::from(OPIFEX_STATE), components_dir: PathBuf::from(COMPONENTS_DIR) }
     }
 
     /// Where opifexd's state is (tests).
     pub fn with_opifex_state(mut self, d: impl Into<PathBuf>) -> Self {
         self.opifex_state = d.into();
         self
+    }
+
+    /// Where the platform's components are (tests).
+    pub fn with_components_dir(mut self, d: impl Into<PathBuf>) -> Self {
+        self.components_dir = d.into();
+        self
+    }
+
+    /// Refuse an id that is one of the platform's components ([`is_component`]).
+    pub fn not_a_component(&self, app_id: &str) -> Result<(), String> {
+        if component_in(&self.components_dir, app_id) {
+            return Err(format!("{app_id} is part of the system: no package may take its id"));
+        }
+        Ok(())
     }
 
     /// Where the dev publisher's key is (tests).
@@ -123,7 +155,7 @@ impl Trust {
             Ok(text) => parse_trust_config(&text, Some(config)),
         };
         Trust { publishers_dir, require_signatures, dev_dir: PathBuf::from(DEV_PUBLISHER_DIR),
-                opifex_state: PathBuf::from(OPIFEX_STATE) }
+                opifex_state: PathBuf::from(OPIFEX_STATE), components_dir: PathBuf::from(COMPONENTS_DIR) }
     }
 
     /// Authenticate a side-loaded revision against this machine's publisher keys,
@@ -185,6 +217,9 @@ impl Trust {
             }
         };
         let app_id = tree.file_name().and_then(|n| n.to_str());
+        if let Some(id) = app_id.filter(|_| tree.parent() != Some(self.components_dir.as_path())) {
+            self.not_a_component(id)?;
+        }
         let is_dev_app = app_id.is_some_and(is_dev);
         let catalog_keys = if !is_dev_app {
             match app_id {
@@ -570,6 +605,35 @@ mod tests {
             t.verify(d.path(), "[app]\n", Demand::PolicyDefault)
                 .expect_err("an unsigned manifest must be refused once trust is configured");
         }
+    }
+
+    /// A package under a component's id is refused however well it is signed;
+    /// the component itself, and every other id, are not.
+    #[test]
+    fn a_package_with_a_components_id_is_refused() {
+        let d = tmp();
+        let (key, pem) = portcullis_sig::new_key([9; 32]).unwrap();
+        std::fs::create_dir_all(d.path().join("pubs")).unwrap();
+        std::fs::write(d.path().join("pubs/a.pem"), &pem).unwrap();
+        let components = d.path().join("components");
+        let t = Trust::new(d.path().join("pubs"), true).with_opifex_state(d.path().join("none")).with_components_dir(&components);
+        let put = |dir: &Path, id: &str| {
+            let tree = dir.join(id);
+            std::fs::create_dir_all(&tree).unwrap();
+            let text = format!("[app]\nid = \"{id}\"\n");
+            std::fs::write(tree.join("atrium.toml"), &text).unwrap();
+            std::fs::write(tree.join("atrium.toml.sig"), portcullis_sig::sign(text.as_bytes(), &key).unwrap()).unwrap();
+            (tree, text)
+        };
+        let apps = d.path().join("apps");
+        let (tree, text) = put(&apps, "org.example.dock");
+        t.verify(&tree, &text, Demand::Required).expect("no component of that id yet");
+        let (own, own_text) = put(&components, "org.example.dock");
+        let why = t.verify(&tree, &text, Demand::Required).expect_err("the id is the component's now");
+        assert!(why.contains("part of the system"), "{why}");
+        t.verify(&own, &own_text, Demand::Required).expect("the component itself");
+        let (tree, text) = put(&apps, "org.example.other");
+        t.verify(&tree, &text, Demand::Required).expect("another id");
     }
 
     /// ★ An app from a third-party catalog launches on its publisher's key in

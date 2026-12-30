@@ -40,8 +40,8 @@ use aqueduct::Message;
 use fresco_protocol::{
     control, decode, encode, scene_ops,
     SceneNodeClearPayload,
-    SlotSetPayload, SlotClearPayload, SlotUpdateRegionPayload, SlotKind, TextureFormat,
-    RectParams, TextureParams, TextureXfParams, PathParams, GlyphRunParams, FillParams, FillTransformParams,
+    SlotSetPayload, SlotClearPayload, SlotUpdateRegionPayload, SlotKind, TextureDesc, TextureFormat,
+    RectParams, TextureParams, TextureXfParams, TexturePerspParams, PathParams, GlyphRunParams, FillParams, FillTransformParams,
     WindowCreatePayload, WindowDestroyPayload,
     WindowSetTitlePayload, WindowSetHintsPayload,
     WindowRequestClosePayload, WindowPresentPayload, WindowFocusParentPayload,
@@ -74,6 +74,7 @@ pub struct WindowSceneState {
     pub rect_nodes:      HashMap<u32, RectParams>,
     pub texture_nodes:   HashMap<u32, TextureParams>,
     pub texture_xf_nodes: HashMap<u32, TextureXfParams>,
+    pub texture_persp_nodes: HashMap<u32, TexturePerspParams>,
     pub path_nodes:      HashMap<u32, PathParams>,
     pub glyph_run_nodes: HashMap<u32, GlyphRunParams>,
     pub fill_nodes:      HashMap<u32, FillParams>,
@@ -103,6 +104,8 @@ pub struct WindowSceneState {
     /// `slot_id → client_id` for every live slot binding in this
     /// window. Same purpose as `node_writers`.
     pub slot_writers: HashMap<u32, u8>,
+    /// The size and format each live slot is bound with.
+    pub slot_kinds: HashMap<u32, TextureDesc>,
 
     /// PT: damage rectangle from the most recent
     /// `OP_WINDOW_PRESENT_DAMAGE`, in window-local pixels. `Some` means
@@ -296,6 +299,8 @@ pub struct EnvelopeFrontend {
     /// (no CAS round-trip), drained straight into an
     /// `UploadRequest::TextureRegion`.
     pending_region_uploads: Vec<(u32, u32, u32, u32, u32, Vec<u8>)>,
+    /// Updates a later whole texture made pointless before they were drawn.
+    updates_passed_over: u64,
 
     /// Server-side text engine: font registry + lazy atlases. Shared
     /// across all clients so DejaVuSansMono-16 atlas is built once and
@@ -333,9 +338,9 @@ pub struct EnvelopeFrontend {
     /// it is `reserved_top` (resolution-independence.md §8).
     strip_pt: u32,
     reserved_top: u32,
-    /// Who may open notification surfaces; `None`: anyone (a renderer's
-    /// frontend, which only forwards). Default: no one.
-    notification_uids: Option<Vec<u32>>,
+    /// Who may open notification surfaces, by peer uid; `None`: anyone (a
+    /// renderer's frontend, which only forwards). Default: no one.
+    notification_may: Option<Box<dyn Fn(u32) -> bool + Send>>,
     /// Who may open shell chrome (the Forum bar, `WmRole::Chrome`), which
     /// stacks above apps and their pop-ups, by peer uid; `None`: anyone (a
     /// renderer's frontend, which only forwards). Default: no one.
@@ -396,6 +401,7 @@ impl EnvelopeFrontend {
             pending_slot_clears: Vec::new(),
             pending_atlas_uploads: Vec::new(),
             pending_region_uploads: Vec::new(),
+            updates_passed_over: 0,
             wm_capable: std::collections::HashSet::new(),
             client_uids: HashMap::new(),
             embed_only: std::collections::HashSet::new(),
@@ -404,7 +410,7 @@ impl EnvelopeFrontend {
             display_mode: (0, 0, 0),
             strip_pt: 0,
             reserved_top: 0,
-            notification_uids: Some(Vec::new()),
+            notification_may: Some(Box::new(|_| false)),
             chrome_may: Some(Box::new(|_| false)),
             hud_may: Box::new(|_| false),
             display_modes: fresco_protocol::WmDisplayModesReply { modes: Vec::new(), current: u32::MAX },
@@ -482,17 +488,24 @@ impl EnvelopeFrontend {
             .flat_map(|s| s.glyph_run_nodes.values().map(|r| r.atlas_slot_id))
             .collect();
         let evicted = self.text.write().unwrap().evict_unused(&live);
-        self.pending_slot_clears.extend(evicted);
+        if !evicted.is_empty() {
+            let dead: std::collections::HashSet<u32> = evicted.iter().copied().collect();
+            self.pending_atlas_uploads.retain(|a| {
+                let slot_id = match a {
+                    PendingAtlasUpload::Full { slot_id, .. }
+                    | PendingAtlasUpload::Region { slot_id, .. } => *slot_id,
+                };
+                !dead.contains(&slot_id)
+            });
+            self.purge_and_queue_slot_clears(&evicted);
+        }
         !self.text.read().unwrap().page_needed(font_id, size_px, self.limits.atlas_pages as usize)
     }
 
-    /// Tell the frontend what the display is running at, so clients can ask
-    /// (`OP_DISPLAY_INFO`) instead of assuming. Called by frescod once it has
-    /// read the connector; call it again on a mode change.
-    /// Rows at the top of the screen frescod's own chrome holds (F4d),
-    /// reported over OP_DISPLAY_INFO so the WM lays out below them.
-    pub fn set_notification_uids(&mut self, uids: Option<Vec<u32>>) {
-        self.notification_uids = uids;
+    /// Who may open notification surfaces, by peer uid (`None`: anyone, for
+    /// a renderer, where frescod decides).
+    pub fn set_notification_may(&mut self, may: Option<Box<dyn Fn(u32) -> bool + Send>>) {
+        self.notification_may = may;
     }
 
     /// Who may open `Chrome` windows, by peer uid (`None`: anyone, for a
@@ -730,6 +743,11 @@ impl EnvelopeFrontend {
         self.mode_request.take()
     }
 
+    /// Whether `uid` runs for somebody who isn't at the machine.
+    pub fn away(&self, uid: u32) -> bool {
+        self.compositor.lock().unwrap().away(uid)
+    }
+
     /// Grant a client the `window-management` capability. Called by the
     /// connection-accept layer after it verifies the peer's manifest
     /// holds `window-management` (getpeereid → registry → caps). Until
@@ -963,7 +981,12 @@ impl EnvelopeFrontend {
     /// Drop all state for a window (called on WINDOW_DESTROY or on
     /// client disconnect).
     pub fn forget_window(&mut self, window_id: u32) {
-        self.per_window.remove(&window_id);
+        if let Some(removed) = self.per_window.remove(&window_id) {
+            let dead: Vec<u32> = removed.slot_table.keys().copied()
+                .filter(|id| !self.per_window.values().any(|s| s.slot_table.contains_key(id)))
+                .collect();
+            self.purge_and_queue_slot_clears(&dead);
+        }
         self.refused.retain(|&(_, w, _)| w != window_id);
         let gone: Vec<u32> = self.video.iter().filter(|(_, l)| l.window == window_id).map(|(&id, _)| id).collect();
         for id in gone {
@@ -1127,6 +1150,7 @@ impl EnvelopeFrontend {
     /// Slot purges are queued through `pending_slot_clears` so the
     /// renderer's next `process_uploads` cycle frees the GPU side.
     pub fn forget_client_writes(&mut self, client_id: u8) {
+        let mut all_dead_slots: Vec<u32> = Vec::new();
         for s in self.per_window.values_mut() {
             let mut dead_nodes: Vec<u32> = Vec::new();
             for (&id, &writer) in &s.node_writers {
@@ -1143,10 +1167,13 @@ impl EnvelopeFrontend {
             for id in dead_slots {
                 s.slot_table.remove(&id);
                 s.slot_writers.remove(&id);
+                s.slot_kinds.remove(&id);
                 s.slot_ledger.release(id);
-                self.pending_slot_clears.push(id);
+                all_dead_slots.push(id);
             }
         }
+        all_dead_slots.retain(|id| !self.per_window.values().any(|s| s.slot_table.contains_key(id)));
+        self.purge_and_queue_slot_clears(&all_dead_slots);
     }
 
     /// Borrow the compositor `Arc` so callers can manipulate windows
@@ -1161,16 +1188,20 @@ impl EnvelopeFrontend {
     /// Resolve `msg.flags` into a target window_id and verify the
     /// current client owns it. Returns `(window_id, owner)` on success.
     fn check_routable(&self, msg: &Message) -> Result<u32, DispatchError> {
-        let win_id = msg.flags as u32;  /* 0 = screen / default */
+        self.check_window(msg.flags as u32, self.current_client)
+    }
+
+    /// Whether `client` may draw in this window (0 = screen / default).
+    fn check_window(&self, win_id: u32, client: u8) -> Result<u32, DispatchError> {
         if win_id == 0 {
             /* Window 0 is the implicit "screen" window — always
              * dispatchable without ownership check. */
             return Ok(0);
         }
         let comp = self.compositor.lock().unwrap();
-        let win = comp.windows.get(&(win_id as u16))
+        let win = u16::try_from(win_id).ok().and_then(|id| comp.windows.get(&id))
             .ok_or(DispatchError::UnknownWindow)?;
-        if win.owner != self.current_client as u32 {
+        if win.owner != client as u32 {
             return Err(DispatchError::NotOwner);
         }
         Ok(win_id)
@@ -1252,6 +1283,35 @@ impl EnvelopeFrontend {
 
     // ── Slot handlers ────────────────────────────────────────────────
 
+    /// Drop any queued full or region uploads for `slot_ids` and queue each
+    /// slot once for renderer-side removal. Consumers drain clears before
+    /// uploads, so leaving a queued upload behind would re-upload a cleared
+    /// slot and retain its CAS blob past eviction.
+    fn purge_and_queue_slot_clears(&mut self, slot_ids: &[u32]) {
+        if slot_ids.is_empty() {
+            return;
+        }
+        if slot_ids.len() == 1 {
+            let id = slot_ids[0];
+            self.pending_slot_sets.retain(|(s, _, _)| *s != id);
+            self.pending_region_uploads.retain(|r| r.0 != id);
+            if !self.pending_slot_clears.contains(&id) {
+                self.pending_slot_clears.push(id);
+            }
+            return;
+        }
+        let dead: std::collections::HashSet<u32> = slot_ids.iter().copied().collect();
+        self.pending_slot_sets.retain(|(s, _, _)| !dead.contains(s));
+        self.pending_region_uploads.retain(|r| !dead.contains(&r.0));
+        let mut queued: std::collections::HashSet<u32> =
+            self.pending_slot_clears.iter().copied().collect();
+        for &id in slot_ids {
+            if queued.insert(id) {
+                self.pending_slot_clears.push(id);
+            }
+        }
+    }
+
     fn handle_slot_set(&mut self, msg: &Message) -> Result<Vec<Outbound>, DispatchError> {
         let win_id = self.check_routable(msg)?;
         let p: SlotSetPayload = decode(&msg.payload)
@@ -1271,7 +1331,14 @@ impl EnvelopeFrontend {
         let s = self.ensure_window_state(win_id);
         s.slot_table.insert(p.slot_id, p.hash);
         s.slot_writers.insert(p.slot_id, writer);
+        let SlotKind::Texture(desc) = p.kind;
+        s.slot_kinds.insert(p.slot_id, desc);
         s.slot_ledger.charge(p.slot_id, writer, bytes);
+        // Uploads drain sets before region updates; drop any superseded set or
+        // region update for this slot so coalesced rebinds emit only the latest
+        // binding and do not retain superseded blobs in CAS.
+        self.pending_slot_sets.retain(|(s, _, _)| *s != p.slot_id);
+        self.pending_region_uploads.retain(|waiting| waiting.0 != p.slot_id);
         self.pending_slot_sets.push((p.slot_id, p.hash, p.kind));
         Ok(Vec::new())
     }
@@ -1283,10 +1350,41 @@ impl EnvelopeFrontend {
         if let Some(s) = self.per_window.get_mut(&win_id) {
             s.slot_table.remove(&p.slot_id);
             s.slot_writers.remove(&p.slot_id);
+            s.slot_kinds.remove(&p.slot_id);
             s.slot_ledger.release(p.slot_id);
         }
-        self.pending_slot_clears.push(p.slot_id);
+        self.purge_and_queue_slot_clears(&[p.slot_id]);
         Ok(Vec::new())
+    }
+
+    /// Every texel of a texture the current client holds bound to `slot_id`
+    /// in that window, with this very size and format, is overwritten by
+    /// `bytes`, its texels by rows. The binding stands, as for a region
+    /// update, so nothing is hashed or kept, and an update of the slot not
+    /// yet drawn is dropped: however fast a client sends whole textures, at
+    /// most one of them waits for each slot. `Err` gives the bytes back
+    /// where no such texture is bound, or the window is not the client's.
+    pub fn update_whole_slot(
+        &mut self, win_id: u32, slot_id: u32, client_id: u8, desc: TextureDesc, bytes: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        let bound = self.check_window(win_id, client_id).is_ok() && self.per_window.get(&win_id).is_some_and(|s| {
+            s.slot_table.contains_key(&slot_id)
+                && s.slot_writers.get(&slot_id) == Some(&client_id)
+                && s.slot_kinds.get(&slot_id) == Some(&desc)
+        });
+        if !bound || u64::try_from(bytes.len()).ok() != Some(crate::budget::texture_bytes(&desc)) {
+            return Err(bytes);
+        }
+        let before = self.pending_region_uploads.len();
+        self.pending_region_uploads.retain(|waiting| waiting.0 != slot_id);
+        self.updates_passed_over += (before - self.pending_region_uploads.len()) as u64;
+        self.pending_region_uploads.push((slot_id, 0, 0, desc.width, desc.height, bytes));
+        Ok(())
+    }
+
+    /// How many updates `update_whole_slot` dropped undrawn so far.
+    pub fn updates_passed_over(&self) -> u64 {
+        self.updates_passed_over
     }
 
     /// PT: `OP_SLOT_UPDATE_REGION` — overwrite a sub-rectangle of an
@@ -1405,6 +1503,16 @@ impl EnvelopeFrontend {
                 })?;
                 s.leaf_replaces(node_id);
                 s.texture_xf_nodes.insert(node_id, inner);
+            }
+            scene_ops::ATRIUM_CORE_TEXTURE_PERSP => {
+                let inner: TexturePerspParams = decode(params_bytes)
+                    .map_err(|_| DispatchError::BadPayload)?;
+                inner.validate().map_err(|e| {
+                    log::debug!("SCENE_NODE_SET texture_persp {}: {e}", node_id);
+                    DispatchError::BadPayload
+                })?;
+                s.leaf_replaces(node_id);
+                s.texture_persp_nodes.insert(node_id, inner);
             }
             scene_ops::ATRIUM_CORE_PATH => {
                 let inner: PathParams = decode(params_bytes)
@@ -1889,7 +1997,9 @@ impl EnvelopeFrontend {
         // Points from the client, device pixels here, at the scale new
         // windows open at (resolution-independence.md §3).
         let scale = comp.new_scale_milli;
-        let new_id = comp.create(self.current_client as u32, size_to_device((p.width, p.height), scale));
+        // With its uid from the start: one that may not be on screen is never put there.
+        let uid = self.client_uids.get(&self.current_client).copied();
+        let new_id = comp.create_for(self.current_client as u32, uid.unwrap_or(0), size_to_device((p.width, p.height), scale));
         /* Apply title + hints. Compositor's title is set via
          * `rebuild_window_title(cas)`; for M2.6 we just store the
          * literal text in Window::title and let the cutover wire the
@@ -1920,13 +2030,12 @@ impl EnvelopeFrontend {
              * Forum-reserved layer no app may claim (overlay-safety): only
              * the uids `hud_may` names get it, anyone else's is a Document. Notification and chrome are granted per uid
              * below; the other roles are trusted as declared. */
-            let uid = self.client_uids.get(&self.current_client).copied();
             /* The notification layer (tabula.md §5) only for the uids
              * frescod grants it (None: a renderer, which passes the ask
              * on and frescod decides). */
-            let may_notify = match &self.notification_uids {
+            let may_notify = match &self.notification_may {
                 None => true,
-                Some(u) => uid.is_some_and(|uid| u.contains(&uid)),
+                Some(f) => uid.is_some_and(|uid| f(uid)),
             };
             let may_chrome = match &self.chrome_may {
                 None => true,
@@ -1941,9 +2050,6 @@ impl EnvelopeFrontend {
                 Some(fresco_protocol::WmRole::Chrome) if !may_chrome => fresco_protocol::WmRole::Document,
                 Some(r) => r,
             };
-            // Stamp the owning uid (resolved at connect) so WM_ENUMERATE carries
-            // the surface's stable app identity for workspace assignment.
-            win.owner_uid = uid.unwrap_or(0);
             win.embed_pending = p.hints.embed_pending;
             let _ = p.parent_window_id;
         }
@@ -1994,10 +2100,20 @@ impl EnvelopeFrontend {
             return Err(DispatchError::Forbidden);
         }
         let comp = self.compositor.lock().unwrap();
+        // The WM of somebody who isn't at the machine sees their own
+        // windows, as if they were on screen: nobody else's, and it keeps
+        // what it knows of them for when they are back.
+        let away = self.client_uids.get(&self.current_client)
+            .and_then(|&uid| comp.seat().filter(|s| s.away(uid)).map(|s| (s.of)(uid)));
+        let listed = |w: &crate::window::Window| match &away {
+            Some(crate::window::Whose::Person(person)) => comp.kept_for(w.id, person),
+            Some(_) => false,
+            None => !w.hidden,
+        };
         let mut surfaces: Vec<WmSurfaceInfo> = comp.windows.values()
             // Window 0 is the implicit screen, not an app surface; slots
             // and hidden embeds are frescod's to place, not the WM's.
-            .filter(|w| w.id != 0 && !w.hidden && w.slot.is_none() && w.popup.is_none())
+            .filter(|w| w.id != 0 && listed(w) && w.slot.is_none() && w.popup.is_none())
             .map(|w| WmSurfaceInfo {
                 surface_id: w.id as u32,
                 owner_app:  format!("client:{}", w.owner),
@@ -2017,7 +2133,7 @@ impl EnvelopeFrontend {
         // Stable order (by surface id) so the WM sees a deterministic set.
         surfaces.sort_by_key(|s| s.surface_id);
         let mut embeds: Vec<[u32; 2]> = comp.windows.values()
-            .filter(|w| !w.hidden)
+            .filter(|w| listed(w))
             .filter_map(|w| w.slot.map(|s| [w.id as u32, s.parent as u32]))
             .collect();
         embeds.sort();
@@ -2607,6 +2723,55 @@ mod tests {
         assert_eq!(region, Some((8, 4, 2, 3, 24)));
     }
 
+    /// A whole texture sent for a slot bound so replaces its texels and
+    /// every update of it that waits; nothing is kept in the store; and any
+    /// other slot, size, window or client is handed its bytes back.
+    #[test]
+    fn a_whole_texture_replaces_the_updates_waiting_for_its_slot_alone() {
+        let mut f = fixture();
+        let desc = TextureDesc { width: 4, height: 2, format: TextureFormat::Rgba8UnormSrgb };
+        for slot_id in [5, 6] {
+            let set = SlotSetPayload { slot_id, hash: [0xCD; 32], kind: SlotKind::Texture(desc) };
+            f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set).unwrap()), 1).unwrap();
+            let part = SlotUpdateRegionPayload { slot_id, dst_x: 0, dst_y: 0, width: 1, height: 1, bytes: vec![1; 4] };
+            f.dispatch(&msg(control::OP_SLOT_UPDATE_REGION, 0, encode(&part).unwrap()), 1).unwrap();
+        }
+        let whole = |v: u8| vec![v; 32];
+        let taller = TextureDesc { height: 4, ..desc };
+        assert_eq!(f.update_whole_slot(0, 7, 1, desc, whole(2)), Err(whole(2)), "a slot never bound");
+        assert_eq!(f.update_whole_slot(0, 5, 2, desc, whole(2)), Err(whole(2)), "another client's slot");
+        assert_eq!(f.update_whole_slot(9, 5, 1, desc, whole(2)), Err(whole(2)), "another window's");
+        assert_eq!(f.update_whole_slot(0, 5, 1, taller, vec![2; 64]), Err(vec![2; 64]), "another size");
+        assert_eq!(f.update_whole_slot(0, 5, 1, desc, vec![2; 28]), Err(vec![2; 28]), "too few bytes");
+        for v in 3..=9 {
+            assert_eq!(f.update_whole_slot(0, 5, 1, desc, whole(v)), Ok(()));
+        }
+        assert_eq!(f.updates_passed_over(), 7);
+        let waiting: Vec<_> = f.take_pending_uploads().0.into_iter().filter_map(|u| match u {
+            UploadRequest::TextureRegion { slot_id, width, height, bytes, .. } => Some((slot_id, width, height, bytes)),
+            _ => None,
+        }).collect();
+        assert_eq!(waiting, [(6, 1, 1, vec![1; 4]), (5, 4, 2, whole(9))]);
+        // A window that is gone, or another client's, though a binding of
+        // this client's were still on record there.
+        let state = f.per_window.get(&0).unwrap();
+        let (table, writers, kinds) = (state.slot_table.clone(), state.slot_writers.clone(), state.slot_kinds.clone());
+        let theirs = u32::from(f.compositor.lock().unwrap().create(2, (8, 8)));
+        for id in [theirs, 99] {
+            let s = f.ensure_window_state(id);
+            (s.slot_table, s.slot_writers, s.slot_kinds) = (table.clone(), writers.clone(), kinds.clone());
+            assert_eq!(f.update_whole_slot(id, 5, 1, desc, whole(2)), Err(whole(2)), "window {id}");
+        }
+        // A texture set after an update is not drawn under it.
+        f.update_whole_slot(0, 5, 1, desc, whole(4)).unwrap();
+        let set = SlotSetPayload { slot_id: 5, hash: [0xCD; 32], kind: SlotKind::Texture(desc) };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set).unwrap()), 1).unwrap();
+        assert!(!f.take_pending_uploads().0.iter().any(|u| matches!(u, UploadRequest::TextureRegion { .. })));
+        // Unbound, it is a slot never bound again.
+        f.dispatch(&msg(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id: 5 }).unwrap()), 1).unwrap();
+        assert!(f.update_whole_slot(0, 5, 1, desc, whole(2)).is_err());
+    }
+
     #[test]
     fn slot_update_region_unbound_slot_dropped() {
         let mut f = fixture();
@@ -2714,6 +2879,60 @@ mod tests {
     }
 
     #[test]
+    fn texture_persp_node_validates_places_replaces_and_evicts() {
+        use fresco_protocol::{GroupParams, PlaceParams};
+        let mut f = fixture();
+        let set = |f: &mut EnvelopeFrontend, node_id: u32, op_id: u32, params: Vec<u8>| {
+            let outer = SceneNodeSetPayload { node_id, op_id, params };
+            f.dispatch(&msg(control::OP_SCENE_NODE_SET, 0, encode(&outer).unwrap()), 1)
+        };
+        let valid = TexturePerspParams {
+            slot_id: 42,
+            homography: [
+                32.0, 4.0, 20.0,
+                0.0, 16.0, 10.0,
+                0.05, 0.0, 1.0,
+            ],
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.5,
+            clip: Some([0.0, 0.0, 100.0, 100.0]),
+        };
+
+        // Hostile / invalid payloads refused without inserting state or charging ledger.
+        for bad in [
+            TexturePerspParams { homography: [0.0; 9], ..valid },
+            TexturePerspParams { homography: [32.0, 0.0, 20.0, 0.0, 16.0, 10.0, -1.5, 0.0, 1.0], ..valid },
+            TexturePerspParams { uv_rect: [0.8, 0.0, 0.2, 1.0], ..valid },
+            TexturePerspParams { opacity: 1.5, ..valid },
+            TexturePerspParams { homography: [f32::NAN, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 1.0], ..valid },
+            TexturePerspParams { homography: [32.0, 0.0, 20.0, 0.0, 16.0, 10.0, 65.0, 0.0, 1.0], ..valid },
+            TexturePerspParams { clip: Some([50.0, 0.0, 10.0, 100.0]), ..valid },
+        ] {
+            assert!(set(&mut f, 10, scene_ops::ATRIUM_CORE_TEXTURE_PERSP, encode(&bad).unwrap()).is_err());
+        }
+        assert!(f.window_state(0).unwrap().texture_persp_nodes.is_empty());
+
+        // Valid insert, group placement, and ledger charge.
+        let g = GroupParams { parent: None, order: 0, transform: GroupParams::IDENTITY, clip: None, opacity: 0.5, flags: 0 };
+        set(&mut f, 1, scene_ops::ATRIUM_CORE_GROUP, encode(&g).unwrap()).expect("group");
+        set(&mut f, 10, scene_ops::ATRIUM_CORE_TEXTURE_PERSP, encode(&valid).unwrap()).expect("tex_persp");
+        assert_eq!(f.window_state(0).unwrap().texture_persp_nodes.get(&10), Some(&valid));
+        set(&mut f, 10, scene_ops::ATRIUM_CORE_PLACE, encode(&PlaceParams { parent: Some(1), order: 2 }).unwrap()).expect("place");
+        assert_eq!(f.window_state(0).unwrap().placements.get(&10), Some(&PlaceParams { parent: Some(1), order: 2 }));
+
+        // Replacing node 10 with a Rect evicts its texture_persp entry.
+        let rect = RectParams { x: 0.0, y: 0.0, w: 10.0, h: 10.0, r: 1.0, g: 0.0, b: 0.0, a: 1.0, radius: 0.0 };
+        set(&mut f, 10, scene_ops::ATRIUM_CORE_RECT, encode(&rect).unwrap()).expect("rect replace");
+        assert!(!f.window_state(0).unwrap().texture_persp_nodes.contains_key(&10));
+
+        // Re-insert at node 11 and verify disconnect (`forget_client_writes`) cleans it up.
+        set(&mut f, 11, scene_ops::ATRIUM_CORE_TEXTURE_PERSP, encode(&valid).unwrap()).expect("tex_persp 11");
+        assert!(f.window_state(0).unwrap().texture_persp_nodes.contains_key(&11));
+        f.forget_client_writes(1);
+        assert!(f.window_state(0).unwrap().texture_persp_nodes.is_empty());
+    }
+
+    #[test]
     fn fill_node_validates_and_takes_transform_updates() {
         use fresco_protocol::{fill_verb as v, FillPaint};
         let mut f = fixture();
@@ -2803,6 +3022,36 @@ mod tests {
          * is the screen). */
         let new_id: u32 = decode(&out[0].payload).expect("decode reply");
         assert!(new_id > 0);
+    }
+
+    #[test]
+    fn a_wm_sees_its_own_persons_windows_only() {
+        // Clients 1 and 2 are Ana's app and WM, 3 and 4 Ben's.
+        fn of(uid: u32) -> crate::window::Whose {
+            use crate::window::Whose::{Person, Unknown};
+            match uid { 101 | 102 => Person("ana".into()), 103 | 104 => Person("ben".into()), _ => Unknown }
+        }
+        let mut f = fixture();
+        for c in 1..=4u8 {
+            f.register_client_uid(c, 100 + u32::from(c));
+        }
+        f.grant_window_management(2);
+        f.grant_window_management(4);
+        let comp = f.compositor.clone();
+        let (ana, ben) = {
+            let mut c = comp.lock().unwrap();
+            let ids = (c.create_for(1, 101, (100, 100)), c.create_for(3, 103, (100, 100)));
+            c.set_seat(Some(crate::window::Seat { person: Some("ana".into()), of }));
+            ids
+        };
+        let mut sees = |client: u8| -> Vec<u32> {
+            let m = msg(control::OP_WM_ENUMERATE, 0, Vec::new());
+            let r: WmEnumerateReply = decode(&f.dispatch(&m, client).unwrap()[0].payload).unwrap();
+            r.surfaces.iter().map(|s| s.surface_id).collect()
+        };
+        assert_eq!((sees(2), sees(4)), (vec![ana as u32], vec![ben as u32]));
+        comp.lock().unwrap().set_seat(Some(crate::window::Seat { person: Some("ben".into()), of }));
+        assert_eq!((sees(2), sees(4)), (vec![ana as u32], vec![ben as u32]));
     }
 
     #[test]
@@ -3472,6 +3721,161 @@ mod tests {
             op_id: scene_ops::ATRIUM_CORE_MESH_VIEW,
             params: encode(&view).unwrap(),
         }).unwrap()), 1), Err(DispatchError::BadPayload)));
+    }
+
+    #[test]
+    fn coalesced_slot_set_region_clear_emits_zero_uploads_and_drops_cas_blob() {
+        let mut f = fixture();
+        let desc = TextureDesc { width: 8, height: 8, format: TextureFormat::Rgba8UnormSrgb };
+        let pixels = vec![0xA5u8; 8 * 8 * 4];
+        let hash = f.cas.lock().unwrap().store(&pixels);
+        // Advance CAS generation past arrival so keep_bound_and_recent drops
+        // any blob not retained by `slot_table` or pending `sets`.
+        f.take_pending_uploads();
+        assert!(f.cas.lock().unwrap().exists(&hash));
+
+        let set = SlotSetPayload { slot_id: 41, hash, kind: SlotKind::Texture(desc) };
+        let reg = SlotUpdateRegionPayload {
+            slot_id: 41, dst_x: 0, dst_y: 0, width: 2, height: 2,
+            bytes: vec![0x5Au8; 2 * 2 * 4],
+        };
+        let clr = SlotClearPayload { slot_id: 41 };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set).unwrap()), 1).unwrap();
+        f.dispatch(&msg(control::OP_SLOT_UPDATE_REGION, 0, encode(&reg).unwrap()), 1).unwrap();
+        f.dispatch(&msg(control::OP_SLOT_CLEAR, 0, encode(&clr).unwrap()), 1).unwrap();
+
+        let (uploads, clears) = f.take_pending_uploads();
+        assert!(
+            uploads.is_empty(),
+            "cleared slot must not emit Texture or TextureRegion uploads; got {}",
+            uploads.len()
+        );
+        assert_eq!(clears, vec![41]);
+        assert!(!f.cas.lock().unwrap().exists(&hash), "cleared blob must not be kept in CAS");
+        assert_eq!(f.client_use(1).texture_bytes, 0);
+
+        // Repeat coalesced SET + CLEAR past the 96 MiB texture budget (28 x 4 MiB = 112 MiB).
+        let big_desc = TextureDesc { width: 1024, height: 1024, format: TextureFormat::Rgba8UnormSrgb };
+        let mut big = vec![0u8; 1024 * 1024 * 4];
+        for i in 0..28u32 {
+            big[0] = i as u8;
+            let h = f.cas.lock().unwrap().store(&big);
+            let slot_id = 200 + i;
+            let s = SlotSetPayload { slot_id, hash: h, kind: SlotKind::Texture(big_desc) };
+            f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&s).unwrap()), 1).unwrap();
+            f.dispatch(&msg(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id }).unwrap()), 1).unwrap();
+            let (u, c) = f.take_pending_uploads();
+            assert!(u.is_empty(), "iteration {i}: cleared 4 MiB slot leaked upload");
+            assert_eq!(c, vec![slot_id]);
+            assert_eq!(f.client_use(1).texture_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn coalesced_slot_clear_then_set_keeps_replacement_upload() {
+        let mut f = fixture();
+        let desc = TextureDesc { width: 4, height: 4, format: TextureFormat::Rgba8UnormSrgb };
+        let old_px = vec![0x11u8; 4 * 4 * 4];
+        let new_px = vec![0xEEu8; 4 * 4 * 4];
+        let h_old = f.cas.lock().unwrap().store(&old_px);
+        let h_new = f.cas.lock().unwrap().store(&new_px);
+
+        let set_old = SlotSetPayload { slot_id: 50, hash: h_old, kind: SlotKind::Texture(desc) };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set_old).unwrap()), 1).unwrap();
+        let _ = f.take_pending_uploads();
+
+        // Coalesced CLEAR + SET in the same frame before drain.
+        f.dispatch(&msg(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id: 50 }).unwrap()), 1).unwrap();
+        let set_new = SlotSetPayload { slot_id: 50, hash: h_new, kind: SlotKind::Texture(desc) };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set_new).unwrap()), 1).unwrap();
+
+        let (uploads, clears) = f.take_pending_uploads();
+        assert_eq!(clears, vec![50]);
+        assert_eq!(uploads.len(), 1);
+        match &uploads[0] {
+            UploadRequest::Texture { slot_id, bytes, width, height, .. } => {
+                assert_eq!((*slot_id, *width, *height), (50, 4, 4));
+                assert_eq!(bytes, &new_px);
+            }
+            _ => panic!("expected replacement Texture upload"),
+        }
+    }
+
+    #[test]
+    fn coalesced_slot_rebind_purges_superseded_set_and_region_uploads() {
+        let mut f = fixture();
+        let desc = TextureDesc { width: 4, height: 4, format: TextureFormat::Rgba8UnormSrgb };
+        let px1 = vec![0x22u8; 4 * 4 * 4];
+        let px2 = vec![0x77u8; 4 * 4 * 4];
+        let h1 = f.cas.lock().unwrap().store(&px1);
+        // Advance generation so superseded h1 is immediately eligible for GC.
+        f.take_pending_uploads();
+        let h2 = f.cas.lock().unwrap().store(&px2);
+
+        let set1 = SlotSetPayload { slot_id: 60, hash: h1, kind: SlotKind::Texture(desc) };
+        let reg = SlotUpdateRegionPayload {
+            slot_id: 60, dst_x: 0, dst_y: 0, width: 2, height: 2,
+            bytes: vec![0x99u8; 2 * 2 * 4],
+        };
+        let set2 = SlotSetPayload { slot_id: 60, hash: h2, kind: SlotKind::Texture(desc) };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set1).unwrap()), 1).unwrap();
+        f.dispatch(&msg(control::OP_SLOT_UPDATE_REGION, 0, encode(&reg).unwrap()), 1).unwrap();
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set2).unwrap()), 1).unwrap();
+
+        let (uploads, clears) = f.take_pending_uploads();
+        assert!(clears.is_empty());
+        assert_eq!(uploads.len(), 1, "superseded SET and region upload must be purged");
+        match &uploads[0] {
+            UploadRequest::Texture { slot_id, bytes, .. } => {
+                assert_eq!(*slot_id, 60);
+                assert_eq!(bytes, &px2);
+            }
+            _ => panic!("expected single replacement Texture upload"),
+        }
+        assert!(!f.cas.lock().unwrap().exists(&h1), "superseded blob1 must not stay bound in CAS");
+    }
+
+    #[test]
+    fn disconnect_and_window_destroy_purge_pending_slot_uploads() {
+        let mut f = fixture();
+        let desc = TextureDesc { width: 4, height: 4, format: TextureFormat::Rgba8UnormSrgb };
+        let px = vec![0x33u8; 4 * 4 * 4];
+        let h = f.cas.lock().unwrap().store(&px);
+
+        // Path 1: window 0 SET + UPDATE_REGION + client disconnect (`forget_client_writes`).
+        let set1 = SlotSetPayload { slot_id: 71, hash: h, kind: SlotKind::Texture(desc) };
+        let reg1 = SlotUpdateRegionPayload {
+            slot_id: 71, dst_x: 0, dst_y: 0, width: 1, height: 1,
+            bytes: vec![0x44u8; 4],
+        };
+        f.dispatch(&msg(control::OP_SLOT_SET, 0, encode(&set1).unwrap()), 1).unwrap();
+        f.dispatch(&msg(control::OP_SLOT_UPDATE_REGION, 0, encode(&reg1).unwrap()), 1).unwrap();
+        f.forget_client_writes(1);
+
+        let (uploads, clears) = f.take_pending_uploads();
+        assert!(uploads.is_empty(), "disconnected client's pending uploads must be purged");
+        assert_eq!(clears, vec![71]);
+
+        // Path 2: owned window SET + UPDATE_REGION + OP_WINDOW_DESTROY before drain.
+        let create = WindowCreatePayload {
+            width: 64, height: 64, title: "".into(),
+            hints: WindowHints::default(),
+            parent_window_id: 0,
+        };
+        let out = f.dispatch(&msg(control::OP_WINDOW_CREATE, 0, encode(&create).unwrap()), 2).unwrap();
+        let win_id = decode::<u32>(&out[0].payload).unwrap();
+        let set2 = SlotSetPayload { slot_id: 72, hash: h, kind: SlotKind::Texture(desc) };
+        let reg2 = SlotUpdateRegionPayload {
+            slot_id: 72, dst_x: 0, dst_y: 0, width: 1, height: 1,
+            bytes: vec![0x55u8; 4],
+        };
+        f.dispatch(&msg(control::OP_SLOT_SET, win_id as u16, encode(&set2).unwrap()), 2).unwrap();
+        f.dispatch(&msg(control::OP_SLOT_UPDATE_REGION, win_id as u16, encode(&reg2).unwrap()), 2).unwrap();
+        f.dispatch(&msg(control::OP_WINDOW_DESTROY, 0, encode(&WindowDestroyPayload { window_id: win_id }).unwrap()), 2).unwrap();
+
+        let (uploads2, clears2) = f.take_pending_uploads();
+        assert!(uploads2.is_empty(), "destroyed window's pending uploads must be purged");
+        assert_eq!(clears2, vec![72]);
     }
 }
 

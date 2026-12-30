@@ -94,6 +94,11 @@ fn resolve_uid(uid: u32) -> Option<(String, String)> {
     }
 }
 
+/// Whether what `uid` posts is for Forum's person (alice).
+fn for_forums_person(uid: u32) -> bool {
+    resolve_uid(uid).is_some_and(|(o, _)| o == "alice" || o == SYSTEM_USER)
+}
+
 fn persona_of_uid(uid: u32) -> Option<String> {
     match uid {
         ALICE_WORK_CAL => Some("work".into()),
@@ -501,7 +506,7 @@ fn run_pure_model(seed: u64, steps: usize) {
 
             let exp = if by != FORUM_UID {
                 status::NOT_ALLOWED
-            } else if !model.history.iter().any(|n| n.id == id) {
+            } else if !model.history.iter().any(|n| n.id == id) || !for_forums_person(owner_uid) {
                 status::NOT_YOURS
             } else if !valid_act {
                 status::MALFORMED

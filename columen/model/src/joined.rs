@@ -126,8 +126,8 @@ const ROOM: usize = FULL + STEP_MOST - 1;
 pub const RECORD_FULL: usize = FULL;
 /// What a record has room for: the step that fills it may add more.
 pub const RECORD_ROOM: usize = ROOM;
-/// The most steps of a `Delete`, `Revoke` or `SetRoot` that the model
-/// follows one by one. A call with a larger budget that has not ended
+/// The most steps of a `Delete`, `Revoke`, `SetRoot` or
+/// `SetFaultEndpoint` that the model follows one by one. A call with a larger budget that has not ended
 /// by then is more than the model says anything about (`Internal`):
 /// taking the rest as one step would run past the step that fills the
 /// record, where the kernel stops.
@@ -220,6 +220,13 @@ pub enum KernelCall {
         src: SlotRef,
         dst: SlotRef,
         mask: Rights,
+    },
+    /// `Copy` with a badge.
+    Mint {
+        src: SlotRef,
+        dst: SlotRef,
+        mask: Rights,
+        badge: u64,
     },
     /// `Copy` that keeps the owner's right if the mask asks for it.
     CopyOwner {
@@ -505,6 +512,22 @@ pub enum KernelCall {
     ReadFaults {
         thread: SlotRef,
     },
+    /// `SchedContext.Consumed` (kernel spec §8.3).
+    Consumed {
+        sched: SlotRef,
+    },
+    /// `Reply.Meeting` (kernel spec §6.2c).
+    ReplyMeeting {
+        reply: SlotRef,
+    },
+    /// `Reply.Lost`.
+    ReplyLost {
+        reply: SlotRef,
+    },
+    /// `SchedControl.InterruptTime` of a core there is.
+    InterruptTime {
+        control: SlotRef,
+    },
     /// `Thread.Resume`.
     ResumeThread {
         thread: SlotRef,
@@ -522,12 +545,13 @@ pub enum KernelCall {
     /// `Thread.SetFaultEndpoint` (kernel spec §4.3a).
     SetFaultEndpoint {
         thread: SlotRef,
-        at: Option<SlotAddr>,
+        endpoint: Option<SlotRef>,
+        budget: u32,
     },
     /// `Thread.BindNotification` (kernel spec §6.3a).
     BindNotification {
         thread: SlotRef,
-        at: Option<SlotAddr>,
+        notification: Option<SlotRef>,
     },
     /// No call: the thread the core runs has faulted, and the kernel
     /// reports it or stops the thread.
@@ -542,10 +566,39 @@ pub enum KernelCall {
         thread: SlotRef,
         sched: SlotRef,
     },
+    /// `SchedControl.SetSecond` (kernel spec §8.4).
+    SetSecond {
+        /// The SchedControl capability.
+        control: SlotRef,
+        /// The SchedContext that names the other.
+        first: SlotRef,
+        /// The one it names from now on, or none.
+        second: Option<SlotRef>,
+    },
+    /// `SchedControl.SetNumber` (kernel spec §4.3c).
+    SetNumber {
+        /// The SchedControl capability.
+        control: SlotRef,
+        sched: SlotRef,
+        number: u64,
+    },
     /// Set (`Some`) or clear a thread's reserve.
     SetReserve {
         thread: SlotRef,
         sched: Option<SlotRef>,
+    },
+    /// `Thread.SetPriority`.
+    SetPriority {
+        thread: SlotRef,
+        level: u8,
+        authority: SlotRef,
+    },
+    /// `SchedControl.SetPriority`.
+    SetSchedPriority {
+        control: SlotRef,
+        sched: SlotRef,
+        level: u8,
+        most: u8,
     },
     /// `SchedControl.Configure`.
     Configure {
@@ -659,6 +712,17 @@ pub enum JoinStep {
         /// The vector, counted from the first that is open.
         vector: u8,
     },
+    /// A core that is not in the kernel takes the IOMMU's own
+    /// interrupt, and the kernel finds in the log that accesses of
+    /// these groups were refused. Whose they are is asked now: a
+    /// handler for a group's refused accesses that has gone since is
+    /// told nothing (kernel spec §7.5).
+    Refused {
+        /// The core.
+        core: usize,
+        /// A bit for each group.
+        groups: u64,
+    },
     /// A core serves the invalidation requests it has.
     Serve {
         /// The core.
@@ -740,6 +804,14 @@ pub enum JoinStep {
     /// have passed, at most [`crate::MOST_EXPIRED`] of them, and sets
     /// its timer again.
     Expire {
+        /// The core.
+        core: usize,
+    },
+    /// With queues: an interrupt of the core's timer that comes
+    /// before the count the timer is set for, or with none set: it
+    /// was on its way as the timer was set again. The core does what
+    /// it does at any.
+    Stray {
         /// The core.
         core: usize,
     },
@@ -890,6 +962,9 @@ pub struct JoinRules {
     /// call made earlier (the time of a thread that waits was moved
     /// to it) is told to set its timer again.
     pub tell_timer: bool,
+    /// With queues: a core that runs a thread below one that has
+    /// joined its queue is told to look (kernel spec §8.3).
+    pub tell_higher: bool,
 }
 
 impl JoinRules {
@@ -916,6 +991,7 @@ impl JoinRules {
         entry_waits: true,
         arm_own: true,
         tell_timer: true,
+        tell_higher: true,
     };
 }
 
@@ -1023,6 +1099,10 @@ pub enum JoinBroken {
     /// A core runs a thread by a budget, period or core that are its
     /// SchedContext's no longer, and has not been told.
     StaleBudget,
+    /// With queues: a core that is not in the kernel runs a thread,
+    /// one of a higher level that it could take is in its queue, and
+    /// nothing is on its way to tell the core.
+    Outranked,
 }
 
 /// How many threads with nowhere to run one look at a queue stops:
@@ -1080,6 +1160,9 @@ struct Record<const O: usize, const K: usize> {
     asked_iommu: bool,
     /// What the call returns when the wait is over.
     then: Progress,
+    /// The count from which on its core's wait has yet to be counted:
+    /// the one at which it was posted, or the last count since.
+    at: u64,
     /// Which record this is, of all that were ever posted.
     serial: u64,
 }
@@ -1328,11 +1411,20 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     since: [u64; K],
     /// Of the time since then, the counts that are not the thread's.
     uncounted: [u64; K],
+    /// And of the time since then, the counts for which the core
+    /// waited for the others in calls that are over (review finding
+    /// C-SC-14).
+    waited: [u64; K],
     /// For each core, the SchedContext with a budget that it read
     /// when it took the thread it runs, by object and birth stamp:
     /// what it charges. Kept until the core has counted after it
     /// stopped running the thread.
     counting: [Option<(ObjId, u64)>; K],
+    /// And the time that owes what the core charges there, if that is
+    /// the reserve of a server that goes on with a call cut from it
+    /// (kernel spec §6.2e): as the thread's words said when the
+    /// core last counted.
+    cut_for: [Option<(ObjId, u64)>; K],
     /// With queues: how many threads the last step stopped for having
     /// nowhere to run.
     stood_down: u8,
@@ -1395,8 +1487,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             armed: [None; K],
             retime: [false; K],
             since: [0; K],
+            waited: [0; K],
             uncounted: [0; K],
             counting: [None; K],
+            cut_for: [None; K],
             stood_down: 0,
         }
     }
@@ -1450,6 +1544,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.told.get(core).copied().unwrap_or(false)
     }
 
+    /// In how many steps of its own a core that was told to look has
+    /// looked: it goes to sleep if it was about to, and takes the
+    /// interrupt. Nought for one that was not told; `None` if it can
+    /// make neither step, or has them behind it and is still told: a
+    /// core that never hears, which [`Joined::check`] excuses for as
+    /// long as it is told.
+    #[must_use]
+    pub fn hears_in(&self, core: usize) -> Option<usize> {
+        let mut m = self.clone();
+        for steps in 0..=2 {
+            if !m.is_told(core) {
+                return Some(steps);
+            }
+            let next = if m.is_idle(core) && !m.is_halted(core) {
+                JoinStep::Halt { core }
+            } else {
+                JoinStep::Serve { core }
+            };
+            m.step(next).ok()?;
+        }
+        None
+    }
+
     /// From here on one `Retype` zeroes at most `bytes`, as
     /// [`State::with_zero_step`] has it for a state alone.
     ///
@@ -1461,6 +1578,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         self.caps.zero_step = bytes;
         Ok(())
+    }
+
+    /// [`State::owe_at_most`] of the state.
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.caps.owe_at_most(counts);
     }
 
     /// The capability state.
@@ -1815,6 +1937,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 dst,
             } => caps.retype_step(untyped, kind, size_bits, &[dst]),
             KernelCall::Copy { src, dst, mask } => done(caps.copy(src, dst, mask)),
+            KernelCall::Mint {
+                src,
+                dst,
+                mask,
+                badge,
+            } => done(caps.mint(src, dst, mask, badge)),
             KernelCall::CopyOwner { src, dst, mask } => done(caps.copy_owner(src, dst, mask)),
             KernelCall::MakeDomain {
                 untyped,
@@ -1967,8 +2095,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 done(caps.reply_from(from, reply, item.as_slice()).map(|_| ()))
             }
             KernelCall::SendNow { via, budget, long } => {
-                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
-                caps.send_from(from, via, &[], budget)
+                if long && by.is_none() {
+                    return Err(Error::NotConfigured);
+                }
+                caps.send_from((by, long), via, &[], budget)
             }
             KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
             // The thread's own state, then the capability it names
@@ -1977,7 +2107,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let sender = by.ok_or(Error::NotConfigured)?;
                 let root = caps.thread_root(sender).ok_or(Error::NotConfigured)?;
                 let via = caps.resolve(root, via, Reach::Use)?;
-                caps.send_from(long.then_some(sender), via, &[], budget)
+                caps.send_from((Some(sender), long), via, &[], budget)
             }
             KernelCall::SignalBy { at } => {
                 let signaller = by.ok_or(Error::NotConfigured)?;
@@ -2023,13 +2153,22 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 done(caps.write_registers(thread).map(|_| ()))
             }
             KernelCall::ReadFaults { thread } => done(caps.read_faults(thread).map(|_| ())),
+            KernelCall::Consumed { sched } => done(caps.consumed(sched).map(|_| ())),
+            KernelCall::ReplyMeeting { reply } => done(caps.reply_meeting(reply).map(|_| ())),
+            KernelCall::ReplyLost { reply } => done(caps.reply_lost(reply).map(|_| ())),
+            KernelCall::InterruptTime { control } => done(caps.may_ask_interrupts(control)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
-            KernelCall::SetFaultEndpoint { thread, at } => {
-                done(caps.set_fault_endpoint(thread, at))
-            }
-            KernelCall::BindNotification { thread, at } => done(caps.bind_notification(thread, at)),
+            KernelCall::SetFaultEndpoint {
+                thread,
+                endpoint,
+                budget,
+            } => caps.set_fault_endpoint(thread, endpoint, budget),
+            KernelCall::BindNotification {
+                thread,
+                notification,
+            } => done(caps.bind_notification(thread, notification)),
             KernelCall::Faulted { budget } => {
                 let thread = by.ok_or(Error::NotConfigured)?;
                 caps.faulted(thread, budget)
@@ -2039,6 +2178,27 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
+            KernelCall::SetSecond {
+                control,
+                first,
+                second,
+            } => done(caps.set_second(control, first, second)),
+            KernelCall::SetNumber {
+                control,
+                sched,
+                number,
+            } => done(caps.set_number(control, sched, number)),
+            KernelCall::SetPriority {
+                thread,
+                level,
+                authority,
+            } => done(caps.set_priority(thread, level, authority)),
+            KernelCall::SetSchedPriority {
+                control,
+                sched,
+                level,
+                most,
+            } => done(caps.set_sched_priority(control, sched, level, most)),
             KernelCall::Configure {
                 control,
                 sched,
@@ -2096,7 +2256,22 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // record or for the queue; the core looks at both.
             JoinStep::Serve { core } => match idle(self, core)? {
                 Idle::Set => return Err(JoinError::NotEnabled),
-                Idle::Awake => (Some(core), self.step_as_told(step)?),
+                Idle::Awake => {
+                    let served = self.step_as_told(step);
+                    let told = self.told.get_mut(core).ok_or(JoinError::Internal)?;
+                    let told = core::mem::take(told);
+                    if served.is_err() {
+                        if !told {
+                            return served;
+                        }
+                        // It came for a thread that has gone since,
+                        // or that the core has taken already.
+                        if !self.outranked(core) {
+                            return Ok(JoinOutcome::Stepped);
+                        }
+                    }
+                    (Some(core), JoinOutcome::Stepped)
+                }
                 Idle::Halted => {
                     let served = self.step_as_told(step);
                     if served.is_err() && !self.is_told(core) {
@@ -2109,16 +2284,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             },
             // A device's interrupt ends a halt as well, and the core
             // looks at its queue when it has seen to it.
-            JoinStep::Arrive { core, .. } => match idle(self, core)? {
-                Idle::Set => return Err(JoinError::NotEnabled),
-                Idle::Awake => (Some(core), self.step_as_told(step)?),
-                Idle::Halted => {
-                    let arrived = self.step_as_told(step)?;
-                    *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
-                    *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
-                    (Some(core), arrived)
+            JoinStep::Arrive { core, .. } | JoinStep::Refused { core, .. } => {
+                match idle(self, core)? {
+                    Idle::Set => return Err(JoinError::NotEnabled),
+                    Idle::Awake => (Some(core), self.step_as_told(step)?),
+                    Idle::Halted => {
+                        let arrived = self.step_as_told(step)?;
+                        *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
+                        *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
+                        (Some(core), arrived)
+                    }
                 }
-            },
+            }
             JoinStep::Call { core, .. }
             | JoinStep::Touch { core, .. }
             | JoinStep::Resume { core }
@@ -2136,18 +2313,21 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // The timer's interrupt, and the one that has the timer
             // set again, end a halt like any other; neither is taken
             // between the idle word and the halt.
-            JoinStep::Expire { core } | JoinStep::Retime { core } => {
+            JoinStep::Expire { core } | JoinStep::Stray { core } | JoinStep::Retime { core } => {
                 let at = idle(self, core)?;
                 let due = match step {
                     JoinStep::Expire { .. } => {
                         self.armed(core).is_some_and(|a| a <= self.caps.now())
+                    }
+                    JoinStep::Stray { .. } => {
+                        core < K && self.armed(core).is_none_or(|a| a > self.caps.now())
                     }
                     _ => self.is_retimed(core),
                 };
                 if at == Idle::Set || !due || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
-                if matches!(step, JoinStep::Expire { .. }) {
+                if matches!(step, JoinStep::Expire { .. } | JoinStep::Stray { .. }) {
                     let mine = u8::try_from(core).map_err(|_| JoinError::Internal)?;
                     self.caps.expire(mine).map_err(|_| JoinError::Internal)?;
                     // It has fired: it fires again only when set.
@@ -2156,9 +2336,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     // lent: the thread that ran on it runs on this
                     // core, where the lender's deadline is kept, and
                     // the core stops running it there and then
-                    // (kernel spec §6.2, review finding C-L-1).
+                    // (kernel spec §6.2, review finding C-L-1). So does
+                    // a thread whose top table was taken, as at a call
+                    // of its own (C-FW-3).
+                    let reload = self.rules.reload_roots;
                     let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
-                    if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                    if run.is_some_and(|r| {
+                        !Self::runs(&self.caps, r) || (reload && !Self::rooted(&self.caps, r))
+                    }) {
                         *run = None;
                     }
                 }
@@ -2179,6 +2364,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // the core as by `Yield`. A touch of memory is no entry, and
         // a core that waits in a call counts when it leaves.
         let entered = !matches!(step, JoinStep::Touch { .. } | JoinStep::CachedTouch { .. });
+        let mut ended_on = None;
         // A core in a call of its own that stopped running its
         // thread in this step counts here too: the rest of its call
         // is no thread's time (review finding C-B-6).
@@ -2186,6 +2372,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             ran.get(c).copied().flatten().is_some()
                 && self.running.get(c).copied().flatten().is_none()
         };
+        // The time the core ran on: whoever has it at the end of the
+        // step goes on with the core's turn (kernel spec §8.3), but
+        // for a thread that gave its turn up or whose budget ended.
+        let yields = matches!(step, JoinStep::Yield { .. }) && outcome == JoinOutcome::Stepped;
+        let mut turn = core
+            .filter(|_| !yields)
+            .and_then(|c| ran.get(c).copied().flatten()?.sched);
         if let Some(core) = core.filter(|c| entered && (!self.is_waiting(*c) || stood_down(*c))) {
             let counting = self.counting.get(core).copied().flatten();
             if let Some((sched, born)) = counting {
@@ -2195,21 +2388,41 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let used = now.saturating_sub(*since).saturating_sub(*spent);
                 *since = now;
                 *spent = 0;
+                // What the call waited is the thread's own doing, also
+                // what it has waited by now of a wait that goes on.
+                let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
+                let record = self.records.get_mut(core).and_then(Option::as_mut);
+                let still = record.map_or(0, |r| {
+                    let more = now.saturating_sub(r.at);
+                    r.at = now;
+                    more
+                });
+                let own = waited.saturating_add(still);
+                *waited = 0;
                 let ended = self
                     .caps
-                    .charge_context(sched, born, used)
+                    .charge_context(sched, born, (used, own))
                     .map_err(|_| JoinError::Internal)?;
+                if let Some(owner) = self.cut_for.get(core).copied().flatten() {
+                    self.caps
+                        .owes_for_cut(owner, (sched, born), used)
+                        .map_err(|_| JoinError::Internal)?;
+                }
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 if ended {
                     *run = None;
+                    turn = None;
+                    ended_on = Some((sched, born));
                 }
+                let goes_on = run.and_then(|r| self.caps.cut_for(r.thread, (sched, born)));
+                *self.cut_for.get_mut(core).ok_or(JoinError::Internal)? = goes_on;
                 if run.is_none() {
                     *self.counting.get_mut(core).ok_or(JoinError::Internal)? = None;
                 }
             }
         }
         // A thread a core stopped running joins behind whatever the
-        // step made ready.
+        // step made ready, if it does not go on with the turn.
         for (core, was) in ran.iter().enumerate() {
             let Some(was) = was else { continue };
             let still = self.running.get(core).copied().flatten();
@@ -2222,7 +2435,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
         }
-        self.settle(core, &fpu, entered)?;
+        // The same for the thread that has the time whose budget
+        // ended, where that is another by now.
+        if let Some(t) = ended_on.and_then(|on| self.caps.holder_of(on)) {
+            self.caps.left_core(t).map_err(|_| JoinError::Internal)?;
+        }
+        self.settle(core, &fpu, entered, turn)?;
         Ok(outcome)
     }
 
@@ -2235,14 +2453,28 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         actor: Option<usize>,
         before: &[Option<(ObjId, u64)>; K],
         entered: bool,
+        turn: Option<(ObjId, u64)>,
     ) -> Result<(), JoinError> {
-        let mut gained = self.make_ready()?;
+        let turn = actor.zip(turn);
+        let mut gained = self.make_ready(turn)?;
         // Whether the core was in the kernel: for what it did, or to
         // look at its queue after touching memory with nothing to
         // run.
         let mut entered = entered;
         if let Some(core) = actor {
             let awake = self.idle.get(core).is_some_and(|i| *i == Idle::Awake);
+            // One of a higher level takes the core at once. The thread
+            // that is put off has not ended its turn.
+            if awake && entered && !self.is_waiting(core) && self.outranked(core) {
+                let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                let run = run.take().ok_or(JoinError::Internal)?;
+                *self.counting.get_mut(core).ok_or(JoinError::Internal)? = None;
+                *self.cut_for.get_mut(core).ok_or(JoinError::Internal)? = None;
+                self.caps
+                    .left_core(run.thread)
+                    .map_err(|_| JoinError::Internal)?;
+                self.make_ready(run.sched.map(|on| (core, on)))?;
+            }
             let runs = self.running.get(core).is_some_and(Option::is_some);
             if awake && !runs && !self.is_waiting(core) {
                 self.take(core)?;
@@ -2271,7 +2503,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         for core in 0..K {
             let bit = u32::try_from(core).ok().and_then(|c| 1u64.checked_shl(c));
             let has = bit.is_some_and(|bit| gained & bit != 0);
-            if has && self.rules.tell_idle && self.is_idle(core) {
+            // A core that waits in a call looks when it leaves it.
+            let higher = self.rules.tell_higher && self.outranked(core) && !self.is_waiting(core);
+            if (has && self.rules.tell_idle && self.is_idle(core)) || higher {
                 *self.told.get_mut(core).ok_or(JoinError::Internal)? = true;
             }
         }
@@ -2280,7 +2514,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // entry, and sets nothing) (one that stays, waiting in its call for
         // the others, sets it when that is over); another whose
         // earliest deadline this step made earlier is told, and sets
-        // its own when it hears.
+        // its own when it hears, unless it waits in a call as well.
         for core in 0..K {
             let want = self.wants(core);
             let stays = self.is_waiting(core);
@@ -2289,7 +2523,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if self.rules.arm_own && !stays {
                     *armed = want;
                 }
-            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a)) && self.rules.tell_timer {
+            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a))
+                && !stays
+                && self.rules.tell_timer
+            {
                 *self.retime.get_mut(core).ok_or(JoinError::Internal)? = true;
             }
         }
@@ -2297,21 +2534,45 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     }
 
     /// The threads that can run and that no core runs join their
-    /// queues. Returns the cores whose queues gained one, a bit each.
-    fn make_ready(&mut self) -> Result<u64, JoinError> {
+    /// queues; the one that has the time of a core's `turn` at the front
+    /// of its level, if it is that core's queue. Returns the cores
+    /// whose queues gained one, a bit each.
+    fn make_ready(&mut self, turn: Option<(usize, (ObjId, u64))>) -> Result<u64, JoinError> {
         let running = self.running;
         let runs = |t: ObjId| running.iter().flatten().any(|r| r.thread == t);
-        self.caps.make_ready(runs).map_err(|_| JoinError::Internal)
+        let keeps =
+            turn.and_then(|(core, on)| Some((u8::try_from(core).ok()?, self.caps.holder_of(on)?)));
+        self.caps
+            .make_ready(runs, keeps)
+            .map_err(|_| JoinError::Internal)
+    }
+
+    /// The thread the core takes next: the first of its queue, passing
+    /// over one whose registers are still on the core it last ran on,
+    /// which tells this one when it has saved them.
+    fn next_of(&self, core: usize) -> Option<ObjId> {
+        let mine = u8::try_from(core).ok()?;
+        self.caps.first_of(mine, |t| {
+            let mut elsewhere = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
+            !elsewhere.any(|(_, f)| f.is_some_and(|(owner, _)| owner == t))
+        })
+    }
+
+    /// Whether the core runs a thread below the one it would take.
+    fn outranked(&self, core: usize) -> bool {
+        let level = |t: ObjId| self.caps.priority_of(t).map(|(level, _)| level);
+        let run = self.running.get(core).copied().flatten();
+        run.zip(self.next_of(core))
+            .is_some_and(|(r, next)| level(r.thread) < level(next))
     }
 
     /// A core that runs nothing looks at its queue.
     fn take(&mut self, core: usize) -> Result<(), JoinError> {
-        let mine = u8::try_from(core).map_err(|_| JoinError::Internal)?;
         // A thread with nowhere to run (no address space, or one with
         // no top table) is stopped where it would have run; the next
         // is looked at. Each look takes one thread out of the queue.
         for _ in 0..=O {
-            let Some(t) = self.caps.head_of(mine) else {
+            let Some(t) = self.next_of(core) else {
                 break;
             };
             // Enough for one hold of the lock: the core stays as it
@@ -2319,6 +2580,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if self.rules.bounded_take && self.stood_down >= MOST_STOOD_DOWN {
                 return Ok(());
             }
+            // One that owes turns of its level lets the others there
+            // go first.
+            let fpu = self.fpu;
+            let may = |t: ObjId| {
+                let mut elsewhere = fpu.iter().enumerate().filter(|(k, _)| *k != core);
+                !elsewhere.any(|(_, f)| f.is_some_and(|(owner, _)| owner == t))
+            };
+            let whose = self.caps.whose_turn(t, may);
+            let whose = whose.map_err(|_| JoinError::Internal)?;
+            self.make_ready(None)?;
+            let Some(t) = whose else {
+                return Ok(());
+            };
             let root = self
                 .caps
                 .thread_space(t)
@@ -2327,20 +2601,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if root.is_none() {
                 self.caps.stand_down(t).map_err(|_| JoinError::Internal)?;
                 self.stood_down = self.stood_down.saturating_add(1);
-                self.make_ready()?;
+                self.make_ready(None)?;
                 continue;
-            }
-            // Its registers are still on the core it last ran on:
-            // that core tells this one when it has saved them.
-            let mut elsewhere = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
-            if elsewhere.any(|(_, f)| f.is_some_and(|(owner, _)| owner == t)) {
-                break;
             }
             self.run_thread(core, t)?;
             // How its last wait ended is in its registers now, which
             // are this core's: it is delivered once.
             self.caps.deliver(t).map_err(|_| JoinError::Internal)?;
-            self.make_ready()?;
+            self.make_ready(None)?;
             return Ok(());
         }
         *self.fpu.get_mut(core).ok_or(JoinError::Internal)? = None;
@@ -2397,8 +2665,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
         *self.uncounted.get_mut(core).ok_or(JoinError::Internal)? = 0;
+        *self.waited.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
             run.time.map(|(sched, born, ..)| (sched, born));
+        *self.cut_for.get_mut(core).ok_or(JoinError::Internal)? = run
+            .time
+            .and_then(|(sched, born, ..)| self.caps.cut_for(t, (sched, born)));
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
         // The registers of whatever ran here before are saved to
         // its thread, and this thread's are loaded.
@@ -2412,6 +2684,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             JoinStep::Take { .. }
             | JoinStep::Halt { .. }
             | JoinStep::Expire { .. }
+            | JoinStep::Stray { .. }
             | JoinStep::Retime { .. } => Err(JoinError::NotEnabled),
             JoinStep::Advance { to } => {
                 self.caps.advance(to).map_err(|_| JoinError::NotEnabled)?;
@@ -2514,10 +2787,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
-                match self.running.get_mut(core).and_then(Option::take) {
-                    Some(_) => Ok(JoinOutcome::Stepped),
-                    None => Err(JoinError::NotEnabled),
-                }
+                let run = self.running.get_mut(core).and_then(Option::take);
+                let r = run.ok_or(JoinError::NotEnabled)?;
+                // A thread that was stopped yielded nothing, as it
+                // made no call: it goes from the core for having been
+                // stopped, its turn still its own, and yields when it
+                // next runs (review finding C-FW-1).
+                let stopped = !Self::runs(&self.caps, r)
+                    || (self.rules.reload_roots && !Self::rooted(&self.caps, r));
+                Ok(if stopped {
+                    JoinOutcome::Fault
+                } else {
+                    JoinOutcome::Stepped
+                })
             }
             JoinStep::Touch { core, slot } => {
                 if core >= K || self.is_waiting(core) {
@@ -2605,7 +2887,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Fire { group, index } => {
-                let Some(handler) = self.caps.handler_for(group, index) else {
+                // A device can name no index beyond its table.
+                let named = Some(index).filter(|i| *i < crate::irq::ENTRIES);
+                let Some(handler) = named.and_then(|i| self.caps.handler_for(group, i)) else {
                     return Err(JoinError::NotEnabled);
                 };
                 let irq = self.caps.irq_of(handler).ok_or(JoinError::Internal)?;
@@ -2669,6 +2953,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let delivers = self.caps.handler_delivers(handler);
                 if bound && delivers {
                     self.caps.arrive(handler).map_err(|_| JoinError::Internal)?;
+                }
+                Ok(JoinOutcome::Stepped)
+            }
+            JoinStep::Refused { core, groups } => {
+                if core >= K || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                for group in 0..64u16 {
+                    if groups & 1u64 << group != 0 {
+                        self.caps.refused(group).map_err(|_| JoinError::Internal)?;
+                    }
                 }
                 Ok(JoinOutcome::Stepped)
             }
@@ -2770,6 +3065,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Err(JoinError::NotEnabled);
                 };
                 *place = None;
+                let now = self.caps.now();
+                let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
+                *waited = waited.saturating_add(now.saturating_sub(record.at));
                 if self.rules.hold_frames {
                     for m in record.mappings.iter().flatten() {
                         self.caps.let_go(m.frame).map_err(|_| JoinError::Internal)?;
@@ -2843,6 +3141,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let Some(irq) = o.irq.filter(|_| o.kind == Some(Kind::IrqHandler)) else {
                 continue;
             };
+            // One for refused accesses has no vector.
+            if irq.of_refusals() {
+                continue;
+            }
             let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
             let Some(row) = self.slots.get_mut(usize::from(irq.core)) else {
                 continue;
@@ -3000,8 +3302,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// Run the call on a copy, a step at a time, and write the record
     /// as the kernel does (columen-core.md §4c): each step adds what it
     /// takes away, what the call has named so far counts like a record
-    /// some party has yet to answer, and a `Delete`, `Revoke` or
-    /// `SetRoot` stops after the step that fills the record. Any other
+    /// some party has yet to answer, and a `Delete`, `Revoke`,
+    /// `SetRoot` or `SetFaultEndpoint` stops after the step that fills
+    /// the record. Any other
     /// call is one step and must fit.
     fn attempt(
         &self,
@@ -3017,12 +3320,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 cnode,
                 budget: b,
             }),
+            KernelCall::SetFaultEndpoint {
+                thread, endpoint, ..
+            } => Some(KernelCall::SetFaultEndpoint {
+                thread,
+                endpoint,
+                budget: b,
+            }),
             _ => None,
         };
         let budget = match call {
             KernelCall::Delete { budget, .. }
             | KernelCall::Revoke { budget, .. }
-            | KernelCall::SetRoot { budget, .. } => budget,
+            | KernelCall::SetRoot { budget, .. }
+            | KernelCall::SetFaultEndpoint { budget, .. } => budget,
             _ => 0,
         };
         let mut named = Naming::EMPTY;
@@ -3270,7 +3581,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if records.any(|r| {
                     let group = usize::from(irq.group);
                     (entry && ((r.iommu && r.names_group(group)) || r.unbinds_in(group)))
-                        || (waits && r.keeps_vector(irq.core, irq.vector))
+                        || (waits && !irq.of_refusals() && r.keeps_vector(irq.core, irq.vector))
                 }) {
                     return Ok(JoinOutcome::Busy);
                 }
@@ -3620,6 +3931,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 irq_groups |= 1u64
                     .checked_shl(u32::from(irq.group))
                     .ok_or(JoinError::Internal)?;
+                if irq.of_refusals() {
+                    continue;
+                }
                 if let Some(bits) = vectors.get_mut(usize::from(irq.core)) {
                     *bits |= 1u8
                         .checked_shl(u32::from(irq.vector))
@@ -3679,21 +3993,25 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if runs || self.fpu.get(core).is_some_and(Option::is_some) {
                 return Err(JoinBroken::IdleBusy);
             }
-            let Some(head) = u8::try_from(core).ok().and_then(|c| self.caps.head_of(c)) else {
+            if self.next_of(core).is_none() {
                 continue;
-            };
+            }
             // Something is on its way to end the halt: the interrupt
-            // for the queue, the one for a record, or the core that
-            // still has the head's registers, which tells this one
-            // when it lets them go.
+            // for the queue or the one for a record.
             let record = self
                 .records
                 .iter()
                 .flatten()
                 .any(|r| r.waiting.get(core).copied() == Some(true));
-            let elsewhere = self.fpu.iter().flatten().any(|(owner, _)| *owner == head);
-            if !self.is_told(core) && !record && !elsewhere {
+            if !self.is_told(core) && !record {
                 return Err(JoinBroken::LostWakeUp);
+            }
+        }
+        // Outside the kernel no core runs a thread below one it could
+        // take instead, unless it is about to hear.
+        for core in 0..K {
+            if self.outranked(core) && !self.is_told(core) && !self.is_waiting(core) {
+                return Err(JoinBroken::Outranked);
             }
         }
         // A timer that is set early only costs an interrupt; one set
@@ -3717,6 +4035,31 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let slice = caps.slice_of(sched)?;
         let core = caps.objs.get(usize::from(sched.0))?.core;
         Some((sched, born, slice, core))
+    }
+
+    /// What `SchedContext.Consumed` says of this SchedContext now
+    /// ([`State::consumed`]): with what the threads that cores run on
+    /// it have used since those cores last counted.
+    #[must_use]
+    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64, u64, Option<bool>)> {
+        let born = self.caps.objs.get(usize::from(sched.0))?.born;
+        let (ran, emptied) = self.caps.ran_on(sched)?;
+        let since: u64 = (0..K)
+            .filter(|c| self.counting.get(*c).copied().flatten() == Some((sched, born)))
+            .map(|c| {
+                let since = self.since.get(c).copied().unwrap_or(0);
+                let time = self.caps.now().saturating_sub(since);
+                time.saturating_sub(self.uncounted(c))
+            })
+            .sum();
+        let left = self.caps.left_of(sched).unwrap_or(0);
+        Some((
+            ran.saturating_add(since),
+            left.saturating_sub(since),
+            emptied,
+            self.caps.forgiven_on(sched)?,
+            self.caps.second_of(sched).map(|(_, first, _)| first),
+        ))
     }
 
     /// Of the time since the core last counted, the counts that are
@@ -3930,6 +4273,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             iommu: device && self.rules.iommu_answers,
             asked_iommu: device && self.rules.iommu_answers,
             then,
+            at: self.caps.now(),
             serial: self.posted,
         };
         for held in self.tlbs.get_mut(core).ok_or(JoinError::Internal)? {
@@ -3983,6 +4327,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let Some(irq) = o.irq.filter(|_| o.kind == Some(Kind::IrqHandler)) else {
                 continue;
             };
+            if irq.of_refusals() {
+                continue;
+            }
             let Some(row) = self.slots.get(usize::from(irq.core)) else {
                 continue;
             };

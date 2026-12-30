@@ -26,6 +26,7 @@ pub mod lock;
 pub mod memory;
 pub mod paging;
 pub mod pci;
+pub mod ports;
 pub mod ram;
 pub mod registers;
 pub mod start;

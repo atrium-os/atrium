@@ -14,7 +14,7 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::RawFd;
 
@@ -49,7 +49,8 @@ pub fn lock_registry(path: &str) -> io::Result<std::fs::File> {
 /// Allocate a dedicated uid for a new app launch: the lowest uid ≥
 /// [`APP_UID_BASE`] that is neither bound in the registry nor already a host
 /// account other than an app account. Portcullis calls this, then
-/// [`register`]s the binding.
+/// [`register`]s the binding. A binding is never taken back, so one uid is one
+/// person's one app for good and is not used again after a sign-out or removal.
 ///
 /// The second rule matters: system daemons (`_memoryd` 50090, `_memfed`
 /// 50091, `_ostiarius` 50093, `_stoad` 50094) have uids inside this range.
@@ -234,6 +235,8 @@ pub fn valid_persona(name: &str) -> bool {
 #[derive(Default)]
 pub struct AppRegistry {
     map: HashMap<u32, Entry>,
+    /// Uids that lines give to more than one person ([`AppRegistry::person`]).
+    disputed: HashSet<u32>,
 }
 
 #[inline]
@@ -275,7 +278,8 @@ impl AppRegistry {
     /// publisher must not read as "unsigned", and one with a garbled persona
     /// must not read as Personal. A session component has no persona.
     pub fn parse(text: &str) -> AppRegistry {
-        let mut map = HashMap::new();
+        let mut map: HashMap<u32, Entry> = HashMap::new();
+        let mut disputed = HashSet::new();
         'lines: for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -316,12 +320,15 @@ impl AppRegistry {
                 }
                 if uid.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(uid) = uid.parse::<u32>() {
+                        if map.get(&uid).is_some_and(|e| e.user != user) {
+                            disputed.insert(uid);
+                        }
                         map.insert(uid, Entry { user: user.to_string(), app_id: app.to_string(), publisher, session, persona, document });
                     }
                 }
             }
         }
-        AppRegistry { map }
+        AppRegistry { map, disputed }
     }
 
     /// Read the registry file. A missing file is an empty registry (no app
@@ -422,10 +429,30 @@ impl AppRegistry {
         v
     }
 
+    /// Every uid with the person it runs for, session components included.
+    /// A [`disputed`](Self::disputed) one is nobody's, so it isn't here.
+    pub fn people(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.map.iter().filter(|(uid, _)| !self.disputed(**uid)).map(|(uid, e)| (*uid, e.user.as_str()))
+    }
+
+    /// Whether lines give `uid` to more than one person. A uid stays bound
+    /// for good ([`allocate`]), so the file is wrong, and none of them may
+    /// be taken for its person.
+    pub fn disputed(&self, uid: u32) -> bool {
+        self.disputed.contains(&uid)
+    }
+
     /// Whether `uid` is a declared session component portcullisd launched
     /// (see [`register_session`]).
     pub fn is_session(&self, uid: u32) -> bool {
         self.map.get(&uid).is_some_and(|e| e.session)
+    }
+
+    /// The person whose session component `component_id` runs as `uid`. An
+    /// app installed under the same id is never one, nor is a
+    /// [`disputed`](Self::disputed) uid.
+    pub fn person_of_component(&self, uid: u32, component_id: &str) -> Option<&str> {
+        self.map.get(&uid).filter(|e| !self.disputed(uid) && e.session && e.app_id == component_id).map(|e| e.user.as_str())
     }
 
     /// The session-component uid bound to `(user, component_id)`, if any.
@@ -1278,6 +1305,15 @@ mod tests {
         let line = "100003 bob org.atrium.editor\n";
         let r = AppRegistry::parse(line);
         assert_eq!(r.resolve(100003), Some(("bob", "org.atrium.editor")));
+    }
+
+    #[test]
+    fn a_uid_given_to_two_people_is_nobodys() {
+        let r = AppRegistry::parse("50001 ana org.x.a\n50002 ana org.x.b\n50001 ben org.x.a\n50002 ana org.x.b\n");
+        assert!(r.disputed(50001) && !r.disputed(50002));
+        assert_eq!(r.people().collect::<Vec<_>>(), [(50002, "ana")]);
+        let r = AppRegistry::parse("50001 ana org.x.shelf session\n50001 ben org.x.shelf session\n50002 ana org.x.shelf session\n");
+        assert_eq!((r.person_of_component(50001, "org.x.shelf"), r.person_of_component(50002, "org.x.shelf")), (None, Some("ana")));
     }
 
     /// Review 2026-11-24 (H4): one non-UTF-8 byte used to empty the whole

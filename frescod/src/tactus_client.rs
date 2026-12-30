@@ -29,6 +29,7 @@
 //! only peer on that socket (its directory is _tactus:_frescod 0750).
 
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,6 +39,14 @@ use fresco_protocol::{control, scroll_phase};
 use tactus::wire::{self, Axis, GestureKind, Message, Phase};
 
 pub const DEFAULT_SOCKET: &str = "/atrium/sockets/tactus/tactus.sock";
+
+/// A pointing device has moved the pointer since frescod started.
+static POINTER_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether there is a pointer to draw: not before a mouse or touchpad moves it.
+pub fn pointer_seen() -> bool {
+    POINTER_SEEN.load(Ordering::Relaxed)
+}
 
 /// tactusd's socket.
 pub fn socket() -> String {
@@ -714,6 +723,7 @@ impl Seat {
             return;
         }
         g.cursor = (x, y);
+        POINTER_SEEN.store(true, Ordering::Relaxed);
         let (target, (lx, ly)) = g.pointer_target(x, y);
         let _ = sink.send(DisplayEvent::InputPointerMotion { window_id: target as u32, x: lx, y: ly });
     }
@@ -802,15 +812,16 @@ mod tests {
     #[test]
     fn gamepads_follow_focus() {
         let comp = Arc::new(Mutex::new(Compositor::new()));
+        // Numbers of its own: the socket tests drop the grants of clients 1, 2, ...
         let (a, b) = {
             let mut g = comp.lock().unwrap();
-            let a = g.create(1, (100, 100));
-            let b = g.create(2, (100, 100));
+            let a = g.create(201, (100, 100));
+            let b = g.create(202, (100, 100));
             g.set_focus_no_raise(Some(a));
             (u32::from(a), u32::from(b))
         };
-        crate::caps::set(1, crate::caps::Caps::GAMEPAD);
-        crate::caps::set(2, crate::caps::Caps::GAMEPAD);
+        crate::caps::set(201, crate::caps::Caps::GAMEPAD);
+        crate::caps::set(202, crate::caps::Caps::GAMEPAD);
         let (tx, rx) = channel();
         let mut seat = Seat::default();
         let ev = |rx: &std::sync::mpsc::Receiver<DisplayEvent>| -> Vec<(u32, u16, u32, i32)> {

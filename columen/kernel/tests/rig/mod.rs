@@ -44,6 +44,8 @@ pub struct Memory {
     /// From this address on, a word nobody wrote reads as [`LEFT`]
     /// and not as zero: free memory is whatever the firmware left.
     pub left_from: Rc<Cell<Option<u64>>>,
+    /// How many words were read so far.
+    pub loads: Rc<Cell<u64>>,
 }
 
 /// What a word reads as that the firmware used and nobody wrote
@@ -53,6 +55,7 @@ pub const LEFT: u64 = 0xdead_beef_dead_beef;
 impl Words for Memory {
     fn load(&self, at: u64) -> u64 {
         assert_eq!(at % 8, 0);
+        self.loads.set(self.loads.get() + 1);
         let unwritten = match self.left_from.get() {
             Some(from) if at >= from => LEFT,
             _ => 0,
@@ -157,6 +160,10 @@ pub const UNIT_STATUS: u64 = 0x2020;
 pub const UNIT_HEAD: u64 = 0x2000;
 pub const UNIT_TAIL: u64 = 0x2008;
 
+/// Where in the configuration space of a unit's own function its
+/// message is.
+pub const UNIT_MESSAGE: u64 = 0x64;
+
 impl Wires {
     pub fn config(&self, at: u64, bytes: &[u8]) {
         let mut m = self.model.borrow_mut();
@@ -179,6 +186,14 @@ impl Wires {
         self.config(at + 0x0a, &class.to_le_bytes());
         self.config(at + 0x0e, &[header, 0]);
         self.config(at + 0x34, &[0, 0]);
+        // An IOMMU's own has its message, off, as the firmware
+        // leaves it.
+        if class == 0x0806 {
+            self.config(at + 6, &[0x10, 0]);
+            self.config(at + 0x34, &[0x64, 0]);
+            self.config(at + UNIT_MESSAGE, &[0x05, 0, 0x80, 0]);
+            self.config(at + UNIT_MESSAGE + 4, &[0; 12]);
+        }
     }
     pub fn get(&self, at: u64, n: u8) -> u64 {
         let stores = self.memory.stores.borrow().len();
@@ -369,6 +384,8 @@ pub struct Machine {
     /// is read.
     pub times: [u64; 3],
     pub time_reads: Cell<usize>,
+    /// How much later it is at each look after those.
+    pub step_takes: u64,
     /// A processor whose count of time goes on by the first at every
     /// reading, and whose timer that counts down makes the second
     /// counts in a million of those, and in every measurement after
@@ -699,7 +716,9 @@ impl Platform for Machine {
         }
         let n = self.time_reads.get();
         self.time_reads.set(n + 1);
-        self.times[n]
+        // Those after them are of steps of zeroing.
+        let later = n.saturating_sub(2) as u64 * self.step_takes;
+        self.times[n.min(2)] + later
     }
     fn reload_root(&mut self) {
         self.reloads += 1;
@@ -992,6 +1011,7 @@ pub fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Mach
         seeds: 0,
         times: [0; 3],
         time_reads: Cell::new(0),
+        step_takes: 0,
         ticks: None,
         ticked: Cell::new(0),
         stalls: Cell::new((0, 0, 0)),

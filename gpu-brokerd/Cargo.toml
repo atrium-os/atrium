@@ -1,0 +1,31 @@
+[package]
+name = "gpu-brokerd"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+publish = false
+description = "Minimal standalone Atrium GPU broker daemon (docs/spec/gpu-brokerd.md): device-fd minting, compositor lease handoff, shader HMAC sealing, multi-GPU placement, and OS federation."
+
+[lib]
+name = "gpu_brokerd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-gpu-brokerd"
+path = "src/main.rs"
+
+# Hard Gate B1 invariant: ZERO shader compiler, renderer, or Vulkan crate
+# dependencies (no ludus-*, atrium-rdna4-*, atrium-vk-icd, ash, naga, fresco-*).
+[dependencies]
+atrium-fdpass   = { path = "../atrium-fdpass" }
+atrium-gpu-rs   = { path = "../atrium-gpu-rs" }
+atrium-listen   = { path = "../atrium-listen" }
+portcullis-ipc  = { path = "../portcullis/portcullis-ipc" }
+portcullis-peer = { path = "../portcullis/portcullis-peer" }
+libc            = "0.2"
+serde           = { version = "1", features = ["derive"] }
+serde_json      = "1"
+toml            = "0.8"
+sha2            = "0.10"
+log             = "0.4"
+env_logger      = "0.11"

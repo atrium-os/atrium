@@ -505,11 +505,14 @@ dependencies = [
 name = "forum-wm"
 version = "0.1.0"
 dependencies = [
+ "atrium-fdpass",
+ "atrium-listen",
  "forum-ctl",
  "fresco-client",
  "fresco-protocol",
  "libc",
  "lyra-protocol",
+ "portcullis-ipc",
  "portcullis-peer",
  "portcullis-policy",
  "praeco",
@@ -904,6 +907,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "portcullis-ipc"
+version = "0.1.0"
+dependencies = [
+ "atrium-fdpass",
+ "libc",
+ "portcullis-policy",
+ "portcullis-toml",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "portcullis-peer"
 version = "0.1.0"
 dependencies = [
@@ -966,6 +981,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "portcullis-peer",
+ "portcullis-policy",
  "postcard",
  "serde",
  "tabula",

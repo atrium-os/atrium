@@ -2382,7 +2382,9 @@ domain label: **stable** (same app, same machine → same values across launches
 so a licence activated against it keeps working), **machine-bound** (the secret is per
 machine), **per app** (two apps cannot compare notes), and **unrelated to real hardware**.
 hostid is never 0; the UUID is RFC 9562 version 8. The secret is 32 random bytes at
-`/var/db/atrium/host-identity.key`, root, 0600, created on first use; a file of the wrong
+`/var/db/atrium/host-identity.key`, root, 0600, created on first use, whole
+or not at all (apps first started at once all get the one; it is written under a fresh name beside
+it, so only root may write in that folder); a file of the wrong
 size, owner or mode is refused, not repaired — repairing would silently re-key every app and
 void every licence bound to it.
 

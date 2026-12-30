@@ -211,23 +211,44 @@ pub const fn canonical(address: u64) -> bool {
     top == 0 || top == 0x1_ffff
 }
 
+/// The first address of the kernel's half: the processor takes it as
+/// an instruction pointer, and no program can run there. No entry of
+/// that half is a program's (`paging::check_half`, on the tables the
+/// machine runs on), and none of a program's tables reaches it. With
+/// five levels of tables the half would begin elsewhere: a machine
+/// handed over so is refused (`features::control::LEVELS_5`).
+pub const NOWHERE: u64 = 0xffff_8000_0000_0000;
+const _: () = assert!(NOWHERE >= USER_END && canonical(NOWHERE));
+
 /// What the entry code restores so that this thread runs: every
 /// word of the frame, whatever it held. The segments are the user's
 /// two and no others; the flags are [`FLAGS_RETURNED`] of the saved
 /// ones with interrupts on; the stack pointer is as saved (a program
 /// can load any value into it itself).
 ///
+/// The instruction pointer is as saved too, if the processor takes
+/// it. A program that jumped to an address of the kernel's faulted
+/// with that address as its next instruction, and if it is let go on
+/// it makes the same fault there again: the page is not the user's.
+/// An address the processor does not take can be saved as well
+/// (`SYSCALL` at the last bytes of the user's half does it), and
+/// `IRETQ` to one would fault in the kernel. In its place comes
+/// [`NOWHERE`], where the program faults as it would have. So no
+/// program's next instruction keeps a core in the kernel (review
+/// finding C-FW-2). Every way out goes through here, and the one
+/// instruction it ends with is `IRETQ`: with `SYSRET` such an address
+/// would fault in the kernel on Intel processors, on the program's
+/// stack (`scripts/columen-image.sh` finds none in the image).
+///
 /// # Errors
-/// The instruction pointer is not a user address: `IRETQ` to one the
-/// processor does not take faults in the kernel, and `SYSCALL` at
-/// the last bytes of the user's half saves exactly such an address.
 /// A base the processor does not take, which no saved base is: the
-/// instruction that loads it would fault in the kernel. The caller
-/// makes either a fault of the thread.
+/// instruction that loads it would fault in the kernel.
 pub fn leave(r: &Registers) -> Result<Frame, Refused> {
-    if r.instruction >= USER_END {
-        return Err(Refused::Instruction(r.instruction));
-    }
+    let instruction = if canonical(r.instruction) {
+        r.instruction
+    } else {
+        NOWHERE
+    };
     if !canonical(r.fs_base) {
         return Err(Refused::FsBase(r.fs_base));
     }
@@ -253,7 +274,7 @@ pub fn leave(r: &Registers) -> Result<Frame, Refused> {
         rax,
         vector: 0,
         error: 0,
-        rip: r.instruction,
+        rip: instruction,
         cs: u64::from(USER_CODE),
         rflags: r.flags & FLAGS_RETURNED | FLAGS_SET,
         rsp,
@@ -483,23 +504,28 @@ mod tests {
         assert_eq!(leave(&r).unwrap().rflags, 0x202);
     }
 
-    /// The way out refuses what would fault in the kernel, and lets
+    /// The way out never has what would fault in the kernel, and lets
     /// through what a program can do to itself.
     #[test]
-    fn the_way_out_refuses_what_the_processor_would_fault_on_in_the_kernel() {
+    fn the_way_out_never_has_what_the_processor_would_fault_on_in_the_kernel() {
+        // Wherever the program jumped to, it goes on there and
+        // faults, if the processor takes the address.
+        for same in [0, USER_END - 1, NOWHERE, 0xffff_ffff_8000_0000, u64::MAX] {
+            let mut r = some();
+            r.instruction = same;
+            assert_eq!(leave(&r).unwrap().rip, same, "{same:x}");
+        }
+        // One it does not take is never in the frame.
         for bad in [
             USER_END,
             0x0001_0000_0000_0000,
-            0xffff_ffff_8000_0000,
-            u64::MAX,
+            0xfffe_8000_0000_0000,
+            NOWHERE - 1,
         ] {
             let mut r = some();
             r.instruction = bad;
-            assert_eq!(leave(&r), Err(Refused::Instruction(bad)), "{bad:x}");
+            assert_eq!(leave(&r).unwrap().rip, NOWHERE, "{bad:x}");
         }
-        let mut r = some();
-        r.instruction = USER_END - 1;
-        assert!(leave(&r).is_ok());
         // Any stack pointer: a program can load one itself.
         for any in [0, USER_END, 0x1234_0000_0000_0000, u64::MAX] {
             let mut r = some();

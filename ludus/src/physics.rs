@@ -5,17 +5,17 @@ use bevy_ecs::prelude::*;
 use bevy_math::{Quat, Vec3};
 use bevy_transform::components::Transform;
 use ludus_scene::index;
-use rapier3d::prelude::{ColliderBuilder, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle, Rotation, Vector};
+use rapier3d::prelude::{ColliderBuilder, PhysicsWorld, Pose, QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle, Rotation, Vector};
 
 use crate::TICK_RATE;
 
 /// An entity's rigid body.
 #[derive(Component, Clone, Copy, Debug)]
-pub struct Body(RigidBodyHandle);
+pub struct Body(pub(crate) RigidBodyHandle);
 
 #[derive(Resource)]
 pub struct Physics {
-    world: PhysicsWorld,
+    pub(crate) world: PhysicsWorld,
 }
 
 impl Default for Physics {
@@ -26,7 +26,7 @@ impl Default for Physics {
     }
 }
 
-fn vector(v: Vec3) -> Vector {
+pub(crate) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
 }
 
@@ -73,10 +73,35 @@ impl Physics {
         }
     }
 
+    /// Put a body somewhere and turned some way, at rest and awake: back
+    /// where a level had it, say.
+    pub fn put(&mut self, body: Body, at: &Transform) {
+        self.place(body, at.translation);
+        if let Some(body) = self.world.bodies.get_mut(body.0) {
+            let [x, y, z, w] = at.rotation.to_array();
+            body.set_rotation(Rotation::from_xyzw(x, y, z, w), true);
+        }
+    }
+
     /// A body's velocity in metres a second.
     pub fn velocity(&self, body: Body) -> Option<Vec3> {
         let v = self.world.bodies.get(body.0)?.linvel();
         Some(Vec3::new(v.x, v.y, v.z))
+    }
+
+    /// What a ray from `from` along `way` (of length one) meets first
+    /// within `far` metres, other than `but`: how far off, and which way
+    /// its surface faces. Nothing for a ray that starts inside a body. A
+    /// body is met where the last step of the simulation had it.
+    pub fn ray(&self, from: Vec3, way: Vec3, far: f32, but: Option<Body>) -> Option<(f32, Vec3)> {
+        if !(from.is_finite() && way.is_normalized() && far.is_finite()) {
+            return None;
+        }
+        let filter = QueryFilter::default().exclude_sensors();
+        let filter = but.map_or(filter, |but| filter.exclude_rigid_body(but.0));
+        let (_, met) = self.world.cast_ray_and_get_normal(&Ray::new(vector(from), vector(way)), far, true, filter)?;
+        let normal = Vec3::new(met.normal.x, met.normal.y, met.normal.z);
+        Some((met.time_of_impact, normal.try_normalize()?))
     }
 
     pub fn mass(&self, body: Body) -> Option<f32> {
@@ -105,5 +130,34 @@ pub(crate) fn settle(physics: Res<Physics>, mut bodies: Query<(&Body, &mut Trans
             transform.translation = translation;
             transform.rotation = rotation;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_put_back_stands_and_is_turned_as_it_was_and_is_at_rest() {
+        let mut physics = Physics::default();
+        let home = Transform::from_xyz(1., 5., 2.).with_rotation(Quat::from_rotation_y(0.7));
+        let shape = index::Shape::Box { centre: [0.; 3], half: [0.5; 3] };
+        let body = physics.add(index::Body::Dynamic, shape, &home).unwrap();
+        physics.push(body, Vec3::X * 3.0);
+        physics.world.bodies.get_mut(body.0).unwrap().set_angvel(vector(Vec3::X * 4.0), true);
+        for _ in 0..30 {
+            physics.world.step();
+        }
+        let turn = |physics: &Physics| {
+            let r = *physics.world.bodies.get(body.0).unwrap().rotation();
+            Quat::from_xyzw(r.x, r.y, r.z, r.w)
+        };
+        assert!(turn(&physics).angle_between(home.rotation) > 0.5);
+        physics.put(body, &home);
+        let held = physics.world.bodies.get(body.0).unwrap();
+        let (at, spin) = (held.translation(), held.angvel());
+        assert_eq!(Vec3::new(at.x, at.y, at.z), home.translation);
+        assert!(turn(&physics).angle_between(home.rotation) < 1e-3);
+        assert_eq!((physics.velocity(body), Vec3::new(spin.x, spin.y, spin.z)), (Some(Vec3::ZERO), Vec3::ZERO));
     }
 }

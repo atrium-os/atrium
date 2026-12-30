@@ -33,8 +33,8 @@
 #   - S4, Arca's verify-each-use through the real chain: arcad and
 #     ostiarius jailed beside sigillumd, a login user with a PAM password.
 #     An app's verify-each-use key signs nothing with no UI up, nothing
-#     after three wrong passcodes (each checked by PAM, through ostiarius
-#     and portcullisd), signs once the right one is typed, and the next
+#     after three wrong passcodes (each checked by arcad against their store,
+#     through ostiarius), signs once the right one is typed, and the next
 #     use asks again;
 #   - a key hot-plugged through Vaahana's control socket gets a jail from the devd
 #     path, and unplugging it removes that jail (and only that one).
@@ -155,13 +155,15 @@ install -m 0644 ostiarius/45-atrium-ostiarius.toml /etc/atrium/services.d/
 install -d -o _arca -g _arca -m 0700 /var/db/arca
 install -d -o _arca -g _arca -m 0755 /atrium/sockets/arca
 install -d -o _ostiarius -g _ostiarius -m 0755 /atrium/sockets/ostiarius /atrium/sockets/ostiarius-lock
+install -d -m 0755 /var/db/atrium; install -d -o _ostiarius -g _ostiarius -m 0700 /var/db/atrium/oobe
 touch /var/run/atrium/courier-registry
 for d in dev libexec lib usr/lib usr/local/lib usr/local/bin atrium/sockets/arca atrium/sockets/sigillum var/db/arca var/run/atrium; do
   [ -d /var/lib/atrium/jails/arcad/$d ] || install -d /var/lib/atrium/jails/arcad/$d; done
 for f in app-registry courier-registry; do [ -e /var/lib/atrium/jails/arcad/var/run/atrium/$f ] || touch /var/lib/atrium/jails/arcad/var/run/atrium/$f; done
 mkdir -p /usr/local/share/atrium
-for d in dev libexec lib usr/lib usr/local/lib usr/local/bin usr/local/share/atrium atrium/sockets; do
+for d in dev libexec lib usr/lib usr/local/lib usr/local/bin usr/local/share/atrium atrium/sockets var/run/atrium; do
   [ -d /var/lib/atrium/jails/ostiarius/$d ] || install -d /var/lib/atrium/jails/ostiarius/$d; done
+[ -e /var/lib/atrium/jails/ostiarius/var/run/atrium/app-registry ] || touch /var/lib/atrium/jails/ostiarius/var/run/atrium/app-registry
 # portcullisd, the broker whose VerifyCredential runs PAM (as root).
 if ! pgrep -qx portcullisd; then
   install -d -m 0755 /atrium/sockets/portcullis
@@ -349,8 +351,8 @@ grep -q "^broker up pam=1 stub=0" $C && ok "portcullisd broker up, with PAM (not
 grep -q "^unlock unlocked" $C && ok "veutest's store unlocked by ostiarius's uid" || bad "unlock: $(sed -n 's/^unlock //p' $C)"
 grep -q "^minted 32" $C && ok "the app minted a verify-each-use key" || bad "mint"
 grep -q "^no-ui status=3 " $C && ok "no sheet up: NEEDS_VERIFICATION, nothing signed" || bad "no UI: $(sed -n 's/^no-ui //p' $C)"
-grep -q "^wrong status=3 " $C && ok "three wrong passcodes (PAM said no): NEEDS_VERIFICATION" || bad "wrong passcodes: $(sed -n 's/^wrong //p' $C)"
-grep -q "^right status=0 " $C && ok "the right passcode (PAM said yes): signed" || bad "right passcode: $(sed -n 's/^right //p' $C)"
+grep -q "^wrong status=3 " $C && ok "three wrong passcodes (Arca said no): NEEDS_VERIFICATION" || bad "wrong passcodes: $(sed -n 's/^wrong //p' $C)"
+grep -q "^right status=0 " $C && ok "the right passcode (Arca said yes): signed" || bad "right passcode: $(sed -n 's/^right //p' $C)"
 grep -q "^next-use status=3 " $C && ok "the next use asks again (no passcode left: cancelled)" || bad "next use: $(sed -n 's/^next-use //p' $C)"
 
 if [ -n "$REAL" ]; then echo "== hot-plug skipped (real key)"; echo "sigillum: $fails failed"; exit $fails; fi

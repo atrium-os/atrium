@@ -35,6 +35,32 @@ pub enum Ask {
     Highlight(Option<u32>),
     /// Outline every box.
     Bounds(bool),
+    /// To a game that told [`Tell::Game`]: the level's value `name` is now
+    /// this. One it does not take is answered with [`Tell::Kept`].
+    Value { name: String, value: Value },
+    /// To a game: tell where its things are ([`Tell::Places`]), all of them
+    /// now and then those that move, until `false`.
+    Follow(bool),
+}
+
+/// A value a level gives a game's code by name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Value {
+    Number(f64),
+    Flag(bool),
+    Text(String),
+    Numbers(Vec<f64>),
+}
+
+/// Where a game has one of its things: metres, a quaternion (x, y, z, w)
+/// and how large it is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    /// Which of [`Tell::Game`]'s things, from nought.
+    pub thing: u32,
+    pub at: [f32; 3],
+    pub turn: [f32; 4],
+    pub size: [f32; 3],
 }
 
 /// What the app tells.
@@ -47,6 +73,16 @@ pub enum Tell {
     Picked(u32),
     /// What is drawn changed since the last [`Tell::Tree`].
     Changed,
+    /// This is a game (`ludus::live`), which has no tree: which of its
+    /// levels it has open (a further one by its file's name without
+    /// `.toml`, the first by nothing), the values of that level as it has
+    /// them, and its things by their names. Two of one name are in the
+    /// level's own order. Told again when it opens another.
+    Game { level: String, values: Vec<(String, Value)>, things: Vec<String> },
+    /// The game did not take the value `name`, and why.
+    Kept { name: String, why: String },
+    /// Where things are now that were elsewhere when last told.
+    Places(Vec<Place>),
 }
 
 /// One node of the tree, parents before children.
@@ -172,14 +208,23 @@ impl Link {
         Ok(Self { stream, rx: Decoder::default(), tx: Vec::new(), picking: false, following: false, highlight: None, bounds: false })
     }
 
-    /// Queue `msg` and send what the socket takes now.
+    /// Queue `msg` and send what the socket takes now. One that is too
+    /// large, or for which there is no room, is left out and said so on
+    /// the app's own output.
     pub fn send(&mut self, msg: &Tell) {
-        if let Some(f) = encode(msg) {
-            if self.tx.len().checked_add(f.len()).is_some_and(|n| n <= 2 * MAX_FRAME) {
-                self.tx.extend_from_slice(&f);
-            }
+        match encode(msg) {
+            Some(f) if self.tx.len().checked_add(f.len()).is_some_and(|n| n <= 2 * MAX_FRAME) => self.tx.extend_from_slice(&f),
+            Some(_) => eprintln!("inspector: the IDE is {} bytes behind; it was not told something", self.tx.len()),
+            None => eprintln!("inspector: more than a frame of {MAX_FRAME} bytes holds; the IDE was not told"),
         }
         self.flush();
+    }
+
+    /// Bytes the IDE has not taken yet: one who tells again and again
+    /// waits until there are none.
+    pub fn waiting(&mut self) -> usize {
+        self.flush();
+        self.tx.len()
     }
 
     fn flush(&mut self) {

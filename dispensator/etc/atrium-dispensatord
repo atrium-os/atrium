@@ -39,7 +39,10 @@ status_cmd="atrium_dispensatord_status"
 
 atrium_dispensatord_start() {
     install -d -m 0755 -o root -g wheel /var/run/atrium /var/log/atrium
-    install -d -m 0755 -o root -g wheel "${atrium_dispensatord_rules}"
+    # On a read-only system the folder is as it was built.
+    if [ ! -d "${atrium_dispensatord_rules}" ] || [ -w "${atrium_dispensatord_rules}" ]; then
+        install -d -m 0755 -o root -g wheel "${atrium_dispensatord_rules}"
+    fi
     # hidraw for HID rules; nullfs before the first driver jails, because two
     # first nullfs mounts at once panicked 16-CURRENT (sigillum.md §16.2).
     kldload -n hidraw nullfs

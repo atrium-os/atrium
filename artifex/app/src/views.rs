@@ -9,9 +9,10 @@ use pergola::theme::{font, radius, type_size, Semantic as Theme, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::{phosphor, Button};
 use pergola::Color;
+use atrium_chrome::{CapsuleTab, CapsuleTabs};
 
 use crate::composition::Level;
-use crate::ui::{em, mono, plain, style, text, Act, Queue, State};
+use crate::ui::{em, mono, plain, push, style, text, Act, Queue, State};
 
 /// Which view fills the window right of the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +29,8 @@ pub enum Main {
     Plugins,
     /// The project made into a signed bundle, tried, described (§3.9).
     Package,
+    /// A game's level: its pieces and lights, and its picture.
+    Level,
 }
 
 /// The preview pane's width (Move into a worker).
@@ -669,8 +672,263 @@ fn report_line(r: &crate::assets::IconReport) -> (String, bool) {
     }
 }
 
-/// The Assets view: the project's `assets/` on the left, the chosen one
-/// (or an import) on the right.
+/// Where the level's picture goes in the Level view's `area`.
+pub fn level_picture(area: Rect) -> Rect {
+    let (lw, bar) = (fuzz_list_w(), em(44.0));
+    Rect::new(area.x() + lw, area.y() + bar, area.w() - lw, area.h() - bar)
+}
+
+fn panel_row_h() -> f32 {
+    em(26.0)
+}
+
+/// Where the Level view's panel goes at the foot of its list, and each
+/// entry of it that is in view: its number, and its place.
+pub fn level_panel(v: &crate::level::LevelView, area: Rect) -> (Rect, Vec<(usize, Rect)>) {
+    let button = if v.chosen().is_some() { em(48.0) } else { em(6.0) };
+    let rh = panel_row_h();
+    let title = em(34.0);
+    let whole = title + v.panel.len() as f32 * rh + button;
+    let h = whole.min(area.h() * 0.56);
+    let at = Rect::new(area.x(), area.y() + area.h() - h, fuzz_list_w() - 1.0, h);
+    let fits = ((h - title - button + 0.5) / rh).floor().max(0.0) as usize;
+    let top = v.panel_top.min(v.panel.len().saturating_sub(fits));
+    let rows = (top..v.panel.len()).take(fits).enumerate();
+    let place = |n: usize| Rect::new(at.x() + em(8.0), at.y() + title + n as f32 * rh, at.w() - em(16.0), rh);
+    (at, rows.map(|(n, i)| (i, place(n))).collect())
+}
+
+/// The panel: what is said of the chosen thing, or of the level, and the
+/// fields and switches that change it.
+fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutable<State>, field: &pergola::Mutable<pergola::text_edit::TextEdit>, q: &Queue, area: Rect) {
+    use crate::properties::{Entry, Show};
+    use pergola::widgets::{Segmented, TextField};
+    let t = ctx.theme;
+    let (at, rows) = level_panel(v, area);
+    ctx.key(8910);
+    let panel = ctx.push(Node::Rect { rect: at, fill: Color::TRANSPARENT, radius: 0.0 });
+    ctx.add(Node::Rect { rect: Rect::new(at.x(), at.y(), at.w(), 1.0), fill: t.border_default(), radius: 0.0 });
+    let title = v.chosen.as_deref().unwrap_or("Nothing is chosen");
+    text(ctx, at.x() + em(16.0), at.y() + em(18.0), &fit(title, at.w() - em(32.0), type_size::SM), type_size::SM, Weight::Semibold, t.text_primary());
+    let fits = rows.len();
+    for (i, r) in rows {
+        let Some(entry) = v.panel.get(i) else { continue };
+        let mid = r.y() + r.h() / 2.0;
+        let row = match entry {
+            Entry::Head(said) => {
+                let live = v.game.is_some() && said == crate::properties::VALUES;
+                let said = if live { "Values, live in the running game" } else { said };
+                text(ctx, r.x() + em(8.0), mid + em(2.0), &fit(said, r.w() - em(16.0), type_size::XS), type_size::XS, Weight::Semibold, t.text_tertiary());
+                continue;
+            }
+            Entry::Row(row) => row,
+        };
+        let vx = r.x() + em(100.0);
+        let vw = r.x() + r.w() - vx;
+        text(ctx, r.x() + em(8.0), mid, &fit(&row.label, em(88.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
+        // What the file says, and not the level, is fainter.
+        let said = if row.says { t.text_primary() } else { t.text_tertiary() };
+        match &row.show {
+            Show::Typed { .. } if v.editing.as_ref() == Some(&row.key) => {
+                let (enter, leave) = (q.clone(), q.clone());
+                let key = 9400 + i as u64;
+                ctx.key(key);
+                let mut typed = TextField::new(field.clone()).key(key).at(vx, r.y() + 1.0).width(vw).autofocus(true)
+                    .on_submit(move |text| push(&enter, Act::LevelEnter(text.to_string())))
+                    .on_escape(move || push(&leave, Act::LevelLeave));
+                typed.rect.size.h = r.h() - 2.0;
+                typed.render(ctx);
+            }
+            Show::Typed { value, tint, .. } => {
+                ctx.key(9200 + i as u64);
+                self::row(ctx, Rect::new(vx, r.y() + 1.0, vw, r.h() - 2.0), false, t, q, Act::LevelEdit(row.key.clone()));
+                let swatch = tint.map_or(0.0, |_| em(22.0));
+                let value = if value.is_empty() { "\u{2013}" } else { value };
+                text(ctx, vx + em(8.0), mid, &fit(value, vw - em(14.0) - swatch, type_size::SM), type_size::SM, Weight::Regular, said);
+                if let Some([red, green, blue]) = tint.map(|c| c.map(|c| f32::from(c) / 255.0)) {
+                    let s = Rect::new(vx + vw - em(20.0), mid - em(7.0), em(14.0), em(14.0));
+                    framed(ctx, s, Color::rgba(red, green, blue, 1.0), t.border_strong(), radius::XS);
+                }
+                ctx.pop();
+            }
+            Show::Switch { options, on } => {
+                let (q, key) = (q.clone(), row.key.clone());
+                ctx.key(9600 + i as u64);
+                Segmented::new(state.sibling(*on), options.iter().copied()).at(vx, r.y() + 1.0).width(vw).height(r.h() - 2.0)
+                    .on_change(move |to| push(&q, Act::LevelSwitch(key.clone(), to))).render(ctx);
+            }
+            Show::Press { label, ask } => {
+                ctx.key(9800 + i as u64);
+                self::row(ctx, Rect::new(vx, r.y() + 1.0, vw, r.h() - 2.0), false, t, q, Act::LevelAsk(*ask));
+                text(ctx, vx + em(8.0), mid, &fit(label, vw - em(14.0), type_size::SM), type_size::SM, Weight::Medium, t.text_primary());
+                ctx.pop();
+            }
+        }
+    }
+    if let Some(c) = v.chosen() {
+        ctx.key(8905);
+        Button::secondary(if v.at.is_empty() { "Show in level.toml" } else { "Show in its file" }).at(at.x() + em(16.0), at.y() + at.h() - em(42.0)).width(em(170.0))
+            .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
+        use ludus_edit::Ask;
+        let mut x = at.x() + em(188.0);
+        for (key, label, glyph, act) in [
+            (8912, "Copy", phosphor::COPY, Act::LevelAsk(Ask::Copy)),
+            (8913, "Set down on what is below", phosphor::ARROW_DOWN, Act::LevelAsk(Ask::Down)),
+            (8914, "Remove", phosphor::TRASH_SIMPLE, Act::LevelRemove),
+        ] {
+            ctx.key(key);
+            Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, at.y() + at.h() - em(38.0)).width(em(28.0)).on_click(plain(q, act)).render(ctx);
+            x += em(32.0);
+        }
+    }
+    let st = state.clone();
+    ctx.on_scroll(panel, move |input| {
+        let pergola::interaction::ScrollKind::Wheel { dy, .. } = input.kind else { return };
+        let mut s = st.get_cloned();
+        if let Some(v) = s.level.as_mut() {
+            let most = v.panel.len().saturating_sub(fits) as isize;
+            v.panel_top = (v.panel_top as isize + (dy / panel_row_h()).round() as isize).clamp(0, most) as usize;
+        }
+        st.set(s);
+    });
+    ctx.pop();
+}
+
+/// The Level view: what `level.toml` has on the left with its panel below,
+/// and the level's picture on the right, which the
+/// system's scene worker draws. `covered`: something of Artifex's own is
+/// over the view, and the picture, which would lie over that, is away.
+pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &pergola::Mutable<pergola::text_edit::TextEdit>, q: &Queue, area: Rect, covered: bool) {
+    use crate::level::Picture;
+    let t = ctx.theme;
+    let Some(v) = &s.level else { return };
+    let (x0, y0, y1) = (area.x(), area.y(), area.y() + area.h());
+    let lw = fuzz_list_w();
+    ctx.add(Node::Rect { rect: Rect::new(x0, y0, lw, area.h()), fill: t.bg_surface(), radius: 0.0 });
+    ctx.add(Node::Rect { rect: Rect::new(x0 + lw - 1.0, y0, 1.0, area.h()), fill: t.border_default(), radius: 0.0 });
+    text(ctx, x0 + em(16.0), y0 + em(26.0), "Level", type_size::MD, Weight::Semibold, t.text_primary());
+    if !v.further.is_empty() {
+        // Which of the project's levels it is, between the ways to its
+        // neighbours.
+        let mut x = x0 + lw - em(16.0) - em(28.0);
+        for (key, label, glyph, to) in [(8916, "Next level", phosphor::CARET_RIGHT, v.beside()[1]), (8915, "Level before", phosphor::CARET_LEFT, v.beside()[0])] {
+            if let Some(to) = to {
+                ctx.key(key);
+                Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, y0 + em(14.0)).width(em(28.0)).on_click(plain(q, Act::LevelOpen(to.to_string()))).render(ctx);
+            }
+            x -= em(32.0);
+        }
+        let name = if v.at.is_empty() { "first" } else { &v.at };
+        text(ctx, x0 + em(64.0), y0 + em(26.0), &fit(name, x + em(28.0) - x0 - em(64.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
+    }
+    let mut y = y0 + em(52.0);
+    if let Some(e) = &v.error {
+        icon(ctx, x0 + em(16.0), y + em(8.0), phosphor::WARNING, 14.0, t.warning_fg());
+        y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
+    }
+    if v.unsaved {
+        y += para(ctx, x0 + em(16.0), y + em(8.0), &format!("{} has changes that aren't saved. Ctrl+S saves them.", v.file()),
+                  lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
+    }
+
+    let foot = level_panel(v, area).0.h();
+    level_said(ctx, v, state, field, q, area);
+
+    // The list, which the wheel scrolls.
+    let room = (y1 - foot - y - em(4.0)).max(0.0);
+    let fits = (room / em(28.0)).floor() as usize;
+    ctx.key(8900);
+    let list = ctx.push(Node::Rect { rect: Rect::new(x0, y, lw - 1.0, room), fill: Color::TRANSPARENT, radius: 0.0 });
+    if v.things.is_empty() && v.error.is_none() {
+        para(ctx, x0 + em(16.0), y + em(10.0), &format!("No pieces yet. A [[piece]] in {} places a node of a glTF file.", v.file()),
+             lw - em(32.0), type_size::SM, Weight::Regular, t.text_secondary(), 3);
+    }
+    for (i, thing) in v.things.iter().enumerate().skip(v.top).take(fits) {
+        ctx.key(9000 + i as u64);
+        let r = Rect::new(x0 + em(8.0), y + (i - v.top) as f32 * em(28.0), lw - em(16.0), em(26.0));
+        let chosen = v.chosen.as_deref() == Some(thing.name.as_str());
+        row(ctx, r, chosen, t, q, Act::LevelChoose((!chosen).then(|| thing.name.clone())));
+        icon(ctx, r.x() + em(8.0), r.y() + em(13.0), if thing.light { phosphor::SUN } else { phosphor::CUBE }, 14.0, t.text_secondary());
+        text(ctx, r.x() + em(30.0), r.y() + em(13.0), &fit(&thing.name, r.w() - em(38.0), type_size::SM), type_size::SM, Weight::Regular, t.text_primary());
+        ctx.pop();
+    }
+    let st = state.clone();
+    ctx.on_scroll(list, move |input| {
+        let pergola::interaction::ScrollKind::Wheel { dy, .. } = input.kind else { return };
+        let mut s = st.get_cloned();
+        if let Some(v) = s.level.as_mut() {
+            let most = v.things.len().saturating_sub(fits) as isize;
+            v.top = (v.top as isize + (dy / em(28.0)).round() as isize).clamp(0, most) as usize;
+        }
+        st.set(s);
+    });
+    ctx.pop();
+
+    // The picture, under its own bar.
+    let p = level_picture(area);
+    let mid = y0 + (p.y() - y0) / 2.0;
+    let mut x = p.x() + em(10.0);
+    for (key, label, w, a) in [(8901, "Whole level", 104.0, Act::LevelFrame), (8902, "Level's view", 104.0, Act::LevelHome), (8903, "Cook again", 104.0, Act::LevelReload)] {
+        let label = if key == 8901 && v.chosen.is_some() { "Look at it" } else { label };
+        ctx.key(key);
+        Button::secondary(label).at(x, mid - em(16.0)).width(em(w)).on_click(plain(q, a)).render(ctx);
+        x += em(w) + em(8.0);
+    }
+    // The tools of the handles in the picture, and the text's own steps.
+    use ludus_edit::Tool;
+    const TOOLS: [(Tool, &str); 3] = [(Tool::Move, "Move"), (Tool::Turn, "Turn"), (Tool::Size, "Size")];
+    let at = TOOLS.iter().position(|(tool, _)| *tool == v.tool).unwrap_or(0);
+    let tq = q.clone();
+    ctx.key(8906);
+    let tabs = CapsuleTabs::new(state.sibling(at), TOOLS.iter().map(|(_, label)| CapsuleTab::new(*label)).collect())
+        .at(x, mid - em(12.0))
+        .on_change(move |i| {
+            if let Some((tool, _)) = TOOLS.get(i) {
+                push(&tq, Act::LevelTool(*tool));
+            }
+        });
+    tabs.render(ctx);
+    x += tabs.natural_width() + em(8.0);
+    for (key, label, glyph, a) in [(8907, "Undo", phosphor::ARROW_COUNTER_CLOCKWISE, Act::LevelUndo), (8908, "Redo", phosphor::ARROW_CLOCKWISE, Act::LevelRedo), (8909, "Save", phosphor::FLOPPY_DISK, Act::LevelSave)] {
+        ctx.key(key);
+        Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, mid - em(12.0)).width(em(28.0)).on_click(plain(q, a)).render(ctx);
+        x += em(32.0);
+    }
+    if let Some(follows) = v.game {
+        ctx.key(8911);
+        let label = if follows { "Leave the game" } else { "Follow the game" };
+        // In a narrow window its words are in its tooltip.
+        if x + em(140.0) <= p.x() + p.w() {
+            Button::secondary(label).active(follows).at(x + em(4.0), mid - em(16.0)).width(em(128.0)).on_click(plain(q, Act::LevelFollow)).render(ctx);
+            x += em(140.0);
+        } else {
+            Button::ghost(label).compact().icon(phosphor::EYE).tooltip(label).active(follows).at(x, mid - em(12.0)).width(em(28.0)).on_click(plain(q, Act::LevelFollow)).render(ctx);
+            x += em(32.0);
+        }
+    }
+    let hint = if v.game == Some(true) { "The running game's things, where they are now." } else { "Drag it or a handle; Ctrl: no steps. Right drag turns the view." };
+    let say = if v.cooking { "Cooking the level\u{2026}" } else { hint };
+    text(ctx, x + em(8.0), mid, &fit(say, (p.x() + p.w() - x - em(20.0)).max(0.0), type_size::XS), type_size::XS, Weight::Regular, t.text_tertiary());
+    ctx.add(Node::Rect { rect: Rect::new(p.x(), p.y() - 1.0, p.w(), 1.0), fill: t.border_default(), radius: 0.0 });
+    ctx.key(8904);
+    let place = ctx.add(Node::Rect { rect: p, fill: t.bg_canvas(), radius: 0.0 });
+    if !covered {
+        ctx.slot(place, crate::level::SLOT);
+    }
+    // What stands there until the picture does; the picture covers it.
+    let (cx, cy) = (p.x() + em(24.0), p.y() + em(30.0));
+    match &v.picture {
+        Picture::Shown => {}
+        Picture::Failed(e) => {
+            icon(ctx, cx, cy, phosphor::WARNING, 14.0, t.warning_fg());
+            para(ctx, cx + em(22.0), cy, &format!("The level can't be shown: {e}"), p.w() - em(70.0), type_size::SM, Weight::Regular, t.text_primary(), 4);
+        }
+        Picture::Starting => { text(ctx, cx, cy, "Starting the picture\u{2026}", type_size::SM, Weight::Regular, t.text_secondary()); }
+        Picture::None if v.cooking => { text(ctx, cx, cy, "Cooking the level\u{2026}", type_size::SM, Weight::Regular, t.text_secondary()); }
+        Picture::None => {}
+    }
+}
+
 /// The Plugins view (dev-tools.md §3.8): each installed plugin with what it
 /// asks for, its switch for this workspace, and why it stopped.
 pub fn plugins(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
@@ -839,6 +1097,8 @@ pub fn package(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     line(ctx, y + em(68.0), &format!("then sign a new head; the public key to register is {}", crate::package::PUB_FILE), false);
 }
 
+/// The Assets view: the project's `assets/` on the left, the chosen one
+/// (or an import) on the right.
 pub fn assets(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     use crate::assets::{Importing, Kind};
     let t = ctx.theme;

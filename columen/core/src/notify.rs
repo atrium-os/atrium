@@ -39,15 +39,17 @@ pub enum Signalled {
 impl<M: Mem> Kernel<M> {
     /// Whether the thread waiting at `notification` can still be
     /// served: the capability it named is still there, names the
-    /// notification and carries the read right.
+    /// notification and carries the read right. One that listens
+    /// while it receives has a capability of its own, and listens no
+    /// longer than it has it (kernel spec §6.3a).
     pub(crate) fn waiter_fit(&self, waiter: Header, notification: Header) -> Result<(), Stop> {
-        // A thread that waits there named the capability for that
-        // wait; one that listens while it receives is bound by an
-        // address, which is what it listens by.
-        let via = match waiter.wait(&self.mem, self.keys)? {
-            Some(Waiting::Notified(_)) => self.wait_names(waiter)?.via,
-            _ => self.bound_of(waiter)?.ok_or(Fault::Corrupt(waiter.at()))?,
-        };
+        if !matches!(
+            waiter.wait(&self.mem, self.keys)?,
+            Some(Waiting::Notified(_))
+        ) {
+            return Ok(());
+        }
+        let via = self.wait_names(waiter)?.via;
         let root = self.rooted(waiter)?;
         let (_, cap) = self.named_cap(self.resolve(root, via, Reach::Use)?)?;
         if cap.kind != ObjectType::Notification {
@@ -118,6 +120,7 @@ impl<M: Mem> Kernel<M> {
         if matches!(wait, Waiting::Receiving(..)) {
             waiter.set_message(&mut self.mem, Some(crate::wait::Message::NOTIFIED))?;
         }
+        self.first_again(waiter)?;
         self.requeue(waiter)?;
         Ok(Signalled::Woke(waiter))
     }

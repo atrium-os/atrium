@@ -37,14 +37,13 @@ struct RecordedWire {
     payload: Vec<u8>,
 }
 
-fn spawn_mock_frescod(
-    stream: UnixStream,
-    _max_ops: usize,
-) -> (
+type MockFrescodHandle = (
     mpsc::Receiver<RecordedWire>,
     mpsc::Sender<Vec<(u16, Vec<u8>)>>,
     thread::JoinHandle<()>,
-) {
+);
+
+fn spawn_mock_frescod(stream: UnixStream, _max_ops: usize) -> MockFrescodHandle {
     let (tx, rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel::<Vec<(u16, Vec<u8>)>>();
     let handle = thread::spawn(move || {
@@ -181,7 +180,7 @@ fn path_a_window_popup_title_and_20mib_tiled_frame_over_fen1() {
     let mut shared_mem = Vec::new();
     let mem_bytes = (width as usize) * (height as usize) * 4;
     shared_mem.resize(mem_bytes, 0);
-    for px in shared_mem.chunks_exact_mut(4) {
+    for px in shared_mem.as_chunks_mut::<4>().0 {
         px[0] = 0x11;
         px[1] = 0x22;
         px[2] = 0x33;
@@ -376,7 +375,8 @@ fn path_a_damage_update_and_input_event_translation() {
         events[1],
         HostMessage::Input(InputEvent::Focus {
             window: 1,
-            focused: true
+            focused: true,
+            cause: 2
         })
     ));
     assert!(matches!(

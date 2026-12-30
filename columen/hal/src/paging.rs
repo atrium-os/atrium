@@ -145,16 +145,7 @@ pub enum Error {
     Wrong(u64),
 }
 
-/// What may be done through a page of the image.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Use {
-    /// Read.
-    Read,
-    /// Read and written.
-    Write,
-    /// Read and executed.
-    Run,
-}
+pub use columen_elf::Use;
 
 fn index(virt: u64, level: u32) -> u64 {
     // Level 4 is the top: bits 39 to 47.

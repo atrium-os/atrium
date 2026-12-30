@@ -219,6 +219,7 @@ fn refused(what: &str, e: ClientError) -> String {
         ClientError::Refused(status::WRONG_ROOT) => format!("{what}: this recovery key is not one this disk was backed up with"),
         ClientError::Refused(status::DENIED) => format!("{what}: refused (an account was made here already, or a restore is running)"),
         ClientError::Refused(st) => format!("{what}: arcad answered {st}"),
+        ClientError::TooManyGuesses(left) => format!("{what}: too many wrong passcodes: wait {} s", left.as_secs()),
         ClientError::Io(e) => format!("{what}: arcad: {e}"),
         ClientError::Derive => format!("{what}: arcad's answer was not understood"),
     }

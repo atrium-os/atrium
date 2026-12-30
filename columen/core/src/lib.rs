@@ -36,15 +36,23 @@ mod irq;
 mod kernel;
 mod layout;
 mod lend;
+mod line;
 mod mem;
 mod notify;
 mod object;
+mod ports;
 mod pte;
+mod rank;
 mod ready;
+mod second;
+mod short;
+#[cfg(any(test, feature = "checking"))]
+mod sweep;
 mod tables;
 mod threads;
 mod tree;
 mod wait;
+mod whom;
 
 pub use addr::Reach;
 pub use check::Keys;
@@ -55,7 +63,7 @@ pub use cores::{
 };
 pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
-pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED};
+pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED, NO_VECTOR, REFUSED};
 pub use kernel::{
     Boot, DeviceMemory, GroupSet, Groups, Kernel, MoreMemory, Owned, Progress, Published,
     SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, IRQ_HANDLER_BITS,
@@ -70,7 +78,8 @@ pub use lend::MAX_LEND_DEPTH;
 pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
 pub use notify::{Signalled, Waited};
 pub use object::{Irq, IrqState, Place, TrapPage, Waiting};
-pub use ready::MOST_STOOD_DOWN;
+pub use rank::MOST_LEVEL;
+pub use ready::{MOST_PASSED, MOST_STOOD_DOWN};
 
 /// Whether this build has the calls that put a thread a caller
 /// chooses on a core, beside the queues of ready threads: the wider
@@ -79,4 +88,12 @@ pub use ready::MOST_STOOD_DOWN;
 /// that this is `false`.
 pub const FREE_DISPATCH: bool = cfg!(any(test, feature = "free-dispatch"));
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
+/// Whether this build can check all of its own state
+/// ([`Kernel::sweep`]). An image for a machine is built without it
+/// and says so by asserting that this is `false`.
+pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
+pub use short::{NotShort, Short};
+#[cfg(any(test, feature = "checking"))]
+pub use sweep::{Broken, Count, Rule, Swept};
 pub use wait::{Accept, Answered, Give, Kinds, Message, Names, MAX_MESSAGE_CAPS, MESSAGE_WORDS};
+pub use whom::Whom;

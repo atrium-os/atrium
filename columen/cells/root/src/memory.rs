@@ -8,11 +8,12 @@ use columen_memory::calls::{MASTER, READY};
 use columen_memory::client::Opener;
 use columen_memory::Needs;
 use columen_place::Image;
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint};
 use columen_rt::ipc::Message;
 use columen_rt::record::{Entry, Given, MOST_GIVEN};
 use columen_rt::{Error, Gate};
+use columen_scheduler::levels;
 
 include!(concat!(env!("OUT_DIR"), "/MEMORY.rs"));
 
@@ -30,14 +31,16 @@ const FIRST: u32 = 5;
 /// five.
 const BLOCKS: usize = MOST_GIVEN - 5;
 
-/// How long it has to be ready, in nanoseconds.
+/// How long a server has to be ready, in nanoseconds.
 const READY_WITHIN: u64 = 5_000_000_000;
 /// Its stack.
 pub(crate) const STACK_BITS: u8 = 16;
-/// Its time until it is ready: every other count.
-const START: Time = Time::Reserve(1 << 21, 1 << 22);
-/// Its time from then on, for what nobody lends it any: an eighth.
-pub(crate) const RESERVE: (u64, u64) = (1 << 20, 1 << 23);
+/// A server's time until it is ready, in microseconds: half of them.
+pub(crate) const START: (u64, u64) = (2000, 4000);
+/// Its time from then on, for what nobody lends it any, in
+/// microseconds: an eighth. The longest call takes 1.2 milliseconds on
+/// a real processor (docs/spec/columen-scheduler.md §15).
+pub(crate) const RESERVE: (u64, u64) = (2000, 16_000);
 
 /// The memory manager, as the root task has it.
 #[derive(Clone, Copy, Debug)]
@@ -145,38 +148,15 @@ impl<G: Gate> Root<'_, G> {
                 memory_bits,
                 stack_bits: STACK_BITS,
                 slot_bits: needs.slot_bits,
-                time: START,
+                time: root.reserve(START),
                 // The CNode, its memory, the endpoint, what is empty,
                 // and the blocks: one less than the next slot.
                 given: given.get(..count.saturating_sub(1)).ok_or(Error::NoSlot)?,
             };
-            new.program(root, &plan)
+            root.fill(new, &plan)
         })?;
 
-        let soon = || {
-            let clock = self.clock.as_ref()?;
-            clock.after(counter(), READY_WITHIN)
-        };
-        let deadline = soon().unwrap_or(FOREVER);
-        let gone = Error::Kernel(Status::PeerGone);
-        let (chunks, beyond) = match self.next(None, deadline)? {
-            Event::Called(m) if m.badge == MANAGER && m.label == READY && m.words == 2 => {
-                let [chunks, beyond, ..] = m.first;
-                (chunks, beyond)
-            }
-            Event::Called(m) => return Err(Error::BadAnswer(u64::from(m.label))),
-            _ => return Err(gone),
-        };
-        let sched = self.cell(MANAGER).ok_or(gone)?.sched;
-        let (budget, period) = RESERVE;
-        self.own
-            .sched_control
-            .configure(&k, sched, budget, period, self.own.core)?;
-        match self.next(Some(&Message::empty(READY)), NO_WAIT) {
-            Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => {}
-            Ok(_) => return Err(gone),
-            Err(e) => return Err(e),
-        }
+        let [chunks, beyond, ..] = self.ready(MANAGER, (READY, 2), RESERVE)?;
         Ok(Memory {
             opener: Opener(Cap::at(master_at)),
             endpoint,
@@ -184,5 +164,68 @@ impl<G: Gate> Root<'_, G> {
             beyond,
             left_out,
         })
+    }
+
+    /// A budget and a period in counts of the time counter, from
+    /// microseconds.
+    pub(crate) fn counts(&self, (budget, period): (u64, u64)) -> (u64, u64) {
+        let rate = self.hz();
+        let of = |micros: u64| {
+            let counts = u128::from(rate).saturating_mul(u128::from(micros));
+            u64::try_from(counts / 1_000_000).unwrap_or(u64::MAX)
+        };
+        (of(budget), of(period))
+    }
+
+    /// The same as a reserve.
+    pub(crate) fn reserve(&self, micros: (u64, u64)) -> Time {
+        let (budget, period) = self.counts(micros);
+        Time::Reserve(budget, period)
+    }
+
+    /// How many counts the time counter has in a second: where nobody
+    /// knows, as many as the software machine's.
+    pub(crate) fn hz(&self) -> u64 {
+        let rate = self.clock.as_ref().and_then(|c| c.rate());
+        rate.map_or(1_000_000_000, |rate| rate.hz)
+    }
+
+    /// Wait until server `number`, which was just started, says with
+    /// `label` and so many words that it is ready; then it has only
+    /// its reserve, in microseconds, and is answered.
+    ///
+    /// # Errors
+    /// The kernel's, `TimedOut` among them; `PeerGone` if it stopped,
+    /// or [`Error::BadAnswer`] with what it said if it was not that.
+    pub(crate) fn ready(
+        &mut self,
+        number: u64,
+        (label, words): (u16, u8),
+        reserve: (u64, u64),
+    ) -> Result<[u64; 6], Error> {
+        let soon = || {
+            let clock = self.clock.as_ref()?;
+            clock.after(counter(), READY_WITHIN)
+        };
+        let deadline = soon().unwrap_or(FOREVER);
+        let gone = Error::Kernel(Status::PeerGone);
+        let said = match self.next(None, deadline)? {
+            Event::Called(m) if m.badge == number && m.label == label && m.words == words => {
+                m.first
+            }
+            Event::Called(m) => return Err(Error::BadAnswer(u64::from(m.label))),
+            _ => return Err(gone),
+        };
+        let sched = self.cell(number).ok_or(gone)?.sched;
+        // Above every program that shares, and below the deadlines.
+        let control = self.control.as_ref();
+        let control = control.ok_or(Error::Kernel(Status::NoRights))?;
+        control.set_priority(&self.k, sched, (levels::SERVERS, levels::SERVERS))?;
+        self.give_time_on(sched, self.counts(reserve), self.reserve_core(number))?;
+        match self.next(Some(&Message::empty(label)), NO_WAIT) {
+            Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(said),
+            Ok(_) => Err(gone),
+            Err(e) => Err(e),
+        }
     }
 }

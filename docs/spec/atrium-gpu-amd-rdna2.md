@@ -255,7 +255,8 @@ Log: [mode2-reset.txt](../igpu-runs/igpu-20261220T184616Z/mode2-reset.txt).
   does not use CP_RB0. Until `GRBM_CNTL.READ_TIMEOUT` was set (as
   `gfx_v10_0_constants_init` does) the PFP also sat on a register read.
 - **MEC compute queue** (`gfx_v10_0_kiq_setting`, `_compute_mqd_init`,
-  `_kiq_init_register`, `_cp_compute_enable`): MEC1 pipe 0 queue 0, ring,
+  `_kiq_init_register`, `_cp_compute_enable`): MEC1 pipe 3 queue 0 (first run on
+  pipe 0, which is the KIQ's since, and the test left it hung), ring,
   EOP and MQD in GART pages, no doorbell, the MEC polling the write
   pointer from memory (`CP_PQ_WPTR_POLL_CNTL.EN`). Control run
   (`cp_fault=0`): three `WRITE_DATA` to a mapped GART page all land, rptr
@@ -1052,6 +1053,22 @@ fails alike), and resubmitting innocent work.
 
 ### GFXOFF (2026-12-25)
 
+**Unsafe: leave `gfxoff=1` off. It loses graphics work in normal use** (kit next59,
+2026-12-31, `docs/igpu-runs/hang-20261230T214513Z-next59` on branch
+`rdna2-hang-trail`): once an app's graphics queue has closed, the next one made does
+not run its jobs. The CP reads the ring, then PFP and ME stay on the job's
+INDIRECT_BUFFER packet, and only a GPU reset helps. No kill is needed. It takes clock
+gating and RLC power gating together: 0 of 3 runs passed with both on, also when
+`AllowGfxOff` was never sent, and 3 of 3 with either one left out (`gfxoff_cg=0`, or
+no `GFX_PG_ENABLE`). A queue that stays open keeps working, idle gaps included. The
+cause is not known yet. In kit next62 (`hang-20261230T222344Z-next62`) one of three
+cures held, 6 of 6: every VMID's hub context written again and the TLB flushed before
+the queue is mapped and before its first job. Changing the queue in RLC safe mode, and
+no gating while no graphics queue is mapped, did not help. At the stall those contexts
+read right and no fault is latched, and writing and flushing then no longer helps.
+Which part of the cure works is still to be split. (Trial code on branch
+`rdna2-gate-probe`.)
+
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:
@@ -1074,13 +1091,19 @@ below about 0.4 %):
   GFXOFF is not allowed while a reset is owed, or its wake would ask that KIQ: the
   skip is logged and counted (`gfxoff_allow_skips`) and tried again each second.
 
-Which of the two keeps the freeze away was not separated. **Leave GFXOFF off until
-this code itself has had its full run** (kit next58): here it is compiled, not run.
+Which of the two keeps the freeze away was not separated. This code itself then passed
+1367 wakes with no freeze and no lost first job (kit next58, 2026-12-31; the rate is
+below 0.22 %, 95 %); the slowest ping took 80 us, the slowest map 10.1 ms.
+
+After a GPU reset the gating goes back on only once a graphics queue has read its
+preamble (`recover_gating`): put on before that, the CP never read the preamble, and
+nothing revived it. With this order draws after a reset passed 3 of 3 (next59). With
+no graphics queue at all the gating stays off, and that is logged.
 
 The driver has no suspend method. One added later must first hold GFX on
 (`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
 
-Before `gfxoff=1` can be the default (review, 2026-12-30):
+Before `gfxoff=1` can be the default (review, 2026-12-30), besides the fault above:
 - several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
   over several cold boots, with crash recording on;
 - the idle power it saves, measured: without that there is no reason to switch;
@@ -1096,7 +1119,7 @@ fails and a recovery gives the device up. Root reads it with sysctl `pg_cntl`. T
 on Linux to lose GPU writes after some 0.2 ms of idle, which the reporters put
 down to this gating rather than to GFXOFF (ROCm/rocm-systems issue 13469, not
 checked by us). `si_leftover idlejob` looks for that with `gfxoff=0`: kernel jobs
-after idle gaps of 0.1 ms to 1 s. (Compiled, not run yet.)
+after idle gaps of 0.1 ms to 1 s. Every one landed, 3 of 3 runs (next58).
 
 What it turns on, following amdgpu for GC 10.3.6 / SMU 13.0.5 (MIT):
 - **SMU side** (`smu_v13_0_gfx_off_control`): `AllowGfxOff` (22) and
@@ -1144,7 +1167,7 @@ SMU's firmware allows GFXOFF again after a mode-2 reset. While GFX may be down (
 the SMU does not answer. A refusal in a log is a bug to find (a path without a
 hold), not the guard working: a path that looks just before GFXOFF is allowed
 still reaches the bus after GFX went down. Only holds close that. (2026-12-28,
-not run yet.)
+no refusal in any run of next58 and next59.)
 
 What was measured (logs:
 [gfxoff.txt](../igpu-runs/igpu-20261221T080244Z/gfxoff.txt)):
@@ -2581,15 +2604,20 @@ owed. The reset runs by itself from the service task, so `EBUSY` lasts
 for one recovery. The cleaner runs when the first queue is created after
 no client shader queue was live.
 
-**Turns between owners** (`rdna2_turn.c`, branch `rdna2-turns`, not built
-yet; `kenv hw.atrium_rdna2.turns=1` at attach, off by default; design note
-§9). Every owner may hold queues, and one owner's work is on the hardware at
+**Turns between owners** (`rdna2_turn.c`, `rdna2_switch.c`; `kenv
+hw.atrium_rdna2.turns=1` at attach, off by default; design note §9; the full set
+passed on the iGPU, kit next62, 2026-12-31). Every owner may hold queues, and one owner's work is on the hardware at
 a time, with the cleaner between owners.
 - While one owner has queues, submissions go straight to the ring, as before.
   While two or more have, one job runs at a time; the rest wait on their
   queue (`q->wait`) and the service task writes the next when a fence lands.
-  The graphics queue still has one owner at a time (`EUSERS` for another),
-  and its jobs take turns with compute.
+  Graphics clients get virtual queues on one kernel ring, which take turns the
+  same way and with compute (design note §9.8). With `turns` off the graphics
+  queue has one owner at a time (`EUSERS` for another).
+- Its cost when two accounts alternate, so with a clean at every job: 92.9 us a
+  job against 90.4 on main with turns for compute only, 2.8 % more (next62,
+  middle of 3 runs of 500 rounds). With `turns` off an owner's open, job and close
+  takes 1351 us against main's 1366.
 - `q->seq` is the last number *written*, so kill marks, dead ranges and stops
   never touch a job that waits. The hang clock starts when a job is written.
 - Round robin is by account (the uid); work through the client node, which
@@ -2607,9 +2635,9 @@ a time, with the cleaner between owners.
 - GDS, GWS and OA are closed to every client VMID (`rdna2_gds_close`, at
   attach and after every GPU reset). The cleaner does not wipe them, so if GDS
   is ever opened to clients, the cleaner must wipe it at each handover.
-- Two of the 15 compute slots are set aside: the cleaner keeps a queue of its
+- Two of the 12 compute slots are set aside: the cleaner keeps a queue of its
   own on pipe 3 queue 3, and only the client node (the compositor) may take
-  pipe 2 queue 3. So apps have 13 between them, and can't keep it out.
+  pipe 2 queue 3. So apps have 10 between them, and can't keep it out.
 - `turns` is refused, with a line in the log, with `excl=0`, `gfx_share=1` or
   copy queues on.
 - Sysctls: `turns`, and for root `turn_handovers`, `turn_us_last`,

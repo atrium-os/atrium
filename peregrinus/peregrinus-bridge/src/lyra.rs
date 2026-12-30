@@ -201,8 +201,10 @@ pub fn pump_vaud_stream(
     while let Some(rec) = read_vaud_record(&mut guest_stream, &mut started)? {
         if let VaudRecord::Data(bytes) = rec {
             let samples: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
                 .collect();
             let frames = (samples.len() / 2) as u64;
             if granted {

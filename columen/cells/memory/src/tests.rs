@@ -1,10 +1,7 @@
-//! The manager against a small kernel that keeps what the design note
-//! says of the real one (§2): blocks that begin anew only when
-//! nothing made from them is left, frames that are held for a while
-//! after they are gone, capabilities that hang under what they were
-//! made from, one mapping of an address. Many clients ask at random,
-//! some of them nonsense, and after every request the books are held
-//! against that kernel.
+//! The manager against the small kernel (`columen-small`), which keeps
+//! what the design note says of the real one (§2). Many clients ask at
+//! random, some of them nonsense, and after every request the books
+//! are held against that kernel.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,584 +13,14 @@
 extern crate std;
 
 use super::*;
-use columen_abi::boot::{Contents, Header, Info, Memory};
-use columen_abi::{MessageInfo, Method, Trap};
+use columen_abi::boot::{Info, Memory};
+use columen_abi::Trap;
 use columen_rt::record::{self, Given, Places, Record};
 use columen_rt::Registers;
-use std::cell::{Cell, RefCell};
+use columen_small::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
 use std::vec::Vec;
-
-type Id = usize;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct Place {
-    cnode: Id,
-    index: u32,
-}
-
-#[derive(Clone, Debug)]
-struct Capability {
-    object: Id,
-    badge: u64,
-    owner: bool,
-    parent: Option<Place>,
-    /// The mapping made through it.
-    mapped: Option<(Id, u64)>,
-}
-
-#[derive(Clone, Debug)]
-struct Object {
-    kind: ObjectType,
-    bits: u8,
-    /// Physical, for what is memory.
-    base: u64,
-    from: Option<Id>,
-    /// Of untyped memory: bytes used at its start, and headers.
-    mark: u64,
-    headers: u64,
-    /// Things made from it, and frames of them still held.
-    children: usize,
-    /// Of a page: whether something was written since it was made.
-    written: bool,
-    /// Of an address space: tables and pages.
-    tables: BTreeMap<(u64, u64), Id>,
-    pages: BTreeMap<u64, Id>,
-}
-
-struct Small {
-    objects: RefCell<BTreeMap<Id, Object>>,
-    caps: RefCell<BTreeMap<Place, Capability>>,
-    held: RefCell<Vec<(Id, u32)>>,
-    next: Cell<Id>,
-    random: Cell<u64>,
-    /// How often in 64 the kernel puts something off; a frame is held
-    /// this many calls.
-    trouble: Cell<u64>,
-    hold: Cell<u32>,
-    /// After so many steps of a revoke, so many are cut short before
-    /// they did anything.
-    slow: Cell<(u32, u32)>,
-    /// The slot of the revoke that is not finished. A thread has one
-    /// at most.
-    revoking: Cell<Option<Place>>,
-    /// After so many deletes, so many are put off.
-    undeleted: Cell<(u32, u32)>,
-    /// The caller has gone, after so many questions.
-    caller_leaves: Cell<Option<u32>>,
-    /// Refuse the mapping after so many more, with this.
-    refuse_map: Cell<Option<(u32, Status)>>,
-    /// Refuse to make untyped memory from a chunk, for no reason.
-    refuse_half: Cell<bool>,
-    /// The root CNode of whoever makes the call.
-    root: Cell<Id>,
-}
-
-const ROOT: Id = 1;
-/// The clients' CNodes.
-const CLIENTS: Id = 2;
-const REVOKE_STEP: usize = 32;
-
-fn object(kind: ObjectType, bits: u8, base: u64, from: Option<Id>) -> Object {
-    Object {
-        kind,
-        bits,
-        base,
-        from,
-        mark: 0,
-        headers: 0,
-        children: 0,
-        written: false,
-        tables: BTreeMap::new(),
-        pages: BTreeMap::new(),
-    }
-}
-
-impl Small {
-    fn new(seed: u64) -> Small {
-        let small = Small {
-            objects: RefCell::default(),
-            caps: RefCell::default(),
-            held: RefCell::default(),
-            next: Cell::new(100),
-            random: Cell::new(seed | 1),
-            trouble: Cell::new(0),
-            hold: Cell::new(0),
-            slow: Cell::new((0, 0)),
-            revoking: Cell::new(None),
-            undeleted: Cell::new((0, 0)),
-            caller_leaves: Cell::new(None),
-            refuse_map: Cell::new(None),
-            refuse_half: Cell::new(false),
-            root: Cell::new(ROOT),
-        };
-        for id in [ROOT, CLIENTS] {
-            let cnode = object(ObjectType::CNode, 14, 0, None);
-            small.objects.borrow_mut().insert(id, cnode);
-        }
-        small
-    }
-
-    fn random(&self, below: u64) -> u64 {
-        let mut x = self.random.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.random.set(x);
-        (x >> 8) % below
-    }
-
-    /// Something that was there before the manager.
-    fn put(&self, index: u32, kind: ObjectType, bits: u8, base: u64) -> SlotAddr {
-        let id = self.fresh(object(kind, bits, base, None));
-        self.hang(place(ROOT, index), id, 0, true, None);
-        SlotAddr::root(index)
-    }
-
-    fn fresh(&self, object: Object) -> Id {
-        let id = self.next.get();
-        self.next.set(id + 1);
-        self.objects.borrow_mut().insert(id, object);
-        id
-    }
-
-    fn hang(&self, at: Place, object: Id, badge: u64, owner: bool, parent: Option<Place>) {
-        let cap = Capability {
-            object,
-            badge,
-            owner,
-            parent,
-            mapped: None,
-        };
-        let before = self.caps.borrow_mut().insert(at, cap);
-        assert!(before.is_none(), "a full slot was filled");
-    }
-
-    fn resolve(&self, raw: u64) -> Result<Place, Status> {
-        let at = SlotAddr::from_raw(raw);
-        let root = self.root.get();
-        match at.cnode() {
-            None => Ok(place(root, at.index())),
-            Some(cnode) => {
-                let caps = self.caps.borrow();
-                let cap = caps.get(&place(root, cnode)).ok_or(Status::InvalidSlot)?;
-                let objects = self.objects.borrow();
-                let object = &objects[&cap.object];
-                if object.kind != ObjectType::CNode || at.index() >= 1 << object.bits {
-                    return Err(Status::InvalidSlot);
-                }
-                Ok(place(cap.object, at.index()))
-            }
-        }
-    }
-
-    fn cap(&self, at: Place) -> Result<Capability, Status> {
-        self.caps
-            .borrow()
-            .get(&at)
-            .cloned()
-            .ok_or(Status::EmptySlot)
-    }
-
-    fn of_kind(&self, at: Place, kind: ObjectType) -> Result<Capability, Status> {
-        let cap = self.cap(at)?;
-        if self.objects.borrow()[&cap.object].kind == kind {
-            Ok(cap)
-        } else {
-            Err(Status::WrongKind)
-        }
-    }
-
-    /// Frames that are held come nearer to being forgotten.
-    fn tick(&self) {
-        let mut done = Vec::new();
-        self.held.borrow_mut().retain_mut(|(id, left)| {
-            *left = left.saturating_sub(1);
-            if *left == 0 {
-                done.push(*id);
-            }
-            *left != 0
-        });
-        for untyped in done {
-            self.objects
-                .borrow_mut()
-                .get_mut(&untyped)
-                .unwrap()
-                .children -= 1;
-        }
-    }
-
-    /// Remove the capability at `at`, which has nothing beneath it.
-    fn remove(&self, at: Place) {
-        let cap = self.caps.borrow_mut().remove(&at).unwrap();
-        if self.revoking.get() == Some(at) {
-            self.revoking.set(None);
-        }
-        if let Some((space, address)) = cap.mapped {
-            if let Some(space) = self.objects.borrow_mut().get_mut(&space) {
-                // Not there if the table it was in went before it.
-                space.pages.remove(&address);
-            }
-        }
-        // What hung beneath hangs above now.
-        for other in self.caps.borrow_mut().values_mut() {
-            if other.parent == Some(at) {
-                other.parent = cap.parent;
-            }
-        }
-        if self.caps.borrow().values().any(|c| c.object == cap.object) {
-            return;
-        }
-        // The last to its object.
-        let gone = self.objects.borrow_mut().remove(&cap.object).unwrap();
-        let within: Vec<Place> = self
-            .caps
-            .borrow()
-            .keys()
-            .filter(|p| p.cnode == cap.object)
-            .copied()
-            .collect();
-        for inner in within {
-            if self.caps.borrow().contains_key(&inner) {
-                self.remove(inner);
-            }
-        }
-        for space in self.objects.borrow_mut().values_mut() {
-            let lost: Vec<(u64, u64)> = space
-                .tables
-                .iter()
-                .filter(|(_, id)| **id == cap.object)
-                .map(|(k, _)| *k)
-                .collect();
-            for (level, from) in lost {
-                space.tables.remove(&(level, from));
-                // What was beneath it is reached no more.
-                let size = 1u64 << [0, 48, 39, 30, 21][level as usize];
-                space
-                    .tables
-                    .retain(|(l, a), _| *l < level || !(from..from + size).contains(a));
-                space.pages.retain(|a, _| !(from..from + size).contains(a));
-            }
-        }
-        if let Some(from) = gone.from {
-            // What is still held of it is held of what it was in.
-            for (of, _) in self.held.borrow_mut().iter_mut() {
-                if *of == cap.object {
-                    *of = from;
-                    self.objects.borrow_mut().get_mut(&from).unwrap().children += 1;
-                }
-            }
-            if gone.kind == ObjectType::Frame && self.hold.get() != 0 {
-                self.held.borrow_mut().push((from, self.hold.get()));
-            } else {
-                self.objects.borrow_mut().get_mut(&from).unwrap().children -= 1;
-            }
-        }
-    }
-
-    fn revoke(&self, at: Place) -> Result<(), Status> {
-        if !self.cap(at)?.owner {
-            return Err(Status::NoRights);
-        }
-        self.revoking.set(Some(at));
-        match self.slow.get() {
-            (0, 0) => {}
-            (0, left) => {
-                self.slow.set((0, left - 1));
-                return Err(Status::Preempted);
-            }
-            (after, left) => self.slow.set((after - 1, left)),
-        }
-        self.strip(at)?;
-        self.revoking.set(None);
-        Ok(())
-    }
-
-    /// Remove what hangs under the capability at `at`.
-    fn strip(&self, at: Place) -> Result<(), Status> {
-        for _ in 0..REVOKE_STEP {
-            // A leaf beneath it.
-            let caps = self.caps.borrow();
-            let beneath = |p: &Place| {
-                let mut up = caps.get(p).and_then(|c| c.parent);
-                while let Some(above) = up {
-                    if above == at {
-                        return true;
-                    }
-                    up = caps.get(&above).and_then(|c| c.parent);
-                }
-                false
-            };
-            let parents: BTreeSet<Place> = caps.values().filter_map(|c| c.parent).collect();
-            let leaf = caps
-                .keys()
-                .find(|p| !parents.contains(p) && beneath(p))
-                .copied();
-            drop(caps);
-            match leaf {
-                Some(leaf) => self.remove(leaf),
-                None => return Ok(()),
-            }
-        }
-        Err(Status::Preempted)
-    }
-
-    /// Nothing can be made from the object or copied while a
-    /// capability to it, or to memory it is of, is being revoked.
-    fn blocked(&self, object: Id) -> Result<(), Status> {
-        let Some(at) = self.revoking.get() else {
-            return Ok(());
-        };
-        let revoked = self.caps.borrow()[&at].object;
-        let objects = self.objects.borrow();
-        let mut of = Some(object);
-        while let Some(object) = of {
-            if object == revoked {
-                return Err(Status::RevokeInProgress);
-            }
-            of = objects.get(&object).and_then(|o| o.from);
-        }
-        Ok(())
-    }
-
-    fn retype(&self, at: Place, r: &Registers) -> Result<(), Status> {
-        let cap = self.of_kind(at, ObjectType::Untyped)?;
-        assert!(cap.owner);
-        self.blocked(cap.object)?;
-        let kind = ObjectType::from_raw(r.words[0] as u8).unwrap();
-        let bits = r.words[1] as u8;
-        let to = self.resolve(r.words[2])?;
-        if self.caps.borrow().contains_key(&to) {
-            return Err(Status::OccupiedSlot);
-        }
-        let size = match kind {
-            ObjectType::Untyped | ObjectType::Frame => 1u64 << bits,
-            ObjectType::CNode => 128u64 << bits,
-            ObjectType::PageTable => 4096,
-            _ => 64,
-        };
-        let held = self.held.borrow().iter().any(|(id, _)| *id == cap.object);
-        let mut objects = self.objects.borrow_mut();
-        let memory = objects.get_mut(&cap.object).unwrap();
-        let refuse = bits < CHUNK_BITS && self.refuse_half.get() && self.root.get() == ROOT;
-        if kind == ObjectType::Untyped && (bits >= memory.bits || refuse) {
-            return Err(Status::BadArgument);
-        }
-        if memory.children == 0 {
-            memory.mark = 0;
-            memory.headers = 0;
-        }
-        let from = memory.mark.next_multiple_of(size);
-        if from + size + memory.headers + 64 > 1 << memory.bits {
-            return Err(if held { Status::Busy } else { Status::NoMemory });
-        }
-        memory.mark = from + size;
-        memory.headers += 64;
-        memory.children += 1;
-        let made = object(kind, bits, memory.base + from, Some(cap.object));
-        drop(objects);
-        let id = self.fresh(made);
-        self.hang(to, id, 0, true, Some(at));
-        Ok(())
-    }
-
-    fn map(&self, at: Place, r: &Registers) -> Result<(), Status> {
-        let frame = self.of_kind(at, ObjectType::Frame)?;
-        let space = self.of_kind(self.resolve(r.words[0])?, ObjectType::AddressSpace)?;
-        let address = r.words[1] & !0xfff;
-        assert_eq!(r.words[1] & 0xfff, u64::from(Access::Write.raw()));
-        if let Some((left, status)) = self.refuse_map.get() {
-            self.refuse_map.set((left != 0).then(|| (left - 1, status)));
-            if left == 0 {
-                return Err(status);
-            }
-        }
-        let bits = self.objects.borrow()[&frame.object].bits;
-        assert_eq!(address % (1 << bits), 0);
-        let mut objects = self.objects.borrow_mut();
-        let there = objects.get_mut(&space.object).unwrap();
-        if !there.tables.contains_key(&(4, address >> 21 << 21)) {
-            return Err(Status::NotConfigured);
-        }
-        let end = address + (1 << bits);
-        assert!(there.pages.range(address..end).next().is_none());
-        assert!(frame.mapped.is_none());
-        there.pages.insert(address, frame.object);
-        drop(objects);
-        self.caps.borrow_mut().get_mut(&at).unwrap().mapped = Some((space.object, address));
-        Ok(())
-    }
-
-    fn map_table(&self, at: Place, r: &Registers) -> Result<(), Status> {
-        let space = self.of_kind(at, ObjectType::AddressSpace)?;
-        let table = self.of_kind(self.resolve(r.words[0])?, ObjectType::PageTable)?;
-        let (from, level) = (r.words[1], r.words[2]);
-        let mut objects = self.objects.borrow_mut();
-        let there = objects.get_mut(&space.object).unwrap();
-        if there.tables.contains_key(&(level, from)) {
-            return Err(Status::AlreadyMapped);
-        }
-        let above = match level {
-            2 => 0,
-            3 => from >> 39 << 39,
-            4 => from >> 30 << 30,
-            _ => panic!("level {level}"),
-        };
-        if !there.tables.contains_key(&(level - 1, above)) {
-            return Err(Status::NotConfigured);
-        }
-        there.tables.insert((level, from), table.object);
-        Ok(())
-    }
-
-    fn method(&self, method: Method, at: Place, r: &Registers) -> Result<(), Status> {
-        let slot = |index: u64| -> Result<Place, Status> {
-            let cnode = self.of_kind(at, ObjectType::CNode)?;
-            Ok(place(cnode.object, index as u32))
-        };
-        match method {
-            Method::UntypedRetype => self.retype(at, r),
-            Method::FrameMap => self.map(at, r),
-            Method::FrameUnmap => {
-                self.of_kind(at, ObjectType::Frame)?;
-                let mapped = self.caps.borrow_mut().get_mut(&at).unwrap().mapped.take();
-                let (space, address) = mapped.ok_or(Status::NotMapped)?;
-                let mut objects = self.objects.borrow_mut();
-                objects.get_mut(&space).unwrap().pages.remove(&address);
-                Ok(())
-            }
-            Method::AddressSpaceMapTable => self.map_table(at, r),
-            Method::CNodeRevoke => {
-                assert!(r.capability >> 32 == SlotAddr::root(0).raw() >> 32 || at.cnode == ROOT);
-                self.revoke(slot(r.words[0])?)
-            }
-            Method::CNodeDelete => {
-                let at = slot(r.words[0])?;
-                let Ok(cap) = self.cap(at) else {
-                    return Ok(());
-                };
-                let kind = self.objects.borrow()[&cap.object].kind;
-                if kind == ObjectType::Untyped && cap.owner {
-                    self.strip(at)?;
-                }
-                self.remove(at);
-                Ok(())
-            }
-            Method::CNodeMint | Method::CNodeCopyOwner => {
-                let to = slot(r.words[1])?;
-                let from = self.resolve(r.words[0])?;
-                let cap = self.cap(from)?;
-                if self.caps.borrow().contains_key(&to) {
-                    return Err(Status::OccupiedSlot);
-                }
-                self.blocked(cap.object)?;
-                assert!(cap.badge == 0, "a second badge");
-                let owner = method == Method::CNodeCopyOwner;
-                assert!(cap.owner || !owner);
-                let kept = Rights::from_raw(r.words[2] as u8).unwrap();
-                let owner = owner && kept.contains(Rights::REVOKE);
-                let badge = if method == Method::CNodeCopyOwner {
-                    cap.badge
-                } else {
-                    r.words[3]
-                };
-                self.hang(to, cap.object, badge, owner, Some(from));
-                Ok(())
-            }
-            Method::CNodeMove => {
-                let to = slot(r.words[1])?;
-                let from = self.resolve(r.words[0])?;
-                self.moved(from, to)
-            }
-            other => panic!("{}", other.name()),
-        }
-    }
-
-    fn moved(&self, from: Place, to: Place) -> Result<(), Status> {
-        let cap = self.cap(from)?;
-        if self.caps.borrow().contains_key(&to) {
-            return Err(Status::OccupiedSlot);
-        }
-        if self.revoking.get() == Some(from) {
-            return Err(Status::RevokeInProgress);
-        }
-        let mut caps = self.caps.borrow_mut();
-        caps.remove(&from);
-        caps.insert(to, cap);
-        for other in caps.values_mut() {
-            if other.parent == Some(from) {
-                other.parent = Some(to);
-            }
-        }
-        Ok(())
-    }
-}
-
-fn place(cnode: Id, index: u32) -> Place {
-    Place { cnode, index }
-}
-
-impl Gate for Small {
-    fn enter(&self, r: &mut Registers) {
-        self.tick();
-        if r.trap == Trap::Yield.raw() {
-            r.trap = 0;
-            return;
-        }
-        assert_eq!(r.trap, Trap::Call.raw());
-        // The manager calls nobody: whoever it waited for could wait
-        // for it.
-        if let Ok(to) = self.resolve(r.capability).and_then(|at| self.cap(at)) {
-            let kind = self.objects.borrow()[&to.object].kind;
-            assert_ne!(kind, ObjectType::Endpoint, "it calls somebody");
-        }
-        let method = Method::from_raw(MessageInfo::from_raw(r.info).unwrap().label()).unwrap();
-        if method == Method::ReplyMeeting {
-            let gone = match self.caller_leaves.get() {
-                Some(0) => true,
-                Some(n) => {
-                    self.caller_leaves.set(Some(n - 1));
-                    false
-                }
-                None => false,
-            };
-            r.trap = 0;
-            r.info = MessageInfo::new(0, 1, 0).unwrap().raw();
-            r.words = [u64::from(!gone), 0, 0, 0, 0, 0];
-            return;
-        }
-        let put_off = matches!(
-            method,
-            Method::UntypedRetype
-                | Method::FrameMap
-                | Method::AddressSpaceMapTable
-                | Method::CNodeRevoke
-                | Method::CNodeDelete
-        ) && self.random(64) < self.trouble.get();
-        let put_off = put_off
-            || method == Method::CNodeDelete
-                && match self.undeleted.get() {
-                    (0, 0) => false,
-                    (0, n) => {
-                        self.undeleted.set((0, n - 1));
-                        true
-                    }
-                    (after, n) => {
-                        self.undeleted.set((after - 1, n));
-                        false
-                    }
-                };
-        let done = if put_off {
-            Err([Status::Busy, Status::Preempted][self.random(2) as usize])
-        } else {
-            self.resolve(r.capability)
-                .and_then(|at| self.method(method, at, r))
-        };
-        r.trap = done.err().map_or(0, |e| u64::from(e.raw()));
-        r.info = MessageInfo::new(0, 0, 0).unwrap().raw();
-    }
-}
 
 // ---- a manager over it -------------------------------------------------
 
@@ -603,52 +30,6 @@ const ENDPOINT: u32 = 12;
 const REPLY: u32 = 13;
 const OWN_ROOT: u32 = 14;
 const LANDING: u32 = 15;
-const FIRST_FREE: u32 = 100;
-const END_FREE: u32 = 16000;
-
-fn boot(blocks: &[u8]) -> Vec<u64> {
-    let mut base = 0u64;
-    let memory: Vec<Memory> = blocks
-        .iter()
-        .enumerate()
-        .map(|(n, bits)| {
-            base = base.next_multiple_of(1 << bits);
-            let block = Memory {
-                base,
-                bits: *bits,
-                slot: 20 + n as u32,
-            };
-            base += 1 << bits;
-            block
-        })
-        .collect();
-    let contents = Contents {
-        header: Header {
-            root_slot_bits: 14,
-            boot_core: 0,
-            free_first: FIRST_FREE,
-            free_end: END_FREE,
-            time_hz: 0,
-            lost: 0,
-        },
-        memory: &memory,
-        devices: &[],
-        config: &[],
-        processors: &[],
-        taken: &[],
-        objects: &[],
-        firmware: &[],
-        functions: &[],
-    };
-    let mut words = vec![0u64; contents.words().unwrap() as usize];
-    contents
-        .write(|at, word| {
-            words[at as usize] = word;
-            Some(())
-        })
-        .unwrap();
-    words
-}
 
 /// What a client believes of one account.
 #[derive(Default, Debug)]
@@ -673,6 +54,11 @@ struct Bench<'a> {
     /// How often each label was answered with each, and a few things
     /// more: a run that never came to something shows nothing of it.
     came: BTreeMap<(u16, u16), u32>,
+    /// The answer before, and whether it was taken: the manager hears
+    /// of it with the next request.
+    before: Option<(Answer, bool)>,
+    /// The most calls to the kernel settling took in one request.
+    dearest: u32,
 }
 
 /// In `came`: a part of what was asked for; two page chunks at once;
@@ -738,6 +124,8 @@ impl Stage {
             clients: Vec::new(),
             next_slot: 1,
             came: BTreeMap::new(),
+            before: None,
+            dearest: 0,
         };
         (bench, beyond)
     }
@@ -777,7 +165,7 @@ impl Stage {
             .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
             .collect();
         let record = Record::read(&words).unwrap();
-        let (manager, _, beyond) = Manager::begin(
+        let (manager, beyond) = Manager::begin(
             Kernel::new(gate),
             Cap::at(SlotAddr::root(2)),
             Cap::at(SlotAddr::root(4)),
@@ -795,6 +183,8 @@ impl Stage {
             clients: Vec::new(),
             next_slot: 1,
             came: BTreeMap::new(),
+            before: None,
+            dearest: 0,
         };
         (bench, beyond)
     }
@@ -802,18 +192,38 @@ impl Stage {
 
 impl Bench<'_> {
     fn ask(&mut self, badge: u64, label: u16, words: &[u64]) -> Answer {
-        let request = Request {
-            badge,
-            label,
-            count: words.len() as u8,
-            word: words.first().copied().unwrap_or(0),
-            took: self
-                .gate
-                .caps
-                .borrow()
-                .contains_key(&place(ROOT, self.manager.own.landing)),
+        let landed = self
+            .gate
+            .caps
+            .borrow()
+            .contains_key(&place(ROOT, self.manager.own.landing));
+        let (before, taken) = match self.before.take() {
+            Some((answer, taken)) => (Some(answer), taken),
+            None => (None, true),
         };
-        let answer = self.manager.handle(&request);
+        let kept = !taken && self.gate.random(2) == 0;
+        let served = Served {
+            heard: Ok(Heard::Message(Incoming {
+                badge,
+                label,
+                words: words.len() as u8,
+                caps: u8::from(landed),
+                first: std::array::from_fn(|n| words.get(n).copied().unwrap_or(0)),
+            })),
+            replied: false,
+            caps_kept: kept,
+            answer_lost: !taken && !kept,
+        };
+        // What the answer before costs whoever asks now.
+        let made = self.gate.made.get();
+        let request = self.manager.heard(before.as_ref(), &served);
+        let made = self.gate.made.get() - made;
+        assert!(made <= SETTLE_CALLS, "{made}");
+        self.dearest = self.dearest.max(made);
+        if self.manager.unsettled.is_some() {
+            self.count(UNHEARD);
+        }
+        let answer = self.manager.handle(&request.unwrap().unwrap());
         self.count((label, answer.label));
         answer
     }
@@ -882,15 +292,15 @@ impl Bench<'_> {
             }
             to = Some(slot);
         }
-        // What the kernel puts off is asked for until it is done.
-        for _ in 0..100 {
-            if self.manager.settle(answer, taken).is_ok() {
-                self.count(if taken { (0, 0) } else { NOT_TAKEN });
-                return to;
-            }
-            self.count(UNHEARD);
-        }
-        panic!("not settled");
+        self.count(if taken { (0, 0) } else { NOT_TAKEN });
+        self.before = Some((*answer, taken));
+        to
+    }
+
+    /// What was not taken and is not taken back yet.
+    fn limbo(&self) -> Option<Gift> {
+        let before = self.before.filter(|(_, taken)| !taken);
+        self.manager.unsettled.or(before.and_then(|(a, _)| a.gift))
     }
 
     fn give_space(&mut self, c: usize) -> Answer {
@@ -951,8 +361,12 @@ impl Bench<'_> {
 
     fn close_step(&mut self, c: usize) -> bool {
         let (opener, number) = (self.clients[c].opener, self.clients[c].number);
-        self.clients[c].closing = true;
         let answer = self.ask(opener, CLOSE, &[number]);
+        if answer.label == LATER {
+            assert!(self.manager.unsettled.is_some());
+            return false;
+        }
+        self.clients[c].closing = true;
         assert_eq!(answer.label, DONE);
         if answer.words() == [0] {
             self.clients.swap_remove(c);
@@ -986,6 +400,13 @@ impl Bench<'_> {
             }
             assert_eq!((count, pages), (account.held, account.pages));
             assert_eq!(account.home == NONE, pages == 0);
+            let limbo = self.limbo();
+            if limbo == Some(Gift::Account(a)) {
+                assert_eq!((account.held, account.space), (0, false));
+                continue;
+            }
+            // It is still that account's, not free.
+            let more = u32::from(matches!(limbo, Some(Gift::Chunk(of, _)) if of == a));
             let client = self.clients.iter().find(|c| c.number == account.number);
             let client = client.expect("an account of nobody's");
             assert_eq!(client.closing, account.closing);
@@ -994,7 +415,7 @@ impl Bench<'_> {
                 continue;
             }
             // Its allowance is the chunks it took.
-            assert_eq!(account.held - account.pages, client.allowed);
+            assert_eq!(account.held - account.pages, client.allowed + more);
             // Its pages are what it got, and no more.
             if let Some(space) = client.space {
                 let mut want = 0;
@@ -1663,4 +1084,100 @@ fn a_thousand_accounts_leave_nothing() {
     let one_chunk = 7;
     assert!(b.gate.caps.borrow().len() <= caps + 1000 + one_chunk);
     assert_eq!(b.manager.state().free, 7);
+}
+
+/// What the kernel says of an answer beside an error of the receive is
+/// said once: it is settled then, and not with the next request.
+#[test]
+fn an_error_of_the_receive_settles_the_answer_too() {
+    let refused = Err(Error::Kernel(Status::NotConfigured));
+    // What it says, and whether the caller has the capability.
+    for (heard, replied, caps_kept, answer_lost, taken) in [
+        (refused, true, false, false, true),
+        (refused, true, true, false, false),
+        (refused, false, false, true, false),
+        (refused, false, false, false, false),
+        (Ok(Heard::Notified(1)), false, false, false, true),
+        (Ok(Heard::Notified(1)), false, true, false, false),
+        (Ok(Heard::Notified(1)), false, false, true, false),
+    ] {
+        let mut stage = Stage::new(1, &[24], 100);
+        let (mut b, _) = stage.bench();
+        let c = b.open(MASTER, 3, true).unwrap();
+        let number = b.clients[c].number;
+        let served = Served {
+            heard,
+            replied,
+            caps_kept,
+            answer_lost,
+        };
+        let answer = b.ask(MASTER, ALLOW, &[number]);
+        assert_eq!(b.manager.state().free, 6);
+        let after = b.manager.heard(Some(&answer), &served);
+        assert_eq!(after, heard.map(|_| None));
+        assert_eq!(b.manager.state().free, 7 - u32::from(taken));
+        // An account the same.
+        b.manager.empty_handout().unwrap();
+        let answer = b.ask(MASTER, OPEN, &[2]);
+        assert_eq!(b.manager.state().promised, 5);
+        let _ = b.manager.heard(Some(&answer), &served);
+        assert_eq!(b.manager.state().promised, 3 + 2 * u32::from(taken));
+    }
+}
+
+/// Settling that is put off goes on with the next request, whoever
+/// makes it, for as long as it takes. Until then nothing is handed over,
+/// and what was not taken is its account's and not free.
+#[test]
+fn settling_goes_on_where_it_stopped() {
+    let mut stage = Stage::new(1, &[24], 100);
+    let (mut b, _) = stage.bench();
+    let c = b.open(OPENERS[1], 3, true).unwrap();
+    let other = b.open(OPENERS[2], 1, true).unwrap();
+    let (number, others) = (b.clients[c].number, b.clients[other].number);
+    b.check();
+    let answer = b.ask(OPENERS[1], ALLOW, &[number]);
+    b.gift(&answer, false);
+    // Put off for two whole requests, and a try of the third.
+    b.gate.undeleted.set((0, 2 * SOON + 1));
+    assert_eq!(b.ask(OPENERS[2], ALLOW, &[others]).label, LATER);
+    assert_eq!(b.manager.state().free, 6);
+    assert_eq!(b.ask(number, HELD, &[]).words()[0], 1);
+    b.check();
+    assert_eq!(b.ask(others, HELD, &[]).words()[0], 0);
+    assert_eq!(b.manager.state().free, 7);
+    assert_eq!(b.ask(number, HELD, &[]).words()[0], 0);
+    b.check();
+
+    // An account stops in the middle as well: its way in is gone, and
+    // the next request does not begin again.
+    let answer = b.ask(OPENERS[1], OPEN, &[2]);
+    b.gift(&answer, false);
+    b.gate.undeleted.set((1, 1));
+    assert_eq!(b.ask(OPENERS[2], CLOSE, &[others]).label, LATER);
+    assert_eq!(b.manager.state().promised, 6);
+    let made = b.gate.made.get();
+    assert_eq!(b.ask(others, HELD, &[]).label, DONE);
+    assert_eq!(b.manager.state().promised, 4);
+    // It looks at the slot, and only the row was left.
+    assert_eq!(b.gate.made.get() - made, 1);
+    b.check();
+}
+
+/// What whoever asks next pays for the answer before: with a kernel
+/// that puts most things off it comes to the bound, and not beyond it
+/// (`Bench::ask` looks at each).
+#[test]
+fn settling_costs_the_next_no_more_than_said() {
+    let mut stage = Stage::new(5, &[24], 100);
+    let (mut b, _) = stage.bench();
+    b.gate.trouble.set(40);
+    for _ in 0..20_000 {
+        b.open(OPENERS[1], 1, false);
+    }
+    assert_eq!(b.dearest, SETTLE_CALLS);
+    b.gate.trouble.set(0);
+    b.open(OPENERS[1], 1, true).unwrap();
+    assert_eq!(b.manager.state().promised, 1);
+    b.check();
 }

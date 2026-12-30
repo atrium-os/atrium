@@ -1,0 +1,109 @@
+#version 450
+// Step 1.4 Tile-Classification Compute Shader (`8x8` tiles).
+//
+// Reads the R32G32_UINT visibility buffer, clears sky/background pixels into
+// the active output targets, classifies active shader classes per 8x8 tile in
+// LDS, and appends active tile coordinates into per-class tile lists + indirect
+// dispatch argument counters (`DISPATCH_INDIRECT`).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct VisDrawMeta {
+    mat4 clip_from_mesh;
+    vec4 rel0;
+    vec4 rel1;
+    vec4 rel2;
+    vec4 reflectance_id;
+    vec4 numbers;
+    vec4 emissive;
+    vec4 sheer;
+    vec4 named;
+    uvec4 buf_slots;   // x=vb, y=ib, z=rows, w=(shader_class | stride_floats<<8 | flags<<16)
+    uvec4 tex_slots0;
+    uvec4 tex_slots1;
+    uvec4 tex_sizes2;
+};
+
+layout(set = 0, binding = 10) uniform VisFrame {
+    uvec4 dims;     // x=rw, y=rh, z=surf_w, w=surf_h
+    uvec4 flags;    // x=output_mask (bit0=colour, bit1=shown, bit2=pick), y=draw_count, z=pad, w=max_tiles
+    vec4 clear_col; // linear clear colour
+} vf;
+
+layout(set = 0, binding = 11) readonly buffer VisDrawMetaBuf {
+    VisDrawMeta draws[];
+} meta;
+
+layout(set = 0, binding = 12, rg32ui) readonly uniform uimage2D visbuf;
+
+layout(set = 0, binding = 13) buffer VisDispatchArgsBuf {
+    uvec4 args[4];
+} dispatch_args;
+
+layout(set = 0, binding = 14) writeonly buffer VisTileListsBuf {
+    uint tiles[];
+} tile_lists;
+
+layout(set = 0, binding = 15, rgba32f) writeonly uniform image2D out_colour;
+layout(set = 0, binding = 16, rgba8) writeonly uniform image2D out_shown;
+layout(set = 0, binding = 17, rg32ui) writeonly uniform uimage2D out_pick;
+
+shared uint s_class_mask;
+
+vec4 encode_srgb(vec3 lin) {
+    vec3 c = clamp(lin, 0.0, 1.0);
+    vec3 curve = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+    return vec4(mix(12.92 * c, curve, step(vec3(0.0031308), c)), 1.0);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        s_class_mask = 0u;
+    }
+    barrier();
+
+    uint px = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.x;
+    uint py = gl_WorkGroupID.y * 8u + gl_LocalInvocationID.y;
+    if (px < vf.dims.z && py < vf.dims.w) {
+        ivec2 coord = ivec2(int(px), int(py));
+        bool in_view = (px < vf.dims.x && py < vf.dims.y);
+        uint draw_slot = 0u;
+        if (in_view) {
+            uvec2 vis = imageLoad(visbuf, coord).rg;
+            draw_slot = vis.x & 0xFFFFu;
+        }
+        if (!in_view || draw_slot == 0u || draw_slot > vf.flags.y) {
+            uint out_mask = vf.flags.x;
+            if ((out_mask & 1u) != 0u) {
+                imageStore(out_colour, coord, vf.clear_col);
+            }
+            if ((out_mask & 2u) != 0u) {
+                imageStore(out_shown, coord, encode_srgb(vf.clear_col.rgb));
+            }
+            if ((out_mask & 4u) != 0u) {
+                imageStore(out_pick, coord, uvec4(0u, 0u, 0u, 0u));
+            }
+        } else {
+            uint cls = meta.draws[draw_slot - 1u].buf_slots.w & 0xFFu;
+            if (cls < 3u) {
+                atomicOr(s_class_mask, 1u << cls);
+            }
+        }
+    }
+
+    barrier();
+
+    if (lid == 0u) {
+        uint mask = s_class_mask;
+        uint packed_tile = (gl_WorkGroupID.y << 16u) | (gl_WorkGroupID.x & 0xFFFFu);
+        uint max_tiles = vf.flags.w;
+        for (uint k = 0u; k < 3u; ++k) {
+            if ((mask & (1u << k)) != 0u) {
+                uint idx = atomicAdd(dispatch_args.args[k].x, 1u);
+                if (idx < max_tiles) {
+                    tile_lists.tiles[k * max_tiles + idx] = packed_tile;
+                }
+            }
+        }
+    }
+}

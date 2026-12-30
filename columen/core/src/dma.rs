@@ -279,6 +279,17 @@ impl<M: Mem> Kernel<M> {
         Ok(Some(v))
     }
 
+    /// The group of the Device whose capability is named: for the
+    /// questions its holder may ask of it (kernel spec §7.5). Needs
+    /// the write right: the answer begins a count anew.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn device_group(&self, device: SlotName) -> Result<u16, Stop> {
+        let v = self.written(device, ObjectType::Device)?.object;
+        Ok(self.group_of(v)?)
+    }
+
     /// Which group a Device object is of.
     ///
     /// # Errors

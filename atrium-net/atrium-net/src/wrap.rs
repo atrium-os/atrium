@@ -197,6 +197,76 @@ pub fn rs_frame(src_mac: &[u8; 6]) -> Vec<u8> {
     f
 }
 
+/// The part of a `struct bpf_hdr` the kernel fills: a timeval, two lengths
+/// and the header's own length. The C struct is padded to 32 bytes, but the
+/// kernel counts only these 26 and then pads so that the packet after the link
+/// header is aligned: an Ethernet record's header is exactly 26 bytes long.
+/// These numbers and the 8-byte alignment are a 64-bit kernel's.
+const BPF_HDR: usize = 26;
+
+/// The frames in one read from a bpf device. Stops at the first record that
+/// does not fit in what was read, and leaves out a frame the kernel cut short.
+pub fn bpf_frames(b: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = b;
+    while let Some(h) = rest.get(..BPF_HDR) {
+        let cap = u32::from_ne_bytes([h[16], h[17], h[18], h[19]]) as usize;
+        let hdr = u16::from_ne_bytes([h[24], h[25]]) as usize;
+        let Some(end) = hdr.checked_add(cap).filter(|_| hdr >= BPF_HDR) else { break };
+        let Some(f) = rest.get(hdr..end) else { break };
+        if cap == u32::from_ne_bytes([h[20], h[21], h[22], h[23]]) as usize {
+            out.push(f.to_vec());
+        }
+        // The last record has no padding after it.
+        rest = rest.get(end.next_multiple_of(8)..).unwrap_or_default();
+    }
+    out
+}
+
+#[cfg(target_pointer_width = "32")]
+compile_error!("bpf_frames knows only the 64-bit bpf_hdr");
+
+#[cfg(test)]
+mod bpf_tests {
+    use super::*;
+
+    fn rec(hdr: u16, frame: &[u8], cap: u32) -> Vec<u8> {
+        let mut r = vec![0u8; hdr.max(26) as usize];
+        r[16..20].copy_from_slice(&cap.to_ne_bytes());
+        r[20..24].copy_from_slice(&cap.to_ne_bytes());
+        r[24..26].copy_from_slice(&hdr.to_ne_bytes());
+        r.extend_from_slice(frame);
+        r
+    }
+
+    /// An Ethernet record: 26 bytes of header, less than the padded C struct.
+    #[test]
+    fn ethernet_records_are_read() {
+        let (a, b) = (vec![1u8; 316], vec![2u8; 60]);
+        let mut buf = rec(26, &a, 316);
+        assert_eq!(buf.len(), 342);
+        assert_eq!(bpf_frames(&buf), vec![a.clone()]);
+        buf.resize(344, 0);
+        buf.extend(rec(26, &b, 60));
+        assert_eq!(bpf_frames(&buf), vec![a, b.clone()]);
+        // Longer on the wire than what was kept: left out, the next one isn't.
+        buf[20..24].copy_from_slice(&1000u32.to_ne_bytes());
+        assert_eq!(bpf_frames(&buf), vec![b]);
+    }
+
+    #[test]
+    fn records_that_do_not_fit_are_dropped() {
+        assert!(bpf_frames(&[]).is_empty());
+        assert!(bpf_frames(&[0; 25]).is_empty());
+        assert!(bpf_frames(&rec(25, &[1; 60], 60)).is_empty());
+        assert!(bpf_frames(&rec(26, &[1; 60], 61)).is_empty());
+        assert!(bpf_frames(&rec(26, &[1; 60], u32::MAX)).is_empty());
+        assert!(bpf_frames(&rec(u16::MAX, &[1; 60], 60)[..86]).is_empty());
+        // Nothing at all: a header with no frame must still move on.
+        assert_eq!(bpf_frames(&rec(26, &[], 0)), vec![Vec::<u8>::new()]);
+    }
+}
+
 #[cfg(test)]
 mod rs_tests {
     #[test]

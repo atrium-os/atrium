@@ -39,6 +39,7 @@ const OP_ID_TEXTURE: u32 = 0x1001;
 /// App builds these from `SceneState`; the renderer issues one
 /// dispatch+draw per batch. Cheap because the renderer reuses the
 /// texture op's buffers across batches (with barriers in between).
+#[derive(Clone)]
 pub struct TextureBatch {
     pub slot_id: u32,
     pub nodes:   Vec<TextureNode>,

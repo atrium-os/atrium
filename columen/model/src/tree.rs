@@ -21,10 +21,10 @@
 //!
 //! Two other kinds of object are destroyed the same way. An endpoint
 //! with threads waiting has no slots but a thread to wake in each step.
-//! A thread has two slots of its own, and the second may hold the last
-//! capability to its root CNode, or that CNode's zombie: such a thread
-//! is a root or a member like a CNode with two slots, and its root CNode
-//! joins the same destruction.
+//! A thread has a few slots of its own, and one may hold the last
+//! capability to its root CNode or to its fault endpoint, or the zombie
+//! of either: such a thread is a root or a member like a small CNode, and
+//! what its slots hold joins the same destruction.
 
 use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH,
@@ -213,6 +213,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // it then cannot send or take is judged where it is met
             // (kernel spec §6.1.3).
             Some(Kind::Thread) if node == Self::buffer_slot(holder) => {}
+            // Without its fault endpoint a fault that waits there to be
+            // heard is no longer reported there: the thread runs its
+            // instruction again. One a handler holds is answered.
+            Some(Kind::Thread) if node == Self::fault_slot(holder) => {
+                if matches!(
+                    self.obj(holder)?.wait,
+                    Some(crate::Wait::Calling { fault: true, .. })
+                ) {
+                    self.cancel_wait(holder, Error::Cancelled)?;
+                }
+            }
+            // Without its bound notification a receive that listens
+            // there ends as a wait there does when the notification is
+            // gone; nothing else does.
+            Some(Kind::Thread) if node == Self::bound_slot(holder) => {
+                if matches!(
+                    self.obj(holder)?.wait,
+                    Some(crate::Wait::Receiving { also: Some(_), .. })
+                ) {
+                    self.cancel_wait(holder, Error::PeerGone)?;
+                }
+            }
             Some(Kind::Thread) => {
                 self.give_up(holder)?;
                 self.cancel_wait(holder, Error::Cancelled)?;
@@ -326,19 +348,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let o = *self.obj(cap.obj)?;
         let waited_at = o.kind == Some(Kind::Endpoint) && self.any_waiter(cap.obj)?.is_some();
-        let rooted = o.kind == Some(Kind::Thread) && self.root_stays(cap.obj)?;
-        if o.caps == 1 && (o.kind == Some(Kind::CNode) || waited_at || rooted) {
+        let stays = o.kind == Some(Kind::Thread) && self.thread_stays(cap.obj)?;
+        if o.caps == 1 && (o.kind == Some(Kind::CNode) || waited_at || stays) {
             // Stay in the slot and in the tree until the CNode is emptied,
             // every thread waiting at the endpoint has been woken, or
-            // the thread's root CNode has been dealt with.
+            // the thread's own slots have been dealt with.
             self.end_revoke(node)?;
             self.slot_mut(node)?.zombie = true;
             let o = self.obj_mut(cap.obj)?;
             o.dying = true;
             o.zombie_slot = Some(node);
-            // A thread stops being one at once: only its root slot is
-            // left to empty.
-            if rooted {
+            // A thread stops being one at once: only the slots that
+            // take steps are left to empty.
+            if stays {
                 self.detach_thread(cap.obj)?;
             }
             // And if this was a thread's root CNode, the thread has none.
@@ -522,13 +544,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Ok(false);
             }
         }
-        // A thread has two slots of its own; a CNode has them all.
+        // A thread has a few slots of its own; a CNode has them all.
         let limit = if c.kind == Some(Kind::Thread) {
             usize::from(THREAD_SLOTS)
         } else {
             CN
         };
-        // A thread's two slots are looked at in the step that finds them
+        // A thread's slots are looked at in the step that finds them
         // empty: a thread with nothing left in it goes in one step, as
         // one that was never a zombie does. (Otherwise a delete of the
         // thread that someone else began and left would cost a revoke

@@ -448,3 +448,41 @@ fn boot_golden_vectors_match_opifex_catalog() {
         "1153e76a39728a27817efaaa441342d55ccc86296fe1a437b6437c1f0d1a4bdb MEQCIANcsK9mLSPMV0yOpm9SqLOOqYE9PMbLNwXQ9QqkUzdkAiBj71FLpjS5QIQKkOlhgwwCzgFX66txBEPxWRnnU1Au+g==\n"
     );
 }
+
+/// Answers TPM_RC_RETRY `busy` times, then 4 random bytes.
+struct BusyTransport {
+    busy: usize,
+    sent: Vec<Vec<u8>>,
+}
+
+impl TpmTransport for BusyTransport {
+    fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>> {
+        self.sent.push(command.to_vec());
+        let (rc, body): (u32, &[u8]) = match self.sent.len() <= self.busy {
+            true => (0x922, &[]),
+            false => (0, &[0, 4, 1, 2, 3, 4]),
+        };
+        let mut f = TPM_ST_NO_SESSIONS.to_be_bytes().to_vec();
+        f.extend_from_slice(&((HEADER_SIZE + body.len()) as u32).to_be_bytes());
+        f.extend_from_slice(&rc.to_be_bytes());
+        f.extend_from_slice(body);
+        Ok(f)
+    }
+
+    fn kind(&self) -> TransportKind {
+        TransportKind::SwtpmUnix
+    }
+}
+
+#[test]
+fn a_command_the_tpm_did_not_start_is_sent_again_and_not_for_ever() {
+    let mut c = TpmClient::new(BusyTransport { busy: 2, sent: vec![] });
+    assert_eq!(c.get_random(4).unwrap().as_slice(), &[1, 2, 3, 4]);
+    let sent = &c.transport().sent;
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|s| *s == sent[0]));
+
+    let mut c = TpmClient::new(BusyTransport { busy: usize::MAX, sent: vec![] });
+    assert!(matches!(c.get_random(4), Err(TpmError::TpmRc(0x922))));
+    assert_eq!(c.transport().sent.len(), 10);
+}

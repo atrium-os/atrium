@@ -255,6 +255,7 @@ pub struct ShmSlotRing {
 impl ShmSlotRing {
     /// Allocate a `buffer_count` (`2..=3`) sealed-SHM ring for `(width, height)` RGBA8
     /// and charge `total_bytes` against `budget`.
+    #[allow(clippy::too_many_arguments)]
     pub fn allocate(
         budget: &mut TextureBudget,
         budget_window_id: u32,

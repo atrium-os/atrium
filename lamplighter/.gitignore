@@ -1,0 +1,6 @@
+/target
+/bundle
+/bin
+# The cooked level: made from level.toml and art/.
+/assets/level
+/assets/.level.*

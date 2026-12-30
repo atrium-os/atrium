@@ -599,10 +599,13 @@ fn main() {
     let bt_send: BtSend = Arc::new(std::sync::Mutex::new(None));
     follow_bt(btx, bt_send.clone());
     let mut next_bt = Instant::now();
-    let initial_gm = curia::game_mode::load_state_from(&curia::game_mode::state_path()).unwrap_or_else(|e| {
+    let mut initial_gm = curia::game_mode::load_state_from(&curia::game_mode::state_path()).unwrap_or_else(|e| {
         eprintln!("curia: load game-mode.toml: {e}");
         curia::game_mode::GameModePage::new()
     });
+    if let Err(e) = curia::game_mode::load_gpu_policy_into(&mut initial_gm, &curia::game_mode::gpu_policy_path()) {
+        eprintln!("curia: load gpu-policy.toml: {e}");
+    }
     let game_mode = Mutable::with_dirty(initial_gm, dirty.clone());
     let game_mode_scroll = Mutable::with_dirty(Default::default(), dirty.clone());
     let (gm_tx, gm_rx) = channel::<curia::game_mode::Got>();
@@ -613,12 +616,13 @@ fn main() {
         let tx = gm_tx.clone();
         let st = curia::game_mode::state_path();
         let fc = curia::game_mode::forum_config_path();
+        let gp = curia::game_mode::gpu_policy_path();
         std::thread::spawn(move || {
             while let Ok(mut latest) = gm_save_rx.recv() {
                 while let Ok(newer) = gm_save_rx.try_recv() {
                     latest = newer;
                 }
-                let res = curia::game_mode::save_state_to(&latest, &st, Some(&fc));
+                let res = curia::game_mode::save_state_and_policy_to(&latest, &st, Some(&fc), Some(&gp));
                 let _ = tx.send(curia::game_mode::Got::Saved(res));
             }
         });

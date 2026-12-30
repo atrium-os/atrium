@@ -1,4 +1,5 @@
-# First-party Atrium system recipe for Atrium SDK CLI tools cargo-atrium and atrium-schema (sdk/).
+# First-party Atrium system recipe for Atrium SDK CLI tools cargo-atrium and atrium-schema (sdk/)
+# and the level cooker ludus-cook.
 #
 # When publishing or building offline, attach a pinned vendor archive
 # (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
@@ -12,10 +13,10 @@ license = "MIT OR Apache-2.0"
 
 [source]
 url = "https://github.com/atrium-os/atrium.git"
-commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+commit = "49a4493214758e9f22df613a7d44ed38cd1da94c"
 lock_sha256 = "48542bedaf72510a5fe97c8bccb09c908417230a8d5fbc9d16e511b351ca8948"
 subdir = "sdk"
-source_date_epoch = 1796420283
+source_date_epoch = 1798515578
 
 [toolchain]
 layers = ["rust@1.100.0"]
@@ -33,6 +34,12 @@ subdir = "sdk"
 lock_sha256 = "48542bedaf72510a5fe97c8bccb09c908417230a8d5fbc9d16e511b351ca8948"
 package = "atrium-schema"
 bins = ["atrium-schema"]
+
+# `cargo atrium` cooks a game's level with it (docs/spec/ludus.md §9.37).
+[[build.extra_crates]]
+subdir = "ludus-cook"
+lock_sha256 = "e841697fdfcc9ff184896b71199e98c8594c76751ec0fae96997bd17a4518ae5"
+bins = ["ludus-cook"]
 
 [output]
 strip = true

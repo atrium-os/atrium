@@ -29,7 +29,7 @@ fn is_space(kind: ObjectType) -> bool {
 impl<M: Mem> Kernel<M> {
     /// What a table's record of its place leads to, if that is still
     /// the object it was written for.
-    fn above(&self, table: Header) -> Result<Option<(Header, Place)>, Fault> {
+    pub(crate) fn above(&self, table: Header) -> Result<Option<(Header, Place)>, Fault> {
         let Some(place) = table.place(&self.mem)? else {
             return Ok(None);
         };

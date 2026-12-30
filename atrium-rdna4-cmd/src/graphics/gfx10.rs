@@ -6,7 +6,7 @@
 //! `RADV_DEBUG=dumpibs` on gfx1036, and is the state the hand-built
 //! triangle test (`atrium-gpu-amd/tests/si_client_test.c`, `tri10_build`)
 //! drew pixel-exact with on the iGPU. What GFX10.3 does not have here yet
-//! (tiled or 4x colour targets, D24 stencil, indirect draws,
+//! (tiled or 4x colour targets, D24 stencil,
 //! scratch, VS LDS) is
 //! refused by name, never emitted as GFX12 state.
 use super::regs10 as r;
@@ -1213,8 +1213,19 @@ mod tests {
         b.set_gfx10(true);
         b.begin_render_pass(&pass(8, 8)).unwrap();
         b.set_pipeline(&pipeline()).unwrap();
-        let e = b.draw_indirect(0x40_0000, 1, 16).err().unwrap();
-        assert!(e.contains("RDNA2"));
+        // Indirect draws (non-indexed, indexed, and count variants) now emit on GFX10.3.
+        b.draw_indirect(0x40_0000, 1, 16).unwrap();
+        b.draw_indexed_indirect(0x50_0000, IndexType::U32, 64, 0x60_0000, 2, 20).unwrap();
+        b.draw_indexed_indirect_count(0x50_0000, IndexType::U32, 64, 0x60_0000, 0x70_0000, 4, 20).unwrap();
+        b.end_render_pass().unwrap();
+        let dw = b.into_dwords().unwrap();
+        let has_op = |opcode: u32| dw.iter().any(|&w| (w >> 30) == 3 && ((w >> 8) & 0xff) == opcode);
+        assert!(has_op(op::SET_BASE), "GFX10 indirect draw must emit SET_BASE");
+        assert!(has_op(op::DRAW_INDIRECT), "GFX10 must emit DRAW_INDIRECT");
+        assert!(has_op(op::INDEX_BASE), "GFX10 indexed indirect must emit INDEX_BASE");
+        assert!(has_op(op::INDEX_BUFFER_SIZE), "GFX10 indexed indirect must emit INDEX_BUFFER_SIZE");
+        assert!(has_op(op::DRAW_INDEX_INDIRECT), "GFX10 must emit DRAW_INDEX_INDIRECT");
+        assert!(has_op(op::DRAW_INDEX_INDIRECT_MULTI), "GFX10 must emit DRAW_INDEX_INDIRECT_MULTI");
     }
 
     /// A tiled target's mip goes to the CB as radv's `ac_init_gfx10_cb_surface`

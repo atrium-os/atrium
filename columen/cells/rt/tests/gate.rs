@@ -12,7 +12,7 @@
 )]
 
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
-use columen_rt::arch::x86_64::{counter, TrapPage};
+use columen_rt::arch::own::{counter, TrapPage};
 use columen_rt::{Gate, Registers};
 
 core::arch::global_asm!(

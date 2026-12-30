@@ -1,0 +1,29 @@
+[package]
+name = "atrium-gpu-native-executor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Minimal jailed native GPU executor speaking atrium-gpu-native-proto over the Atrium 'A' GPU ABI + PM4 (zero Vulkan, zero shader compiler dependencies)."
+
+[lib]
+name = "atrium_gpu_native_executor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-gpu-native-executor"
+path = "src/main.rs"
+
+[dependencies]
+atrium-gpu-native-proto = { path = "../atrium-gpu-native-proto", features = ["fdpass"] }
+atrium-shader-cache = { path = "../atrium-shader-cache" }
+atrium-rdna4-cmd = { path = "../atrium-rdna4-cmd" }
+atrium-fdpass = { path = "../atrium-fdpass" }
+libc = "0.2"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+atrium-gpu = { package = "atrium-gpu-rs", path = "../atrium-gpu-rs" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

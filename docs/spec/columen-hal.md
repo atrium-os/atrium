@@ -97,6 +97,17 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   faults of its family (SRSO, Retbleed) read at boot: mitigated by the microcode and
   settings above, or the boot is refused with the reason on the serial port. SMT stays
   as kernel spec §5.3 has it. What is still not claimed is in that section too.
+- **A program's number and the processor's guesses** (C-SP-1). An index out of a program's
+  registers is compared with its table's size, and a processor may read with it before it knows how
+  the comparison ends. So where the kernel turns such a number into a place (a slot of a CNode,
+  an entry of a page table, a core, a vector, a group of devices, a level) the index is also
+  cut by arithmetic (`within`, `columen-core/src/mem.rs`): a guess past the comparison reads the
+  table's first place and nothing else. The words of a message are cut to its buffer's page in the same
+  way, one by one, since a program says how many there are. A test holds that list of functions.
+  The kernel is built without jump tables (`-C jump-tables=no`): a method's number would choose a word
+  of one, and a guess past the check would jump where the word beyond it says. The image's build
+  refuses a kernel that has one. What is not claimed: that no other branch in the kernel can be
+  guessed wrong with some effect.
 - PAT: entry 3 is uncached, for device frames (C30-3); the model's `Mapping.uncached`
   selects it. The PAT MSR value is one constant, the same on every core.
 - arm64 is not designed here. The traits are meant to fit it (the `Hardware` trait has
@@ -305,7 +316,9 @@ who checks what. This note settles those. It is built model first.
   writes only the instruction pointer: `SYSCALL` has already put the trapping return
   address in RCX and the flags in R11, which is what the personality library needs,
   and no other register is touched. arm64 needs a place for the return address
-  (`SVC` overwrites no register) and is decided with the arm64 layer.
+  (`SVC` overwrites no register) and is decided with the arm64 layer. *As built (2026-12-29):* `dispatched` in
+  `kernel/src/call.rs`, after the core has judged the trap and the thread still runs; the way back is `IRETQ`, which
+  restores all registers (`SYSRET` would not: it takes the address and the flags from RCX and R11).
 - **No other way in.** A `SYSCALL` made in 32-bit mode enters at another address
   (`CSTAR`), which is a stub that raises the fault; the kernel's descriptor table has
   no 32-bit user code segment, so no thread gets there by a far jump either.
@@ -2458,7 +2471,7 @@ The review of part 1 found nothing High; its three points are built here.
 Then the part the step is named for.
 
 - **The thread object is two pages** (`THREAD_BITS` 13, model and kernel), with two
-  places the kernel zeroes and never reads: general registers at byte 1024
+  places the kernel zeroes and never reads: general registers at byte 2048
   (`THREAD_REGISTERS`) and the extended state at byte 4096 (`THREAD_EXTENDED`).
 - **`Hardware` methods are given the kernel's memory** (`mem: &M`) with every object
   they are given. The layer reads where a table or a thread's save area is through it
@@ -2884,9 +2897,17 @@ before `IRET` (c).
   restored: the user's two segments as constants whatever was saved; the flags
   cut to those a program can set itself with interrupts on, so never I/O
   privilege, virtual 8086 or the virtual interrupt pair; the stack pointer as
-  saved; refused if the instruction pointer is at or above `1 << 47`, which is
-  what `SYSCALL` at the last bytes of the user's half saves, or if a base is not
-  canonical), `canonical`. 3 more tests.
+  saved; the instruction pointer as saved if it is canonical, and else, as
+  `SYSCALL` at the last bytes of the user's half saves it, the first address of
+  the kernel's half; refused only if a base is not canonical), `canonical`.
+  3 more tests.
+  **A program's next instruction keeps no core in the kernel** (review finding
+  C-FW-2, High). A jump to an address of the kernel's faults with that address as
+  the next instruction. Until 29 December 2026 `leave` refused every one at or
+  above `1 << 47`, and the image stopped the machine for it, so any program whose
+  fault was then answered could stop everything. `IRETQ` to ring 3 takes every
+  canonical address, and the fetch from the kernel's half faults there, in the
+  program. What a holder of the thread may write (`clean`) is as strict as it was.
 - `paging.rs`: the top 16 bytes of a call stack are kept (`Stacks::enter`,
   `Stacks::kept`): the last word is the image's, and the first frame ends below
   it. Every word of a call stack is filled with `STACK_FILL` at boot.
@@ -3186,7 +3207,7 @@ or the error's number. A call that takes something away has answered only when
 `retire` says every core has forgotten it; until other cores are started (H4)
 the running core answers for them, since a core that never ran has nothing to
 forget. What this kernel does not do yet stops the machine with a name
-(`Went::Unbuilt`: trap dispatch, an answer for a thread whose registers left the
+(`Went::Unbuilt`: an answer for a thread whose registers left the
 core, a record nobody answers) instead of going on as if it had.
 
 **What is read so far.** The traps `Call` on an object and `Yield`; the methods
@@ -4164,7 +4185,8 @@ layer gives it the time and one timer for each core.
   to be built from. That hold is finding C-T-11: its measure ended after the test
   image's own lines were written to the serial line, outside the lock, which is
   put right. A second word,
-  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left.
+  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left
+  (which comes off the next budget since C-B-11).
   *Under KVM again* (e15fc6f, five runs, 183 of 183 each; `committed-e15fc6f/`):
   the 10 ms was the test image's own `MEASURE` trap writing its lines. The longest
   hold by one entry is 0.12 to 0.18 ms in 24 of 25 boots and is `Untyped.Retype`
@@ -4402,7 +4424,9 @@ left out as before.
   timer that came before every count the timer had been set for since it last
   fired (`FLOOR` and `EARLY` in the core's block, `Kernel::early`; the
   earliest since the last fire, since an interrupt of a timer set earlier may
-  be on its way when the timer is set later). A timer that runs faster than
+  be on its way when the timer is set later). At an interrupt that comes before the
+  count written down the core turns the timer off before it sets it anew: the
+  register may hold a later count still (review finding C-T-19). A timer that runs faster than
   the kernel believes shows there and nowhere else: a budget's timer that
   finds some of the budget left (§10y) fires at its count and is not counted.
   The test image says the sum as it ends, and the boot test wants nought, in
@@ -4597,8 +4621,9 @@ Kernel spec §4.3a, core spec §4j.
 - Nothing is delivered to a thread whose wait was a fault's: its answer is
   none, so `settle` writes no register, and the registers saved when it left
   the core are loaded as they were.
-- `Thread.SetFaultEndpoint` has its row of arguments (one value: the address,
-  or all ones) and is dispatched.
+- `Thread.SetFaultEndpoint` has its row of arguments (a slot of the caller's, or
+  all ones; until 2026-12-27 an address in the thread's root CNode) and is made in
+  the `STEPS` of a call that can answer `Preempted` (C-F-5).
 - Host test `a_fault_is_a_message_at_the_threads_fault_endpoint`
   (`kernel/tests/boot.rs`). 9 planted faults, 9 found: the processor's error
   code told for a kernel address; an earlier page fault's address left in;
@@ -4617,8 +4642,9 @@ Kernel spec §4.3a, core spec §4j.
 
 ### 10zd. As built (after the review of faults; the registers' calls, 2026-12-24)
 
-- **C-F-2.** `Kernel::set_root` forgets the thread's fault address in the step
-  that sets the new root (core spec §4j).
+- **C-F-2.** `Kernel::set_root` forgot the thread's fault address in the step
+  that sets the new root. Gone with C-F-5: the thread holds a capability, which a
+  new root does not touch (core spec §4j).
 - **C-F-3.** Nothing to change: `descriptors::gate` makes every gate for
   privilege level 0, the breakpoint's too, and a unit test says so
   (`every_gate_is_for_the_kernel_only_and_four_have_their_own_stack`). New in
@@ -4684,7 +4710,7 @@ Kernel spec §4.3a, core spec §4j.
 - **`Thread.ReadFaults`** (kernel spec §4.3a; mine, after the review).
   `Kernel::read_faults` in the kernel proper (the read right, not the
   owner's), and in `invoke` two words stored into the caller's buffer: the
-  count and the address the faults are reported through. Host test: in
+  count, and one or nought for whether it has a fault endpoint. Host test: in
   `a_threads_registers_are_read_and_written_through_the_callers_buffer`. Test
   program: `fault-nowhere` now reads the count (3) of a thread whose fault was
   reported nowhere. Not in the model or the lockstep comparison, as the
@@ -4698,7 +4724,7 @@ Kernel spec §4.3a, core spec §4j.
 ### 10zf. As built (a receiver bound to a notification, 2026-12-25)
 
 - Kernel spec §6.3a, core spec §4k. In the entries: `invoke` hands
-  `Thread.BindNotification` to the kernel proper (one word, the address or
+  `Thread.BindNotification` to the kernel proper (one word, the slot or
   all ones). The traps needed nothing: a receive answered by a notification
   leaves an answer and a message in the thread as a meeting does, and the way
   out writes status, badge register and header as for any message.
@@ -4888,6 +4914,167 @@ Kernel spec §4.3a, core spec §4j.
   with it behind (the Vaahana thread's run at 08de14f7). The smoke image that
   shows a left-out processor now plants a shift of a hundredth of a second
   in that processor's readings in place of a made-up reason.
+
+### 10zk. As built (levels of threads by the traps, 2026-12-27)
+
+Kernel spec §8.3, core spec §4q. Nothing new for a processor: a core with a higher thread
+to run is sent the interrupt that wakes an idle one, whose entry already ends in "take
+what is to run". The first cell's SchedContext is given level nought and a most of 63 by a
+step of its own (`Step::SetPriority`, `first.rs`).
+
+- Host test `a_thread_that_is_raised_takes_the_core_by_the_traps`: both calls and their
+  refusals; the caller is put off by the thread it raises and has its status when it is
+  back; an equal level takes no core; another core is told only for a higher thread.
+- On a booted machine: `higher-thread-takes-the-core` (raised, a second thread runs before
+  the call that raised it returns, and again at each signal, with no yield; lowered, it is
+  ready and no more), `other-core-wakes-a-higher` (a program that makes no call is
+  interrupted for a thread above it that another core signals), and the count of calls
+  that met a server below their level, which is none.
+
+`SchedContext.Consumed` (kernel spec §8.3 point 11) writes into the caller's message buffer
+as `Thread.ReadFaults` does. The order at an endpoint and the start of a period are the
+core's alone: nothing here changed for them.
+
+### 10zl. As built (what a switch costs, 2026-12-28)
+
+The cells' thread measured 48 µs for a call and its answer between two cells on one core,
+where FreeBSD's switch takes 13. A test image now times every entry from a program by its
+kind and by whether the core goes on with another thread: the wait for the lock, the way in,
+the kernel proper, the way out; and traps that switch by their number, with the least of
+each. The boot prints it (`columen: TEST entries:`, `TEST traps to another thread:`).
+
+Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot test:
+
+| entry | kernel proper | all the rest |
+|---|---|---|
+| a trap, back to the same thread | 4.6 µs | 0.3 µs |
+| a trap, on to another thread | 24.5 µs | 0.9 µs |
+| the timer, on to another thread | 14.6 µs | 1.1 µs |
+
+- **The barrier at a change of cell** (IBPB, §3) takes 0.15 µs itself and about 5 µs
+  altogether: the kernel's code after it runs with nothing predicted (85,800 counts a
+  switching trap without it, 108,000 with it). It stays: it is what keeps one cell from
+  steering another's speculation. Less code between two barriers makes it cheaper.
+- **The rest was the kernel's own work done again and again.** One yield made 1,200 checked
+  accesses to kernel memory and verified 94 headers, most of them the same few. Changed,
+  with no rule given up: `Ram` looks first at the free range the last access was in, and
+  searches the list only when the bytes are not in it (the search was 40% of all
+  instructions); a body's address and its object's kind are read from their one word once;
+  readiness finds the thread's SchedContext once and not three times; small functions are
+  marked to be inlined. A call and its answer went from 531,000 instructions to 224,000 in the
+  host's test rig, and in the cells' boot test in the software machine a switching trap
+  from 399,000 counts to 206,000. Optimising for speed (`opt-level` 3) gave 2% and frames
+  over the bound: not taken.
+- **The same under KVM** (757e9b7b1, two boots, the means of both runs): a trap back to the
+  same thread 2.3 µs of the kernel proper instead of 4.6, a trap on to another thread 18.1 µs
+  instead of 24.5, the timer on to another 11.2 µs instead of 14.7. Half the instructions
+  gave a quarter of the time where the core changes cells. In the kernel's own boot test,
+  whose threads share an address space and so meet no barrier, a switching trap takes
+  4.9 µs. The least of one between cells is 9.6 µs. So most of what is left is the kernel's code and data met
+  cold after the barrier and another cell, not work done twice.
+- **How much code that is** (counted in the host's rig, at the image's optimisation level,
+  2026-12-28): a call and its answer run 17,000 different instructions in 1,484 cache lines,
+  93 KiB, almost all of them in every round: 46 KiB a switch, where the processor's first
+  instruction cache holds 32. A yield to another thread runs 43 KiB. The 227,000
+  instructions of a round are repeats of these, and repeats are nearly free: remembering
+  proven headers took 13% of them away and 0.5% of the time (C-D8). So the general path is not
+  tuned further for a switch. What makes one cheaper is a path that meets less code: the
+  fast path for `Call` and `ReplyRecv` (kernel spec §5.2), which is the next step.
+- **The storm in the boot test** (`device-interrupt`) made its 512 calls before the
+  emulated device had begun to interrupt, once the calls took half as long: five checks
+  failed under KVM. The program now begins to measure when the first of the storm's
+  interrupts is in the handler's count.
+  At 0a814e95a, with that and all the rest of this section, under KVM: the kernel's boot test
+  258 of 258, the cells' 144 of 144; a step of zeroing 7.3 µs, the bound 150 µs, no hold in the
+  kernel's test longer than it.
+- **The bound on what an overrun costs** (kernel spec §8.2, point 3a) is set by the boot from
+  a step of zeroing it measures in the first block of the root task's memory, before
+  anything is made there (`MOST_OWED_MICROS`, `MOST_OWED_STEPS`).
+
+### 10zm. As built (the timer is written last, 2026-12-29)
+
+`Hardware::timer` only notes what the timer is to be set for, or that it is to be off.
+`Machine::leaves` writes it, once for all that was asked on the way, as the last thing the
+image does before it loads the registers of a program or halts: it is part of the question whether
+the core may leave (`Local::leaves`), which every way out asks. It reads the time there and
+sets the timer for the count that was asked for or for `Setup::least` from now, whichever is later
+(kernel spec §8.2, review finding C-B-16).
+
+Where that is a moment ahead and an interrupt of the timer waits already, that one does for both, and
+nothing is set: a second would come just after the kernel has asked for a later count. It would end
+nothing, but it would count as one that came early, by which the kernel knows a timer at a wrong rate.
+The cells' boot test had 12 to 37 of those in a boot before this was so, and has none. A processor
+keeps an interrupt that waits when the timer is written nought. Should a host take it back, at once or
+later, the timer is set again before the core leaves and it is counted (`Machine::taken_back`; a test boot prints
+the most of one core), and the sweeping kernel stops with a line that says so. Whoever comes to mask the timer or to change its vector (live update) has to set it again first.
+
+`Kernel::expire` always says that nothing is set, since a timer may be on still for the later count.
+That a count has passed does not mean that the timer is off: the first build took it so and saved
+the write, and the kernel that checks its state stopped within a minute of the cells' boot test, with
+a timer on that nobody had asked for.
+
+At each entry `Machine::agrees` compares the register with the count that was written, and the count
+that was meant with the kernel's. A count that was noted and never written is refused there, so a way
+out that forgets `leaves` stops the machine at its next entry.
+
+The least time is the larger of 5 µs and eight times the middle one of five timed writes of the
+timer (a hypervisor may take the processor in one of them). An interrupt that waits already from an earlier setting still comes before the program's
+first instruction: the kernel finds nothing due, and the program has the core and its budget.
+
+*Checked:* `a_timer_leaves_the_program_the_least_time`; the interrupt that waits, in
+`a_thread_that_never_yields_loses_the_core_when_its_budget_ends`; and the boot case
+`tiny-budget-runs`, a program with a budget of ten microseconds,
+which counts on in every turn its time was charged for (a third may be lost, to an interrupt
+that waited or a host that took the processor: 0 to 4 of 96 are, and 80 with the timer written
+as it was before).
+
+### 10zn. As built (I/O ports for drivers, 2026-12-30)
+
+Kernel spec §7.4. The range is the kernel proper's (core spec §4za); which ports nobody gets is this layer's.
+
+- **`ports.rs`** has the list. `ALWAYS` is what every PC has, with a word for each on why. `Kept::read` adds what the
+  fixed description table names, from the short form and the long: the port that calls the firmware, the event, control and general event
+  blocks with the lengths the table says, reset, and the two sleep registers. A field the table is too short for names nothing; an address that is nought or is no port's
+  neither. The timer is not kept: a read of it changes nothing and a write is ignored. With no room to say more ranges than 24, every port is kept.
+- **`Machine::port_read` and `port_write`** ask the list about every port an access touches, make the access or refuse, and count the refusals (`kept_asked`). They are the only way from a
+  program's call to an `IN` or `OUT`; the instructions are in `arch-x86_64` (`Io::read_wide`, `write_wide`), one for each width.
+- **The access is made with the lock held**, in the call. Nothing it could be waited for by another core is asked of it afterwards.
+- **A test image keeps its own serial line**, but for the last port (the scratch register, which the kernel never touches), and the port that ends the run. The boot test uses
+  that one port: a driver's range of one, written and read back twice; the port before it, two bytes across its end and a wider range refused; three kept ports refused and counted; and
+  after the owner's revoke, nothing (`port-read-back`, `port-range-holds`, `port-kept`, `port-revoked`).
+- **Not run on a real board, nor yet under KVM.** What an access costs there is to be measured with the others.
+
+### 10zo. As built (the refused access is told, 2026-12-30)
+
+Kernel spec §7.5; this replaces two sentences of "The unit's log (H5-10), as built": the control register is now 0x100d (on, commands, log, the log's interrupt).
+
+- **The entry says whether the log says it.** Bit 98 of an entry of the device table (`entry::QUIET`, bit 34 of its second word) holds back the events of that device. `blocked()` and `translating()` set it;
+  `iommu::tell` rewrites the one word for a group's functions and has the unit read the entry again. Where a group moves to another domain the bit goes with it (`device_set`).
+- **What is noted.** Each group has 32 bytes after the interrupt tables (`Noted`: whether somebody hears, whether there is news, how many, the last one's function, direction and address, and
+  the address that goes with the last answer). `iommu::events` notes while it reads: the function's number leads to the group by the kernel's own list, never by an index a device chose.
+- **The unit's interrupt.** The message goes into the message capability of the unit's own PCI function: the boot core, vector 0xb0, one message (`Reach::set_message`), before the unit is on. It does not pass through the unit's own tables.
+  **The function must be allowed to write memory** (the command register's bus master bit): without it no message is sent and nothing says so. The first boot waited for ever for that reason, and a board's firmware need not have set the bit either.
+- **On the interrupt** the mark in the status register is taken away first and the logs are read after, to the end they had then: what is logged in between sends another. All 256 events of a unit at most, in one hold: 512 loads from ordinary memory
+  and about as many register accesses as units.
+  A log that was full is started again by whoever reads it (the interrupt or a question), and every group that is heard gets the mark `Noted::lost`. A question reads the whole log too:
+  a full one that is read in part is never started again, and the unit says nothing more. The boot test found that.
+- **What an interrupt of the unit's may cost** (`iommu::spent`): one word for each unit, after what is counted of its log, holds until when its interrupts have used what they may. Each adds `Unit::every`
+  (a millisecond of the time counter, set at boot) to the later of that and now. When that is 32 of them ahead, the control register is written without the log's interrupt (0x1005);
+  `iommu::speak`, at a question or when a handler of a group behind that unit is switched on, writes 0x100d again if the time has come. It takes the unit's mark away first, so that the next event makes a new one,
+  and the logs are read after it, never before. A log started again keeps the register as it was.
+- **A new holder** (`device_begins`, at the issue of the Device): the logs are read to the end, then the group's words begin at nought. `listen` (a handler begins, or `Ack` after a storm) reads the logs, keeps the count and clears the bit.
+- **The unit reads the entry again** at every change of the bit: the command that invalidates it is posted with the change, and a host test looks for it (C-RF-1).
+- **The boot test** drives it with the emulator's `edu`: the write that no longer arrives wakes the program that waits; the answer has the function, the direction and the page; five that nobody answers for leave the source off, and a sixth is not even counted; after `Ack` the next is told;
+  then a write is refused, the handler and the Device are deleted, another write is refused, the group is issued again and its new handler hears of neither, and hears of the next.
+  Before that the device interrupts as fast as it can, without end, at a unit that refuses each: the program that hears the group is signalled with the mark alone, stops the device, and asks until the unit may interrupt again and nothing is left.
+  A second device, in a group of its own, is refused a write meanwhile: its holder is signalled with the mark too, and finds that write by asking while the storm goes on (C-RF-5). (Until 2026-12-30 this storm sent nothing, its device's message interrupt being off; the smoke counts its messages now.)
+- **Under KVM** (828df6a11, 2026-12-30): the smoke three times, 280 of 280 each, both `device-refused` lines among them. With an endless storm that sends, and the second device (8c8c1d1b9, the same day): 283 of 283 three times, and twenty short boots with and without that storm, whose longest holds and latest ends do not differ by it (the findings register, C-RF-4). Not on a board yet.
+- **Holds of the lock over the 150 µs asked, as seen under KVM only.** Both are few accesses for their length, and are put down to the hypervisor until a host's trace (C-B-15) or a board says otherwise:
+
+  | What held it | Longest | What it did | Seen |
+  |---|---|---|---|
+  | a device's interrupt (vector 0xb0) | 4,644,112 counts, 1.06 ms | 129 accesses to memory, and register writes to the IOMMU and the interrupt controller | once in 20 short boots, with no storm |
+  | `Device.Refused` | 1,314,808 counts, 0.30 ms; 794,244, 0.18 ms | zeroed nothing; 505 accesses in the second; register reads of the unit. Its usual hold is 0.1 ms | once in each of two rounds of 20 boots |
 
 ## 11. How it is checked
 

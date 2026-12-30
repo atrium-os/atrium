@@ -1,0 +1,26 @@
+[package]
+name        = "atrium-shader-compile"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "One-shot sandboxed SPIR-V to RDNA2/RDNA4 shader compiler jail and Ludus AOT archive builder."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-shader-compile"
+path = "src/main.rs"
+
+[dependencies]
+atrium-gpu-native-proto = { path = "../atrium-gpu-native-proto" }
+atrium-spv-ir           = { path = "../atrium-spv-ir" }
+atrium-spv-frontend     = { path = "../atrium-spv-frontend" }
+atrium-gir              = { path = "../atrium-gir" }
+atrium-rdna4-compiler   = { path = "../atrium-rdna4-compiler" }
+sha2                    = "0.10"
+libc                    = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

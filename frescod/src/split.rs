@@ -865,7 +865,7 @@ impl Broker {
                 let [Ok(a), Ok(b)] = slots else { return Err("cannot create frame slots".into()) };
                 let global = {
                     let mut c = self.comp.lock().unwrap();
-                    let g = c.create(r.client_id as u32, (width, height));
+                    let g = c.create_for(r.client_id as u32, uid, (width, height));
                     if let Some(w) = c.windows.get_mut(&g) {
                         w.title = title;
                         w.role = match wm_role(role) {
@@ -876,7 +876,6 @@ impl Broker {
                             }
                             r => r,
                         };
-                        w.owner_uid = uid;
                         if let Some((x, y)) = pos {
                             w.pos = (x as f32, y as f32);
                         }
@@ -911,6 +910,11 @@ impl Broker {
                 }
                 if !visible {
                     r.tell(&Msg::Visibility { window: local, visible: false }, &[])?;
+                    // Shown meanwhile: that word may have gone out first.
+                    let shown = self.comp.lock().unwrap().windows.get(&global).is_some_and(|w| w.effectively_visible());
+                    if shown {
+                        r.tell(&Msg::Visibility { window: local, visible: true }, &[])?;
+                    }
                 }
             }
             Msg::WindowDestroy { .. } => {

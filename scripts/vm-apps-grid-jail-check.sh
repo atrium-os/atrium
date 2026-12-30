@@ -247,14 +247,15 @@ grep -q '^org.example.beta$' "$OUT/pinned.txt" && ! grep -q alpha "$OUT/pinned.t
   && ok "Ctrl+D unpinned Alpha; the pins are in the state folder" || bad "pins not saved to the state folder"
 key 0x29
 shot 4-unpinned
-sess teardown $JN | tee "$OUT/session-teardown.txt"
+JAIL=$(sed -n 's/.*jail_name: "\([^"]*\)".*/\1/p' "$OUT/session-launch.txt")   # it has the uid at its end
+sess teardown "$JAIL" | tee "$OUT/session-teardown.txt"
 sleep 5
 g "pgrep -x forum-dock" >/dev/null && bad "the dock outlived its teardown" || ok "torn down"
 sess launch $JN root | grep -q SessionComponentLaunched && ok "launched again" || bad "second session launch"
 sleep ${SETTLE:-60}
 g "cat $SD/pinned" | grep -q '^org.example.beta$' && ok "pins survived the teardown" || bad "pins lost"
 shot 5-relaunched
-sess teardown $JN >/dev/null
+sess teardown "$JAIL" >/dev/null
 g "rm -f /etc/atrium/services.d/99-gate-session-launcher.toml"
 
 echo "== logs"

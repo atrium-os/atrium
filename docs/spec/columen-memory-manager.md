@@ -233,9 +233,10 @@ never used twice, and is checked when it is used.
 - **A trap page** is registered for good. If its frame goes, that address space can make
   no call again. **Trap pages never come from a chunk that can be taken back before the
   cell ends.**
-- **A fault endpoint and a bound notification's address** are numbers of slots in the
-  thread's root CNode, looked up each time. Nothing dangles, but whoever fills that slot
-  with something else redirects the thread's faults.
+- **A bound notification's address** is the number of a slot in the thread's root CNode,
+  looked up each time. Nothing dangles, but whoever fills that slot with something else
+  redirects what the thread hears. A thread's fault endpoint is a capability the thread
+  holds: a revoke takes it, and the thread's next fault stops it.
 - **An interrupt handler that loses its notification is unbound for good.** A
   notification a long-lived handler signals never comes from a lent chunk.
 - **A thread that loses its root CNode runs on**, and its calls answer `NotConfigured`;
@@ -258,7 +259,7 @@ delete.
 2026-12-27; reviewed the same day, the findings are at the end.
 
 - **The build cuts the image, not the root task.** `columen/cells/root/build.rs` reads
-  the cell's program with the loader's own ELF reader (`columen_hal::elf`, a dependency
+  the cell's program with the loader's own ELF reader (`columen_elf`, a dependency
   of the build only) and writes a `columen_place::Image`: for each segment an address, a
   size, its bytes and what may be done there. `COLUMEN_CELL_PROBE` names the program;
   a build for the machine without it is refused.
@@ -413,8 +414,8 @@ ended (`rdi`: 1 its beginning, 2 this start, 3 serving) and by which error (`rsi
 `Error::word`).
 
 **It never calls the root task again.** Each would wait for the other. It cannot be left
-without the way: its faults are reported through that slot of its own CNode, which the
-kernel follows when a fault comes. So the program makes the one call and does not tell the
+without the way: that slot of its own CNode is there for the one call. (Its faults are
+reported through a capability its thread holds, not through that slot.) So the program makes the one call and does not tell the
 library of the slot, and the model's small kernel refuses any call to an endpoint, in every
 random run.
 
@@ -488,8 +489,10 @@ use it up. The manager then:
   are served in their order; each one's call runs on that caller's time again;
 - *keeps a caller waiting for up to a period*, 2^23 counts, about 8 ms at a thousand million
   counts a second. That is accepted for now. The size is to be set from timings on a real
-  processor, which are owed; the software machine says nothing about them. If the kernel let a
-  thread wait in a receive on a spent reserve, the wait would go (asked of the kernel).
+  processor, which are owed; the software machine says nothing about them. Since C-L-15 the
+  kernel lets a thread on a spent reserve wait in a receive, so a plain `ReplyRecv` costs its
+  callers nothing. The wait is still there behind an answer that hands something over: the
+  manager then runs on, on its reserve, to write down what became of it.
 
 The boot check `served-when-its-time-ran-out` (100 checks now) gives the manager its own budget
 in a period eight times as long, opens and ends 25 accounts, and wants the longest call to be
@@ -510,3 +513,79 @@ instruction.
   2 MiB frame does not fit in a chunk.
 - *Machines whose memory belongs to different processors.* An account would prefer blocks
   near the core its cell runs on. The boot information does not say which those are yet.
+
+## 13. What became of an answer, on the next caller's time (built 2026-12-28)
+
+**C-MM-4, Medium, closed by this.** Behind an answer that hands a capability over (`Open`, `Allow`) the
+manager went back to its own reserve to learn whether it was taken. In the software machine a
+row of 321 `Allow`s left the reserve empty 56 times, and whoever asked then waited for up to a period
+(16 ms). Not measured on a real processor.
+
+**Who can do it.** Only who has an opener's way in: the root task and the loader. `Get`, `LetGo`
+and `Held`, which are all that a cell's own way in allows, hand nothing over and are answered by a
+plain `ReplyRecv` already. A cell reaches `Open` and `Allow` only by asking the loader for cells.
+
+**The change.** The answer with its capability goes by the same `ReplyRecv` as every other. That
+trap ends when the next request is there, on the time of the one who asks, and its marks say what
+became of the answer before (`CAPS_KEPT`, `ANSWER_LOST`; with neither, and no error, it went whole;
+with an error, `REPLIED` says it went). The manager then does, in this order:
+
+1. copy the request out of the registers;
+2. settle the answer before, exactly as today: nothing if it was taken; else the chunk goes
+   back to the account's row, or the account nobody heard of is ended;
+3. handle the request.
+
+`Nobody` and `hand_over` are no longer used by the manager. The root task keeps them: it runs on
+its own time.
+
+**What holds.**
+
+- *Nobody sees the state in between.* Everything that reads the books is a request, and step 2
+  is before each. A fault report or a notification, which is no request, settles too.
+- *An error of the receive settles as well*, by its marks, and before the receive is made again:
+  the marks come once.
+- *One answer at most is ever left to settle* (`Manager::unsettled`). Until it is, `Open`, `Allow`,
+  `Space` and `Close` say `Later`; what a cell asks for goes on.
+- *Settling that the kernel puts off goes on with the next request,* whoever makes it, where it
+  stopped. The request it was tried with is not lost.
+- *The payer's time may end in the middle:* the manager's thread goes on where it is, on its
+  reserve. Nothing is started again.
+- *What waits for long.* With no next caller the chunk nobody took stays in the hand-over slot,
+  and an account keeps its row and its promise. Both are accounted to the opener that asked, never
+  to free memory.
+
+**The price.** Whoever comes next pays for settling the answer before: nothing where it was taken
+(the ordinary case), one `Delete` for a chunk, a `Delete` and two steps for an account. With a
+kernel that puts things off it is never more than `SETTLE_CALLS`, 11 calls with the yields between.
+A test holds each settling of its runs against that, and comes to it. An opener that names no place
+for what it asks for can make each next caller pay that, and no more: there is no queue of them.
+
+**What stays.** A caller whose own time ends in the middle of a request is finished on the reserve. A
+cell with a tiny budget can do that on purpose, once per period without anybody waiting and
+twice with (scheduler note §15). That is the rule C-L-3 and not changed here.
+
+**Checked on the host.** The marks to the outcomes, with an error of the receive and with something
+heard. The model test settles with the *next* request, so that every pair of an answer not taken
+and what follows it comes up. Settling that is put off for whole requests, and in the middle of an
+account. 15 planted faults, all found: not settled, taken and not taken exchanged, the marks beside
+an error passed over, forgotten when put off, handing over around it, tried for too long.
+
+**Checked on a boot** (143 checks in all), in the software machine:
+
+| check | before | now |
+|---|---|---|
+| `a-row-of-chunks-uses-no-reserve`: how often the reserve ran out over a row of all chunks (321) | 56 | 0 |
+| `a-row-of-calls-waits-for-no-period`: the longest of 25 accounts opened and ended, with a reserve whose period is 128 million counts | 119 million | 1.0 to 2.3 million |
+| `who-takes-nothing-holds-nobody-up`: the root task's longest call beside a cell that opens accounts without a place for them, same reserve | 125 million | 1.6 to 1.9 million |
+
+For the third, the same call with nobody else there takes 0.7 to 2.8 million at the longest, so what
+the hostile cell adds is within the machine's noise. The root task is above that cell there: between
+equals a call also waits for the other's turns, which is the scheduler's doing and not the manager's.
+The "before" of the last two rows is from the old way put back on purpose, and all three checks fail
+with it. With settling left out `account-not-taken-is-not-there` fails and the tour stops.
+
+`a-row-of-calls-waits-for-no-period` stands where `served-when-its-time-ran-out` was (§12): a row of
+calls does not run the reserve out any more. A reserve that did run out, and who waits then, is still
+in `two-cut-callers-wait-a-period`.
+
+**Not checked:** a real processor.

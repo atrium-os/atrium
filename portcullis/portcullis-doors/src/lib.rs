@@ -46,8 +46,8 @@ pub struct Service {
 pub const SERVICES: &[Service] = &[Service {
     name: "aqueduct-gpu",
     socket: "aqueduct-gpu.sock",
-    server_user: "_aqueduct-gpu",
-    server_jail: "atrium-aqueduct-gpu",
+    server_user: "_gpu-broker",
+    server_jail: "atrium-gpu-broker",
 }];
 
 /// The service called `name`.
@@ -65,6 +65,15 @@ pub const MAX_DOORS: usize = 1024;
 /// then subscribes again and is sent everything.
 const SEND_WAIT: Duration = Duration::from_secs(2);
 
+/// Authoritative per-jail metadata carried over `Response::Door`
+/// (`docs/spec/gpu-brokerd.md` §2.2 & §3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoorMeta {
+    pub jail_gen: u64,
+    pub owner_uid: u32,
+    pub gpu_preference: Option<String>,
+}
+
 struct Door {
     service: &'static Service,
     jail: String,
@@ -72,6 +81,7 @@ struct Door {
     listener: UnixListener,
     dir: PathBuf,
     jid: Option<i32>,
+    meta: DoorMeta,
     /// When the door was made: how long a launch has been under way while
     /// `jid` is `None`.
     made: std::time::Instant,
@@ -141,6 +151,27 @@ impl Doors {
     /// before the jail exists. Returns the directory to mount in the jail.
     /// Root gets no door: a service holds people apart by uid.
     pub fn open(&self, service: &str, jail: &str, uid: u32) -> io::Result<PathBuf> {
+        self.open_with_meta(
+            service,
+            jail,
+            uid,
+            DoorMeta {
+                jail_gen: 0,
+                owner_uid: uid,
+                gpu_preference: None,
+            },
+        )
+    }
+
+    /// Make `jail`'s door to `service` with authoritative [`DoorMeta`]
+    /// (`jail_gen`, `owner_uid`, manifest `gpu_preference`).
+    pub fn open_with_meta(
+        &self,
+        service: &str,
+        jail: &str,
+        uid: u32,
+        meta: DoorMeta,
+    ) -> io::Result<PathBuf> {
         let Some(svc) = self::service(service) else {
             return Err(refused(format!("no service {service:?} has doors")));
         };
@@ -174,7 +205,16 @@ impl Doors {
             return Err(refused(format!("{MAX_DOORS} doors are open already")));
         }
         let listener = fresh_listener(&self.root, svc, &dir, uid)?;
-        st.doors.push(Door { service: svc, jail: jail.to_string(), uid, listener, dir: dir.clone(), jid: None, made: std::time::Instant::now() });
+        st.doors.push(Door {
+            service: svc,
+            jail: jail.to_string(),
+            uid,
+            listener,
+            dir: dir.clone(),
+            jid: None,
+            meta,
+            made: std::time::Instant::now(),
+        });
         Ok(dir)
     }
 
@@ -183,8 +223,28 @@ impl Doors {
     /// that is not where the door is made is refused: the jail would mount
     /// something else.
     pub fn open_all(&self, jail: &str, uid: u32, doors: &[(String, PathBuf)]) -> io::Result<()> {
+        self.open_all_with_meta(
+            jail,
+            uid,
+            doors,
+            DoorMeta {
+                jail_gen: 0,
+                owner_uid: uid,
+                gpu_preference: None,
+            },
+        )
+    }
+
+    /// Make every door a jail's configuration names with authoritative [`DoorMeta`].
+    pub fn open_all_with_meta(
+        &self,
+        jail: &str,
+        uid: u32,
+        doors: &[(String, PathBuf)],
+        meta: DoorMeta,
+    ) -> io::Result<()> {
         for (service, mounted) in doors {
-            let made = self.open(service, jail, uid).and_then(|dir| {
+            let made = self.open_with_meta(service, jail, uid, meta.clone()).and_then(|dir| {
                 if dir == *mounted {
                     Ok(())
                 } else {
@@ -202,6 +262,12 @@ impl Doors {
 
     /// jaild made `jail` as `jid`: its doors go to their services.
     pub fn bound(&self, jail: &str, said: i32) {
+        self.bound_with_gen(jail, said, 0);
+    }
+
+    /// jaild made `jail` as `(jid, jail_gen)`: update each door's authoritative
+    /// `jail_gen` (when non-zero) and deliver `Response::Door` to subscribers.
+    pub fn bound_with_gen(&self, jail: &str, said: i32, jail_gen: u64) {
         let mut st = self.state();
         // The id is the kernel's word for the jail of that name: jaild
         // answers 0 for a jail it started a program in. An id it did give
@@ -221,6 +287,9 @@ impl Doors {
         let State { doors, subscribers, .. } = &mut *st;
         for d in doors.iter_mut().filter(|d| d.jail == jail) {
             d.jid = Some(jid);
+            if jail_gen != 0 {
+                d.meta.jail_gen = jail_gen;
+            }
             if let Some(sub) = subscribers.get(d.service.name) {
                 if let Err(e) = send_door(&sub.stream, d, jid) {
                     eprintln!("doors: {} went away while sent {jail}'s door: {e}", d.service.name);
@@ -326,7 +395,17 @@ fn send(stream: &UnixStream, frame: &Response) -> io::Result<()> {
 }
 
 fn send_door(stream: &UnixStream, door: &Door, jid: i32) -> io::Result<()> {
-    send(stream, &Response::Door { jid, uid: door.uid, jail: door.jail.clone() })?;
+    send(
+        stream,
+        &Response::Door {
+            jid,
+            uid: door.uid,
+            jail: door.jail.clone(),
+            jail_gen: door.meta.jail_gen,
+            owner_uid: door.meta.owner_uid,
+            gpu_preference: door.meta.gpu_preference.clone(),
+        },
+    )?;
     send_fds(stream, &[door.listener.as_raw_fd()])
 }
 
@@ -671,13 +750,36 @@ mod tests {
     fn the_service_gets_every_door_then_each_change_and_a_door_without_a_jail_is_not_sent() {
         let root = root("stream");
         let doors = leak(Doors::at(&root, running));
-        doors.open(GPU, "early", me()).unwrap();
+        doors
+            .open_with_meta(
+                GPU,
+                "early",
+                me(),
+                DoorMeta {
+                    jail_gen: 77,
+                    owner_uid: 50001,
+                    gpu_preference: Some("high-performance".into()),
+                },
+            )
+            .unwrap();
         start(doors, "early", 7);
         doors.open(GPU, "unborn", me()).unwrap();
         let (sub, serving) = subscribe(doors);
         assert!(matches!(next(&sub), Response::Doors { count: 1 }));
         match next(&sub) {
-            Response::Door { jid: 7, uid, jail } => assert_eq!((uid, jail.as_str()), (me(), "early")),
+            Response::Door {
+                jid: 7,
+                uid,
+                jail,
+                jail_gen,
+                owner_uid,
+                gpu_preference,
+            } => {
+                assert_eq!((uid, jail.as_str()), (me(), "early"));
+                assert_eq!(jail_gen, 77);
+                assert_eq!(owner_uid, 50001);
+                assert_eq!(gpu_preference.as_deref(), Some("high-performance"));
+            }
             other => panic!("{other:?}"),
         }
         let listener: UnixListener = recv_fds(&sub, 1).unwrap().pop().unwrap().into();
@@ -686,8 +788,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         listener.accept().expect("the passed listener is the door");
 
-        start(doors, "unborn", 8);
-        assert!(matches!(next(&sub), Response::Door { jid: 8, .. }));
+        kernel().insert("unborn".into(), 8);
+        doors.bound_with_gen("unborn", 8, 99);
+        assert!(matches!(next(&sub), Response::Door { jid: 8, jail_gen: 99, .. }));
         recv_fds(&sub, 1).unwrap();
         doors.close("early");
         assert!(matches!(next(&sub), Response::DoorRevoked { jid: 7 }));

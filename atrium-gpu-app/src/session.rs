@@ -316,27 +316,27 @@ pub mod amd {
 
     /// One VM on the broker's device fd, and a syncobj its end-of-pipe
     /// interrupts signal.
-    pub struct AmdBackend {
-        vm: Vm<'static>,
-        so: Syncobj<'static>,
+    pub struct AmdBackend<'a> {
+        vm: Vm<'a>,
+        so: Syncobj<'a>,
         value: u64,
         timeout_ms: u32,
         is_gpusim: bool,
     }
 
-    impl AmdBackend {
+    impl<'a> AmdBackend<'a> {
         /// Process-local descriptor for this session's live kernel GPU VM.
         pub fn vm_fd(&self) -> RawFd { self.vm.as_raw_fd() }
 
         /// A fresh VM on `gpu`. `timeout_ms` bounds a wait; the driver's
         /// watchdog (`isolation.hang_ms`) normally fails hung work first.
-        pub fn new(gpu: &'static Gpu, timeout_ms: u32) -> io::Result<Self> {
+        pub fn new(gpu: &'a Gpu, timeout_ms: u32) -> io::Result<Self> {
             Ok(AmdBackend { vm: gpu.create_vm()?, so: gpu.create_syncobj()?, value: 0, timeout_ms, is_gpusim: gpu.is_gpusim() })
         }
     }
 
-    impl AmdBackend {
-        fn run_queue(&mut self, ring: &Bo<'static>, dwords: u32, graphics: bool) -> io::Result<()> {
+    impl<'a> AmdBackend<'a> {
+        fn run_queue(&mut self, ring: &Bo<'a>, dwords: u32, graphics: bool) -> io::Result<()> {
             self.value = self
                 .value
                 .checked_add(1)
@@ -361,7 +361,7 @@ pub mod amd {
         }
     }
 
-    impl super::graphics::GraphicsBackend for AmdBackend {
+    impl<'a> super::graphics::GraphicsBackend for AmdBackend<'a> {
         fn check_graphics(&self) -> io::Result<()> {
             let caps = self.vm.gpu().caps()?;
             if self.is_gpusim || caps.isa_revision != 0x1201 || caps.isa_name != "gfx1201" {
@@ -372,32 +372,32 @@ pub mod amd {
             }
             Ok(())
         }
-        fn alloc_vram(&mut self, bytes: u64) -> io::Result<Bo<'static>> {
+        fn alloc_vram(&mut self, bytes: u64) -> io::Result<Bo<'a>> {
             self.vm.alloc(bytes, atrium_gpu::amd::BO_VRAM)
         }
-        fn run_graphics(&mut self, ring: &Bo<'static>, dwords: u32) -> io::Result<()> {
+        fn run_graphics(&mut self, ring: &Bo<'a>, dwords: u32) -> io::Result<()> {
             self.run_queue(ring, dwords, true)
         }
     }
 
-    impl super::Backend for AmdBackend {
-        type Buf = Bo<'static>;
+    impl<'a> super::Backend for AmdBackend<'a> {
+        type Buf = Bo<'a>;
 
         fn is_gpusim(&self) -> bool { self.is_gpusim }
 
-        fn alloc(&mut self, bytes: u64, gpu_readonly: bool) -> io::Result<Bo<'static>> {
+        fn alloc(&mut self, bytes: u64, gpu_readonly: bool) -> io::Result<Bo<'a>> {
             if gpu_readonly { self.vm.alloc_exec(bytes, 0) } else { self.vm.alloc(bytes, 0) }
         }
-        fn va(&self, b: &Bo<'static>) -> u64 {
+        fn va(&self, b: &Bo<'a>) -> u64 {
             b.gpu_va()
         }
-        fn write(&mut self, b: &Bo<'static>, offset: u64, data: &[u8]) -> io::Result<()> {
+        fn write(&mut self, b: &Bo<'a>, offset: u64, data: &[u8]) -> io::Result<()> {
             b.write(offset, data)
         }
-        fn read(&mut self, b: &Bo<'static>, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        fn read(&mut self, b: &Bo<'a>, offset: u64, out: &mut [u8]) -> io::Result<()> {
             b.read(offset, out)
         }
-        fn run(&mut self, ring: &Bo<'static>, dwords: u32) -> io::Result<()> {
+        fn run(&mut self, ring: &Bo<'a>, dwords: u32) -> io::Result<()> {
             self.run_queue(ring, dwords, false)
         }
     }

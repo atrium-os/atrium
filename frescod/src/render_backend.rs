@@ -2079,8 +2079,9 @@ mod tests {
             ScreenInput { windows: vec![fw], uploads: Vec::new(), clears: Vec::new() }
         };
         for (i, y) in [40.0f32, 44.0, 44.0, 52.0, 40.0].into_iter().enumerate() {
-            s.rect_nodes.get_mut(&11).unwrap().y = y;
-            s.leaf_replaces(11);
+            let r = RectParams { y, ..s.rect_nodes[&11].clone() };
+            s.leaf_replaces(11); // drops what was there, so before the insert
+            s.rect_nodes.insert(11, r);
             inc.render(frame(&s)).unwrap();
             let mut full = Compute::new(w, h).unwrap();
             full.render(frame(&s)).unwrap();
@@ -2112,8 +2113,9 @@ mod tests {
         rect(&mut s, 20, 20.0, 40.0, 50.0, 9.0, [0.1, 0.1, 0.1, 1.0], None);
         let mut inc = Compute::new(w, h).expect("kernels");
         for (i, (y, op, anim)) in [(40.0f32, 1.0f32, false), (40.0, 0.9, true), (44.0, 0.8, true), (44.0, 0.7, true), (52.0, 1.0, false), (40.0, 1.0, false), (48.0, 0.5, true)].into_iter().enumerate() {
-            s.rect_nodes.get_mut(&20).unwrap().y = y;
-            s.leaf_replaces(20);
+            let r = RectParams { y, ..s.rect_nodes[&20].clone() };
+            s.leaf_replaces(20); // drops what was there, so before the insert
+            s.rect_nodes.insert(20, r);
             if anim {
                 s.anim_now.insert(10, GroupParams { opacity: op, ..spin });
             } else {

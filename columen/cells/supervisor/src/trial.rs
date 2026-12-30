@@ -1,0 +1,242 @@
+//! What the cells of the boot test say to each other. They are started
+//! by a supervisor whose plan is theirs (`src/trial_plan.rs`), and one
+//! of them, the witness, is told how it went by the others and tells
+//! the root task's tour. Never in a system to run.
+
+use crate::devices::Description;
+
+/// A cell knows the witness by this number and, added to it, which of
+/// the cells it is itself.
+pub const WITNESS: u32 = 0x100;
+/// Asks the store for ever.
+pub const ASKS: u32 = 0;
+/// Makes the store stop, over and over, until it is cut off from it.
+pub const BREAKS: u32 = 1;
+/// How many times that goes well (note §5a).
+pub const BROKEN: u64 = 3;
+/// The service.
+pub const STORE: u32 = 2;
+/// Another, which stops each time it is started.
+pub const NEVER: u32 = 3;
+/// Asks that one until there is nobody to ask.
+pub const HOPES: u32 = 4;
+/// Says that it is ready twice.
+pub const LOUD: u32 = 5;
+/// Asks for a time of its own, and is done.
+pub const HOLDS: u32 = 6;
+/// Says more lines to the log than that keeps, tries to read them, and
+/// is done.
+pub const WRITES: u32 = 7;
+/// Asks for its device, reads of it, and stays.
+pub const DRIVES: u32 = 8;
+/// May ask for a device, and none is its: it asks, and is done.
+pub const LOOKS: u32 = 9;
+/// Its device is not in the machine, or another entry's: it is never
+/// started.
+pub const LACKS: u32 = 10;
+/// Reads and writes the disk's sectors for ever.
+pub const BLOCKS: u32 = 11;
+/// No cell: under this number [`BLOCKS`] tells what calls to the disk cost.
+/// One that the driver answers by itself, a read of one sector and of
+/// three, and a write of three, each as [`cost`].
+pub const COSTS: u32 = 12;
+/// Likewise, for what it shares with the disk's driver: what it found in
+/// the last word there, and what reads of so many sectors into it cost
+/// ([`WIDE_READS`]).
+pub const WIDE: u32 = 13;
+/// Reads the files on a volume for ever.
+pub const READS: u32 = 14;
+/// How many there are.
+pub const ROLES: usize = 15;
+
+/// How many interrupts the driver may have of it.
+pub const INTERRUPTS: u8 = 2;
+
+/// The device that the driver has: the emulator's device for lessons.
+pub const DEVICE: Description = Description::Pci {
+    vendor: 0x1234,
+    device: 0x11e8,
+    which: 0,
+};
+/// The places it is at in the machines this is tried on: what says so is
+/// the same device to everybody but the plan.
+pub const PLACES: [Description; 2] = [at(0x28), at(0x30)];
+
+const fn at(number: u16) -> Description {
+    Description::PciAt {
+        vendor: 0x1234,
+        device: 0x11e8,
+        segment: 0,
+        number,
+    }
+}
+
+/// Where nothing is for the device, and it writes there at the end: whoever
+/// ends the driver finds that.
+pub const STRAYS_TO: u64 = 0x0f00_0000;
+
+/// What the driver has the device compute: the product of the numbers up
+/// to this one.
+pub const PRODUCT_OF: u32 = 12;
+
+/// The one that is not there: of nobody's.
+pub const NO_DEVICE: Description = Description::Pci {
+    vendor: 0xfffe,
+    device: 0xfffe,
+    which: 0,
+};
+
+/// The disk made for the test: the second of its kind, since the machine
+/// starts from the first. By its place it can't be said, which is another
+/// on each machine this is tried on; so whoever writes there looks first
+/// whether it is that one.
+pub const DISK: Description = Description::Pci {
+    vendor: 0x1af4,
+    device: 0x1042,
+    which: 1,
+};
+/// The disk after that, on which is a volume of files that the script
+/// (`scripts/columen-cells-volume.py`) made. Nobody writes to it.
+pub const FILES_DISK: Description = Description::Pci {
+    vendor: 0x1af4,
+    device: 0x1042,
+    which: 2,
+};
+/// The names there in the reader's own directory, and in which it may not
+/// look.
+pub mod volume {
+    /// A file: its name, how many bytes it has, and which chunks of 4 KiB
+    /// of it are a hole. Its `n`th eight bytes are those of
+    /// [`super::sector_word`] of the file's number, which is its place in
+    /// the row.
+    pub type File = (&'static [u8], usize, core::ops::Range<usize>);
+
+    /// Within its manifest, a list of chunks, a tree of chunks, and one
+    /// with the largest chunk there is.
+    pub const FILES: [File; 5] = [
+        (b"small", 100, 0..0),
+        (b"list", 40_001, 0..0),
+        (b"tree", 130_000, 5..8),
+        (b"large", 270_000, 0..0),
+        (b"in/two/steps", 5_000, 0..0),
+    ];
+    /// The first is a program.
+    pub const PROGRAM: usize = 0;
+    /// As long as this, of which the script spoiled the chunk that begins
+    /// there. Its number is the next one.
+    pub const HURT: (&[u8], usize, usize) = (b"hurt", 20_000, 8192);
+    /// A file with nothing in it.
+    pub const EMPTY: &[u8] = b"empty";
+    /// A link, and to where: out of the directory.
+    pub const LINK: (&[u8], &[u8]) = (b"link", b"../secret");
+    /// A directory with so many names, which are the numbers up to that.
+    pub const MANY: (&[u8], u64) = (b"many", 100);
+    /// When everything there was changed, in nanoseconds since 1970.
+    pub const CHANGED: u64 = 1_700_000_000_000_000_000;
+}
+/// How much the reader shares with the store, and the store with the disk:
+/// bytes as a power of two.
+pub const FILES_SHARE: u8 = 16;
+/// See [`FILES_SHARE`].
+pub const FILES_DISK_SHARES: u8 = 18;
+/// The numbers by which the store knows its disk and the log
+/// (`columen_tessera`).
+pub const FILES_TO_DISK: u32 = 1;
+/// See [`FILES_TO_DISK`].
+pub const FILES_LOG: u32 = 2;
+/// The reader's rights there: to read, in the place of
+/// [`crate::places::TRIAL`] (`columen_files::calls::reads`).
+pub const FILES_READS: u32 = 1;
+
+/// The numbers by which the disk driver knows the device manager and the
+/// log, and the rights it knows (`columen_disk::calls`).
+pub const DISKS_DEVICES: u32 = 1;
+/// See [`DISKS_DEVICES`].
+pub const DISKS_LOG: u32 = 2;
+/// See [`DISKS_DEVICES`].
+pub const DISK_READS: u32 = 1;
+/// See [`DISKS_DEVICES`].
+pub const DISK_WRITES: u32 = 2;
+/// How many sectors the disk has. Those from [`WRITTEN`] on, three of
+/// them, and the last one are written once, and of those from [`EPOCHS`]
+/// on the one of each epoch. Nobody writes any other, and when the machine
+/// is off the script looks (`scripts/columen-cells-disk.py`).
+pub const SECTORS: u64 = 2048;
+/// See [`SECTORS`].
+pub const WRITTEN: u64 = 100;
+/// See [`SECTORS`].
+pub const EPOCHS: u64 = 200;
+
+/// How much it shares with the driver: bytes as a power of two.
+pub const SHARES: u8 = 16;
+/// How many sectors those reads are of. The most that there is room for is
+/// the last.
+pub const WIDE_READS: [u64; 3] = [3, 8, 128];
+/// From here on so many are as the script made them.
+pub const MADE: u64 = 300;
+
+/// The `n`th eight bytes of a sector, the first byte lowest, as the script
+/// makes them; and with every bit the other way once it is written.
+#[must_use]
+pub const fn sector_word(sector: u64, n: u64) -> u64 {
+    (sector << 32 | n) ^ 0x434f_4c55_4d45_4e21
+}
+
+/// How many times each is done to see what it costs.
+pub const COSTED: usize = 101;
+
+/// In one word, of so many counts of the time counter each in order: the
+/// middle one, and above bit 32 the least.
+#[must_use]
+pub fn cost(counts: &mut [u64; COSTED]) -> u64 {
+    counts.sort_unstable();
+    let [least, ..] = *counts;
+    let middle = counts.get(COSTED / 2).copied().unwrap_or(0);
+    let most = u64::from(u32::MAX);
+    least.min(most) << 32 | middle.min(most)
+}
+
+/// How many lines that one says, each as long as a line can be.
+pub const LINES: u64 = 1000;
+/// How long a cell waits at most for the log to keep a line, in
+/// milliseconds.
+pub const TO_LOG_PATIENCE: u32 = 500;
+/// What the store says before it stops.
+pub const LAST_WORDS: &str = "somebody told me to stop";
+
+/// How long each waits for an answer at most, in milliseconds: longer
+/// than a service takes to be there again on a slow machine.
+pub const PATIENCE: u32 = 15_000;
+/// How many slices of 2 milliseconds that is.
+pub const PATIENCE_SLICES: u64 = 7_500;
+
+/// The numbers a cell knows the services by.
+pub const TO_STORE: u32 = 1;
+/// See [`TO_STORE`].
+pub const TO_NEVER: u32 = 2;
+
+/// See [`TO_STORE`].
+pub const TO_LOG: u32 = 3;
+/// See [`TO_STORE`].
+pub const TO_DEVICES: u32 = 4;
+/// See [`TO_STORE`]. To read and write.
+pub const TO_DISK: u32 = 5;
+/// See [`TO_STORE`]. The same, and it may only read there.
+pub const TO_DISK_TO_READ: u32 = 6;
+/// See [`TO_STORE`]. The same, and it may do nothing there.
+pub const TO_DISK_FOR_NOTHING: u32 = 7;
+
+/// See [`TO_STORE`]. The files.
+pub const TO_FILES: u32 = 8;
+
+/// To a service. The answer: its epoch.
+pub const ASK: u16 = 1;
+/// To a service: that it stop. There is no answer.
+pub const STOP: u16 = 2;
+
+/// To the witness: who tells it, and four words. They are in place of
+/// what that one told it before.
+pub const TELL: u16 = 1;
+/// To the witness. Word: who. Answer: the number of the instance that
+/// told it last, how often it was told, and the four words.
+pub const LOOK: u16 = 2;

@@ -12,6 +12,7 @@ use crate::device::{
     Blend, BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
     TargetId, JOINT_BYTES, ROW_BYTES, TextureId,
 };
+use crate::quality::{QualityBias, QualityController, QualityDecision, TargetBudget};
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
 pub struct Shaders<'a> {
@@ -46,15 +47,23 @@ pub struct Shaders<'a> {
     /// alone and for a batch; then a cut-out's shadow: its vertex stage
     /// alone, for a batch and under a skin, and its fragment stage.
     pub alpha: [&'a [u32]; 10],
+    /// Fragment stage for a cut-out finish during a depth-only pre-pass
+    /// (`depth.cut.frag.spv`).
+    pub depth_cut_fragment: &'a [u32],
 }
 
 /// The stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 26]);
+pub struct ShaderFiles([Vec<u32>; 27]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
     /// names it.
     pub fn read(dir: &std::path::Path) -> std::io::Result<Self> {
+        Self::with_scene_of(dir, dir)
+    }
+
+    /// The same, but the scene's own fragment stages from `scene`.
+    fn with_scene_of(dir: &std::path::Path, scene: &std::path::Path) -> std::io::Result<Self> {
         let names = [
             "scene.vert.spv",
             "scene.frag.spv",
@@ -82,10 +91,12 @@ impl ShaderFiles {
             "shadow.cut.rows.vert.spv",
             "shadow.cut.skin.vert.spv",
             "cut.frag.spv",
+            "depth.cut.frag.spv",
         ];
-        let mut words: [Vec<u32>; 26] = Default::default();
+        let mut words: [Vec<u32>; 27] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
-            let path = dir.join(name);
+            let of_scene = name.starts_with("scene.") && name.ends_with(".frag.spv");
+            let path = if of_scene { scene } else { dir }.join(name);
             let bytes = std::fs::read(&path)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
             if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() > 1 << 20 {
@@ -97,7 +108,7 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, depth_cut_fragment] =
             &self.0;
         Shaders {
             scene_vertex,
@@ -117,6 +128,7 @@ impl ShaderFiles {
             scene_finish_bare_fragment,
             scene_finish_bare_rows_fragment,
             alpha: [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9],
+            depth_cut_fragment,
         }
     }
 }
@@ -150,10 +162,13 @@ const SKINNED_STRIDE: u32 = 40;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
-/// Texels in a cell's row of the lights' texture: its count, then
-/// `MAX_CELL_LIGHTS` numbers four a texel.
-const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
 const SHADOW_CONSTANTS: u32 = 64;
+/// Texels in a cell's row of the lights' texture: one byte of count, then
+/// up to `MAX_CELL_LIGHTS` numbers of a byte each, four bytes a texel.
+const CELL_TEXELS: u32 = 1 + fresco_3d::MAX_CELL_LIGHTS as u32 / 4;
+// `scene.frag` reads at most 32 numbers of a cell from rows of nine
+// texels, and a light's number is one byte.
+const _: () = assert!(fresco_3d::MAX_CELL_LIGHTS <= 32 && CELL_TEXELS == 9 && fresco_3d::MAX_LIGHTS <= 256);
 /// A cut-out's shadow draw: the same, then how much of the surface is
 /// there, its cutoff and two zeros.
 const CUT_SHADOW_CONSTANTS: u32 = SHADOW_CONSTANTS + 16;
@@ -301,12 +316,15 @@ pub struct Renderer<D: Device> {
     /// and kept: each one's target and the draws it holds, as the sun's.
     spot_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// The sun's maps of what is further from the eye than the first
-    /// holds, made when first needed and kept likewise.
+    /// holds, kept likewise. Each is made once something seen is far
+    /// enough off to need it, or, in a frame that brings a mesh to the
+    /// device, something placed.
     far_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// The radius each was last sized by (`settled_radius`).
     far_radii: [Option<f64>; 2],
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
+    probe: Option<Probe>,
     /// How far from the eye shadows reach when everything placed is wider
     /// than the eye can see that far; `None` keeps everything in the map.
     shadow_distance: Option<f64>,
@@ -325,7 +343,10 @@ pub struct Renderer<D: Device> {
     /// with, and the pipeline of each surface stage drawn so far, by the
     /// stage's content hash.
     scene_vertex: Vec<u32>,
+    scene_fragment: Vec<u32>,
+    scene_rows_fragment: Vec<u32>,
     staged: HashMap<[u8; 32], PipelineId>,
+    staged_depth_equal: HashMap<[u8; 32], PipelineId>,
     /// The own numbers of each placement a stage draws, on the device, by
     /// the placement's number.
     owned: HashMap<u32, HeldRows>,
@@ -347,6 +368,16 @@ pub struct Renderer<D: Device> {
     /// a finish with a texture, for one with none, for a cut-out, for a
     /// blended one with a texture and for a blended one with none.
     finish: [Option<[PipelineId; 3]>; 5],
+    /// Lazy `depth_equal` colour-pass pipelines for plain/rows/skin and
+    /// opaque/bare/cut-out finishes, plus depth-only pre-pass pipelines.
+    depth_prepass: bool,
+    /// Step 1.4 Visibility Buffer + tile-classified compute shading A/B toggle (default `false`).
+    visbuf: bool,
+    depth_cut_stage: Vec<u32>,
+    depth_only_pipelines: Option<[PipelineId; 3]>,
+    depth_cut_pipelines: Option<[PipelineId; 3]>,
+    depth_equal_scene: Option<[PipelineId; 3]>,
+    finish_depth_equal: [Option<[PipelineId; 3]>; 3],
     /// The shadow pipelines of a cut-out: alone, for a batch, under a skin.
     cut_shadows: Option<[PipelineId; 3]>,
     /// The texture of the cells' lights and the bytes it holds, kept
@@ -371,7 +402,32 @@ pub struct Renderer<D: Device> {
     /// For a measurement: frames in a block, and how long each `render`
     /// took in microseconds, by what it read back (check, then shown).
     compare: Option<(u64, [Vec<u64>; 2])>,
+    /// For a measurement: the frames asked for and the longest of them.
+    longest: Option<(u64, Vec<Longest>)>,
+    /// §5 two-speed quality controller driving zero-allocation DRS.
+    /// Defaults to `QualityBias::Fixed` (`100%` scale) until a budget is set.
+    quality: QualityController,
+    /// Last render extent applied via `Device::set_render_scale`.
+    last_applied_render_extent: (u32, u32),
+    /// When enabled, `render()` periodically refreshes `Device::target_budget()`
+    /// so live ABI v3 thermal-tier transitions update `QualityController`.
+    live_quality_sync: bool,
+    /// Timestamp of the last `Device::target_budget()` refresh.
+    last_budget_sync: Option<std::time::Instant>,
 }
+
+/// One of the longest frames of a measurement: see [`Renderer::longest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Longest {
+    pub micros: u64,
+    /// Which frame it was, the first being 1.
+    pub frame: u64,
+    /// Pipelines made in it.
+    pub made: u64,
+}
+
+/// How many of the longest frames a measurement keeps.
+const LONGEST: usize = 3;
 
 fn bounds_of<'a>(positions: impl Iterator<Item = &'a [f32; 3]>) -> [[f32; 3]; 2] {
     let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
@@ -444,6 +500,50 @@ fn seen_sphere(camera: &PhysicalCameraParams, distance: f64) -> Option<([f64; 3]
         (distance * cosine, distance * (1.0 - cosine * cosine).sqrt())
     };
     Some((std::array::from_fn(|i| o[i] + axis[i] * along), radius))
+}
+
+/// How far from the eye the furthest corner is of any of `boxes`, and of
+/// any the eye can see a part of. A box is taken for unseen only where all
+/// of it lies outside one side of the view, by more than the rounding of a
+/// camera given in 32-bit floats, so the second is never too small.
+fn reaches(camera: &PhysicalCameraParams, boxes: &[([[f32; 3]; 2], Rows)]) -> [f64; 2] {
+    let v = |a: [f32; 3]| a.map(f64::from);
+    let (o, ll, h, up) = (v(camera.origin), v(camera.lower_left), v(camera.horizontal), v(camera.vertical));
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: [f64; 3], q: [f64; 3]| {
+        [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    };
+    let towards = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|i| ll[i] + a * h[i] + b * up[i] - o[i]) };
+    let rim = [towards(0., 0.), towards(1., 0.), towards(1., 1.), towards(0., 1.)];
+    let middle = towards(0.5, 0.5);
+    // The view's four sides, each by its unit normal towards the inside.
+    let sides: [[f64; 3]; 4] = std::array::from_fn(|i| {
+        let n = cross(rim[i], rim[(i + 1) % 4]);
+        let length = dot(n, n).sqrt().copysign(dot(n, middle));
+        n.map(|x| x / length)
+    });
+    let mut furthest = [0.0f64; 2];
+    for (bounds, world_from_mesh) in boxes {
+        let mut far = 0.0f64;
+        let mut outside = [true; 4];
+        for corner in 0..8 {
+            let p: [f64; 3] = std::array::from_fn(|a| f64::from(bounds[(corner >> a) & 1][a]));
+            let from_eye: [f64; 3] = std::array::from_fn(|i| {
+                let r = &world_from_mesh[i];
+                r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3] - o[i]
+            });
+            let away = dot(from_eye, from_eye).sqrt();
+            far = far.max(away);
+            for (out, side) in outside.iter_mut().zip(&sides) {
+                *out &= dot(*side, from_eye) < -1e-3 * (1.0 + away);
+            }
+        }
+        furthest[0] = furthest[0].max(far);
+        if !outside.contains(&true) {
+            furthest[1] = furthest[1].max(far);
+        }
+    }
+    furthest
 }
 
 /// The radius the map is sized by, for a sphere of radius `raw`: the next
@@ -669,6 +769,9 @@ fn hold<D: Device>(
     match held.get_mut(&key).filter(|has| has.bytes.len() == bytes.len()) {
         Some(has) => {
             has.frame = frame;
+            if has.bytes == bytes {
+                return Ok((has.buffer, has.version));
+            }
             let differs = |i: &usize| has.bytes[i * size..(i + 1) * size] != bytes[i * size..(i + 1) * size];
             let count = bytes.len() / size;
             if let Some(first) = (0..count).find(differs) {
@@ -714,8 +817,15 @@ fn posed_bounds(bounds: [[f32; 3]; 2], joints: &[fresco_3d::Joint]) -> [[f32; 3]
 /// One row as the device reads it: where the placement is, then its tint.
 fn row_bytes(placement: &fresco_3d::GeometrySurface, row: &fresco_3d::InBatch, out: &mut Vec<u8>) {
     let rows = placement.world_from_mesh.unwrap_or([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
-    out.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
-    out.extend_from_slice(&row.tint);
+    let mut buf = [0u8; 52];
+    for (r_idx, r) in rows.iter().enumerate() {
+        for (c_idx, &v) in r.iter().enumerate() {
+            let off = (r_idx * 4 + c_idx) * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf[48..52].copy_from_slice(&row.tint);
+    out.extend_from_slice(&buf);
 }
 
 /// The box, in world space, of placements given by their boxes in mesh
@@ -758,8 +868,139 @@ fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin
     out
 }
 
+/// What each arm of [`Renderer::probe`] leaves out of the scene pass's
+/// fragment stages, by its number (`LEFT_OUT` in `scene.frag`): nothing,
+/// which is the stages a game is drawn with; the sun's shadow maps; the
+/// lights; the spots' shadow maps alone; a finish's formula, for plain
+/// diffuse in its place; a finish's textures; the encoding of the shown
+/// colour; and everything, one colour written a pixel.
+pub const PROBES: [&str; 8] =
+    ["whole", "no-sun-maps", "no-lights", "no-spot-maps", "no-formula", "no-textures", "no-encoding", "nothing"];
+/// Which of them a run is of. Every other round goes backwards, so that a
+/// machine growing slower or faster through a play adds the same to every
+/// arm over two rounds.
+pub fn probe_arm(run: usize) -> usize {
+    let (round, at) = (run / PROBES.len(), run % PROBES.len());
+    if round % 2 == 0 { at } else { PROBES.len() - 1 - at }
+}
+/// The most runs kept: a measurement, not a history.
+const PROBE_RUNS: usize = 1024;
+
+/// The scene pass's fragment stages, and what is made of them: what one
+/// arm of a probe has of its own.
+struct Stages {
+    pipeline: PipelineId,
+    rows_pipeline: PipelineId,
+    skin_pipeline: PipelineId,
+    scene_fragment: Vec<u32>,
+    scene_rows_fragment: Vec<u32>,
+    finish_stages: [Vec<u32>; 6],
+    alpha_stages: [Vec<u32>; 10],
+    finish: [Option<[PipelineId; 3]>; 5],
+    depth_equal_scene: Option<[PipelineId; 3]>,
+    finish_depth_equal: [Option<[PipelineId; 3]>; 3],
+}
+
+/// A measurement under way.
+struct Probe {
+    /// How many frames in a row an arm is drawn.
+    length: usize,
+    /// The frames still to be drawn as usual before it begins.
+    before: usize,
+    /// The scene it is of: the first drawn after those, kept so that
+    /// every arm draws the same view.
+    view: Option<Snapshot>,
+    /// The files of each arm but the first, and its stages once drawn.
+    arms: Vec<(ShaderFiles, Option<Stages>)>,
+    /// Which arm each run was of, and its scene passes' times in
+    /// microseconds, in the order drawn.
+    runs: Vec<(usize, Vec<u64>)>,
+}
+
+/// The pipelines of the scene's own fragment stage, and the stages those
+/// of a finish are made of when a scene first has one.
+fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stages> {
+    let pipeline = device.create_pipeline(&PipelineDesc {
+        vertex: shaders.scene_vertex,
+        fragment: Some(shaders.scene_fragment),
+        vertex_stride: VERTEX_STRIDE,
+        normal_offset: Some(NORMAL_OFFSET),
+        uv_offset: Some(12),
+        draw_constants: DRAW_CONSTANTS,
+        rows: false,
+        skin: None,
+        blend: None,
+        own: false,
+        finish: false,
+        cut: false,
+        show: false,
+        depth_only: false,
+        depth_equal: false,
+    })?;
+    let rows_pipeline = device.create_pipeline(&PipelineDesc {
+        vertex: shaders.scene_rows_vertex,
+        fragment: Some(shaders.scene_rows_fragment),
+        vertex_stride: VERTEX_STRIDE,
+        normal_offset: Some(NORMAL_OFFSET),
+        uv_offset: Some(12),
+        draw_constants: DRAW_CONSTANTS,
+        rows: true,
+        skin: None,
+        blend: None,
+        own: false,
+        finish: false,
+        cut: false,
+        show: false,
+        depth_only: false,
+        depth_equal: false,
+    })?;
+    let skin_pipeline = device.create_pipeline(&PipelineDesc {
+        vertex: shaders.scene_skin_vertex,
+        fragment: Some(shaders.scene_fragment),
+        vertex_stride: SKINNED_STRIDE,
+        normal_offset: Some(NORMAL_OFFSET),
+        uv_offset: Some(12),
+        draw_constants: DRAW_CONSTANTS,
+        rows: false,
+        skin: Some(VERTEX_STRIDE),
+        blend: None,
+        own: false,
+        finish: false,
+        cut: false,
+        show: false,
+        depth_only: false,
+        depth_equal: false,
+    })?;
+    Ok(Stages {
+        pipeline,
+        rows_pipeline,
+        skin_pipeline,
+        scene_fragment: shaders.scene_fragment.to_vec(),
+        scene_rows_fragment: shaders.scene_rows_fragment.to_vec(),
+        finish_stages: [
+            shaders.scene_rows_vertex.to_vec(),
+            shaders.scene_skin_vertex.to_vec(),
+            shaders.scene_finish_fragment.to_vec(),
+            shaders.scene_finish_rows_fragment.to_vec(),
+            shaders.scene_finish_bare_fragment.to_vec(),
+            shaders.scene_finish_bare_rows_fragment.to_vec(),
+        ],
+        alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
+        finish: [None; 5],
+        depth_equal_scene: None,
+        finish_depth_equal: [None; 3],
+    })
+}
+
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
-fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunView], extent: (u32, u32)) -> Vec<u8> {
+/// `shown_after`: a show pass follows, and encodes the finished colour.
+fn frame_constants(
+    snapshot: &Snapshot,
+    view: Option<&SunView>,
+    further: &[SunView],
+    extent: (u32, u32),
+    shown_after: bool,
+) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
     let mut out = Vec::with_capacity(320);
     let vec4 = |out: &mut Vec<u8>, v: [f32; 4]| {
@@ -790,7 +1031,7 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunVi
     // The way the camera looks, and the cells of the view a pixel: what
     // a stage finds its cell's lights by.
     let (_, _, [x, y, z]) = fresco_3d::facing(&snapshot.camera);
-    vec4(&mut out, [x, y, z, 0.]);
+    vec4(&mut out, [x, y, z, if shown_after { 1. } else { 0. }]);
     let [across, down, _] = fresco_3d::CELLS;
     let lights = snapshot.lights.len().min(fresco_3d::MAX_LIGHTS);
     let further = if view.is_some() && snapshot.sun.is_some() { &further[..further.len().min(FAR_MAPS.len())] } else { &[] };
@@ -837,7 +1078,14 @@ fn light_table(snapshot: &Snapshot) -> Vec<u8> {
             [light.power[0] * share, light.power[1] * share, light.power[2] * share, inner],
             [light.direction[0], light.direction[1], light.direction[2], outer],
         ];
-        out.extend(rows.iter().flatten().flat_map(|x| x.to_le_bytes()));
+        let mut buf = [0u8; 48];
+        for (ri, r) in rows.iter().enumerate() {
+            for (ci, &v) in r.iter().enumerate() {
+                let off = (ri * 4 + ci) * 4;
+                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&buf);
     }
     // The spots that cast shadows, in the scene's order: each one's map
     // from eye-relative space, its light's number, and its texel's width
@@ -900,36 +1148,21 @@ fn spot_clip(light: &fresco_3d::LightParams, eye: [f64; 3]) -> [[f64; 4]; 4] {
     [row(side, 1.0 / slope, 0.0), row(over, 1.0 / slope, 0.0), row(along, deep, -deep * NEAR_A_SPOT), row(along, 1.0, 0.0)]
 }
 
-/// The cells' lights as a texture's bytes: a row of nine texels a cell,
-/// the first's red the count, then four light numbers a texel.
-fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
-    let mut out = vec![0u8; cells.cells.len() * CELL_TEXELS as usize * 4];
-    for (row, lights) in out.chunks_exact_mut(CELL_TEXELS as usize * 4).zip(&cells.cells) {
-        let kept = lights.len().min(fresco_3d::MAX_CELL_LIGHTS);
-        row[0] = kept as u8;
-        row[4..4 + kept].copy_from_slice(&lights[..kept]);
-    }
-    out
-}
-
 impl<D: Device> Renderer<D> {
     /// `shadow_side` is the shadow map's width and height in texels.
     pub fn new(mut device: D, shaders: &Shaders<'_>, shadow_side: u32) -> Result<Self> {
-        let pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.scene_vertex,
-            fragment: Some(shaders.scene_fragment),
-            vertex_stride: VERTEX_STRIDE,
-            normal_offset: Some(NORMAL_OFFSET),
-            uv_offset: Some(12),
-            draw_constants: DRAW_CONSTANTS,
-            rows: false,
-            skin: None,
-            blend: None,
-            own: false,
-            finish: false,
-            cut: false,
-            show: false,
-        })?;
+        let Stages {
+            pipeline,
+            rows_pipeline,
+            skin_pipeline,
+            scene_fragment,
+            scene_rows_fragment,
+            finish_stages,
+            alpha_stages,
+            finish,
+            depth_equal_scene,
+            finish_depth_equal,
+        } = scene_stages(&mut device, shaders)?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
             fragment: None,
@@ -944,21 +1177,8 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
-        })?;
-        let rows_pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.scene_rows_vertex,
-            fragment: Some(shaders.scene_rows_fragment),
-            vertex_stride: VERTEX_STRIDE,
-            normal_offset: Some(NORMAL_OFFSET),
-            uv_offset: Some(12),
-            draw_constants: DRAW_CONSTANTS,
-            rows: true,
-            skin: None,
-            blend: None,
-            own: false,
-            finish: false,
-            cut: false,
-            show: false,
+            depth_only: false,
+            depth_equal: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_rows_vertex,
@@ -974,21 +1194,8 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
-        })?;
-        let skin_pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.scene_skin_vertex,
-            fragment: Some(shaders.scene_fragment),
-            vertex_stride: SKINNED_STRIDE,
-            normal_offset: Some(NORMAL_OFFSET),
-            uv_offset: Some(12),
-            draw_constants: DRAW_CONSTANTS,
-            rows: false,
-            skin: Some(VERTEX_STRIDE),
-            blend: None,
-            own: false,
-            finish: false,
-            cut: false,
-            show: false,
+            depth_only: false,
+            depth_equal: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_skin_vertex,
@@ -1004,8 +1211,11 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
+            depth_only: false,
+            depth_equal: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
+        let surface_extent = device.extent();
         Ok(Self {
             device,
             pipeline,
@@ -1017,7 +1227,10 @@ impl<D: Device> Renderer<D> {
             batches: HashMap::new(),
             poses: HashMap::new(),
             scene_vertex: shaders.scene_vertex.to_vec(),
+            scene_fragment,
+            scene_rows_fragment,
             staged: HashMap::new(),
+            staged_depth_equal: HashMap::new(),
             owned: HashMap::new(),
             spray_stages: [
                 shaders.particle_vertex.to_vec(),
@@ -1035,21 +1248,23 @@ impl<D: Device> Renderer<D> {
             far_maps: Vec::new(),
             far_radii: [None; 2],
             shadow_passes: (0, 0),
+            probe: None,
+            longest: None,
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
             shadow_cut: 0,
             held: HashMap::new(),
             textures: HashMap::new(),
-            finish_stages: [
-                shaders.scene_rows_vertex.to_vec(),
-                shaders.scene_skin_vertex.to_vec(),
-                shaders.scene_finish_fragment.to_vec(),
-                shaders.scene_finish_rows_fragment.to_vec(),
-                shaders.scene_finish_bare_fragment.to_vec(),
-                shaders.scene_finish_bare_rows_fragment.to_vec(),
-            ],
-            alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
-            finish: [None; 5],
+            finish_stages,
+            alpha_stages,
+            finish,
+            depth_prepass: true,
+            visbuf: false,
+            depth_cut_stage: shaders.depth_cut_fragment.to_vec(),
+            depth_only_pipelines: None,
+            depth_cut_pipelines: None,
+            depth_equal_scene,
+            finish_depth_equal,
             cut_shadows: None,
             cells: None,
             lights_left_out: 0,
@@ -1060,7 +1275,62 @@ impl<D: Device> Renderer<D> {
             readback: Readback::Check,
             unshown: 0,
             compare: None,
+            quality: QualityController::new(surface_extent),
+            last_applied_render_extent: surface_extent,
+            live_quality_sync: false,
+            last_budget_sync: None,
         })
+    }
+
+    /// Apply a §5 [`TargetBudget`] to this renderer's [`QualityController`].
+    pub fn set_target_budget(&mut self, budget: TargetBudget) {
+        self.quality.set_target_budget(budget);
+    }
+
+    /// Poll [`Device::target_budget`] and apply it to this renderer's
+    /// [`QualityController`] when supported by the backend.
+    pub fn sync_device_target_budget(&mut self) -> Option<TargetBudget> {
+        let budget = self.device.target_budget()?;
+        self.quality.set_target_budget(budget);
+        Some(budget)
+    }
+
+    /// Enable or disable live §5 quality synchronization with [`Device::target_budget`].
+    /// When enabled, immediately syncs once and re-polls every second during `render()`
+    /// so live ABI v3 thermal-tier transitions update [`QualityController`].
+    /// When disabled, locks the controller back to `QualityBias::Fixed` (`100%` scale).
+    pub fn set_live_quality_sync(&mut self, enabled: bool) -> Option<TargetBudget> {
+        self.live_quality_sync = enabled;
+        if enabled {
+            let synced = self.sync_device_target_budget();
+            self.last_budget_sync = Some(std::time::Instant::now());
+            synced
+        } else {
+            self.last_budget_sync = None;
+            self.quality.set_target_budget(TargetBudget::default());
+            None
+        }
+    }
+
+    /// Whether periodic [`Device::target_budget`] synchronization is active.
+    pub fn live_quality_sync(&self) -> bool {
+        self.live_quality_sync
+    }
+
+    /// Inspect the active [`QualityController`].
+    pub fn quality_controller(&self) -> &QualityController {
+        &self.quality
+    }
+
+    /// Mutably access the active [`QualityController`].
+    pub fn quality_controller_mut(&mut self) -> &mut QualityController {
+        &mut self.quality
+    }
+
+    /// Current [`QualityDecision`] (active dynamic render extent, DRS scale,
+    /// shadow scale, and LOD bias).
+    pub fn quality_decision(&self) -> QualityDecision {
+        self.quality.current_decision()
     }
 
     /// For a measurement of the two readbacks under the same load: read
@@ -1094,6 +1364,13 @@ impl<D: Device> Renderer<D> {
     /// See [`Device::time_parts`].
     pub fn time_parts(&mut self) {
         self.device.time_parts();
+        self.longest = Some((0, Vec::new()));
+    }
+
+    /// The frames drawn since `time_parts` and the three that took
+    /// longest to draw and read back, longest first.
+    pub fn longest(&self) -> Option<(u64, &[Longest])> {
+        self.longest.as_ref().map(|(frames, longest)| (*frames, longest.as_slice()))
     }
 
     /// How far from the eye shadows reach in a scene too wide for one map
@@ -1103,6 +1380,86 @@ impl<D: Device> Renderer<D> {
         self.shadow_distance = metres.map(f64::from).filter(|d| d.is_finite() && *d > 0.0);
         self.shadow_radius = None;
         self.far_radii = [None; 2];
+    }
+
+    /// For a measurement, never for a picture to be looked at: once
+    /// `before` more frames are drawn, whatever scene is asked for the one
+    /// drawn is the next, over and over, in runs of `length` frames, each
+    /// run with the stages of one of [`PROBES`] ([`probe_arm`]), and every
+    /// scene pass is timed. `dir` holds the stages with a part left out, as
+    /// `PROBE=1 shaders/build.sh` leaves them: a directory for each arm
+    /// but the first, by its number. `plain` is where the usual ones are.
+    pub fn probe(
+        &mut self,
+        plain: &std::path::Path,
+        dir: &std::path::Path,
+        before: usize,
+        length: usize,
+    ) -> std::io::Result<()> {
+        let mut arms = Vec::with_capacity(PROBES.len() - 1);
+        for arm in 1..PROBES.len() {
+            arms.push((ShaderFiles::with_scene_of(plain, &dir.join(arm.to_string()))?, None));
+        }
+        self.time_parts();
+        self.probe = Some(Probe { length, before, view: None, arms, runs: Vec::new() });
+        Ok(())
+    }
+
+    /// What [`Renderer::probe`] has found so far: each run's arm and the
+    /// time of each of its scene passes in microseconds, all of them, in
+    /// the order drawn. What to leave out of a run's first frames is for
+    /// whoever reads them.
+    pub fn probed(&self) -> Option<&[(usize, Vec<u64>)]> {
+        self.probe.as_ref().map(|probe| &probe.runs[..])
+    }
+
+    /// Puts an arm's stages in place of the renderer's, or back.
+    fn swap_stages(&mut self, other: &mut Stages) {
+        use std::mem::swap;
+        swap(&mut self.pipeline, &mut other.pipeline);
+        swap(&mut self.rows_pipeline, &mut other.rows_pipeline);
+        swap(&mut self.skin_pipeline, &mut other.skin_pipeline);
+        swap(&mut self.scene_fragment, &mut other.scene_fragment);
+        swap(&mut self.scene_rows_fragment, &mut other.scene_rows_fragment);
+        swap(&mut self.finish_stages, &mut other.finish_stages);
+        swap(&mut self.alpha_stages, &mut other.alpha_stages);
+        swap(&mut self.finish, &mut other.finish);
+        swap(&mut self.depth_equal_scene, &mut other.depth_equal_scene);
+        swap(&mut self.finish_depth_equal, &mut other.finish_depth_equal);
+    }
+
+    /// A frame of a probing renderer.
+    fn draw_probing(&mut self, probe: &mut Probe, snapshot: &Snapshot) -> Result<Frame> {
+        if probe.before > 0 {
+            probe.before -= 1;
+            return self.draw(snapshot);
+        }
+        let view = probe.view.get_or_insert_with(|| snapshot.clone());
+        if probe.runs.last().is_none_or(|(_, times)| times.len() >= probe.length) {
+            if probe.runs.len() >= PROBE_RUNS {
+                return self.draw(view);
+            }
+            probe.runs.push((probe_arm(probe.runs.len()), Vec::new()));
+        }
+        let Some((arm, times)) = probe.runs.last_mut() else { return self.draw(view) };
+        let drawn = match arm.checked_sub(1).and_then(|other| probe.arms.get_mut(other)) {
+            None => self.draw(view),
+            Some((files, stages)) => {
+                let mut stages = match stages.take() {
+                    Some(stages) => stages,
+                    None => scene_stages(&mut self.device, &files.shaders())?,
+                };
+                self.swap_stages(&mut stages);
+                let drawn = self.draw(view);
+                self.swap_stages(&mut stages);
+                probe.arms[*arm - 1].1 = Some(stages);
+                drawn
+            }
+        };
+        if let (Ok(_), Some(took)) = (&drawn, self.device.last_scene()) {
+            times.push(took);
+        }
+        drawn
     }
 
     /// How many shadow passes were drawn, and how many frames with a sun
@@ -1116,6 +1473,44 @@ impl<D: Device> Renderer<D> {
         self.device.parts()
     }
 
+    /// See [`Device::gpu_parts`].
+    pub fn gpu_parts(&self) -> Option<crate::device::GpuParts> {
+        self.device.gpu_parts()
+    }
+
+    /// See [`Device::gpu_timestamp_info`].
+    pub fn gpu_timestamp_info(&self) -> Option<crate::device::GpuTimestampInfo> {
+        self.device.gpu_timestamp_info()
+    }
+
+    /// See [`Device::calibrate_gpu_timestamps`].
+    pub fn calibrate_gpu_timestamps(&mut self) -> Result<Option<crate::device::GpuTimestampInfo>> {
+        self.device.calibrate_gpu_timestamps()
+    }
+
+    /// Enable or disable the reverse-Z depth pre-pass A/B mode. Defaults to `false`.
+    pub fn set_depth_prepass(&mut self, on: bool) {
+        self.depth_prepass = on;
+    }
+
+    /// Whether reverse-Z depth pre-pass mode is active.
+    pub fn depth_prepass(&self) -> bool {
+        self.depth_prepass
+    }
+
+    /// Enable or disable Step 1.4 Visibility Buffer + tile-classified compute
+    /// shading on the underlying device. Defaults to `false` (Decision D8).
+    pub fn set_visbuf(&mut self, on: bool) -> Result<bool> {
+        let active = self.device.set_visbuf(on)?;
+        self.visbuf = active;
+        Ok(active)
+    }
+
+    /// Whether Step 1.4 Visibility Buffer shading is active.
+    pub fn visbuf_enabled(&self) -> bool {
+        self.visbuf
+    }
+
     /// How many frames had particles and were shown without them: a device
     /// that cannot sample its colour target cannot show what was blended
     /// into it, so a frame read back as shown is the scene's without its
@@ -1126,14 +1521,123 @@ impl<D: Device> Renderer<D> {
         self.unshown
     }
 
+    /// The opaque depth-only pre-pass pipelines (alone, rows, skin), created lazily.
+    fn depth_only_pipelines(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.depth_only_pipelines {
+            return Ok(made);
+        }
+        let stages = [
+            (&self.scene_vertex, false, None, VERTEX_STRIDE),
+            (&self.finish_stages[0], true, None, VERTEX_STRIDE),
+            (&self.finish_stages[1], false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+        ];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: None,
+                vertex_stride,
+                normal_offset: Some(NORMAL_OFFSET),
+                uv_offset: Some(12),
+                draw_constants: DRAW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: false,
+                cut: false,
+                show: false,
+                depth_only: true,
+                depth_equal: false,
+            })?;
+        }
+        self.depth_only_pipelines = Some(made);
+        Ok(made)
+    }
+
+    /// The cut-out depth-only pre-pass pipelines (alone, rows, skin), created lazily.
+    fn depth_cut_pipelines(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.depth_cut_pipelines {
+            return Ok(made);
+        }
+        let stages = [
+            (&self.scene_vertex, false, None, VERTEX_STRIDE),
+            (&self.finish_stages[0], true, None, VERTEX_STRIDE),
+            (&self.finish_stages[1], false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+        ];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: Some(&self.depth_cut_stage),
+                vertex_stride,
+                normal_offset: Some(NORMAL_OFFSET),
+                uv_offset: Some(12),
+                draw_constants: DRAW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: true,
+                cut: true,
+                show: false,
+                depth_only: true,
+                depth_equal: false,
+            })?;
+        }
+        self.depth_cut_pipelines = Some(made);
+        Ok(made)
+    }
+
+    /// The `depth_equal` scene colour-pass pipelines (alone, rows, skin), created lazily.
+    fn depth_equal_scene(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.depth_equal_scene {
+            return Ok(made);
+        }
+        let stages = [
+            (&self.scene_vertex, &self.scene_fragment, false, None, VERTEX_STRIDE),
+            (&self.finish_stages[0], &self.scene_rows_fragment, true, None, VERTEX_STRIDE),
+            (&self.finish_stages[1], &self.scene_fragment, false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+        ];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, fragment, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: Some(fragment),
+                vertex_stride,
+                normal_offset: Some(NORMAL_OFFSET),
+                uv_offset: Some(12),
+                draw_constants: DRAW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: false,
+                cut: false,
+                show: false,
+                depth_only: false,
+                depth_equal: true,
+            })?;
+        }
+        self.depth_equal_scene = Some(made);
+        Ok(made)
+    }
+
     /// The pipeline that draws with a game's surface stage, made when the
-    /// stage is first drawn. A device that will not take the stage refuses
-    /// here, and the frame with it.
-    fn stage(&mut self, stage: &fresco_3d::Stage) -> Result<PipelineId> {
-        if let Some(pipeline) = self.staged.get(&stage.asset) {
+    /// stage is first drawn. A device that will not take the stage's words
+    /// refuses here, and the frame with it; one that will not make the
+    /// pipeline ends the renderer when the frame draws with it.
+    fn stage(&mut self, stage: &fresco_3d::Stage, depth_equal: bool) -> Result<PipelineId> {
+        let map = if depth_equal { &self.staged_depth_equal } else { &self.staged };
+        if let Some(pipeline) = map.get(&stage.asset) {
             return Ok(*pipeline);
         }
-        if self.staged.len() >= MAX_STAGE_PIPELINES {
+        let distinct = self.staged.len()
+            + self.staged_depth_equal.keys().filter(|k| !self.staged.contains_key(*k)).count();
+        if !self.staged.contains_key(&stage.asset)
+            && !self.staged_depth_equal.contains_key(&stage.asset)
+            && distinct >= MAX_STAGE_PIPELINES
+        {
             return Err(Error::Invalid("more surface stages than a renderer keeps"));
         }
         let pipeline = self.device.create_pipeline(&PipelineDesc {
@@ -1150,8 +1654,14 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
+            depth_only: false,
+            depth_equal,
         })?;
-        self.staged.insert(stage.asset, pipeline);
+        if depth_equal {
+            self.staged_depth_equal.insert(stage.asset, pipeline);
+        } else {
+            self.staged.insert(stage.asset, pipeline);
+        }
         Ok(pipeline)
     }
 
@@ -1175,6 +1685,8 @@ impl<D: Device> Renderer<D> {
                     finish: false,
                     cut: false,
                     show: false,
+                    depth_only: false,
+                    depth_equal: false,
                 })
             };
             let (add, over) = (blending(Blend::Add)?, blending(Blend::Over)?);
@@ -1192,6 +1704,8 @@ impl<D: Device> Renderer<D> {
                 finish: false,
                 cut: false,
                 show: true,
+                depth_only: false,
+                depth_equal: false,
             }) {
                 Ok(show) => Some(show),
                 Err(Error::Unsupported(_)) => None,
@@ -1223,7 +1737,7 @@ impl<D: Device> Renderer<D> {
         if snapshot.emitters.is_empty() {
             return Ok(draws);
         }
-        if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+        if self.readback.is_shown_target() && self.sprays()?.show.is_none() {
             self.unshown = self.unshown.saturating_add(1);
             return Ok(draws);
         }
@@ -1344,7 +1858,13 @@ impl<D: Device> Renderer<D> {
             (How::Cut(_), false) => 2,
             (_, bare) => usize::from(bare),
         };
-        let pipelines = match self.finish[slot] {
+        let use_depth_equal = self.depth_prepass && !self.visbuf && slot < 3;
+        let cached = if use_depth_equal {
+            self.finish_depth_equal[slot]
+        } else {
+            self.finish[slot]
+        };
+        let pipelines = match cached {
             Some(pipelines) => pipelines,
             None => {
                 let [rows_vertex, skin_vertex, textured, textured_rows, bare_fragment, bare_rows] = &self.finish_stages;
@@ -1379,9 +1899,15 @@ impl<D: Device> Renderer<D> {
                         finish: true,
                         cut: false,
                         show: false,
+                        depth_only: false,
+                        depth_equal: use_depth_equal,
                     })?;
                 }
-                self.finish[slot] = Some(made);
+                if use_depth_equal {
+                    self.finish_depth_equal[slot] = Some(made);
+                } else {
+                    self.finish[slot] = Some(made);
+                }
                 made
             }
         };
@@ -1426,10 +1952,12 @@ impl<D: Device> Renderer<D> {
             },
             0.0,
             0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
+            // Which of its textures it names beside the normal's: the
+            // stage reads no other, since each would read white.
+            if finish.metallic_roughness.is_some() { 1.0 } else { 0.0 },
+            if finish.occlusion.is_some() { 1.0 } else { 0.0 },
+            if finish.emissive_texture.is_some() { 1.0 } else { 0.0 },
+            if base.is_some() { 1.0 } else { 0.0 },
         ];
         let key = numbers.map(f32::to_bits);
         let own = match self.finishes.get_mut(&key) {
@@ -1472,6 +2000,8 @@ impl<D: Device> Renderer<D> {
                 finish: false,
                 cut: true,
                 show: false,
+                depth_only: false,
+                depth_equal: false,
             })?;
         }
         self.cut_shadows = Some(made);
@@ -1517,6 +2047,25 @@ impl<D: Device> Renderer<D> {
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        let made = self.device.pipelines_made();
+        let began = std::time::Instant::now();
+        let drawn = self.render_as_asked(snapshot)?;
+        if let Some((frames, longest)) = &mut self.longest {
+            *frames += 1;
+            let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+            longest.push(Longest { micros, frame: *frames, made: self.device.pipelines_made() - made });
+            longest.sort_by_key(|frame| std::cmp::Reverse(frame.micros));
+            longest.truncate(LONGEST);
+        }
+        Ok(drawn)
+    }
+
+    fn render_as_asked(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        if let Some(mut probe) = self.probe.take() {
+            let drawn = self.draw_probing(&mut probe, snapshot);
+            self.probe = Some(probe);
+            return drawn;
+        }
         let Some(block) = self.compare.as_ref().map(|(block, _)| *block) else {
             return self.draw(snapshot);
         };
@@ -1541,13 +2090,15 @@ impl<D: Device> Renderer<D> {
         let eye = snapshot.camera.origin;
         let env = snapshot.environment.radiance;
         let mut uploaded = 0u64;
+        let total_placements = snapshot.surfaces.len() + snapshot.geometry.len();
         // One entry per placement, in id order: its buffers, where it is,
         // its box in mesh space and its reflectance.
-        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> = Vec::new();
+        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> =
+            Vec::with_capacity(total_placements);
         // The draws those make, in the same order: a batch's rows are one.
         let mut units: Vec<Unit> = Vec::new();
         // The texture of each placement, in the same order.
-        let mut textured: Vec<Option<TextureId>> = Vec::new();
+        let mut textured: Vec<Option<TextureId>> = Vec::with_capacity(total_placements);
         // Small meshes are a few hundred bytes and are not retained between
         // frames; they are sent again each time and released after the pass.
         let mut transient = Vec::new();
@@ -1569,39 +2120,46 @@ impl<D: Device> Renderer<D> {
                 placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
                 textured.push(None);
             }
+            // Whether this frame brings a mesh to the device.
+            let mut brings = false;
             // The rows of the batch being read, and which batch.
             let mut open: Option<(u32, Vec<u8>)> = None;
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
-                if !self.held.contains_key(&key) {
-                    let g = &placement.geometry;
-                    let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
-                    let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
-                    let index_count = u32::try_from(indices.len() / 4)
-                        .map_err(|_| Error::Invalid("index count"))?;
-                    uploaded += (vertices.len() + indices.len()) as u64;
-                    let vertices = self.device.create_buffer(BufferUse::Vertex, &vertices)?;
-                    let indices = match self.device.create_buffer(BufferUse::Index, &indices) {
-                        Ok(indices) => indices,
-                        Err(e) => {
-                            self.device.destroy_buffer(vertices);
-                            return Err(e);
-                        }
+                let (held_vertices, held_indices, held_index_count, held_bounds) =
+                    if let Some(held) = self.held.get_mut(&key) {
+                        held.frame = self.frame;
+                        (held.vertices, held.indices, held.index_count, held.bounds)
+                    } else {
+                        brings = true;
+                        let g = &placement.geometry;
+                        let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
+                        let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
+                        let index_count = u32::try_from(indices.len() / 4)
+                            .map_err(|_| Error::Invalid("index count"))?;
+                        uploaded += (vertices.len() + indices.len()) as u64;
+                        let vertices = self.device.create_buffer(BufferUse::Vertex, &vertices)?;
+                        let indices = match self.device.create_buffer(BufferUse::Index, &indices) {
+                            Ok(indices) => indices,
+                            Err(e) => {
+                                self.device.destroy_buffer(vertices);
+                                return Err(e);
+                            }
+                        };
+                        let bounds = bounds_of(g.positions.iter());
+                        self.held.insert(
+                            key,
+                            Held {
+                                _geometry: placement.geometry.clone(),
+                                vertices,
+                                indices,
+                                index_count,
+                                bounds,
+                                frame: self.frame,
+                            },
+                        );
+                        (vertices, indices, index_count, bounds)
                     };
-                    self.held.insert(
-                        key,
-                        Held {
-                            _geometry: placement.geometry.clone(),
-                            vertices,
-                            indices,
-                            index_count,
-                            bounds: bounds_of(g.positions.iter()),
-                            frame: 0,
-                        },
-                    );
-                }
-                let held = self.held.get_mut(&key).ok_or(Error::Invalid("geometry"))?;
-                held.frame = self.frame;
                 let rows =
                     placement.world_from_mesh.map_or(IDENTITY, |r| r.map(|row| row.map(f64::from)));
                 // A batch's rows follow one another: the first opens a
@@ -1615,7 +2173,7 @@ impl<D: Device> Renderer<D> {
                             self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
                         }
                         units.push(Unit { first: placed.len(), rows: None, joints: None });
-                        let mut bytes = Vec::new();
+                        let mut bytes = Vec::with_capacity((ROW_BYTES as usize) * 8);
                         row_bytes(placement, row, &mut bytes);
                         open = Some((row.node, bytes));
                     }
@@ -1629,19 +2187,18 @@ impl<D: Device> Renderer<D> {
                 if let Some((node, pose)) = &placement.pose {
                     self.hold_pose(*node, pose, &mut units, &mut uploaded)?;
                 }
-                let held = self.held.get(&key).ok_or(Error::Invalid("geometry"))?;
                 let named = usize::try_from(placement.geometry.joints).unwrap_or(usize::MAX);
                 let bounds = match &placement.pose {
-                    Some((_, pose)) => posed_bounds(held.bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
-                    None => held.bounds,
+                    Some((_, pose)) => posed_bounds(held_bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
+                    None => held_bounds,
                 };
                 // A batch's draw carries its material's colour; each row's
                 // tint is in its row.
                 let reflectance = placement.batch.map_or(placement.surface.reflectance, |row| row.base);
                 placed.push((
-                    held.vertices,
-                    held.indices,
-                    held.index_count,
+                    held_vertices,
+                    held_indices,
+                    held_index_count,
                     rows,
                     bounds,
                     reflectance,
@@ -1722,7 +2279,29 @@ impl<D: Device> Renderer<D> {
             // name a target that has been drawn once.
             // What casts into a map whose clip space `clip` gives: every
             // unit that is there and not blended, or those `casts` names.
-            let (shadow_rows_pipeline, shadow_skin_pipeline) = (self.shadow_rows_pipeline, self.shadow_skin_pipeline);
+            let shadow_pipeline = self.shadow_pipeline;
+            let shadow_pipelines = [shadow_pipeline, self.shadow_rows_pipeline, self.shadow_skin_pipeline];
+            // What a unit's shadow is drawn with.
+            let caster = |unit: &Unit, how: &How| {
+                let which = match (unit.rows, unit.joints) {
+                    (Some(_), _) => 1,
+                    (None, Some(_)) => 2,
+                    (None, None) => 0,
+                };
+                match (how, cut_shadows) {
+                    (How::Cut(_), Some(cut)) => cut[which],
+                    _ => shadow_pipelines[which],
+                }
+            };
+            let casters: Vec<PipelineId> = match snapshot.sun.is_some() || snapshot.lights.iter().any(|light| light.shadow == 1) {
+                true => units
+                    .iter()
+                    .zip(&dressed)
+                    .filter(|(_, (how, _))| !matches!(how, How::Sheer | How::Absent))
+                    .map(|(unit, (how, _))| caster(unit, how))
+                    .collect(),
+                false => Vec::new(),
+            };
             let casting = |clip: &[[f64; 4]; 4], casts: Option<&[bool]>| -> Vec<Draw> {
                 units
                         .iter()
@@ -1738,30 +2317,21 @@ impl<D: Device> Renderer<D> {
                             matrix(clip, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
                             // A cut-out's shadow is cut as its colour is:
                             // by its base texture, the first of its group.
-                            let cut = match (how, cut_shadows, finished) {
-                                (How::Cut(numbers), Some(pipelines), Some((_, group, _))) => {
+                            let group = match (how, finished) {
+                                (How::Cut(numbers), Some((_, group, _))) => {
                                     constants.extend([numbers[0], numbers[1], 0.0, 0.0].iter().flat_map(|x| x.to_le_bytes()));
-                                    Some((pipelines, *group))
+                                    *group
                                 }
                                 _ => None,
-                            };
-                            let which = match (unit.rows, unit.joints) {
-                                (Some(_), _) => 1,
-                                (None, Some(_)) => 2,
-                                (None, None) => 0,
                             };
                             Draw {
                                 vertices: *vertices,
                                 indices: *indices,
                                 index_count: *index_count,
                                 constants,
-                                texture: cut.and_then(|(_, group)| group),
-                                pipeline: match (cut, which) {
-                                    (Some((pipelines, _)), which) => Some(pipelines[which]),
-                                    (None, 1) => Some(shadow_rows_pipeline),
-                                    (None, 2) => Some(shadow_skin_pipeline),
-                                    (None, _) => None,
-                                },
+                                texture: group,
+                                // The pass's own needs no name.
+                                pipeline: Some(caster(unit, how)).filter(|own| *own != shadow_pipeline),
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
                                 own: None,
@@ -1808,6 +2378,7 @@ impl<D: Device> Renderer<D> {
                         show: None,
                         lights: None,
                         far_shadows: [None; 2],
+                        depth_prepass: &[],
                     })?;
                     self.spot_maps[slot].1 = reads;
                     self.spot_maps[slot].2 = true;
@@ -1816,15 +2387,52 @@ impl<D: Device> Renderer<D> {
                 spot_shadows[slot] = Some(target);
             }
             // The sun's further maps: while the map before fades out
-            // short of everything placed, one more, fitted to what the
-            // eye sees that much further.
+            // short of something the eye sees, one more, fitted to what
+            // the eye sees that much further.
+            //
+            // Making one takes many times as long as drawing it, so it is
+            // made before it is drawn with: as soon as what is seen, or
+            // what a new mesh comes with, lies that far off, though the map
+            // before may hold all of it until something moves away.
             let mut further: Vec<SunView> = Vec::new();
             let mut far_shadows = [None; 2];
+            let [placed_to, seen_to] = reaches(&snapshot.camera, &boxes);
+            let mut held_to = 1.0;
             for (slot, times) in FAR_MAPS.iter().enumerate() {
                 let (Some(sun), Some(distance)) = (&snapshot.sun, self.shadow_distance) else { break };
-                let before = further.last().or(view.as_ref());
-                if before.is_none_or(|before| before.fade == [0.0; 2]) {
+                let fades = (1.0 - SHADOW_FADE) * distance * held_to;
+                held_to = *times;
+                if seen_to <= fades && !(brings && placed_to > fades) {
                     break;
+                }
+                let fresh = self.far_maps.len() <= slot;
+                if fresh {
+                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
+                    // At most once a map: which slow frame this was.
+                    if !brings {
+                        eprintln!("ludus-render: the sun's further map {} made in frame {}, which brought no mesh", slot + 1, self.frame);
+                    }
+                }
+                let before = if slot == 0 { view.as_ref() } else { further.get(slot - 1) };
+                if seen_to <= fades || before.is_none_or(|before| before.fade == [0.0; 2]) {
+                    // Drawn empty once, so that a device has done all that a
+                    // new target takes.
+                    if fresh {
+                        self.device.render(&Pass {
+                            pipeline: self.shadow_pipeline,
+                            shadow: self.far_maps[slot].0,
+                            clear: [0.; 4],
+                            frame_constants: &[],
+                            draws: &[],
+                            show: None,
+                            lights: None,
+                            far_shadows: [None; 2],
+                            depth_prepass: &[],
+                        })?;
+                        self.far_maps[slot].2 = true;
+                        self.shadow_passes.0 += 1;
+                    }
+                    continue;
                 }
                 let distance = distance * times;
                 let Some((centre, raw)) = seen_sphere(&snapshot.camera, distance) else { break };
@@ -1833,9 +2441,6 @@ impl<D: Device> Renderer<D> {
                 let Some(next) = sun_view(sun, &boxes, self.shadow_side, Some(((centre, radius), distance))) else { break };
                 let draws = casting(&next.rows, Some(&next.casts));
                 let reads = read(&draws);
-                if self.far_maps.len() <= slot {
-                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
-                }
                 let target = self.far_maps[slot].0;
                 if self.far_maps[slot].2 && self.far_maps[slot].1 == reads {
                     self.shadow_passes.1 += 1;
@@ -1850,6 +2455,7 @@ impl<D: Device> Renderer<D> {
                         show: None,
                         lights: None,
                         far_shadows: [None; 2],
+                        depth_prepass: &[],
                     })?;
                     self.far_maps[slot].1 = reads;
                     self.far_maps[slot].2 = true;
@@ -1877,6 +2483,7 @@ impl<D: Device> Renderer<D> {
                         show: None,
                         lights: None,
                         far_shadows: [None; 2],
+                        depth_prepass: &[],
                     })?;
                     self.shadow_holds = reads;
                     self.shadow_drawn = true;
@@ -1884,10 +2491,29 @@ impl<D: Device> Renderer<D> {
                 }
             }
 
+            let has_prepass_casters = self.depth_prepass
+                && !self.visbuf
+                && dressed.iter().any(|(how, _)| !matches!(how, How::Sheer | How::Absent));
+            let prepass_pipes = if has_prepass_casters {
+                Some((self.depth_only_pipelines()?, self.depth_equal_scene()?))
+            } else {
+                None
+            };
+            let depth_cut_pipes = if has_prepass_casters
+                && dressed.iter().any(|(how, _)| matches!(how, How::Cut(_)))
+            {
+                Some(self.depth_cut_pipelines()?)
+            } else {
+                None
+            };
             let mut draws = Vec::with_capacity(units.len());
+            let mut depth_draws = Vec::new();
+            let mut depth_cuts = Vec::new();
             // After everything opaque the cut-outs, then the blended
             // objects by where their first placement is in the scene.
             let mut cuts = Vec::new();
+            // The game's stages this frame draws with, by the asset's hash.
+            let mut stages: Vec<([u8; 32], PipelineId)> = Vec::new();
             let mut sheer: HashMap<usize, Draw> = HashMap::new();
             for (unit, (how, finished)) in units.iter().zip(dressed) {
                 if how == How::Absent {
@@ -1898,6 +2524,11 @@ impl<D: Device> Renderer<D> {
                 // its first row's number and the device adds the row's.
                 let id = u32::try_from(unit.first + 1).map_err(|_| Error::Invalid("placements"))?;
                 let rows = if unit.rows.is_some() { &IDENTITY } else { rows };
+                let which = match (unit.rows, unit.joints) {
+                    (Some(_), _) => 1,
+                    (None, Some(_)) => 2,
+                    (None, None) => 0,
+                };
                 // A placement a game's stage draws: the stage's pipeline,
                 // and the numbers it reads as its own.
                 let staged = unit
@@ -1907,7 +2538,10 @@ impl<D: Device> Renderer<D> {
                     .and_then(|placed| placed.stage.as_ref());
                 let staged = match staged {
                     Some(staged) => {
-                        let pipeline = self.stage(&staged.stage)?;
+                        let pipeline = self.stage(&staged.stage, prepass_pipes.is_some())?;
+                        if !stages.iter().any(|(_, drawn)| *drawn == pipeline) {
+                            stages.push((staged.stage.asset, pipeline));
+                        }
                         let bytes: Vec<u8> = staged.own.iter().flat_map(|x| x.to_le_bytes()).collect();
                         let size = bytes.len();
                         let (own, _) =
@@ -1917,19 +2551,61 @@ impl<D: Device> Renderer<D> {
                     None => None,
                 };
                 if let Some(([alone, rows, skin], group, own)) = finished {
+                    let draw_constants = constants(
+                        &clip,
+                        if unit.rows.is_some() { &IDENTITY } else { &placed[unit.first].3 },
+                        eye,
+                        *reflectance,
+                        id,
+                    );
+                    let row_range = unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count });
+                    let joints = unit.joints.map(|(buffer, _)| buffer);
+                    match how {
+                        How::Sheer => {}
+                        How::Cut(_) => {
+                            if let Some(depth_cut) = depth_cut_pipes {
+                                depth_cuts.push(Draw {
+                                    vertices: *vertices,
+                                    indices: *indices,
+                                    index_count: *index_count,
+                                    constants: draw_constants.clone(),
+                                    texture: group,
+                                    pipeline: Some(depth_cut[which]),
+                                    rows: row_range,
+                                    joints,
+                                    own: Some(own),
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Some((depth_only, _)) = prepass_pipes {
+                                depth_draws.push(Draw {
+                                    vertices: *vertices,
+                                    indices: *indices,
+                                    index_count: *index_count,
+                                    constants: draw_constants.clone(),
+                                    texture: None,
+                                    pipeline: Some(depth_only[which]),
+                                    rows: row_range,
+                                    joints,
+                                    own: None,
+                                });
+                            }
+                        }
+                    }
                     let draw = Draw {
                         vertices: *vertices,
                         indices: *indices,
                         index_count: *index_count,
-                        constants: constants(&clip, if unit.rows.is_some() { &IDENTITY } else { &placed[unit.first].3 }, eye, *reflectance, id),
+                        constants: draw_constants,
                         texture: group,
                         pipeline: Some(match (unit.rows, unit.joints) {
                             (Some(_), _) => rows,
                             (None, Some(_)) => skin,
                             (None, None) => alone,
                         }),
-                        rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
-                        joints: unit.joints.map(|(buffer, _)| buffer),
+                        rows: row_range,
+                        joints,
                         own: Some(own),
                     };
                     match how {
@@ -1941,23 +2617,44 @@ impl<D: Device> Renderer<D> {
                     }
                     continue;
                 }
+                let draw_constants = constants(&clip, rows, eye, *reflectance, id);
+                let row_range = unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count });
+                let joints = unit.joints.map(|(buffer, _)| buffer);
+                if let Some((depth_only, _)) = prepass_pipes {
+                    depth_draws.push(Draw {
+                        vertices: *vertices,
+                        indices: *indices,
+                        index_count: *index_count,
+                        constants: draw_constants.clone(),
+                        texture: None,
+                        pipeline: Some(depth_only[which]),
+                        rows: row_range,
+                        joints,
+                        own: None,
+                    });
+                }
+                let (rows_pipe, skin_pipe) = match prepass_pipes {
+                    Some((_, de_scene)) => (de_scene[1], de_scene[2]),
+                    None => (self.rows_pipeline, self.skin_pipeline),
+                };
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
                     index_count: *index_count,
-                    constants: constants(&clip, rows, eye, *reflectance, id),
+                    constants: draw_constants,
                     texture: textured[unit.first],
                     pipeline: match (unit.rows, unit.joints) {
-                        (Some(_), _) => Some(self.rows_pipeline),
-                        (None, Some(_)) => Some(self.skin_pipeline),
+                        (Some(_), _) => Some(rows_pipe),
+                        (None, Some(_)) => Some(skin_pipe),
                         (None, None) => staged.map(|(pipeline, _)| pipeline),
                     },
-                    rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
-                    joints: unit.joints.map(|(buffer, _)| buffer),
+                    rows: row_range,
+                    joints,
                     own: staged.map(|(_, own)| own),
                 });
             }
             draws.append(&mut cuts);
+            depth_draws.append(&mut depth_cuts);
             // The blended objects, the farthest first, those beyond the
             // most a frame draws left out. A device that cannot show a
             // frame they were blended into draws no such scene: a
@@ -1966,7 +2663,7 @@ impl<D: Device> Renderer<D> {
             if sheer.is_empty() {
                 self.blended_left_out = 0;
             } else {
-                if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+                if self.readback.is_shown_target() && self.sprays()?.show.is_none() {
                     return Err(Error::Unsupported("showing a frame with blended surfaces: sampling the colour target"));
                 }
                 {
@@ -1992,8 +2689,12 @@ impl<D: Device> Renderer<D> {
             // Particles after those. A frame anything was blended into is
             // shown by the show pass.
             let sprayed = self.spray(snapshot, &clip, &mut uploaded)?;
-            let show = match (&self.sprays, sprayed.is_empty() && blended == 0, self.readback) {
-                (Some(sprays), false, Readback::Shown) => {
+            // A scene with an emitter is shown so in every frame, whether or
+            // not a particle lives in this one: what the frames are drawn
+            // with does not change when the first is born.
+            let blends = !snapshot.emitters.is_empty() || blended != 0;
+            let show = match (&self.sprays, blends, self.readback.is_shown_target()) {
+                (Some(sprays), true, true) if sprays.show.is_some() || !sprayed.is_empty() || blended != 0 => {
                     let pipeline =
                         sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
                     Some(Draw {
@@ -2011,6 +2712,28 @@ impl<D: Device> Renderer<D> {
                 _ => None,
             };
             draws.extend(sprayed);
+            // Those the scene's emitters and casters will draw with, though
+            // this frame has no particle of one or shadow of the other.
+            let mut ready: Vec<PipelineId> = Vec::new();
+            if let (Some(sprays), true) = (&self.sprays, show.is_some() || self.readback == Readback::Check) {
+                let of = |over| if over { sprays.over } else { sprays.add };
+                ready.extend(snapshot.emitters.iter().map(|e| of(e.params.blend == fresco_3d::BLEND_OVER)));
+            }
+            ready.extend(casters);
+            ready.sort_unstable();
+            ready.dedup();
+            self.device.make_ready(&ready, show.is_some())?;
+            // Each game's stage by itself, so that a device that will not
+            // make one says which.
+            for (asset, pipeline) in stages {
+                self.device.make_ready(&[pipeline], show.is_some()).map_err(|e| match e {
+                    Error::Device(why) => {
+                        let name: String = asset.iter().map(|b| format!("{b:02x}")).collect();
+                        Error::Device(format!("{why} ({name})"))
+                    }
+                    other => other,
+                })?;
+            }
             // The scene's lights, sorted into the cells of this view.
             let table = light_table(snapshot);
             let camera = camera_bits(&snapshot.camera);
@@ -2020,18 +2743,21 @@ impl<D: Device> Renderer<D> {
             } else if let Some(held) = self.cells.as_ref().filter(|held| held.camera == camera && held.lights == snapshot.lights) {
                 Some(held.texture)
             } else {
-                let sorted = fresco_3d::clusters(snapshot);
-                if sorted.left_out != self.lights_left_out {
-                    self.lights_left_out = sorted.left_out;
-                    if sorted.left_out > 0 {
+                const TOTAL_CELLS: usize =
+                    fresco_3d::CELLS[0] * fresco_3d::CELLS[1] * fresco_3d::CELLS[2];
+                let mut texels =
+                    Vec::with_capacity(TOTAL_CELLS * fresco_3d::CLUSTER_TEXEL_ROW_BYTES);
+                let left_out = fresco_3d::clusters_into_texels(snapshot, &mut texels);
+                if left_out != self.lights_left_out {
+                    self.lights_left_out = left_out;
+                    if left_out > 0 {
                         eprintln!(
                             "ludus-render: {} lights left out of cells of the view that had more than {}",
-                            sorted.left_out,
+                            left_out,
                             fresco_3d::MAX_CELL_LIGHTS
                         );
                     }
                 }
-                let texels = cell_texels(&sorted);
                 let lights = snapshot.lights.clone();
                 match self.cells.take() {
                     Some(held) if held.texels == texels => {
@@ -2043,7 +2769,7 @@ impl<D: Device> Renderer<D> {
                         if let Some(old) = old {
                             self.device.destroy_texture(old.texture);
                         }
-                        let rows = u32::try_from(sorted.cells.len()).map_err(|_| Error::Invalid("cells"))?;
+                        let rows = u32::try_from(TOTAL_CELLS).map_err(|_| Error::Invalid("cells"))?;
                         uploaded += texels.len() as u64;
                         let texture = self.device.create_texture_plain(CELL_TEXELS, rows, &texels)?;
                         self.cells = Some(Cells { texture, texels, camera, lights });
@@ -2051,16 +2777,51 @@ impl<D: Device> Renderer<D> {
                     }
                 }
             };
-            self.device.render(&Pass {
-                pipeline: self.pipeline,
+            let scene_pipeline = match (prepass_pipes, depth_draws.is_empty()) {
+                (Some((_, de_scene)), false) => de_scene[0],
+                _ => self.pipeline,
+            };
+            if self.live_quality_sync
+                && self
+                    .last_budget_sync
+                    .is_none_or(|ts| ts.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                let _ = self.sync_device_target_budget();
+                self.last_budget_sync = Some(std::time::Instant::now());
+            }
+            let decision = self.quality.current_decision();
+            let render_extent = (decision.render_width, decision.render_height);
+            if render_extent != self.last_applied_render_extent {
+                self.device
+                    .set_render_scale(render_extent.0, render_extent.1)?;
+                self.last_applied_render_extent = render_extent;
+            }
+            let pass_t0 = std::time::Instant::now();
+            let res = self.device.render(&Pass {
+                pipeline: scene_pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent()),
+                frame_constants: &frame_constants(
+                    snapshot,
+                    view.as_ref(),
+                    &further,
+                    render_extent,
+                    show.is_some(),
+                ),
                 draws: &draws,
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),
                 far_shadows,
-            })
+                depth_prepass: &depth_draws,
+            });
+            if res.is_ok() && self.quality.target_budget().quality_bias != QualityBias::Fixed {
+                let sample_us = self
+                    .device
+                    .last_scene()
+                    .unwrap_or_else(|| u64::try_from(pass_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                let _ = self.quality.observe_frame(sample_us);
+            }
+            res
         })();
         for buffer in transient {
             self.device.destroy_buffer(buffer);
@@ -2127,6 +2888,16 @@ impl<D: Device> Renderer<D> {
             keep
         });
         result?;
+        if self.readback == Readback::None {
+            return Ok(Frame {
+                colour: Vec::new(),
+                visibility: Vec::new(),
+                shown: Vec::new(),
+                uploaded_bytes: uploaded,
+                lights_left_out: self.lights_left_out as u64,
+                blended_left_out: self.blended_left_out as u64,
+            });
+        }
         if self.readback == Readback::Shown {
             let mut shown = Vec::new();
             self.device.read_shown(&mut shown)?;
@@ -2140,6 +2911,20 @@ impl<D: Device> Renderer<D> {
             .map(|[id, distance]| id.checked_sub(1).map(|i| (i, f32::from_bits(distance))))
             .collect();
         Ok(Frame { colour, visibility, shown: Vec::new(), uploaded_bytes: uploaded, lights_left_out: self.lights_left_out as u64, blended_left_out: self.blended_left_out as u64 })
+    }
+
+    /// Read back the last rendered frame's 8-bit shown RGBA pixels on demand.
+    ///
+    /// Useful after rendering timed frames with [`Readback::None`] on devices
+    /// that retain the last shown surface (`NativeDevice`), avoiding per-frame
+    /// GPU→CPU copies while still supporting final-frame dumps.
+    pub fn read_shown_last(&mut self) -> Result<Vec<u8>> {
+        if self.frame == 0 {
+            return Err(Error::Invalid("no frame has been rendered yet"));
+        }
+        let mut shown = Vec::new();
+        self.device.read_shown(&mut shown)?;
+        Ok(shown)
     }
 }
 
@@ -2220,6 +3005,9 @@ mod tests {
     struct Unsampled {
         passes: Vec<(usize, bool)>,
         made: u32,
+        /// It makes no pipeline when told to get one ready.
+        makes_none: bool,
+        shadow_targets: u32,
     }
     impl Device for Unsampled {
         fn name(&self) -> String {
@@ -2246,11 +3034,18 @@ mod tests {
         }
         fn destroy_texture(&mut self, _: TextureId) {}
         fn create_shadow_target(&mut self, _: u32) -> Result<TargetId> {
-            Ok(TargetId(1))
+            self.shadow_targets += 1;
+            Ok(TargetId(self.shadow_targets))
         }
         fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
             self.passes.push((pass.draws.len(), pass.show.is_some()));
             Ok(())
+        }
+        fn make_ready(&mut self, pipelines: &[PipelineId], _: bool) -> Result<()> {
+            match self.makes_none && !pipelines.is_empty() {
+                true => Err(Error::Device("create pipeline: refused".into())),
+                false => Ok(()),
+            }
         }
         fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
             Ok(vec![[0.; 4]; 4])
@@ -2260,9 +3055,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
-        let shaders = Shaders {
+    fn no_shaders() -> Shaders<'static> {
+        Shaders {
             scene_vertex: &[],
             scene_fragment: &[],
             shadow_vertex: &[],
@@ -2280,7 +3074,133 @@ mod tests {
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
             alpha: [&[]; 10],
+            depth_cut_fragment: &[],
+        }
+    }
+
+    #[test]
+    fn a_games_stage_no_device_pipeline_is_made_of_is_named_by_its_hash() {
+        let stage = fresco_3d::Stage { words: Vec::new(), asset: [0xa5; 32] };
+        let ball = fresco_3d::GeometrySurface {
+            geometry: std::sync::Arc::new(fresco_3d::Geometry {
+                declared: fresco_3d::GeometryParams { vertices: 3, triangles: 1, streams: 0 },
+                asset: None,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                triangles: vec![[0, 1, 2]],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                skin: Vec::new(),
+                joints: 0,
+            }),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: None,
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: Some(fresco_3d::Staged { stage: std::sync::Arc::new(stage), own: [0.; 16] }),
+            finish: None,
         };
+        let snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: vec![ball],
+            camera: PhysicalCameraParams {
+                origin: [0., 0., 3.],
+                lower_left: [-1., -1., 2.],
+                horizontal: [2., 0., 0.],
+                vertical: [0., 2., 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.; 3] },
+            sun: None,
+            lights: Vec::new(),
+            emitters: Vec::new(),
+        };
+        let mut renderer = Renderer::new(Unsampled { makes_none: true, ..Unsampled::default() }, &no_shaders(), 1024).unwrap();
+        match renderer.render(&snapshot) {
+            Err(Error::Device(why)) => assert_eq!(why, format!("create pipeline: refused ({})", "a5".repeat(32))),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        renderer.device.makes_none = false;
+        renderer.render(&snapshot).unwrap();
+    }
+
+    #[test]
+    fn a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away() {
+        let slab = std::sync::Arc::new(fresco_3d::Geometry {
+            declared: fresco_3d::GeometryParams { vertices: 4, triangles: 2, streams: 0 },
+            asset: None,
+            positions: vec![[-1., 0., -1.], [1., 0., -1.], [1., 0., 1.], [-1., 0., 1.]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            skin: Vec::new(),
+            joints: 0,
+        });
+        let at = |half: f32, y: f32, z: f32| fresco_3d::GeometrySurface {
+            geometry: slab.clone(),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: Some([[half, 0., 0., 0.], [0., 1., 0., y], [0., 0., half, z]]),
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: None,
+        };
+        // The eye four metres up looks level down -z. A ground 20 m square
+        // before it, and a thing over it.
+        let mut snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: vec![at(10., 0., -11.), at(0.5, 3., -8.)],
+            camera: PhysicalCameraParams {
+                origin: [0., 4., 0.],
+                lower_left: [-0.6, 3.6, -1.],
+                horizontal: [1.2, 0., 0.],
+                vertical: [0., 0.8, 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.; 3] },
+            sun: Some(SunParams { direction: [0.48, 0.8, 0.36], irradiance: [1.; 3] }),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+        };
+        let fresh = || Renderer::new(Unsampled::default(), &no_shaders(), 1024).unwrap();
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        // One map still holds all of it; the second is there already, for
+        // the ground's far edge.
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (2, (2, 0)));
+        // The thing falls off and far down, out of sight: the first map
+        // now holds what is near alone, and the second is drawn. Nothing
+        // seen is far enough off for a third.
+        for y in [-40., -96., -300.] {
+            snapshot.geometry[1] = at(0.5, y, -8.);
+            let (passes, _) = renderer.shadow_passes();
+            renderer.render(&snapshot).unwrap();
+            assert!(renderer.shadow_passes().0 > passes);
+            assert_eq!(renderer.device.shadow_targets, 2, "a map was made in the play, at {y} m");
+        }
+        let (drawn, kept) = renderer.shadow_passes();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!(renderer.shadow_passes(), (drawn, kept + 2));
+
+        // A level that brings something far behind the eye has its maps
+        // made, and draws them once the eye has turned to it.
+        snapshot.geometry = vec![at(5., 0., -6.), at(0.5, 3., -8.), at(5., 0., 100.)];
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (3, (3, 0)));
+        snapshot.camera.lower_left[2] = 1.;
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes().0), (3, 6));
+
+        // A small level has the one.
+        snapshot.geometry = vec![at(3., 0., 6.)];
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (1, (1, 0)));
+    }
+
+    #[test]
+    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
+        let shaders = no_shaders();
         let snapshot = Snapshot {
             surfaces: Vec::new(),
             geometry: Vec::new(),
@@ -2380,6 +3300,7 @@ mod tests {
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
             alpha: [&[]; 10],
+            depth_cut_fragment: &[],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {
@@ -2599,5 +3520,16 @@ mod tests {
         // A level no wider than that sphere goes into the map whole, as before.
         let small = sun_view(&SUN, &[ground(2.0), cube(along(4.0 * radius))], 4096, Some(near)).unwrap();
         assert_eq!((small.fade, small.casts), ([0.0; 2], vec![true, true]));
+    }
+
+    #[test]
+    fn read_shown_last_fails_closed_before_first_render() {
+        let mut renderer = Renderer::new(Unsampled::default(), &no_shaders(), 64)
+            .expect("unsampled renderer");
+        renderer.set_readback(Readback::None);
+        let err = renderer
+            .read_shown_last()
+            .expect_err("read_shown_last must fail closed before any frame renders");
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
     }
 }

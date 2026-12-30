@@ -354,6 +354,44 @@ fn p3_wrong_passcode_da_lockout_surfaces_tpm_lockout() {
 }
 
 #[test]
+fn a_fault_after_the_passcode_was_used_counts_and_a_tpm_that_is_not_there_does_not() {
+    let dir = TempDir::new().unwrap();
+    let tpm = SwtpmInstance::start();
+    let (pass, rec) = ([0x31u8; 32], [0x32u8; 32]);
+    let ask = |s: &mut State, op: u16| s.handle(&Label::Vestibulum, op, &body(|w| { w.str("alice"); w.raw(&pass); })).status;
+
+    let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+    s.open_machine().unwrap();
+    let made = s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&pass); w.raw(&rec); }));
+    assert_eq!(made.status, status::OK);
+    drop(s);
+
+    // No TPM to ask: refused as often as one likes, and not counted.
+    let mut s = new_state(dir.path(), TpmConfig::Swtpm("unix:/nonexistent/tpm.sock".into()));
+    for _ in 0..8 {
+        assert_eq!(ask(&mut s, op::V_VERIFY), status::INTERNAL);
+    }
+    assert!(!dir.path().join("users/alice/guesses").exists());
+
+    // The sealed secret is damaged: found with the passcode in hand.
+    let sealed = dir.path().join("users/alice/user.tpm");
+    let good = std::fs::read(&sealed).unwrap();
+    std::fs::write(&sealed, b"junk").unwrap();
+    let mut s = new_state(dir.path(), TpmConfig::Swtpm(tpm.spec()));
+    s.open_machine().unwrap();
+    for i in 0..5 {
+        assert_eq!(ask(&mut s, if i % 2 == 0 { op::V_VERIFY } else { op::V_UNLOCK }), status::INTERNAL);
+    }
+    assert_eq!(ask(&mut s, op::V_VERIFY), status::TOO_MANY_GUESSES);
+
+    // A new passcode set with the recovery key ends the wait.
+    std::fs::write(&sealed, good).unwrap();
+    let r = s.handle(&Label::Vestibulum, op::V_RECOVER, &body(|w| { w.str("alice"); w.raw(&rec); w.raw(&pass); }));
+    assert_eq!(r.status, status::OK);
+    assert_eq!(ask(&mut s, op::V_VERIFY), status::OK);
+}
+
+#[test]
 fn p3_passcode_change_rewrap_invalidates_old_and_bumps_counter() {
     let dir = TempDir::new().unwrap();
     let tpm = SwtpmInstance::start();

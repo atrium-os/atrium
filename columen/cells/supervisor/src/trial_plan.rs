@@ -1,0 +1,387 @@
+//! The plan of the boot test: the log, and cells of one file, each of
+//! which finds in what it was given which it is
+//! (`columen_supervisor::trial`). The log comes first, as in the system's plan;
+//! else clients come before what they call, so that they are started
+//! first.
+
+use columen_abi::Taking;
+use columen_rt::badge::ALL_RIGHTS;
+use columen_scheduler::{Class, Manifest};
+use columen_supervisor::devices::{self, MAY_CLAIM};
+use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
+use columen_supervisor::trial as cell;
+
+use crate::files::{DEVICES, DISK, LOG, STORE, TRIAL};
+
+const SHARED: Time = Time {
+    class: Class::Shared,
+    budget: 4_000,
+    period: 4_000,
+};
+const RESERVE: Time = Time {
+    class: Class::Reserve,
+    budget: 380,
+    period: 20_000,
+};
+
+/// Nothing is taken with a message.
+#[allow(clippy::panic, reason = "a wrong plan is no program")]
+const NOTHING: Taking = match Taking::new(0, false, false, 0) {
+    Some(taking) => taking,
+    None => panic!("no such filter"),
+};
+
+const fn witness(role: u32) -> Uses {
+    Uses {
+        name: "witness",
+        number: cell::WITNESS.saturating_add(role),
+        rights: 0,
+        shares: 0,
+    }
+}
+
+const TO_STORE: Uses = Uses {
+    name: "store",
+    number: cell::TO_STORE,
+    rights: 0,
+    shares: 0,
+};
+
+const TO_LOG: Uses = Uses {
+    name: "log",
+    number: cell::TO_LOG,
+    rights: 0,
+    shares: 0,
+};
+
+const TO_DEVICES: Uses = Uses {
+    name: "devices",
+    number: cell::TO_DEVICES,
+    rights: MAY_CLAIM,
+    shares: 0,
+};
+
+const fn to_disk(number: u32, rights: u32) -> Uses {
+    Uses {
+        name: "disk",
+        number,
+        rights,
+        shares: 0,
+    }
+}
+
+const APP: Entry = Entry {
+    name: "asks",
+    file: TRIAL,
+    limit: 2,
+    slot_bits: 5,
+    stack_bits: 14,
+    account: false,
+    memory: false,
+    time: SHARED,
+    asks: Manifest {
+        window: false,
+        deadlines: 0,
+        most: 1,
+    },
+    serves: None,
+    uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
+    again: true,
+    devices: Devices::None,
+    stops: false,
+    interrupts: 0,
+    transfers: false,
+};
+
+const fn serves(name: &'static str) -> Option<Serves> {
+    Some(Serves {
+        name,
+        takes: NOTHING,
+        patience: cell::PATIENCE,
+        alone: false,
+    })
+}
+
+/// The driver of a disk, for one client.
+const fn disk_as(name: &'static str) -> Option<Serves> {
+    Some(Serves {
+        name,
+        takes: NOTHING,
+        // Longer than it waits itself for its device.
+        patience: 2 * cell::PATIENCE,
+        alone: true,
+    })
+}
+
+const THE_DISK: Entry = Entry {
+    name: "disk",
+    file: DISK,
+    slot_bits: 6,
+    time: RESERVE,
+    asks: NO_TIMES,
+    memory: true,
+    limit: 3,
+    serves: disk_as("disk"),
+    uses: &[
+        Uses {
+            number: cell::DISKS_DEVICES,
+            ..TO_DEVICES
+        },
+        Uses {
+            number: cell::DISKS_LOG,
+            ..TO_LOG
+        },
+    ],
+    devices: Devices::Drives(cell::DISK),
+    interrupts: 1,
+    transfers: true,
+    ..APP
+};
+
+const ENTRIES: &[Entry] = &[
+    // As in the system's plan, but for how long its clients wait: a slow
+    // machine is to lose no line.
+    Entry {
+        name: "log",
+        file: LOG,
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        serves: Some(Serves {
+            name: "log",
+            takes: NOTHING,
+            patience: cell::TO_LOG_PATIENCE,
+            alone: false,
+        }),
+        uses: &[],
+        ..APP
+    },
+    APP,
+    Entry {
+        name: "breaks",
+        // Every right there can be, of which the store knows none: it is
+        // blamed all the same.
+        uses: &[
+            Uses {
+                rights: ALL_RIGHTS,
+                ..TO_STORE
+            },
+            witness(cell::BREAKS),
+        ],
+        again: false,
+        ..APP
+    },
+    Entry {
+        name: "hopes",
+        uses: &[
+            Uses {
+                name: "never",
+                number: cell::TO_NEVER,
+                rights: 0,
+                shares: 0,
+            },
+            witness(cell::HOPES),
+        ],
+        again: false,
+        ..APP
+    },
+    Entry {
+        name: "loud",
+        uses: &[witness(cell::LOUD)],
+        ..APP
+    },
+    Entry {
+        name: "holds",
+        uses: &[witness(cell::HOLDS)],
+        asks: Manifest {
+            window: false,
+            deadlines: 0,
+            most: 2,
+        },
+        again: false,
+        ..APP
+    },
+    Entry {
+        name: "writes",
+        uses: &[TO_LOG, witness(cell::WRITES)],
+        again: false,
+        ..APP
+    },
+    Entry {
+        name: "drives",
+        memory: true,
+        limit: 3,
+        uses: &[TO_DEVICES, witness(cell::DRIVES)],
+        devices: Devices::Drives(cell::DEVICE),
+        interrupts: cell::INTERRUPTS,
+        transfers: true,
+        slot_bits: 6,
+        ..APP
+    },
+    Entry {
+        name: "looks",
+        uses: &[TO_DEVICES, witness(cell::LOOKS)],
+        again: false,
+        ..APP
+    },
+    Entry {
+        name: "lacks",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::NO_DEVICE),
+        ..APP
+    },
+    Entry {
+        name: "place-a",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::PLACES[0]),
+        ..APP
+    },
+    Entry {
+        name: "place-b",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::PLACES[1]),
+        ..APP
+    },
+    Entry {
+        name: "blocks",
+        memory: true,
+        limit: 3,
+        uses: &[
+            Uses {
+                shares: cell::SHARES,
+                ..to_disk(cell::TO_DISK, cell::DISK_READS | cell::DISK_WRITES)
+            },
+            to_disk(cell::TO_DISK_TO_READ, cell::DISK_READS),
+            to_disk(cell::TO_DISK_FOR_NOTHING, 0),
+            witness(cell::BLOCKS),
+        ],
+        ..APP
+    },
+    Entry {
+        name: "reads",
+        memory: true,
+        limit: 3,
+        uses: &[
+            Uses {
+                name: "files",
+                number: cell::TO_FILES,
+                rights: cell::FILES_READS,
+                shares: cell::FILES_SHARE,
+            },
+            witness(cell::READS),
+        ],
+        ..APP
+    },
+    Entry {
+        name: "store",
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        // It is made to stop three times, and each time a call may stand
+        // behind the next that does it: longer than all of these together.
+        serves: Some(Serves {
+            name: "store",
+            takes: NOTHING,
+            patience: 4 * cell::PATIENCE,
+            alone: false,
+        }),
+        uses: &[TO_LOG, witness(cell::STORE)],
+        ..APP
+    },
+    Entry {
+        name: "never",
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        serves: serves("never"),
+        uses: &[witness(cell::NEVER)],
+        ..APP
+    },
+    Entry {
+        name: "witness",
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        serves: serves("witness"),
+        uses: &[],
+        ..APP
+    },
+    // Its tables take more than one chunk, and more than others use of
+    // their stacks.
+    Entry {
+        name: "files",
+        file: STORE,
+        stack_bits: 16,
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 4,
+        // Longer than it waits itself for its disk, twice.
+        serves: Some(Serves {
+            name: "files",
+            takes: NOTHING,
+            patience: 5 * cell::PATIENCE,
+            alone: false,
+        }),
+        uses: &[
+            Uses {
+                name: "disk-of-files",
+                number: cell::FILES_TO_DISK,
+                rights: cell::DISK_READS,
+                shares: cell::FILES_DISK_SHARES,
+            },
+            Uses {
+                number: cell::FILES_LOG,
+                ..TO_LOG
+            },
+        ],
+        ..APP
+    },
+    Entry {
+        name: "disk-of-files",
+        devices: Devices::Drives(cell::FILES_DISK),
+        serves: disk_as("disk-of-files"),
+        ..THE_DISK
+    },
+    THE_DISK,
+    // Whoever manages the devices comes after whoever drives them: they
+    // wait for it.
+    Entry {
+        name: "devices",
+        file: DEVICES,
+        slot_bits: 10,
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        serves: serves("devices"),
+        uses: &[Uses {
+            number: devices::TO_LOG,
+            ..TO_LOG
+        }],
+        devices: Devices::Manages,
+        ..APP
+    },
+];
+
+const NO_TIMES: Manifest = Manifest {
+    window: false,
+    deadlines: 0,
+    most: 0,
+};
+
+/// As the system's.
+const MACHINE: Machine = Machine {
+    spoken: &[13 + 13 + 7 + 11 + 10],
+};
+
+/// The plan.
+#[allow(clippy::panic, reason = "a wrong plan is no program")]
+pub const PLAN: Plan = match Plan::new(ENTRIES, &MACHINE) {
+    Ok(plan) => plan,
+    Err(_) => panic!("the plan is wrong"),
+};

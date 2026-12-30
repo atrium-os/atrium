@@ -31,7 +31,7 @@ mod firmware;
 
 use columen_hal::acpi::{self, ConfigSpaces, Iommus};
 use columen_hal::devices::{Driven, Reach};
-use columen_hal::elf::Image;
+use columen_hal::elf;
 use columen_hal::features;
 use columen_hal::handover::{entry_words, Handover, ENTRY_WORDS, MAX_ENTRIES, WORDS};
 use columen_hal::memory::{Free, Region};
@@ -276,7 +276,7 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
     if columen_arch_x86_64::five_levels() {
         return Err("the firmware runs with five levels of page tables");
     }
-    let image = Image::read(KERNEL).map_err(|_| "the kernel's image is not one")?;
+    let image = elf::kernel(KERNEL).map_err(|_| "the kernel's image is not one")?;
 
     // Room for the memory map, used now and again at the end: nothing
     // can be allocated once the final map is read.
@@ -502,7 +502,7 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
     // processor with no-execute pages (both checked in `prepare`);
     // `root` was made by `paging` with this loader's memory mapped at
     // its own address (`map_low`), the kernel's stack below
-    // `STACK_TOP` and its image, in which `entry` lies (`Image::read`
+    // `STACK_TOP` and its image, in which `entry` lies (`elf::kernel`
     // checked that); nothing here is used again.
     unsafe {
         columen_arch_x86_64::enter(

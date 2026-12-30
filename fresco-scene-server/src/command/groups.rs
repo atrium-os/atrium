@@ -52,6 +52,7 @@ impl WindowSceneState {
         self.rect_nodes.contains_key(&id)
             || self.texture_nodes.contains_key(&id)
             || self.texture_xf_nodes.contains_key(&id)
+            || self.texture_persp_nodes.contains_key(&id)
             || self.path_nodes.contains_key(&id)
             || self.glyph_run_nodes.contains_key(&id)
             || self.fill_nodes.contains_key(&id)
@@ -192,6 +193,7 @@ impl WindowSceneState {
         self.rect_nodes.remove(&id);
         self.texture_nodes.remove(&id);
         self.texture_xf_nodes.remove(&id);
+        self.texture_persp_nodes.remove(&id);
         self.path_nodes.remove(&id);
         self.glyph_run_nodes.remove(&id);
         self.glyph_turns.remove(&id);

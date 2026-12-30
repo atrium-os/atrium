@@ -14,6 +14,7 @@
 //! library, suitable for the CLI, future portcullisd, and IDE
 //! tooling that wants to lint atrium.toml files.
 
+pub mod assets;
 pub mod icon;
 pub mod layer;
 pub mod network;

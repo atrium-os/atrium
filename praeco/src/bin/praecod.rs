@@ -4,8 +4,10 @@
 //! jails with `notify = true`); apps are named from the Portcullis launch
 //! registry (`PRAECO_APP_REGISTRY`, default
 //! `portcullis_peer::DEFAULT_REGISTRY`), re-read when it changes; only
-//! the uids in `PRAECO_SUBSCRIBERS` (comma-separated; Forum's) may
-//! subscribe. `PRAECO_SYSTEM_POSTERS` (comma-separated `uid:name`) names
+//! a person's shelf may subscribe (the session component
+//! `org.atrium.forum-shelf` in the launch registry), and sees that
+//! person's; the uids in `PRAECO_SUBSCRIBERS` (comma-separated) too, for
+//! a host without a session layer. `PRAECO_SYSTEM_POSTERS` (comma-separated `uid:name`) names
 //! system services that may post too, as `name`, to every user's shelf
 //! (`proto::SYSTEM_USER`): Forum, telling the user about a monitor.
 //! `PRAECO_FRESCOD_ACTIVATION` (default
@@ -39,6 +41,9 @@ where
     }
     Ok((listener, origin))
 }
+
+/// Forum's shelf (its session.d `app_id`).
+const SHELF: &str = "org.atrium.forum-shelf";
 
 fn main() -> ExitCode {
     let sock = std::env::var("PRAECO_SOCKET").unwrap_or_else(|_| "/var/run/atrium/praecod.sock".into());
@@ -101,6 +106,11 @@ fn main() -> ExitCode {
     let act = std::env::var("PRAECO_FRESCOD_ACTIVATION").unwrap_or_else(|_| "/var/run/atrium/fresco-activation.sock".into());
     let gate = tabula::gate::Frescod::new(&act);
     let shared = praeco::server::Shared::with(Box::new(resolve), subscribers, Box::new(persona_of), Box::new(gate));
+    let reg3 = registry.clone();
+    shared.set_person_of_shelf(Box::new(move |uid| {
+        let reg = portcullis_peer::AppRegistry::load(&reg3).ok()?;
+        reg.person_of_component(uid, SHELF).map(str::to_string)
+    }));
     shared.set_quiet_policy_path(quiet);
     shared.set_moderamen_uid(moderamen_uid);
     reminders.attach_shared(&shared);
@@ -117,7 +127,7 @@ fn main() -> ExitCode {
             let _ = std::fs::create_dir_all(dir);
         }
         match bind_praeco_listener_with(std::path::Path::new(&path), |p| atrium_listen::listener(p)) {
-            Ok((alarm_listener, _)) => serve_alarms(alarm_listener, registry.clone(), reminders.clone(), shared.subscribers(), act.clone()),
+            Ok((alarm_listener, _)) => serve_alarms(alarm_listener, registry.clone(), reminders.clone(), shared.clone(), act.clone()),
             Err(e) => eprintln!("praecod: bind {path}: {e}; no alarms"),
         }
     }
@@ -152,11 +162,10 @@ fn serve_alarms(
     listener: std::os::unix::net::UnixListener,
     registry: String,
     reminders: std::sync::Arc<praeco::reminders::Mailbox>,
-    shelves: Vec<u32>,
+    shared: std::sync::Arc<praeco::server::Shared>,
     activation: String,
 ) {
     let desk = std::sync::Arc::new(praeco::alarm_desk::Desk::default());
-    let shelves: std::sync::Arc<[u32]> = shelves.into();
     {
         let (desk, reminders) = (desk.clone(), reminders.clone());
         std::thread::spawn(move || loop {
@@ -173,7 +182,7 @@ fn serve_alarms(
             if stream.set_read_timeout(Some(praeco::alarm_desk::FIRST_MESSAGE)).is_err() {
                 continue;
             }
-            let (desk, reminders, registry, shelves, slots, gate) = (desk.clone(), reminders.clone(), registry.clone(), shelves.clone(), slots.clone(), gate.clone());
+            let (desk, reminders, registry, shared, slots, gate) = (desk.clone(), reminders.clone(), registry.clone(), shared.clone(), slots.clone(), gate.clone());
             std::thread::spawn(move || {
                 // The person must have granted `alarms` to the installed
                 // manifest; the mount alone isn't the gate.
@@ -203,7 +212,7 @@ fn serve_alarms(
                     portcullis_peer::AppRegistry::load(&registry).ok().and_then(|r| r.resolve(uid).map(|(o, a)| o == "_login" && a == "org.atrium.vestibulum")).unwrap_or(false)
                 };
                 let locked = |owner: &str| reminders.seat_state(owner) == praeco::seat::SeatState::ActiveLocked;
-                let ctx = praeco::alarm_desk::Ctx { desk: &desk, shelves: &shelves, poster: &poster, on_seat: &on_seat, now: &now_ms, pressed: &pressed, lock_surface: &lock_surface, locked: &locked };
+                let ctx = praeco::alarm_desk::Ctx { desk: &desk, shelf: &|uid| shared.shelf(uid), poster: &poster, on_seat: &on_seat, now: &now_ms, pressed: &pressed, lock_surface: &lock_surface, locked: &locked };
                 let Some(_slot) = slots.take(uid, praeco::alarm_desk::is_surface(uid, &ctx)) else { return };
                 if let Ok(conn) = aqueduct::Connection::wrap(stream) {
                     let _ = praeco::alarm_desk::serve(conn, uid, &ctx);

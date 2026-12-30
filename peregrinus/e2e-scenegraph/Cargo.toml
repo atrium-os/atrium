@@ -1,0 +1,25 @@
+[package]
+name = "peregrinus-e2e-scenegraph"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Opaque-box requirement-driven 4-tier E2E suite for Peregrinus Windows Native Scenegraph and Atrium Look-and-Feel."
+
+[workspace]
+
+[dependencies]
+aqueduct = { path = "../../aqueduct" }
+forum-ctl = { path = "../../forum-ctl" }
+fresco-client = { path = "../../fresco-client" }
+fresco-protocol = { path = "../../fresco-protocol" }
+peregrinus-bridge = { path = "../peregrinus-bridge" }
+peregrinus-manifest = { path = "../peregrinus-manifest" }
+peregrinus-wire = { path = "../peregrinus-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

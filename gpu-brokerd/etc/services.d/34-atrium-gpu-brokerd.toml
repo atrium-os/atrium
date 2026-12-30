@@ -1,0 +1,125 @@
+# /etc/atrium/services.d/34-atrium-gpu-brokerd.toml
+#
+# Standalone minimal Atrium GPU broker (docs/spec/gpu-brokerd.md).
+# Runs in class = "login" (numbered 34, launched alongside boot before 40-frescod)
+# as _gpu-broker (UID 65014, GID 65014, ruleset 38). Holds /dev/atrium-gpu*ctl
+# exclusively via jaild's kernel-enforced broker_lease and pre-bound control
+# sockets. Never links shader compilers, Vulkan ICDs, or rendering engines.
+
+enabled       = true
+name          = "atrium-gpu-broker"
+class         = "login"
+path          = "/var/lib/atrium/jails/gpu-broker"
+children_max  = 0
+devfs_ruleset = 38   # atrium_gpu_broker: basics + /dev/atrium-gpu[0-9]*ctl (0600 _gpu-broker)
+
+[[mounts]]
+source = "/libexec"
+dest   = "libexec"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/lib"
+dest   = "lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/lib"
+dest   = "usr/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/bin"
+dest   = "usr/local/bin"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets"
+dest   = "atrium/sockets"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/db/atrium"
+dest   = "var/db/atrium"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-compositor"
+dest   = "var/run/atrium/gpu-broker-compositor"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-moderamen"
+dest   = "var/run/atrium/gpu-broker-moderamen"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-memfed"
+dest   = "var/run/atrium/gpu-broker-memfed"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-status"
+dest   = "var/run/atrium/gpu-broker-status"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache"
+dest   = "var/cache/shaders"
+kind   = "rw_nullfs"
+
+# Pre-bound by portcullisd before any service launches (fast-boot.md §5), so
+# frescod, moderamend, memfed, memoryd, and opifexd can connect immediately
+# without boot-order races and survive broker restarts. Each control socket
+# lives in a directory mounted exclusively into its authorized service jail(s)
+# and `gpu-brokerd` additionally enforces `getpeereid(2)` + `ServiceSnapshot`.
+[[sockets]]
+path  = "/var/run/atrium/gpu-broker-compositor/compositor.sock"
+owner = 65014
+group = 65010   # _frescod
+mode  = "0660"
+
+[[sockets]]
+path  = "/var/run/atrium/gpu-broker-moderamen/moderamen.sock"
+owner = 65014
+group = 65059   # _moderamen
+mode  = "0660"
+
+[[sockets]]
+path  = "/var/run/atrium/gpu-broker-memfed/memfed.sock"
+owner = 65014
+group = 65014
+mode  = "0666"  # shared exclusively by _memfed (50091) and _memoryd (50090); peer-uid checked
+
+[[sockets]]
+path  = "/var/run/atrium/gpu-broker-status/status.sock"
+owner = 65014
+group = 65014
+mode  = "0666"
+
+[exec]
+path = "/usr/local/bin/atrium-gpu-brokerd"
+argv = ["atrium-gpu-brokerd"]
+uid  = 65014   # _gpu-broker
+gid  = 65014
+
+[[exec.env]]
+key   = "PATH"
+value = "/bin:/usr/bin"
+[[exec.env]]
+key      = "GPU_BROKER_FRESCOD_UID"
+account  = "_frescod"
+optional = true
+[[exec.env]]
+key      = "GPU_BROKER_MODERAMEN_UID"
+account  = "_moderamen"
+optional = true
+[[exec.env]]
+key      = "GPU_BROKER_MEMFED_UID"
+account  = "_memfed"
+optional = true
+[[exec.env]]
+key      = "GPU_BROKER_MEMORYD_UID"
+account  = "_memoryd"
+optional = true
+
+[capabilities]
+instance_snapshot = true
+
+[supervision]
+restart                       = "always"
+failure_budget_secs           = 60
+min_lifetime_for_success_secs = 5
+watchdog_interval_secs        = 5
+watchdog_misses               = 3
+watchdog_socket               = "/var/run/atrium/gpu-broker-status/status.sock"

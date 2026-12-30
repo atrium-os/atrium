@@ -1,0 +1,12 @@
+[package]
+name = "columen-elf"
+description = "Reads a program in an ELF file as input from outside: where each part goes and what may be done there, or a refusal. No unsafe code, no allocation, no dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

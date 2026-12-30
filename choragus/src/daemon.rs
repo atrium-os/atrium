@@ -73,6 +73,25 @@ pub struct Config {
     pub moderamen_uid: Option<u32>,
 }
 
+/// Where the system's own session components are (portcullis-trust's
+/// `COMPONENTS_DIR`): root's, on every installed system.
+const COMPONENTS_DIR: &str = "/usr/local/share/atrium/apps";
+
+impl Config {
+    /// What `(person, app id)` is granted, asked for `uid`. A session
+    /// component (the bar, the shelf) is part of the system and in nobody's
+    /// policy: it has what its own manifest says. The registry line tells it
+    /// from an app installed under the same id.
+    fn grant_to(&self, registry: Option<&AppRegistry>, uid: u32) -> impl Fn(&str, &str) -> u8 + '_ {
+        let component = registry.is_some_and(|r| r.is_session(uid));
+        move |user, app_id| match &self.policy_base {
+            Some(_) if component => GrantStore::of_component(COMPONENTS_DIR, app_id),
+            Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
+            None => self.grants.granted(app_id),
+        }
+    }
+}
+
 /// Tickets one limend connection may hold at once.
 pub const MAX_TICKETS: usize = 256;
 
@@ -834,10 +853,7 @@ fn serve_app(mut app: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
     };
     let _ = app.set_read_timeout(None);
     let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
-    let grant = |user: &str, app_id: &str| match &cfg.policy_base {
-        Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
-        None => cfg.grants.granted(app_id),
-    };
+    let grant = cfg.grant_to(registry.as_ref(), uid);
     let verified = match ticket {
         // An embedded player: it plays as the parent the ticket names, with
         // the parent's grant. (Its own jail reached this socket only because
@@ -1017,10 +1033,7 @@ fn serve_device(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps:
         "_vinculum-audio".to_string()
     } else {
         let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
-        let grant = |user: &str, app_id: &str| match &cfg.policy_base {
-            Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
-            None => cfg.grants.granted(app_id),
-        };
+        let grant = cfg.grant_to(registry.as_ref(), uid);
         let claimed = portcullis_peer::username(uid).unwrap_or_default();
         let verified = crate::identity::resolve(uid, &claimed, registry.as_ref(), cfg.strict, socket_caps, grant);
         let Some(v) = verified.filter(|v| v.caps & CAP_DEVICE != 0) else {
@@ -1151,10 +1164,7 @@ fn serve_control(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps
     }
     let _ = c.set_read_timeout(None);
     let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
-    let grant = |user: &str, app_id: &str| match &cfg.policy_base {
-        Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
-        None => cfg.grants.granted(app_id),
-    };
+    let grant = cfg.grant_to(registry.as_ref(), uid);
     let claimed = portcullis_peer::username(uid).unwrap_or_default();
     let verified = crate::identity::resolve(uid, &claimed, registry.as_ref(), cfg.strict, socket_caps, grant);
     let Some(v) = verified.filter(|v| v.caps & CAP_CONTROL != 0) else {
@@ -1353,10 +1363,7 @@ fn serve_media(mut c: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
         ("_vinculum-audio".to_string(), None, true)
     } else {
         let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
-        let grant = |user: &str, app_id: &str| match &cfg.policy_base {
-            Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
-            None => cfg.grants.granted(app_id),
-        };
+        let grant = cfg.grant_to(registry.as_ref(), uid);
         let claimed = portcullis_peer::username(uid).unwrap_or_default();
         let verified = crate::identity::resolve(uid, &claimed, registry.as_ref(), cfg.strict, socket_caps, grant);
         let Some(v) = verified.filter(|v| v.caps & CAP_MEDIA != 0) else {
@@ -1457,14 +1464,11 @@ fn serve_attribution(mut c: UnixStream, state: Shared, cfg: Arc<Config>) {
         st.next_conn += 1;
         st.next_conn
     };
-    let grant = |user: &str, app_id: &str| match &cfg.policy_base {
-        Some(base) => GrantStore::load_portcullis(base, user).granted(app_id),
-        None => cfg.grants.granted(app_id),
-    };
     while let Ok(msg) = wire::recv::<_, ToAttribution>(&mut c) {
         let reply = match msg {
             ToAttribution::Issue { child_uid, parent_uid } => {
                 let registry = cfg.registry.as_deref().map(|p| AppRegistry::load(p).unwrap_or_default());
+                let grant = cfg.grant_to(registry.as_ref(), parent_uid);
                 let parent = registry.as_ref()
                     .and_then(|r| r.resolve(parent_uid))
                     .map(|(u, a)| (u.to_string(), a.to_string()));

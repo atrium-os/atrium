@@ -1,0 +1,148 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_platform
+# REQUIRE: FILESYSTEMS kld
+# BEFORE: atrium_jaild local_unbound
+# KEYWORD: nojail
+#
+# Accounts and folders of Atrium's system services, and the signed bundles
+# the image brings, before anything of Atrium starts (platform/README.md).
+
+. /etc/rc.subr
+
+name="atrium_platform"
+desc="accounts and folders of Atrium's system services"
+rcvar="${name}_enable"
+start_cmd="${name}_start"
+stop_cmd=":"
+
+load_rc_config "$name"
+: ${atrium_platform_enable:="NO"}
+# The installer's stick has a read-only root and no apps: it names fewer.
+: ${atrium_platform_parts:="accounts folders jail_files resolver sound bundles screen"}
+
+_dir=/usr/local/share/atrium/platform
+
+atrium_platform_accounts()
+{
+	local _n _uid _what _have _rc=0
+	while read -r _n _uid _what; do
+		case "$_n" in ''|'#'*) continue ;; esac
+		_have=$(id -u "$_n" 2>/dev/null)
+		if [ -z "$_have" ]; then
+			pw groupadd "$_n" -g "$_uid" &&
+			    pw useradd "$_n" -u "$_uid" -g "$_n" -d /nonexistent -s /usr/sbin/nologin -c "$_what" ||
+			    { warn "no account $_n"; _rc=1; }
+		elif [ "$_have" != "$_uid" ]; then
+			# The services know each other by number.
+			warn "account $_n has uid $_have, not $_uid"
+			_rc=1
+		fi
+	done < "$_dir/accounts"
+	return $_rc
+}
+
+# Only root writes in a service's jail root, so nothing can wait there as a link.
+atrium_platform_jail_files()
+{
+	local _jail _file _f _rc=0
+	while read -r _jail _file; do
+		case "$_jail" in ''|'#'*) continue ;; esac
+		_f=/var/lib/atrium/jails/$_jail/$_file
+		[ -f "$_f" ] && continue
+		mkdir -p "${_f%/*}" && : > "$_f" || { warn "could not make $_f"; _rc=1; }
+	done < "$_dir/jail-files"
+	return $_rc
+}
+
+# What atrium-net needs of unbound (atrium-net.md §6): its settings, a copy of
+# the certificates inside unbound's chroot, and every program asking unbound.
+# local-unbound-setup leaves resolv.conf empty when it finds none.
+atrium_platform_resolver()
+{
+	local _c _d=/var/unbound _rc=0
+	# unbound may be taken over by what it reads: never write through a link
+	# of its making. Its folders are root's, and the outer one is sticky.
+	if [ -L "$_d" ] || [ -L "$_d/conf.d" ] ||
+	    [ "$(stat -f '%HT %u' "$_d" "$_d/conf.d" 2>/dev/null | sort -u)" != "Directory 0" ]; then
+		warn "$_d or its conf.d is not a folder of root's: unbound's settings are left alone"
+		return 1
+	fi
+	for _c in "$_dir"/unbound/*.conf; do
+		[ ! -f "$_c" ] || install -m 0644 "$_c" "$_d/conf.d/" || _rc=1
+	done
+	[ ! -s /etc/ssl/cert.pem ] ||
+	    install -m 0644 /etc/ssl/cert.pem "$_d/conf.d/atrium-ca.pem" || _rc=1
+	grep -qs '^nameserver 127\.0\.0\.1' /etc/resolv.conf ||
+	    printf 'nameserver 127.0.0.1\noptions edns0\n' > /etc/resolv.conf || _rc=1
+	return $_rc
+}
+
+# lyrad mixes and converts (lyra-v1.md §3): sound(4) hands its samples to the
+# card as they are. Cards already found are told so, later ones by their hint.
+atrium_platform_sound()
+{
+	local _n _rc=0
+	kldload -n sound || return 1
+	sysctl hw.snd.vchans_enable=0 > /dev/null || _rc=1
+	# The first sixteen devices; later ones stay as they are (lyra-hires.md §5).
+	for _n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+		kenv "hint.pcm.$_n.bitperfect=1" > /dev/null || _rc=1
+		! sysctl -N "dev.pcm.$_n.bitperfect" > /dev/null 2>&1 ||
+		    sysctl "dev.pcm.$_n.bitperfect=1" > /dev/null || _rc=1
+	done
+	[ $_rc -eq 0 ] || warn "sound(4) still mixes or converts"
+	return $_rc
+}
+
+# The text console paints on the same memory as a desktop without a graphics
+# driver (atrium-bootfb0). Before the desktop draws, a text screen that nothing
+# writes on goes in front; atrium-tactus-console keeps it there. Kernel panics
+# still show: the kernel switches back to its own.
+atrium_platform_screen()
+{
+	[ -c /dev/ttyv8 ] && [ -c /dev/atrium-bootfb0 ] || return 0
+	# The boot picture's moving bar would go on over the desktop until a key is pressed.
+	sysctl kern.vt.splash_anim=0 > /dev/null
+	vidcontrol -s 9 < /dev/ttyv8 || { warn "the text console stays in front"; return 1; }
+}
+
+# A bundle is installed again when the image brings another one. opifex checks
+# its signature and its files, and completes it with this system's libraries.
+atrium_platform_bundles()
+{
+	local _b _id _rc=0
+	for _b in "$_dir"/bundles/*; do
+		[ -f "$_b/atrium.toml.sig" ] || continue
+		_id=${_b##*/}
+		cmp -s "$_b/atrium.toml.sig" "/var/db/atrium/platform-$_id.sig" && continue
+		if /usr/local/bin/opifex install "$_b" >> /var/log/atrium/platform.log 2>&1; then
+			install -m 0644 "$_b/atrium.toml.sig" "/var/db/atrium/platform-$_id.sig"
+		else
+			warn "could not install $_id (/var/log/atrium/platform.log)"
+			_rc=1
+		fi
+	done
+	return $_rc
+}
+
+atrium_platform_folders()
+{
+	mtree -deU -f "$_dir/atrium-platform.mtree" -p / > /dev/null && return 0
+	# 2: what was wrong was put right.
+	[ $? -eq 2 ] || { warn "could not make the service folders"; return 1; }
+}
+
+atrium_platform_start()
+{
+	local _part _rc=0
+	# Registered before the services' jails mount in parallel (RUNBOOK,
+	# "Jail-boot nullfs panic").
+	kldload -n nullfs || _rc=1
+	for _part in $atrium_platform_parts; do
+		"atrium_platform_$_part" || _rc=1
+	done
+	return $_rc
+}
+
+run_rc_command "$1"

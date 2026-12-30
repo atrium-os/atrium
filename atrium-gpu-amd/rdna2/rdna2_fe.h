@@ -25,6 +25,18 @@ struct rdna2_softc;
 
 struct rdna2_softc *rdna2_fe_cdev_softc(struct cdev *cdev);
 int	rdna2_fe_priv_driver(void);	/* priv_check(curthread, PRIV_DRIVER) */
+int	rdna2_fe_broker_lease_set(struct rdna2_softc *sc);
+int	rdna2_fe_broker_lease_check(struct rdna2_softc *sc);
+int	rdna2_fe_compositor_lease_check_cur(struct rdna2_softc *sc);
+int	rdna2_fe_compositor_lease_check_target(struct rdna2_softc *sc,
+	    int32_t jail_id, uint32_t owner_uid);
+int	rdna2_fe_is_compositor_jail(struct rdna2_softc *sc, int32_t jail_id);
+uint64_t rdna2_fe_monotonic_ns(void);
+uint64_t rdna2_fe_ban_until_ns(struct rdna2_softc *sc, int32_t jail,
+	    uint32_t uid);
+int	rdna2_fe_resp_lease_acquire(struct rdna2_softc *sc, uint64_t lease_id,
+	    uint32_t ttl_ms);
+void	rdna2_fe_resp_lease_release(struct rdna2_softc *sc, uint64_t lease_id);
 /* 1 when the file this ioctl runs on was opened, for writing, by the caller's
  * real uid: devfs checked that uid against the node's owner and mode then. */
 int	rdna2_fe_caller_opened_rw(void);

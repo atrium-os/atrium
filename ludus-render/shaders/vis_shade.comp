@@ -1,0 +1,548 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+// Step 1.4 Tile-Classified Opaque Compute Shading Shader (`8x8` tiles).
+//
+// Compiled into three specialized AOT compute kernels:
+//   - `-DCLASS_PLAIN`  (class 0): plain diffuse + optional base texture
+//   - `-DCLASS_BARE`   (class 1): metallic-roughness PBR without textures
+//   - `-DCLASS_FINISH` (class 2): metallic-roughness PBR with bindless textures,
+//                                 analytic barycentric mip LOD, and normal mapping
+//
+// Matches `scene.frag` PBR, shadow cascades, spot shadows, and clustered light
+// formulas identically, launched via `DISPATCH_INDIRECT` per active class.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct VisDrawMeta {
+    mat4 clip_from_mesh;
+    vec4 rel0;
+    vec4 rel1;
+    vec4 rel2;
+    vec4 reflectance_id;
+    vec4 numbers;
+    vec4 emissive;
+    vec4 sheer;
+    vec4 named;
+    uvec4 buf_slots;   // x=vb, y=ib, z=rows, w=(shader_class | stride_floats<<8 | flags<<16)
+    uvec4 tex_slots0;  // x=base, y=measures, z=bumps, w=opening
+    uvec4 tex_slots1;  // x=glow, y=base_wh, z=mr_wh, w=bumps_wh
+    uvec4 tex_sizes2;  // x=opening_wh, y=glow_wh, z=max_verts, w=max_rows
+};
+
+layout(set = 0, binding = 0) uniform Frame {
+    mat4 shadow_from_rel;
+    vec4 environment;
+    vec4 sun_direction;
+    vec4 sun_irradiance;
+    vec4 shadow_bias;
+    vec4 forward;
+    vec4 cells;
+    mat4 shadow1_from_rel;
+    mat4 shadow2_from_rel;
+    vec4 shadow1_bias;
+    vec4 shadow2_bias;
+} f;
+
+layout(set = 0, binding = 1) uniform sampler2D shadow;
+
+layout(set = 0, binding = 2) uniform Lamps {
+    vec4 rows[768];
+    mat4 map_from_rel[4];
+    vec4 shadowed;
+    vec4 texel;
+} lamps;
+
+layout(set = 0, binding = 3) uniform sampler2D sorted;
+layout(set = 0, binding = 4) uniform sampler2D map0;
+layout(set = 0, binding = 5) uniform sampler2D map1;
+layout(set = 0, binding = 6) uniform sampler2D map2;
+layout(set = 0, binding = 7) uniform sampler2D map3;
+layout(set = 0, binding = 8) uniform sampler2D shadow1;
+layout(set = 0, binding = 9) uniform sampler2D shadow2;
+
+layout(set = 0, binding = 10) uniform VisFrame {
+    uvec4 dims;     // x=rw, y=rh, z=surf_w, w=surf_h
+    uvec4 flags;    // x=output_mask, y=draw_count, z=pad, w=max_tiles
+    vec4 clear_col;
+} vf;
+
+layout(set = 0, binding = 11) readonly buffer VisDrawMetaBuf {
+    VisDrawMeta draws[];
+} meta;
+
+layout(set = 0, binding = 12, rg32ui) readonly uniform uimage2D visbuf;
+
+layout(set = 0, binding = 14) readonly buffer VisTileListsBuf {
+    uint tiles[];
+} tile_lists;
+
+layout(set = 0, binding = 15, rgba32f) writeonly uniform image2D out_colour;
+layout(set = 0, binding = 16, rgba8) writeonly uniform image2D out_shown;
+layout(set = 0, binding = 17, rg32ui) writeonly uniform uimage2D out_pick;
+
+layout(set = 1, binding = 0) readonly buffer VerticesArr {
+    float data[];
+} vb_arr[];
+
+layout(set = 1, binding = 1) readonly buffer IndicesArr {
+    uint data[];
+} ib_arr[];
+
+layout(set = 1, binding = 2) readonly buffer RowsArr {
+    float data[];
+} rows_arr[];
+
+#if defined(CLASS_PLAIN) || defined(CLASS_FINISH)
+layout(set = 1, binding = 3) uniform sampler2D tex_arr[];
+#endif
+
+const float PI = 3.14159265358979;
+const float NEAR_A_SPOT = 0.05;
+
+vec3 moved(vec4 r0, vec4 r1, vec4 r2, vec3 n) {
+    vec3 c0 = vec3(r0.x, r1.x, r2.x);
+    vec3 c1 = vec3(r0.y, r1.y, r2.y);
+    vec3 c2 = vec3(r0.z, r1.z, r2.z);
+    return n.x * cross(c1, c2) + n.y * cross(c2, c0) + n.z * cross(c0, c1);
+}
+
+vec3 norm_or_zero(vec3 v) {
+    float len = length(v);
+    if (len > 1e-18 && len < 1e18) {
+        return v / len;
+    }
+    return vec3(0.0);
+}
+
+#if defined(CLASS_BARE) || defined(CLASS_FINISH)
+vec3 lit_by(vec3 base, float metallic, float roughness, vec3 n, vec3 v, vec3 l, float nl, float nv) {
+    vec3 h = v + l;
+    float len = length(h);
+    if (!(len > 1e-6)) {
+        return vec3(0.0);
+    }
+    h /= len;
+    float nh = clamp(dot(n, h), 0.0, 1.0);
+    float vh = clamp(dot(v, h), 0.0, 1.0);
+    float alpha = clamp(roughness, 0.045, 1.0);
+    alpha *= alpha;
+    float a2 = alpha * alpha;
+    float spread = nh * nh * (a2 - 1.0) + 1.0;
+    float facing = a2 / (PI * spread * spread);
+    float seen = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+    float rise = 1.0 - vh;
+    rise = rise * rise * rise * rise * rise;
+    vec3 head_on = vec3(0.04) + (base - vec3(0.04)) * metallic;
+    vec3 scattered = base * (1.0 - metallic);
+    vec3 fresnel = head_on + (vec3(1.0) - head_on) * rise;
+    return (scattered * (vec3(1.0) - fresnel) / PI + fresnel * facing * seen) * nl;
+}
+
+vec3 under_sky(vec3 base, float metallic, float roughness, vec3 n, vec3 v) {
+    float nv = clamp(dot(n, v), 0.0, 1.0);
+    float r = clamp(roughness, 0.045, 1.0);
+    vec4 q = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+    float scale = -1.04 * a004 + q.z;
+    float bias = a004 + q.w;
+    vec3 head_on = vec3(0.04) + (base - vec3(0.04)) * metallic;
+    return base * (1.0 - metallic) + head_on * scale + vec3(bias);
+}
+#endif
+
+float lamp(vec3 rel, int number, out vec3 to) {
+    vec4 placed = lamps.rows[3 * number];
+    vec4 power = lamps.rows[3 * number + 1];
+    vec4 pointed = lamps.rows[3 * number + 2];
+    to = placed.xyz - rel;
+    float squared = dot(to, to);
+    float far = sqrt(squared);
+    if (!(far > 0.0 && far < placed.w)) {
+        return 0.0;
+    }
+    to /= far;
+    float part = far / placed.w;
+    float left = clamp(1.0 - part * part * part * part, 0.0, 1.0);
+    float along = -dot(to, pointed.xyz);
+    float cone = 1.0;
+    if (along <= pointed.w) {
+        return 0.0;
+    } else if (along < power.w) {
+        float place = (along - pointed.w) / (power.w - pointed.w);
+        cone = place * place;
+    }
+    return left * left * cone / squared;
+}
+
+bool reached(vec3 rel, int which, float range, vec3 facing) {
+    mat4 m = lamps.map_from_rel[which];
+    float wide = (which == 0 ? lamps.texel.x : which == 1 ? lamps.texel.y : which == 2 ? lamps.texel.z : lamps.texel.w);
+    float step_off = 1.5 * wide * max(dot(vec4(m[0].w, m[1].w, m[2].w, m[3].w), vec4(rel, 1.0)), NEAR_A_SPOT);
+    vec4 s = m * vec4(rel + facing * step_off, 1.0);
+    if (!(s.w > NEAR_A_SPOT)) {
+        return true;
+    }
+    vec2 at = s.xy / s.w * 0.5 + 0.5;
+    if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(1.0)))) {
+        return true;
+    }
+    float depth = which == 0 ? textureLod(map0, at, 0.0).r : which == 1 ? textureLod(map1, at, 0.0).r
+        : which == 2 ? textureLod(map2, at, 0.0).r : textureLod(map3, at, 0.0).r;
+    float nearest = NEAR_A_SPOT * range / (range - depth * (range - NEAR_A_SPOT));
+    return s.w - step_off - 0.002 <= nearest;
+}
+
+bool unhidden(vec3 rel, int number, vec3 facing) {
+    bvec4 held = equal(lamps.shadowed, vec4(float(number)));
+    if (!any(held)) {
+        return true;
+    }
+    return reached(rel, held.x ? 0 : held.y ? 1 : held.z ? 2 : 3, lamps.rows[3 * number].w, facing);
+}
+
+float sun_beyond(vec3 rel, vec3 facing) {
+    if (f.cells.w < 0.5) {
+        return 1.0;
+    }
+    float far = length(rel);
+    vec4 s = f.shadow1_from_rel * vec4(rel + facing * f.shadow1_bias.x, 1.0);
+    float lit = s.z - f.shadow1_bias.y <= textureLod(shadow1, s.xy * 0.5 + 0.5, 0.0).r ? 1.0 : 0.0;
+    float faded = clamp((far - f.shadow1_bias.w) * f.shadow1_bias.z, 0.0, 1.0);
+    if (!(faded > 0.0)) {
+        return lit;
+    }
+    float beyond = 1.0;
+    if (f.cells.w > 1.5) {
+        vec4 t = f.shadow2_from_rel * vec4(rel + facing * f.shadow2_bias.x, 1.0);
+        float last = t.z - f.shadow2_bias.y <= textureLod(shadow2, t.xy * 0.5 + 0.5, 0.0).r ? 1.0 : 0.0;
+        beyond = mix(last, 1.0, clamp((far - f.shadow2_bias.w) * f.shadow2_bias.z, 0.0, 1.0));
+    }
+    return mix(lit, beyond, faded);
+}
+
+#if defined(CLASS_BARE) || defined(CLASS_FINISH)
+void lamplight(inout vec3 sum, vec3 rel, vec2 frag_xy, vec3 n, vec3 facing, vec3 base, float metallic, float roughness, vec3 to_eye, float nv) {
+#else
+void lamplight(inout vec3 sum, vec3 rel, vec2 frag_xy, vec3 n, vec3 facing) {
+#endif
+    if (!(f.cells.z > 0.0)) {
+        return;
+    }
+    float depth = dot(rel, f.forward.xyz);
+    float slice = clamp(floor(24.0 * log(max(depth, 1e-6) / 0.1) / log(10000.0)), 0.0, 23.0);
+    vec2 tile = min(floor(frag_xy * f.cells.xy), vec2(15.0, 8.0));
+    float row = (tile.x + 16.0 * (tile.y + 9.0 * slice) + 0.5) / 3456.0;
+    uint four = packUnorm4x8(textureLod(sorted, vec2(0.5 / 9.0, row), 0.0));
+    int count = min(int(four & 255u), 32);
+    for (int at = 1; at <= count; ++at) {
+        int k = at & 3;
+        if (k == 0) {
+            four = packUnorm4x8(textureLod(sorted, vec2((float(at >> 2) + 0.5) / 9.0, row), 0.0));
+        }
+        int number = int((four >> (8 * k)) & 255u);
+        vec3 to;
+        float faint = lamp(rel, number, to);
+        if (faint > 0.0 && dot(facing, to) > 0.0) {
+            float nl = dot(n, to);
+            if (nl > 0.0 && unhidden(rel, number, facing)) {
+                vec3 arriving = lamps.rows[3 * number + 1].rgb * faint;
+#if defined(CLASS_BARE) || defined(CLASS_FINISH)
+                sum += lit_by(base, metallic, roughness, n, to_eye, to, nl, nv) * arriving;
+#else
+                sum += arriving * (nl / PI);
+#endif
+            }
+        }
+    }
+}
+
+#ifdef CLASS_FINISH
+vec4 levelled_bindless(uint slot, uint packed_wh, vec2 st, vec2 sx, vec2 sy) {
+    vec2 size = vec2(float(packed_wh & 0xFFFFu), float(packed_wh >> 16u));
+    float texels = max(length(sx * size), length(sy * size));
+    float level = 0.0;
+    if (texels > 1.0) {
+        level = log2(min(texels, 4096.0));
+    }
+    return textureLod(tex_arr[nonuniformEXT(slot)], st, clamp(level, 0.0, 12.0));
+}
+#endif
+
+vec4 encode_srgb(vec3 lin) {
+    vec3 c = clamp(lin, 0.0, 1.0);
+    vec3 curve = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+    return vec4(mix(12.92 * c, curve, step(vec3(0.0031308), c)), 1.0);
+}
+
+void main() {
+#if defined(CLASS_PLAIN)
+    const uint TARGET_CLASS = 0u;
+#elif defined(CLASS_BARE)
+    const uint TARGET_CLASS = 1u;
+#else
+    const uint TARGET_CLASS = 2u;
+#endif
+    uint max_tiles = vf.flags.w;
+    if (gl_WorkGroupID.x >= max_tiles) {
+        return;
+    }
+    uint tile_packed = tile_lists.tiles[TARGET_CLASS * max_tiles + gl_WorkGroupID.x];
+    uint tile_x = tile_packed & 0xFFFFu;
+    uint tile_y = tile_packed >> 16u;
+    uint px = tile_x * 8u + gl_LocalInvocationID.x;
+    uint py = tile_y * 8u + gl_LocalInvocationID.y;
+    if (px >= vf.dims.x || py >= vf.dims.y) {
+        return;
+    }
+
+    ivec2 coord = ivec2(int(px), int(py));
+    uvec2 vis = imageLoad(visbuf, coord).rg;
+    uint draw_slot = vis.x & 0xFFFFu;
+    if (draw_slot == 0u || draw_slot > vf.flags.y) {
+        return;
+    }
+    VisDrawMeta m = meta.draws[draw_slot - 1u];
+    uint cls = m.buf_slots.w & 0xFFu;
+    if (cls != TARGET_CLASS) {
+        return;
+    }
+
+    uint inst = vis.x >> 16u;
+    uint prim = vis.y;
+    uint stride = (m.buf_slots.w >> 8u) & 0xFFu;
+    uint flags = m.buf_slots.w >> 16u;
+    uint vb_slot = m.buf_slots.x;
+    uint ib_slot = m.buf_slots.y;
+    uint max_verts = m.tex_sizes2.z;
+    uint max_rows = m.tex_sizes2.w;
+
+    uint i0 = ib_arr[nonuniformEXT(ib_slot)].data[prim * 3u + 0u];
+    uint i1 = ib_arr[nonuniformEXT(ib_slot)].data[prim * 3u + 1u];
+    uint i2 = ib_arr[nonuniformEXT(ib_slot)].data[prim * 3u + 2u];
+    uint bad_vb = uint(max_verts == 0u) | uint(i0 >= max_verts) | uint(i1 >= max_verts) | uint(i2 >= max_verts);
+    uint bad_rows = uint((flags & 4u) != 0u) & (uint(max_rows == 0u) | uint(inst >= max_rows));
+    if ((bad_vb | bad_rows) != 0u) {
+        return;
+    }
+
+    uint b0 = i0 * stride;
+    uint b1 = i1 * stride;
+    uint b2 = i2 * stride;
+
+    vec4 p0 = vec4(vb_arr[nonuniformEXT(vb_slot)].data[b0 + 0u], vb_arr[nonuniformEXT(vb_slot)].data[b0 + 1u], vb_arr[nonuniformEXT(vb_slot)].data[b0 + 2u], 1.0);
+    vec4 p1 = vec4(vb_arr[nonuniformEXT(vb_slot)].data[b1 + 0u], vb_arr[nonuniformEXT(vb_slot)].data[b1 + 1u], vb_arr[nonuniformEXT(vb_slot)].data[b1 + 2u], 1.0);
+    vec4 p2 = vec4(vb_arr[nonuniformEXT(vb_slot)].data[b2 + 0u], vb_arr[nonuniformEXT(vb_slot)].data[b2 + 1u], vb_arr[nonuniformEXT(vb_slot)].data[b2 + 2u], 1.0);
+
+    vec3 n0 = vec3(0.0);
+    vec3 n1 = vec3(0.0);
+    vec3 n2 = vec3(0.0);
+    if ((flags & 2u) != 0u) {
+        n0 = vec3(vb_arr[nonuniformEXT(vb_slot)].data[b0 + 5u], vb_arr[nonuniformEXT(vb_slot)].data[b0 + 6u], vb_arr[nonuniformEXT(vb_slot)].data[b0 + 7u]);
+        n1 = vec3(vb_arr[nonuniformEXT(vb_slot)].data[b1 + 5u], vb_arr[nonuniformEXT(vb_slot)].data[b1 + 6u], vb_arr[nonuniformEXT(vb_slot)].data[b1 + 7u]);
+        n2 = vec3(vb_arr[nonuniformEXT(vb_slot)].data[b2 + 5u], vb_arr[nonuniformEXT(vb_slot)].data[b2 + 6u], vb_arr[nonuniformEXT(vb_slot)].data[b2 + 7u]);
+    }
+
+    vec3 reflectance = m.reflectance_id.xyz;
+    uint placement_id = floatBitsToUint(m.reflectance_id.w);
+    if ((flags & 4u) != 0u) {
+        uint rs = m.buf_slots.z;
+        uint rb = inst * 13u;
+        vec4 r0 = vec4(rows_arr[nonuniformEXT(rs)].data[rb + 0u], rows_arr[nonuniformEXT(rs)].data[rb + 1u], rows_arr[nonuniformEXT(rs)].data[rb + 2u], rows_arr[nonuniformEXT(rs)].data[rb + 3u]);
+        vec4 r1 = vec4(rows_arr[nonuniformEXT(rs)].data[rb + 4u], rows_arr[nonuniformEXT(rs)].data[rb + 5u], rows_arr[nonuniformEXT(rs)].data[rb + 6u], rows_arr[nonuniformEXT(rs)].data[rb + 7u]);
+        vec4 r2 = vec4(rows_arr[nonuniformEXT(rs)].data[rb + 8u], rows_arr[nonuniformEXT(rs)].data[rb + 9u], rows_arr[nonuniformEXT(rs)].data[rb + 10u], rows_arr[nonuniformEXT(rs)].data[rb + 11u]);
+        uint tint_u = floatBitsToUint(rows_arr[nonuniformEXT(rs)].data[rb + 12u]);
+        vec3 tint = vec3(float(tint_u & 255u), float((tint_u >> 8u) & 255u), float((tint_u >> 16u) & 255u)) * (1.0 / 255.0);
+        reflectance *= tint;
+        placement_id += inst;
+        p0 = vec4(dot(r0, p0), dot(r1, p0), dot(r2, p0), 1.0);
+        p1 = vec4(dot(r0, p1), dot(r1, p1), dot(r2, p1), 1.0);
+        p2 = vec4(dot(r0, p2), dot(r1, p2), dot(r2, p2), 1.0);
+        n0 = moved(r0, r1, r2, n0);
+        n1 = moved(r0, r1, r2, n1);
+        n2 = moved(r0, r1, r2, n2);
+    }
+
+    vec4 c0 = m.clip_from_mesh * p0;
+    vec4 c1 = m.clip_from_mesh * p1;
+    vec4 c2 = m.clip_from_mesh * p2;
+
+    // Homogeneous clip-space perspective-correct barycentrics (works even when
+    // one or two triangle vertices lie behind the near plane, c.w <= 0).
+    vec3 h0 = vec3(c0.x, c0.y, c0.w);
+    vec3 h1 = vec3(c1.x, c1.y, c1.w);
+    vec3 h2 = vec3(c2.x, c2.y, c2.w);
+    vec3 e0 = cross(h1, h2);
+    vec3 e1 = cross(h2, h0);
+    vec3 e2 = cross(h0, h1);
+
+    float rw = float(vf.dims.x);
+    float rh = float(vf.dims.y);
+    vec2 frag_xy = vec2(float(px) + 0.5, float(py) + 0.5);
+    vec3 ndc_h = vec3(frag_xy.x / rw * 2.0 - 1.0, frag_xy.y / rh * 2.0 - 1.0, 1.0);
+
+    vec3 u = vec3(dot(e0, ndc_h), dot(e1, ndc_h), dot(e2, ndc_h));
+    float u_sum = u.x + u.y + u.z;
+    float inv_sum = abs(u_sum) > 1e-20 ? (1.0 / u_sum) : 0.0;
+    vec3 lam = u * inv_sum;
+
+    vec3 r0 = vec3(dot(m.rel0, p0), dot(m.rel1, p0), dot(m.rel2, p0));
+    vec3 r1 = vec3(dot(m.rel0, p1), dot(m.rel1, p1), dot(m.rel2, p1));
+    vec3 r2 = vec3(dot(m.rel0, p2), dot(m.rel1, p2), dot(m.rel2, p2));
+    vec3 rel = r0 * lam.x + r1 * lam.y + r2 * lam.z;
+
+    vec3 facing = normalize(cross(r1 - r0, r2 - r0));
+    if (dot(facing, rel) > 0.0) {
+        facing = -facing;
+    }
+
+    vec3 l0 = norm_or_zero(moved(m.rel0, m.rel1, m.rel2, n0));
+    vec3 l1 = norm_or_zero(moved(m.rel0, m.rel1, m.rel2, n1));
+    vec3 l2 = norm_or_zero(moved(m.rel0, m.rel1, m.rel2, n2));
+    vec3 lit_n = l0 * lam.x + l1 * lam.y + l2 * lam.z;
+    float nlen = length(lit_n);
+    vec3 n = facing;
+    if (nlen > 0.5 && nlen < 2.0) {
+        n = lit_n / nlen;
+        if (dot(n, facing) < 0.0) {
+            n = -n;
+        }
+    }
+
+#if defined(CLASS_PLAIN) || defined(CLASS_FINISH)
+    vec2 uv0 = vec2(0.0);
+    vec2 uv1 = vec2(0.0);
+    vec2 uv2 = vec2(0.0);
+    if ((flags & 1u) != 0u) {
+        uv0 = vec2(vb_arr[nonuniformEXT(vb_slot)].data[b0 + 3u], vb_arr[nonuniformEXT(vb_slot)].data[b0 + 4u]);
+        uv1 = vec2(vb_arr[nonuniformEXT(vb_slot)].data[b1 + 3u], vb_arr[nonuniformEXT(vb_slot)].data[b1 + 4u]);
+        uv2 = vec2(vb_arr[nonuniformEXT(vb_slot)].data[b2 + 3u], vb_arr[nonuniformEXT(vb_slot)].data[b2 + 4u]);
+    }
+    vec2 st = uv0 * lam.x + uv1 * lam.y + uv2 * lam.z;
+#endif
+
+#ifdef CLASS_FINISH
+    vec3 du_dx = vec3(e0.x, e1.x, e2.x) * (2.0 / rw);
+    vec3 du_dy = vec3(e0.y, e1.y, e2.y) * (2.0 / rh);
+    vec3 dlam_dx = (du_dx - lam * (du_dx.x + du_dx.y + du_dx.z)) * inv_sum;
+    vec3 dlam_dy = (du_dy - lam * (du_dy.x + du_dy.y + du_dy.z)) * inv_sum;
+    vec2 sx = uv0 * dlam_dx.x + uv1 * dlam_dx.y + uv2 * dlam_dx.z;
+    vec2 sy = uv0 * dlam_dy.x + uv1 * dlam_dy.y + uv2 * dlam_dy.z;
+#endif
+
+    // Sun shadow (primary + cascades)
+    vec3 light = f.environment.rgb;
+    float cosine = dot(n, f.sun_direction.xyz);
+#if defined(CLASS_BARE) || defined(CLASS_FINISH)
+    float sunlit = 0.0;
+    if (f.sun_direction.w > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
+#else
+    if (f.sun_direction.w > 0.0 && cosine > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
+#endif
+        vec4 s = f.shadow_from_rel * vec4(rel + facing * f.shadow_bias.x, 1.0);
+        float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
+        float faded = clamp((length(rel) - f.shadow_bias.w) * f.shadow_bias.z, 0.0, 1.0);
+        float beyond = 1.0;
+        if (faded > 0.0) {
+            beyond = sun_beyond(rel, facing);
+        }
+        float lit_by_sun = mix(s.z - f.shadow_bias.y <= nearest ? 1.0 : 0.0, beyond, faded);
+#if defined(CLASS_BARE) || defined(CLASS_FINISH)
+        sunlit = lit_by_sun;
+#else
+        light += f.sun_irradiance.rgb * cosine * lit_by_sun;
+#endif
+    }
+
+#if defined(CLASS_PLAIN)
+    lamplight(light, rel, frag_xy, n, facing);
+    vec3 base_tex = vec3(1.0);
+    if ((flags & 8u) != 0u) {
+        base_tex = textureLod(tex_arr[nonuniformEXT(m.tex_slots0.x)], st, 0.0).rgb;
+    }
+    vec4 lit = vec4(reflectance * base_tex * light, 1.0);
+#elif defined(CLASS_BARE)
+    vec3 colour_here = reflectance;
+    float metallic = m.numbers.x;
+    float roughness = m.numbers.y;
+    vec3 to_eye = -normalize(rel);
+    vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb + m.emissive.rgb;
+    float nv = dot(n, to_eye);
+    if (nv > 0.0) {
+        float nl = dot(n, f.sun_direction.xyz);
+        if (sunlit > 0.0 && nl > 0.0) {
+            sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz, nl, nv) * f.sun_irradiance.rgb * (PI * sunlit);
+        }
+        lamplight(sent, rel, frag_xy, n, facing, colour_here, metallic, roughness, to_eye, nv);
+    }
+    vec4 lit = vec4(sent, 1.0);
+#else
+    vec3 colour_here = reflectance;
+    if (m.named.w > 0.0) {
+        colour_here *= levelled_bindless(m.tex_slots0.x, m.tex_slots1.y, st, sx, sy).rgb;
+    }
+    float metallic = m.numbers.x;
+    float roughness = m.numbers.y;
+    if (m.named.x > 0.0) {
+        vec4 measured = levelled_bindless(m.tex_slots0.y, m.tex_slots1.z, st, sx, sy);
+        metallic *= measured.b;
+        roughness *= measured.g;
+    }
+    if (m.emissive.w > 0.0) {
+        vec3 px_d = r0 * dlam_dx.x + r1 * dlam_dx.y + r2 * dlam_dx.z;
+        vec3 py_d = r0 * dlam_dy.x + r1 * dlam_dy.y + r2 * dlam_dy.z;
+        float udet = sx.x * sy.y - sy.x * sx.y;
+        vec3 along = (px_d * sy.y - py_d * sx.y) / udet;
+        vec3 down = (py_d * sx.x - px_d * sy.x) / udet;
+        float la = length(along);
+        float ld = length(down);
+        bool framed = la > 1e-18 && la < 1e18 && ld > 1e-18 && ld < 1e18
+            && min(la, ld) > 1e-2 * max(la, ld)
+            && length(cross(along, down)) > 1e-2 * la * ld;
+        vec3 t = along - n * dot(n, along);
+        float tl = length(t);
+        if (framed && tl > 1e-18 && tl < 1e18) {
+            t /= tl;
+            vec3 b = cross(n, t);
+            if (dot(b, down) > 0.0) {
+                b = -b;
+            }
+            vec3 bump = levelled_bindless(m.tex_slots0.z, m.tex_slots1.w, st, sx, sy).xyz * 2.0 - 1.0;
+            vec3 turned = t * (bump.x * m.numbers.z) + b * (bump.y * m.numbers.z) + n * bump.z;
+            float turned_len = length(turned);
+            if (turned_len > 1e-6 && turned_len < 1e6) {
+                n = turned / turned_len;
+            }
+        }
+    }
+    float open = 1.0;
+    if (m.named.y > 0.0) {
+        open = 1.0 + m.numbers.w * (levelled_bindless(m.tex_slots0.w, m.tex_sizes2.x, st, sx, sy).r - 1.0);
+    }
+    vec3 glowing = m.emissive.rgb;
+    if (m.named.z > 0.0) {
+        glowing *= levelled_bindless(m.tex_slots1.x, m.tex_sizes2.y, st, sx, sy).rgb;
+    }
+    vec3 to_eye = -normalize(rel);
+    vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open + glowing;
+    float nv = dot(n, to_eye);
+    if (nv > 0.0) {
+        float nl = dot(n, f.sun_direction.xyz);
+        if (sunlit > 0.0 && nl > 0.0) {
+            sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz, nl, nv) * f.sun_irradiance.rgb * (PI * sunlit);
+        }
+        lamplight(sent, rel, frag_xy, n, facing, colour_here, metallic, roughness, to_eye, nv);
+    }
+    vec4 lit = vec4(sent, 1.0);
+#endif
+
+    uint out_mask = vf.flags.x;
+    if ((out_mask & 1u) != 0u) {
+        imageStore(out_colour, coord, lit);
+    }
+    if ((out_mask & 2u) != 0u) {
+        vec4 shown_val = f.forward.w > 0.5 ? vec4(0.0) : encode_srgb(lit.rgb);
+        imageStore(out_shown, coord, shown_val);
+    }
+    if ((out_mask & 4u) != 0u) {
+        imageStore(out_pick, coord, uvec4(placement_id, floatBitsToUint(length(rel)), 0u, 0u));
+    }
+}

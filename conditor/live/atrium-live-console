@@ -1,0 +1,21 @@
+#!/bin/sh
+# The text consoles of the installer's stick, started by getty in place of
+# login: nobody signs in there. In text mode (boot menu, or no screen to draw
+# on) this is the installer; otherwise the installer has the screen, and this
+# waits behind it.
+tui() {
+	i=0
+	while [ ! -S /atrium/sockets/installer/conditord.sock ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+	/usr/local/bin/atrium-install-tui || return
+	echo 'Take the installer stick out, then press Enter to restart.'
+	read -r _ || return
+	/sbin/shutdown -r now
+	# It goes on in the background, and would be hung up with a session that ended.
+	sleep 300
+}
+if [ "$(kenv -q conditor.mode)" = tui ] || [ ! -c /dev/atrium-bootfb0 ]; then
+	tui
+fi
+echo
+echo 'Atrium installer. Press Enter for the text installer.'
+read -r _ && tui

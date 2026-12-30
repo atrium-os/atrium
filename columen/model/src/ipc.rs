@@ -84,6 +84,7 @@ impl Kinds {
             Kind::Device => 1 << 14,
             Kind::IrqControl => 1 << 15,
             Kind::IrqHandler => 1 << 16,
+            Kind::IoPorts => 1 << 17,
         }
     }
 

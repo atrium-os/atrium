@@ -23,7 +23,9 @@ use crate::bluetooth::{self as bt, BtPage};
 use vinculum_control::Prompt;
 use crate::devices::{self, DevPage, Group, Row};
 use crate::display::{self as disp, DispPage, Place};
-use crate::game_mode::{with_game_mode, AppGameModePolicy, GameModePage};
+use crate::game_mode::{
+    with_game_mode, AppGameModePolicy, GameModePage, QualityBias, TargetSmoothness,
+};
 use crate::power::{
     with_power, PostureChoice, PowerAction, PowerPage, DIM_PCT_PRESETS, DIM_PRESETS,
     DISPLAY_OFF_PRESETS, LOCK_PRESETS, NORMAL_PCT_PRESETS, SUSPEND_PRESETS, u64_preset_options,
@@ -2023,6 +2025,51 @@ impl CuriaView {
                 with_game_mode(&pg, GameModePage::toggle_performance_hud);
             });
             y += opt_h + em(14.0);
+
+            // Graphics quality & smoothness card (native-graphics-compute-stack.md §5).
+            text(ctx, 0.0, y + em(10.0), "Graphics quality & smoothness", type_size::SM, Weight::Semibold, t.text_secondary());
+            y += em(28.0);
+            let gfx_h = em(156.0);
+            card(ctx, 0.0, y, pw, gfx_h);
+            let mut cy = y + em(14.0);
+
+            text(ctx, pad, cy + em(11.0), "Target smoothness", type_size::SM, Weight::Medium, t.text_primary());
+            text(ctx, pad, cy + em(28.0), "Guides dynamic resolution scaling and VRR pacing across 3D apps.", type_size::XS, Weight::Regular, t.text_secondary());
+            let sm_labels: Vec<String> = TargetSmoothness::ALL.iter().map(|s| s.label().to_string()).collect();
+            let pg = self.game_mode.clone();
+            segmented_row(
+                ctx,
+                pad,
+                cy + em(38.0),
+                (pw - 2.0 * pad).max(em(240.0)),
+                sm_labels,
+                gm.target_smoothness.index(),
+                move |idx| {
+                    let choice = TargetSmoothness::from_index(idx);
+                    with_game_mode(&pg, |p| p.set_target_smoothness(choice));
+                },
+            );
+            cy += em(74.0);
+            rect(ctx, pad, cy, pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+            cy += em(10.0);
+
+            text(ctx, pad, cy + em(11.0), "Quality bias", type_size::SM, Weight::Medium, t.text_primary());
+            text(ctx, pad, cy + em(28.0), "Balances sharpness vs frame pacing; Fixed locks 100% native scale.", type_size::XS, Weight::Regular, t.text_secondary());
+            let qb_labels: Vec<String> = QualityBias::ALL.iter().map(|b| b.label().to_string()).collect();
+            let pg = self.game_mode.clone();
+            segmented_row(
+                ctx,
+                pad,
+                cy + em(38.0),
+                (pw - 2.0 * pad).max(em(240.0)),
+                qb_labels,
+                gm.quality_bias.index(),
+                move |idx| {
+                    let choice = QualityBias::from_index(idx);
+                    with_game_mode(&pg, |p| p.set_quality_bias(choice));
+                },
+            );
+            y += gfx_h + em(14.0);
 
             // Background I/O & network shaping card.
             text(ctx, 0.0, y + em(10.0), "Background contention controls", type_size::SM, Weight::Semibold, t.text_secondary());

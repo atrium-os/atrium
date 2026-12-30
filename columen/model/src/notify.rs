@@ -81,25 +81,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .map(|(t, _)| t)
     }
 
-    /// The capability a waiter named, found again now: it must still
-    /// name the notification and carry the read right.
-    /// The capability by which the thread a notification holds waits
-    /// there: its own wait's, or the one it listens by while it
-    /// receives at an endpoint.
-    pub(crate) fn waits_by(&self, thread: ObjId) -> Result<Named, Error> {
-        match self.obj(thread)?.wait {
-            Some(
-                Wait::Notified { at, .. }
-                | Wait::Receiving {
-                    also: Some((_, at)),
-                    ..
-                },
-            ) => Ok(at),
-            _ => Err(Error::Internal),
-        }
-    }
-
-    pub(crate) fn waiter_fit(&self, at: Named, notification: ObjId) -> Result<(), Error> {
+    /// Whether the thread a notification holds can still be served: the
+    /// capability it named for its wait, found again now, must still
+    /// name the notification and carry the read right. One that listens
+    /// while it receives at an endpoint has a capability of its own,
+    /// and listens no longer than it has it.
+    pub(crate) fn waiter_fit(&self, thread: ObjId, notification: ObjId) -> Result<(), Error> {
+        let at = match self.obj(thread)?.wait {
+            Some(Wait::Notified { at, .. }) => at,
+            Some(Wait::Receiving { also: Some(_), .. }) => return Ok(()),
+            _ => return Err(Error::Internal),
+        };
         let slot = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
         let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Notification {
@@ -146,11 +138,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Ok(Signalled::Kept);
         };
         let t = *self.obj(thread)?;
-        let at = self.waits_by(thread)?;
         if t.born != born {
             return Err(Error::Internal);
         }
-        if let Err(why) = self.waiter_fit(at, notification) {
+        if let Err(why) = self.waiter_fit(thread, notification) {
             self.cancel_wait(thread, why)?;
             self.obj_mut(notification)?.signalled |= bits;
             return Ok(Signalled::SentAway(thread));
@@ -264,8 +255,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // a signal: one that can no longer be served does not keep
         // the place (review finding C-N-1).
         if let Some((held, _)) = n.holds {
-            let theirs = self.waits_by(held)?;
-            match self.waiter_fit(theirs, cap.obj) {
+            match self.waiter_fit(held, cap.obj) {
                 Ok(()) => return Err(Error::AlreadyBound),
                 Err(why) => self.cancel_wait(held, why)?,
             }

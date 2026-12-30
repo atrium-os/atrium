@@ -26,7 +26,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -120,31 +120,76 @@ fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
 /// would silently change every app's identity and invalidate every licence
 /// bound to it — both are for a human to look at, not for this to paper over.
 pub fn load_or_create_secret(path: &Path) -> io::Result<[u8; 32]> {
+    load_or_create_owned(path, 0)
+}
+
+/// As above, for a file that `owner` must own.
+fn load_or_create_owned(path: &Path, owner: u32) -> io::Result<[u8; 32]> {
     match std::fs::File::open(path) {
         Ok(mut f) => {
             let md = f.metadata()?;
-            if md.len() != 32 || md.uid() != 0 || md.permissions().mode() & 0o077 != 0 {
+            if md.len() != 32 || md.uid() != owner || md.permissions().mode() & 0o077 != 0 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                    "{} must be 32 bytes, owned by root, mode 0600 (is {} bytes, uid {}, mode {:o})",
+                    "{} must be 32 bytes, owned by uid {owner}, mode 0600 (is {} bytes, uid {}, mode {:o})",
                     path.display(), md.len(), md.uid(), md.permissions().mode() & 0o777)));
             }
             let mut s = [0u8; 32];
             f.read_exact(&mut s)?;
+            clear_unplaced(path);
             Ok(s)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
             let mut s = [0u8; 32];
             fill_random(&mut s);
-            // create_new: two first-launches racing must not both write — the
-            // loser re-reads the winner's secret.
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
-                Ok(mut f) => { f.write_all(&s)?; f.sync_all()?; Ok(s) }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => load_or_create_secret(path),
+            // The secret appears under its name whole or not at all: a second
+            // first launch, or a machine that lost power here, must never find
+            // part of one. Whoever links first wins; the others read theirs.
+            let fresh = unplaced_name(path);
+            let placed = place_whole(&fresh, path, &s);
+            let _ = std::fs::remove_file(&fresh);
+            match placed {
+                Ok(()) => Ok(s),
+                // Another launch was first. It, or one after it, may have
+                // cleared this one's file before it could be linked.
+                Err(_) if path.exists() => load_or_create_owned(path, owner),
                 Err(e) => Err(e),
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Write `secret` to `fresh`, a name nobody else uses, and give the finished
+/// file the name `path`. `AlreadyExists` when `path` is taken.
+fn place_whole(fresh: &Path, path: &Path, secret: &[u8; 32]) -> io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(fresh)?;
+    f.write_all(secret)?;
+    f.sync_all()?;
+    std::fs::hard_link(fresh, path)?;
+    match path.parent() {
+        Some(dir) => std::fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+/// `NAME.<16 hex>.new`, beside `path`.
+fn unplaced_name(path: &Path) -> PathBuf {
+    let mut name = [0u8; 8];
+    fill_random(&mut name);
+    path.with_extension(format!("{:016x}.new", u64::from_ne_bytes(name)))
+}
+
+/// Remove secrets that a launch cut short wrote and never placed. Only once
+/// `path` is there: until then such a file may be the one about to become it.
+fn clear_unplaced(path: &Path) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else { return };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let middle = name.to_str().and_then(|n| n.strip_prefix(stem)?.strip_prefix('.')?.strip_suffix(".new"));
+        if middle.is_some_and(|m| m.len() == 16 && m.bytes().all(|b| b.is_ascii_hexdigit())) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -263,6 +308,39 @@ mod tests {
         std::fs::write(&p, [1u8; 32]).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_or_create_secret(&p).is_err());
+    }
+
+    #[test]
+    fn first_launches_at_once_all_get_one_whole_secret() {
+        let dir = std::env::temp_dir().join(format!("host-identity-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: geteuid takes nothing and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        for round in 0..200 {
+            let path = dir.join(format!("{round}.key"));
+            let start = std::sync::Barrier::new(4);
+            let got: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| { start.wait(); load_or_create_owned(&path, me) })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let kept = std::fs::read(&path).unwrap();
+            for g in got {
+                assert_eq!(g.unwrap_or_else(|e| panic!("round {round}: {e}"))[..], kept[..]);
+            }
+        }
+        let left = std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().path().extension().unwrap() == "new").count();
+        assert_eq!(left, 0);
+
+        // What a launch cut short left behind goes at the next one; a file
+        // that is not such a leftover stays.
+        let key = dir.join("0.key");
+        let (old, other) = (dir.join("0.0123456789abcdef.new"), dir.join("0.notes.new"));
+        std::fs::write(&old, [7; 32]).unwrap();
+        std::fs::write(&other, "").unwrap();
+        load_or_create_owned(&key, me).unwrap();
+        assert!(!old.exists() && other.exists() && key.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

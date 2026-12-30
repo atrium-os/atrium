@@ -119,6 +119,7 @@ fn pack_app_creates_least_privilege_bundle_for_gui_and_cli() {
     .unwrap();
 
     assert_eq!(gui_manifest.capabilities.graphics.as_deref(), Some("fresco"));
+    assert!(gui_manifest.capabilities.status_item.is_none(), "a menu in the bar is asked for (--bar-menu)");
     assert!(gui_manifest.capabilities.network.is_none());
     assert!(gui_manifest.capabilities.filesystem.is_none());
     assert_eq!(gui_manifest.shared_runtimes.len(), 1);
@@ -544,10 +545,10 @@ fn a_native_lane_bundle_asks_for_the_windows_class_and_keeps_the_shared_runtime(
     assert!(shared.contains("syscalls = \"app\"") && shared.contains("[[shared-runtime]]"));
     assert_eq!(shared, peregrinus_pack::render_app_atrium_toml(&win).unwrap());
     // The native lane: the windows class, and the shared runtime as usual.
-    let native = render_app_atrium_toml_with(&win, &Extras { link: RuntimeLink::SharedNative, system_fonts: false, start_programs_mb: None, network: peregrinus_pack::Network::None }).unwrap();
+    let native = render_app_atrium_toml_with(&win, &Extras { link: RuntimeLink::SharedNative, ..Extras::default() }).unwrap();
     assert!(native.contains("syscalls = \"windows\"") && native.contains("[[shared-runtime]]"), "{native}");
     assert_eq!(native.replace("syscalls = \"windows\"", "syscalls = \"app\""), shared);
-    assert!(render_app_atrium_toml_with(&spec(Target::LinuxX86_64, IsolationMode::InProcess), &Extras { link: RuntimeLink::SharedNative, system_fonts: false, start_programs_mb: None, network: peregrinus_pack::Network::None }).is_err());
+    assert!(render_app_atrium_toml_with(&spec(Target::LinuxX86_64, IsolationMode::InProcess), &Extras { link: RuntimeLink::SharedNative, ..Extras::default() }).is_err());
 }
 
 #[test]
@@ -571,12 +572,14 @@ fn system_fonts_adds_the_read_only_font_library_and_nothing_else() {
         archive_out: None,
         signing_key_pem: None,
     };
-    let plain = Extras { link: RuntimeLink::SharedNative, system_fonts: false, start_programs_mb: None, network: peregrinus_pack::Network::None };
+    let plain = Extras { link: RuntimeLink::SharedNative, ..Extras::default() };
     // The network capability is written as asked, next to the Windows class the manifest names.
     let win_spec = spec(Mode::Gui);
     let net = render_app_atrium_toml_with(&win_spec, &Extras { network: peregrinus_pack::Network::Loopback, ..plain }).unwrap();
     assert!(net.contains("syscalls = \"windows\"\nnetwork = \"loopback\"\n"), "{net}");
     assert!(!render_app_atrium_toml_with(&win_spec, &plain).unwrap().contains("network"));
+    let bar = render_app_atrium_toml_with(&win_spec, &Extras { bar_menu: true, ..plain }).unwrap();
+    assert!(bar.contains("\nstatus-item = true\n"), "{bar}");
     let fonts = Extras { system_fonts: true, ..plain };
     let without = render_app_atrium_toml_with(&spec(Mode::Gui), &plain).unwrap();
     let with = render_app_atrium_toml_with(&spec(Mode::Gui), &fonts).unwrap();

@@ -924,10 +924,30 @@ impl Capabilities {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuPreferenceCap {
+    Auto,
+    HighPerformance,
+    LowPower,
+}
+
+impl GpuPreferenceCap {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HighPerformance => "high-performance",
+            Self::LowPower => "low-power",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuCaps {
     pub access: bool,
+    #[serde(default)]
+    pub preference: Option<GpuPreferenceCap>,
 }
 
 /// `[capabilities] input.*` (fresco-capabilities.md §3). Underscored as
@@ -1285,6 +1305,7 @@ mod merge_tests {
         assert_eq!(caps("syscalls = \"gpu-client\"").restricted(), vec!["syscalls = gpu-client"]);
         assert_eq!(caps("syscalls = \"gpu-device-executor\"").restricted(), vec!["syscalls = gpu-device-executor"]);
         assert!(caps("syscalls = \"renderer\"").restricted().is_empty());
+        assert!(caps("syscalls = \"shader-compiler\"").restricted().is_empty());
     }
 
     #[test]
@@ -1410,6 +1431,20 @@ floor = "256M"
         assert!(toml::from_str::<crate::Capabilities>("gpu.scanout = true").is_err());
         let caps: crate::Capabilities = toml::from_str("gpu.access = true").unwrap();
         assert!(caps.gpu.unwrap().access);
+        assert_eq!(caps.gpu.unwrap().preference, None);
+
+        let hp: crate::Capabilities =
+            toml::from_str("gpu.access = true\ngpu.preference = \"high-performance\"").unwrap();
+        assert_eq!(
+            hp.gpu.unwrap().preference.map(|p| p.as_str()),
+            Some("high-performance")
+        );
+        assert!(
+            toml::from_str::<crate::Capabilities>(
+                "gpu.access = true\ngpu.preference = \"warp-speed\""
+            )
+            .is_err()
+        );
     }
 
     const GAME: &str = r#"

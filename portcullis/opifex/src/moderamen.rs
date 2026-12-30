@@ -9,7 +9,7 @@
 //! Security updates (KLP live patches, OS updates, revoked-key notices, and
 //! `updates = "required"` packages) may be deferred at most `24 h` (`86_400 s`).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,9 +17,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_SOCK: &str = "/var/run/atrium/moderamen-status/moderamend-status.sock";
+pub const GPU_BROKER_STATUS_SOCK: &str = "/var/run/atrium/gpu-broker-status/status.sock";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_millis(500);
 pub const MAX_SECURITY_DEFERRAL_SECS: u64 = 24 * 60 * 60;
+
+const AGBP_MAGIC: [u8; 4] = *b"AGBP";
+const AGBP_VERSION: u16 = 1;
+const AGBP_OP_GET_STATUS: u16 = 0x0401;
+const AGBP_OP_STATUS_EVENT: u16 = 0x0403;
+const AGBP_HEADER_LEN: usize = 12;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusSnapshot {
@@ -31,6 +38,12 @@ pub struct StatusSnapshot {
     pub game_jail: Option<(String, u64)>,
     #[serde(default)]
     pub worker_jails: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GpuBrokerStatusEvent {
+    #[serde(default)]
+    compile_paused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +60,13 @@ pub fn status_sock_path() -> PathBuf {
     match std::env::var("MODERAMEN_STATUS_SOCK") {
         Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
         _ => PathBuf::from(STATUS_SOCK),
+    }
+}
+
+pub fn gpu_broker_status_sock_path() -> PathBuf {
+    match std::env::var("GPU_BROKER_STATUS_SOCK") {
+        Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(GPU_BROKER_STATUS_SOCK),
     }
 }
 
@@ -75,9 +95,52 @@ pub fn is_game_mode_active_at(sock: &Path) -> bool {
     serde_json::from_slice::<StatusSnapshot>(&body).is_ok_and(|snap| snap.active)
 }
 
-/// Query [`status_sock_path`] using [`is_game_mode_active_at`].
+/// Send `AGBP` v1 `OP_GET_STATUS` (`0x0401`) and read one `OP_STATUS_EVENT`
+/// (`0x0403`) frame from `gpu-brokerd`'s `status.sock`
+/// (`docs/spec/gpu-brokerd.md` §5.2, §6.1), failing open (`false`) on
+/// `ECONNREFUSED`, `ENOENT`, `EOF`, timeout, bad magic/version, oversize
+/// frame, or malformed JSON.
+pub fn is_gpu_compile_paused_at(sock: &Path) -> bool {
+    let mut stream = match UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut req = [0u8; AGBP_HEADER_LEN];
+    req[0..4].copy_from_slice(&AGBP_MAGIC);
+    req[4..6].copy_from_slice(&AGBP_VERSION.to_le_bytes());
+    req[6..8].copy_from_slice(&AGBP_OP_GET_STATUS.to_le_bytes());
+    req[8..12].copy_from_slice(&0u32.to_le_bytes());
+    if stream.write_all(&req).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; AGBP_HEADER_LEN];
+    if stream.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if hdr[0..4] != AGBP_MAGIC {
+        return false;
+    }
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let op = u16::from_le_bytes([hdr[6], hdr[7]]);
+    let len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if ver != AGBP_VERSION || op != AGBP_OP_STATUS_EVENT || len == 0 || len > MAX_FRAME_BYTES {
+        return false;
+    }
+    let mut body = vec![0u8; len];
+    if stream.read_exact(&mut body).is_err() {
+        return false;
+    }
+    serde_json::from_slice::<GpuBrokerStatusEvent>(&body).is_ok_and(|ev| ev.compile_paused)
+}
+
+/// Query [`status_sock_path`] and [`gpu_broker_status_sock_path`], returning
+/// `true` if either Game Mode is active or `gpu-brokerd` requests cooperative
+/// deferral of background AOT shader/package builds (both strictly fail-open).
 pub fn is_game_mode_active() -> bool {
     is_game_mode_active_at(&status_sock_path())
+        || is_gpu_compile_paused_at(&gpu_broker_status_sock_path())
 }
 
 /// Compute whether background non-security work and security updates should be
@@ -250,6 +313,57 @@ mod tests {
         let missing = should_defer_unattended_tick(&dir.join("missing.sock"), Some(now - 10), now);
         assert!(!missing.defer_non_security && !missing.defer_security);
         assert_eq!(missing.new_security_deferred_since, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_broker_status_honors_compile_paused_and_fails_open() {
+        let dir = temp_dir_case("gpu-broker-status");
+        assert!(!is_gpu_compile_paused_at(&dir.join("missing.sock")));
+
+        let send_agbp = |sock: &Path, op: u16, body: Option<&[u8]>| {
+            let listener = UnixListener::bind(sock).expect("bind agbp test sock");
+            let data = body.map(|b| b.to_vec());
+            std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let mut req_hdr = [0u8; AGBP_HEADER_LEN];
+                conn.read_exact(&mut req_hdr).expect("read OP_GET_STATUS");
+                assert_eq!(&req_hdr[0..4], &AGBP_MAGIC);
+                assert_eq!(u16::from_le_bytes([req_hdr[4], req_hdr[5]]), AGBP_VERSION);
+                assert_eq!(u16::from_le_bytes([req_hdr[6], req_hdr[7]]), AGBP_OP_GET_STATUS);
+                if let Some(b) = data {
+                    let mut hdr = [0u8; AGBP_HEADER_LEN];
+                    hdr[0..4].copy_from_slice(&AGBP_MAGIC);
+                    hdr[4..6].copy_from_slice(&AGBP_VERSION.to_le_bytes());
+                    hdr[6..8].copy_from_slice(&op.to_le_bytes());
+                    hdr[8..12].copy_from_slice(&(b.len() as u32).to_le_bytes());
+                    let _ = conn.write_all(&hdr);
+                    let _ = conn.write_all(&b);
+                    let _ = conn.flush();
+                }
+            })
+        };
+
+        let on = dir.join("on.sock");
+        let h = send_agbp(&on, AGBP_OP_STATUS_EVENT, Some(br#"{"compile_paused":true}"#));
+        assert!(is_gpu_compile_paused_at(&on));
+        h.join().unwrap();
+
+        let off = dir.join("off.sock");
+        let h = send_agbp(&off, AGBP_OP_STATUS_EVENT, Some(br#"{"compile_paused":false}"#));
+        assert!(!is_gpu_compile_paused_at(&off));
+        h.join().unwrap();
+
+        let eof = dir.join("eof.sock");
+        let h = send_agbp(&eof, AGBP_OP_STATUS_EVENT, None);
+        assert!(!is_gpu_compile_paused_at(&eof));
+        h.join().unwrap();
+
+        let wrong_op = dir.join("wrong_op.sock");
+        let h = send_agbp(&wrong_op, 0x9999, Some(br#"{"compile_paused":true}"#));
+        assert!(!is_gpu_compile_paused_at(&wrong_op));
+        h.join().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -92,22 +92,14 @@ fn a_method_number_holds_its_object_type() {
         .iter()
         .filter(|t| !with_methods.contains(*t))
         .collect();
-    assert_eq!(
-        without,
-        [
-            &ObjectType::Endpoint,
-            &ObjectType::Notification,
-            // A device is named in a DMA domain's methods.
-            &ObjectType::Device
-        ]
-    );
+    assert_eq!(without, [&ObjectType::Endpoint, &ObjectType::Notification,]);
 }
 
 #[test]
 fn object_types_split_into_made_and_control() {
     let control: Vec<_> = ObjectType::ALL.iter().filter(|t| t.is_control()).collect();
-    assert_eq!(control.len(), 7);
-    assert_eq!(ObjectType::ALL.len(), 20);
+    assert_eq!(control.len(), 8);
+    assert_eq!(ObjectType::ALL.len(), 21);
     // Nothing that stands for hardware or for authority is made from
     // memory alone (review findings C4-1, C14-1). The match has no
     // wildcard: a new object type must be put on one side here.
@@ -131,6 +123,7 @@ fn object_types_split_into_made_and_control() {
             | ObjectType::ExecGrant
             | ObjectType::IommuControl
             | ObjectType::IrqControl
+            | ObjectType::IoPorts
             | ObjectType::SchedControl => false,
         };
         assert_eq!(t.retypable(), memory_only, "{t:?}");

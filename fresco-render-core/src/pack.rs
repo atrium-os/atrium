@@ -5,14 +5,14 @@
 
 use std::collections::HashMap;
 
-use fresco_protocol::{PathParams, RectParams, TextureParams, TextureXfParams};
+use fresco_protocol::{PathParams, RectParams, TextureParams, TexturePerspParams, TextureXfParams};
 use fresco_scene_server::command::envelope_frontend::EnvelopeFrontend;
 use fresco_vulkan::{
     GlyphInstance, GlyphRunBatch, GlyphRunNode, PathNode, SceneNode, TextureBatch, TextureNode, UploadRequest,
 };
 
 /// One window's scene for a frame, in the window's own coordinates.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WindowFrame {
     pub id: u32,
     /// Screen position of the window's (0, 0).
@@ -30,18 +30,21 @@ pub struct WindowFrame {
     pub batches: Vec<TextureBatch>,
     /// Transformed textured quads (`ATRIUM_CORE_TEXTURE_XF`).
     pub texture_xfs: Vec<TextureXfParams>,
+    /// Projective textured quads (`ATRIUM_CORE_TEXTURE_PERSP`).
+    pub texture_persps: Vec<TexturePerspParams>,
     pub glyph_batches: Vec<GlyphRunBatch>,
     /// Filled paths, in node id order (drawn after `paths`).
     pub fills: Vec<fresco_compute::fill::Fill>,
     /// The node id of each of `fills`, for reporting drops.
     pub fill_ids: Vec<u32>,
     /// The node ids of `rects`, `paths`, each batch's nodes, `texture_xfs`,
-    /// and each glyph batch's runs, for reporting drops (empty when there are
-    /// none to report, as for the chrome).
+    /// `texture_persps`, and each glyph batch's runs, for reporting drops
+    /// (empty when there are none to report, as for the chrome).
     pub rect_ids: Vec<u32>,
     pub path_ids: Vec<u32>,
     pub quad_ids: Vec<Vec<u32>>,
     pub texture_xf_ids: Vec<u32>,
+    pub texture_persp_ids: Vec<u32>,
     pub run_ids: Vec<Vec<u32>>,
     /// The window uses groups (fresco-scene-groups.md): draw these, in this
     /// order, instead of by kind. Indices are into the vectors above, and
@@ -458,7 +461,8 @@ impl SceneState {
         };
         // The frame's batch of each of the scene's (a batch whose slot is
         // gone is left out).
-        let (mut quad_of, mut xf_of, mut run_of) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut quad_of, mut xf_of, mut persp_of, mut run_of) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (i, b) in f.batches.iter().enumerate() {
             let Some(texture) = tex_index(b.slot_id, &mut scene) else { continue };
             quad_of.push(i);
@@ -476,6 +480,18 @@ impl SceneState {
                 transform: p.transform,
                 w: p.w,
                 h: p.h,
+                uv_rect: p.uv_rect,
+                opacity: p.opacity,
+                clip: p.clip,
+            });
+        }
+        let mut texture_persps = Vec::with_capacity(f.texture_persps.len());
+        for (i, p) in f.texture_persps.iter().enumerate() {
+            let Some(texture) = tex_index(p.slot_id, &mut scene) else { continue };
+            persp_of.push(i);
+            texture_persps.push(fc::TexturePersp {
+                texture,
+                homography: p.homography,
                 uv_rect: p.uv_rect,
                 opacity: p.opacity,
                 clip: p.clip,
@@ -500,7 +516,7 @@ impl SceneState {
         }
         let (mut frame, drops) = {
             let mut cache = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-            fc::Frame::pack_cached_with_texture_xfs(&scene, &texture_xfs, width, height, width, Some(&mut cache))
+            fc::Frame::pack_cached_with_textures(&scene, &texture_xfs, &texture_persps, width, height, width, Some(&mut cache))
         };
         // Window 0 is the screen's background; every other window's
         // surface is transparent where the window draws nothing.
@@ -514,6 +530,7 @@ impl SceneState {
                 fc::Node::Fill(i) => f.fill_ids.get(i).copied(),
                 fc::Node::Quad(b, q) => f.quad_ids.get(*quad_of.get(b)?)?.get(q).copied(),
                 fc::Node::TextureXf(i) => f.texture_xf_ids.get(*xf_of.get(i)?).copied(),
+                fc::Node::TexturePersp(i) => f.texture_persp_ids.get(*persp_of.get(i)?).copied(),
                 fc::Node::Run(b, r) => f.run_ids.get(*run_of.get(b)?)?.get(r).copied(),
                 fc::Node::PushMask(i) => f.fill_ids.get(i).copied(),
                 fc::Node::Push(_) | fc::Node::Pop => None,
@@ -620,6 +637,12 @@ fn window_frame_as(fe: &EnvelopeFrontend, id: u32, pos: (f32, f32), size: (f32, 
         w.texture_xf_ids.push(*id);
         w.texture_xfs.push(state.texture_xf_nodes[id]);
     }
+    let mut tex_persp_ids: Vec<&u32> = state.texture_persp_nodes.keys().collect();
+    tex_persp_ids.sort_unstable();
+    for id in tex_persp_ids {
+        w.texture_persp_ids.push(*id);
+        w.texture_persps.push(state.texture_persp_nodes[id]);
+    }
     /* glyph_run nodes grouped by atlas slot. Each batch's `glyphs`
      * vector concatenates all runs in slot, with each node's
      * meta[1] (glyph_offset) pointing at this batch's slice. */
@@ -718,6 +741,12 @@ impl SceneState {
                         hash_ser(h, p);
                     }
                 }
+                Node::TexturePersp(i) => {
+                    if let Some(p) = f.texture_persps.get(i) {
+                        (3u8, p.slot_id, self.gens.get(&p.slot_id)).hash(h);
+                        hash_ser(h, p);
+                    }
+                }
                 Node::Run(b, r) => {
                     if let Some(batch) = f.glyph_batches.get(b) {
                         (batch.atlas_slot_id, self.gens.get(&batch.atlas_slot_id)).hash(h);
@@ -754,6 +783,10 @@ impl SceneState {
                     h.write(raw(&b.nodes));
                 }
                 for p in &f.texture_xfs {
+                    (p.slot_id, self.gens.get(&p.slot_id)).hash(&mut h);
+                    hash_ser(&mut h, p);
+                }
+                for p in &f.texture_persps {
                     (p.slot_id, self.gens.get(&p.slot_id)).hash(&mut h);
                     hash_ser(&mut h, p);
                 }
@@ -844,15 +877,17 @@ impl SceneState {
         // Only the batches these items draw: a texture packed is copied and
         // hashed whole, so a sprite or the window under one would otherwise
         // pay for every image and glyph atlas of the window.
-        let (mut quads, mut xfs, mut runs) = (
+        let (mut quads, mut xfs, mut persps, mut runs) = (
             vec![false; f.batches.len()],
             vec![false; f.texture_xfs.len()],
+            vec![false; f.texture_persps.len()],
             vec![false; f.glyph_batches.len()],
         );
         for o in order {
             match o.item {
                 fc::Node::Quad(b, _) if b < quads.len() => quads[b] = true,
                 fc::Node::TextureXf(i) if i < xfs.len() => xfs[i] = true,
+                fc::Node::TexturePersp(i) if i < persps.len() => persps[i] = true,
                 fc::Node::Run(b, _) if b < runs.len() => runs[b] = true,
                 _ => {}
             }
@@ -886,6 +921,24 @@ impl SceneState {
                     clip: p.clip,
                 });
                 packed_xfs.len() - 1
+            }));
+        }
+        let mut packed_persps = Vec::new();
+        let mut persp_remap = Vec::with_capacity(f.texture_persps.len());
+        for (p, used) in f.texture_persps.iter().zip(&persps) {
+            if !used {
+                persp_remap.push(None);
+                continue;
+            }
+            persp_remap.push(tex_index(p.slot_id, &mut scene).map(|texture| {
+                packed_persps.push(fc::TexturePersp {
+                    texture,
+                    homography: p.homography,
+                    uv_rect: p.uv_rect,
+                    opacity: p.opacity,
+                    clip: p.clip,
+                });
+                packed_persps.len() - 1
             }));
         }
         let mut glyph_remap = Vec::with_capacity(f.glyph_batches.len());
@@ -925,6 +978,10 @@ impl SceneState {
                     Some(i) => fc::Node::TextureXf(i),
                     None => continue,
                 },
+                fc::Node::TexturePersp(i) => match persp_remap.get(i).copied().flatten() {
+                    Some(i) => fc::Node::TexturePersp(i),
+                    None => continue,
+                },
                 fc::Node::Run(b, r) => match glyph_remap.get(b).copied().flatten() {
                     Some(b) => fc::Node::Run(b, r),
                     None => continue,
@@ -936,7 +993,7 @@ impl SceneState {
         }
         let (mut frame, drops) = {
             let mut cache = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-            fc::Frame::pack_ordered_with_texture_xfs(&scene, &packed_xfs, &placed, width, height, width, Some(&mut cache))
+            fc::Frame::pack_ordered_with_textures(&scene, &packed_xfs, &packed_persps, &placed, width, height, width, Some(&mut cache))
         };
         if f.id != 0 {
             frame.header.clear = fc::TRANSPARENT;
@@ -1052,6 +1109,28 @@ fn grouped_frame_but(
             });
             w.texture_xf_ids.push(id);
             Item::TextureXf(w.texture_xfs.len() - 1)
+        } else if let Some(p) = state.texture_persp_nodes.get(&id) {
+            let h = p.homography.map(f64::from);
+            let (s, tx, ty) = (x.s, x.tx, x.ty);
+            w.texture_persps.push(TexturePerspParams {
+                slot_id: p.slot_id,
+                homography: [
+                    (s * h[0] + tx * h[6]) as f32,
+                    (s * h[1] + tx * h[7]) as f32,
+                    (s * h[2] + tx * h[8]) as f32,
+                    (s * h[3] + ty * h[6]) as f32,
+                    (s * h[4] + ty * h[7]) as f32,
+                    (s * h[5] + ty * h[8]) as f32,
+                    p.homography[6],
+                    p.homography[7],
+                    p.homography[8],
+                ],
+                uv_rect: p.uv_rect,
+                opacity: (p.opacity * op).clamp(0.0, 1.0),
+                clip: meet(p.clip.map(|c| x.rect(c)), clip),
+            });
+            w.texture_persp_ids.push(id);
+            Item::TexturePersp(w.texture_persps.len() - 1)
         } else if let Some(p) = state.glyph_run_nodes.get(&id) {
             // Glyphs are atlas bitmaps at the size they were shaped: a run
             // moves with its group but does not scale (§3 step 1); its own
@@ -1091,6 +1170,7 @@ fn grouped_frame_but(
     for id in sorted(state.fill_nodes.keys().chain(state.mesh_views.keys()).filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.texture_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.texture_xf_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
+    for id in sorted(state.texture_persp_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
     for id in sorted(state.glyph_run_nodes.keys().filter(|i| unplaced(i)).collect()) { emit(w, &mut order, id, Xf::ID, 1.0, None); }
 
     // The tree. Children of each parent (None = root), by (order, id).
@@ -1455,6 +1535,9 @@ fn viewport(
                 } else if let Some(p) = state.texture_xf_nodes.get(&k) {
                     hash_ser(&mut h, p);
                     slots.push(p.slot_id);
+                } else if let Some(p) = state.texture_persp_nodes.get(&k) {
+                    hash_ser(&mut h, p);
+                    slots.push(p.slot_id);
                 } else if let Some(p) = state.glyph_run_nodes.get(&k) {
                     hash_ser(&mut h, p);
                     hash_ser(&mut h, &state.glyph_turns.get(&k));
@@ -1537,6 +1620,29 @@ fn item_box(w: &WindowFrame, item: fresco_compute::Node) -> Option<[f32; 4]> {
                 let (px, py) = (a * cx + c * cy + e, b * cx + d * cy + f);
                 bx = [bx[0].min(px), bx[1].min(py), bx[2].max(px), bx[3].max(py)];
             }
+            match p.clip {
+                Some(cl) => [bx[0].max(cl[0]), bx[1].max(cl[1]), bx[2].min(cl[2]), bx[3].min(cl[3])],
+                None => bx,
+            }
+        }
+        Node::TexturePersp(i) => {
+            let p = w.texture_persps.get(i)?;
+            let h = p.homography;
+            let mut bx = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            for (qx, qy) in [(0.0f64, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let x = f64::from(h[0]) * qx + f64::from(h[1]) * qy + f64::from(h[2]);
+                let y = f64::from(h[3]) * qx + f64::from(h[4]) * qy + f64::from(h[5]);
+                let pw = f64::from(h[6]) * qx + f64::from(h[7]) * qy + f64::from(h[8]);
+                if !pw.is_finite() || pw <= 1e-6 {
+                    return None;
+                }
+                let (px, py) = ((x / pw) as f32, (y / pw) as f32);
+                if !px.is_finite() || !py.is_finite() {
+                    return None;
+                }
+                bx = [bx[0].min(px), bx[1].min(py), bx[2].max(px), bx[3].max(py)];
+            }
+            let bx = [bx[0] - 1.0, bx[1] - 1.0, bx[2] + 1.0, bx[3] + 1.0];
             match p.clip {
                 Some(cl) => [bx[0].max(cl[0]), bx[1].max(cl[1]), bx[2].min(cl[2]), bx[3].min(cl[3])],
                 None => bx,
@@ -2309,5 +2415,225 @@ mod group_tests {
         let k0 = st.window_key(&w);
         st.gens.insert(9, 2);
         assert_ne!(st.window_key(&w), k0);
+    }
+
+    #[test]
+    fn texture_persp_packs_with_group_transform_clip_and_opacity() {
+        let mut st = SceneState::default();
+        st.slots.insert(9, fresco_compute::Texture {
+            width: 2,
+            height: 2,
+            format: fresco_compute::TexFormat::Rgba8Srgb,
+            data: vec![255u8; 2 * 2 * 4],
+        });
+        st.gens.insert(9, 1);
+
+        // 1. Pure-affine homography inside scale-2 + translate (10, 8) group with clip & opacity 0.5.
+        let mut s = WindowSceneState::new();
+        s.set_group(1, GroupParams {
+            parent: None,
+            order: 0,
+            transform: [2.0, 0.0, 0.0, 2.0, 10.0, 8.0],
+            clip: Some([12.0, 10.0, 28.0, 24.0]),
+            opacity: 0.5,
+            flags: 0,
+        }, 1).unwrap();
+        let persp = TexturePerspParams {
+            slot_id: 9,
+            homography: [
+                10.0, 0.0, 2.0,
+                0.0, 8.0, 3.0,
+                0.0, 0.0, 1.0,
+            ],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 0.5,
+            clip: Some([1.0, 2.0, 12.0, 10.0]),
+        };
+        s.texture_persp_nodes.insert(2, persp);
+        s.node_writers.insert(2, 1);
+        place(&mut s, 2, Some(1), 0);
+
+        let w = grouped(&s);
+        assert_eq!(w.texture_persps.len(), 1);
+        let packed = w.texture_persps[0];
+        assert_eq!(packed.homography, [20.0, 0.0, 14.0, 0.0, 16.0, 14.0, 0.0, 0.0, 1.0]);
+        assert!((packed.opacity - 0.25).abs() < 1e-6);
+        assert_eq!(packed.clip, Some([12.0, 12.0, 28.0, 24.0]));
+        assert_eq!(item_box(&w, fresco_compute::Node::TexturePersp(0)), Some([13.0, 13.0, 28.0, 24.0]));
+
+        // Rendered pixels match a rect at [14, 14, 28, 24) with white alpha 0.25.
+        let frame = st.pack(&w, W, W);
+        let got = fresco_compute::reference::render(&frame);
+        let mut s_ref = WindowSceneState::new();
+        rect(&mut s_ref, 10, 14.0, 14.0, 14.0, 10.0, [1.0, 1.0, 1.0, 0.25]);
+        let want = fresco_compute::reference::render(&st.pack(&flat(&s_ref), W, W));
+        assert_eq!(got, want);
+
+        // Re-uploading the slot changes window_key.
+        let k0 = st.window_key(&w);
+        st.gens.insert(9, 2);
+        assert_ne!(st.window_key(&w), k0);
+
+        // 2. Non-trivial projective homography (h6=0.2, h7=0.1, h8=1.0) under G=(s=2, tx=10, ty=8):
+        // row 2 is invariant and every projected corner maps exactly to (2*x + 10, 2*y + 8).
+        let h_in = [10.0f32, 1.0, 2.0, 0.5, 8.0, 3.0, 0.2, 0.1, 1.0];
+        let mut s2 = WindowSceneState::new();
+        s2.set_group(1, GroupParams {
+            parent: None,
+            order: 0,
+            transform: [2.0, 0.0, 0.0, 2.0, 10.0, 8.0],
+            clip: None,
+            opacity: 1.0,
+            flags: 0,
+        }, 1).unwrap();
+        s2.texture_persp_nodes.insert(2, TexturePerspParams {
+            slot_id: 9,
+            homography: h_in,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            clip: None,
+        });
+        s2.node_writers.insert(2, 1);
+        place(&mut s2, 2, Some(1), 0);
+        let w2 = grouped(&s2);
+        let hw = w2.texture_persps[0].homography;
+        assert_eq!(&hw[6..9], &h_in[6..9]);
+        for (qx, qy) in [(0.0f64, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let w0 = f64::from(h_in[6]) * qx + f64::from(h_in[7]) * qy + f64::from(h_in[8]);
+            let x0 = (f64::from(h_in[0]) * qx + f64::from(h_in[1]) * qy + f64::from(h_in[2])) / w0;
+            let y0 = (f64::from(h_in[3]) * qx + f64::from(h_in[4]) * qy + f64::from(h_in[5])) / w0;
+            let w1 = f64::from(hw[6]) * qx + f64::from(hw[7]) * qy + f64::from(hw[8]);
+            let x1 = (f64::from(hw[0]) * qx + f64::from(hw[1]) * qy + f64::from(hw[2])) / w1;
+            let y1 = (f64::from(hw[3]) * qx + f64::from(hw[4]) * qy + f64::from(hw[5])) / w1;
+            assert!((x1 - (2.0 * x0 + 10.0)).abs() < 1e-5, "corner x mismatch: {x1} vs {}", 2.0 * x0 + 10.0);
+            assert!((y1 - (2.0 * y0 + 8.0)).abs() < 1e-5, "corner y mismatch: {y1} vs {}", 2.0 * y0 + 8.0);
+        }
+    }
+
+    #[test]
+    fn coalesced_slot_lifecycle_scene_state_apply() {
+        use std::sync::{Arc, Mutex};
+        use aqueduct::{Message, MessageKind};
+        use fresco_protocol::{
+            control, encode, SlotClearPayload, SlotKind, SlotSetPayload, SlotUpdateRegionPayload,
+            TextureDesc, TextureFormat, WindowCreatePayload, WindowDestroyPayload, WindowHints,
+            CLASS_DISPLAY,
+        };
+        use fresco_scene_server::{
+            cas::store::CasStore,
+            command::envelope_frontend::EnvelopeFrontend,
+            scene::{graph::SceneGraph, slots::SlotTable},
+            window::Compositor,
+        };
+
+        let cas = Arc::new(Mutex::new(CasStore::new()));
+        let comp = Arc::new(Mutex::new(Compositor::new_with_window0(
+            Arc::new(Mutex::new(SceneGraph::new())),
+            Arc::new(Mutex::new(SlotTable::new())),
+        )));
+        let mut fe = EnvelopeFrontend::new(cas.clone(), comp);
+        let mut st = SceneState::default();
+        let req = |op: u16, flags: u16, payload: Vec<u8>| Message {
+            opcode_class: CLASS_DISPLAY, op, flags, kind: MessageKind::Request, payload,
+        };
+        let desc = TextureDesc { width: 4, height: 4, format: TextureFormat::Rgba8UnormSrgb };
+
+        // 1. SET + UPDATE_REGION + CLEAR before take_pending_uploads -> !has_texture(s).
+        let px_a = vec![0xA0u8; 4 * 4 * 4];
+        let h_a = cas.lock().unwrap().store(&px_a);
+        fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+            slot_id: 10, hash: h_a, kind: SlotKind::Texture(desc),
+        }).unwrap()), 1).unwrap();
+        fe.dispatch(&req(control::OP_SLOT_UPDATE_REGION, 0, encode(&SlotUpdateRegionPayload {
+            slot_id: 10, dst_x: 0, dst_y: 0, width: 2, height: 2, bytes: vec![0xFFu8; 2 * 2 * 4],
+        }).unwrap()), 1).unwrap();
+        fe.dispatch(&req(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id: 10 }).unwrap()), 1).unwrap();
+        let (u, c) = fe.take_pending_uploads();
+        assert!(u.is_empty());
+        st.apply(u, c);
+        assert!(!st.has_texture(10), "coalesced SET+UPDATE_REGION+CLEAR must leave slot absent");
+
+        // Repeat 28 x 4 MiB (= 112 MiB > 96 MiB budget) SET+CLEAR -> zero leaked slots in SceneState.
+        let big_desc = TextureDesc { width: 1024, height: 1024, format: TextureFormat::Rgba8UnormSrgb };
+        let mut big = vec![0u8; 1024 * 1024 * 4];
+        for i in 0..28u32 {
+            big[0] = i as u8;
+            let h = cas.lock().unwrap().store(&big);
+            let slot_id = 300 + i;
+            fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+                slot_id, hash: h, kind: SlotKind::Texture(big_desc),
+            }).unwrap()), 1).unwrap();
+            fe.dispatch(&req(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id }).unwrap()), 1).unwrap();
+            let (u, c) = fe.take_pending_uploads();
+            st.apply(u, c);
+            assert!(!st.has_texture(slot_id), "iteration {i}: 4 MiB slot leaked into SceneState");
+        }
+        assert!(st.slots.is_empty(), "SceneState must hold zero leaked slots");
+
+        // 2. CLEAR + SET before take_pending_uploads -> has_texture(s) with replacement bytes.
+        let px_old = vec![0x11u8; 4 * 4 * 4];
+        let px_new = vec![0xEEu8; 4 * 4 * 4];
+        let h_old = cas.lock().unwrap().store(&px_old);
+        let h_new = cas.lock().unwrap().store(&px_new);
+        fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+            slot_id: 20, hash: h_old, kind: SlotKind::Texture(desc),
+        }).unwrap()), 1).unwrap();
+        let (u, c) = fe.take_pending_uploads();
+        st.apply(u, c);
+        assert_eq!(st.texture(20).unwrap().data, px_old);
+
+        fe.dispatch(&req(control::OP_SLOT_CLEAR, 0, encode(&SlotClearPayload { slot_id: 20 }).unwrap()), 1).unwrap();
+        fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+            slot_id: 20, hash: h_new, kind: SlotKind::Texture(desc),
+        }).unwrap()), 1).unwrap();
+        let (u, c) = fe.take_pending_uploads();
+        st.apply(u, c);
+        assert!(st.has_texture(20));
+        assert_eq!(st.texture(20).unwrap().data, px_new);
+
+        // 3. SET(blob1) + UPDATE_REGION + SET(blob2) -> only blob2 applied.
+        let px1 = vec![0x22u8; 4 * 4 * 4];
+        let px2 = vec![0x77u8; 4 * 4 * 4];
+        let h1 = cas.lock().unwrap().store(&px1);
+        let h2 = cas.lock().unwrap().store(&px2);
+        fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+            slot_id: 30, hash: h1, kind: SlotKind::Texture(desc),
+        }).unwrap()), 1).unwrap();
+        fe.dispatch(&req(control::OP_SLOT_UPDATE_REGION, 0, encode(&SlotUpdateRegionPayload {
+            slot_id: 30, dst_x: 0, dst_y: 0, width: 2, height: 2, bytes: vec![0x99u8; 2 * 2 * 4],
+        }).unwrap()), 1).unwrap();
+        fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+            slot_id: 30, hash: h2, kind: SlotKind::Texture(desc),
+        }).unwrap()), 1).unwrap();
+        let (u, c) = fe.take_pending_uploads();
+        assert_eq!(u.len(), 1);
+        st.apply(u, c);
+        assert!(st.has_texture(30));
+        assert_eq!(st.texture(30).unwrap().data, px2);
+
+        // 4. SET + disconnect (`forget_client_writes`) and SET + WINDOW_DESTROY before drain -> zero leak.
+        fe.dispatch(&req(control::OP_SLOT_SET, 0, encode(&SlotSetPayload {
+            slot_id: 40, hash: h1, kind: SlotKind::Texture(desc),
+        }).unwrap()), 1).unwrap();
+        fe.forget_client_writes(1);
+        let (u, c) = fe.take_pending_uploads();
+        st.apply(u, c);
+        assert!(!st.has_texture(20));
+        assert!(!st.has_texture(30));
+        assert!(!st.has_texture(40), "disconnected client's pending SET must not leak into SceneState");
+
+        let out = fe.dispatch(&req(control::OP_WINDOW_CREATE, 0, encode(&WindowCreatePayload {
+            width: 64, height: 64, title: String::new(),
+            hints: WindowHints::default(), parent_window_id: 0,
+        }).unwrap()), 2).unwrap();
+        let win_id: u32 = fresco_protocol::decode(&out[0].payload).unwrap();
+        fe.dispatch(&req(control::OP_SLOT_SET, win_id as u16, encode(&SlotSetPayload {
+            slot_id: 41, hash: h2, kind: SlotKind::Texture(desc),
+        }).unwrap()), 2).unwrap();
+        fe.dispatch(&req(control::OP_WINDOW_DESTROY, 0, encode(&WindowDestroyPayload { window_id: win_id }).unwrap()), 2).unwrap();
+        let (u, c) = fe.take_pending_uploads();
+        st.apply(u, c);
+        assert!(!st.has_texture(41), "destroyed window's pending SET must not leak into SceneState");
+        assert!(st.slots.is_empty());
     }
 }

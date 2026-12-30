@@ -72,12 +72,13 @@ Plan as written:
 2. **Broker ⇄ renderer protocol.** Fixed-size records only, so it can be fuzzed (F3).
    - Renderer to broker: `WINDOW_CREATE(w, h, role, title[64])`, `WINDOW_RESIZE`, `WINDOW_DESTROY`, `FRAME_READY(window, slot)`.
    - Broker to renderer: the shm fds for a window's two frame slots, window-local input events, focus, resize, close.
+     Also `VISIBILITY`: a renderer draws no window it was told is hidden, so the broker says it at every change, when a window is bound into a slot or a pop-up is placed too (`Compositor::set_hidden`). It is a state, not a change: the same word twice is nothing new. A window that the lock or the seat keeps out is not said to be seen until they let it back.
 3. **Scene buffer.** Each window has two shm slots of fixed capacity holding the packed `Frame`: header, ops, texture table, texels. On `FRAME_READY` the broker validates the header against the slot (`Frame::validate`), then stages it as today.
    - Zero-copy, importing the shm as a System BO in the window's VM, comes with F4e.
 4. **What moves.** `EnvelopeFrontend`, the CAS store, slots, fonts and text all move into the renderer.
    - The broker keeps `Compositor`'s window table: ids, owner, position, size, z, focus, rendering. It also keeps the WM socket, the HID readers and the frame loop.
    - `WM_ENUMERATE` answers from the broker's table, using the title the renderer declared.
-5. **Fallback.** `FRESCOD_SPLIT=0` keeps today's single process until the split is proven in the VM.
+5. **Fallback.** `FRESCOD_SPLIT=0` keeps the single process, for checks and development; an installed system never sets it. As in split mode, a window whose client is between FRAME_BEGIN and FRAME_END keeps its last whole frame, and no other window waits for it (`WholeFrames` in frescod).
 
 ### F4c. Input routed by the layer list. Done.
 

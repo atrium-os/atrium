@@ -8,21 +8,26 @@
 //! for a frame. A refused commit drops everything staged since the last
 //! one, at the worker, and the scene on show stays as it was.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod clip;
 pub mod index;
 
 use std::fmt;
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 use aqueduct::{envelope, flag, Header};
 use fresco_3d::{
     BatchParams, GeometryAssetParams, Limits, MaterialParams, ModelParams, TextureAssetParams, ACCEPT, BATCH,
-    BATCH_ROW_BYTES, CAMERA, DATA, ENVIRONMENT, FRAME, GEOMETRY_ASSET, HELLO, LIMITS, MATERIAL, MAX_RECORD, MODEL,
-    QUIT, ROWS, ROWS_HEADER, STREAM_ROWS, SUN, TEXTURE_ASSET,
+    BATCH_ROW_BYTES, CAMERA, DATA, ENVIRONMENT, FRAME, GEOMETRY_ASSET, HELLO, INPUT, LIMITS, MATERIAL, MAX_RECORD, MODEL,
+    MORPH, MorphParams, PICK, QUIT, ROWS, ROWS_HEADER, STREAM_ROWS, SUN, TARGETS_ASSET, TEXTURE_ASSET, TargetsAssetParams,
 };
+pub use fresco_3d::{Hit, Input};
 pub use fresco_3d::MAX_BATCH_ROWS;
 pub use fresco_3d::{Joint, MAX_POSE_JOINTS};
+pub use fresco_3d::{MAX_TARGETS, MAX_WEIGHT};
 pub use fresco_3d::{EmitterParams, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES};
 use fresco_3d::EMITTER;
 use fresco_3d::{FinishParams, FINISH};
@@ -37,12 +42,19 @@ use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS
 /// Ask a long-lived worker for its counts.
 const STATS: u16 = 8;
 const TIMES: u16 = 9;
+const SETTLE: u16 = 11;
 /// How long the worker may take to answer, or to read what it is sent.
 /// Longer than the minute a GPU driver may hold a game's drawing back
 /// after a reset the game caused: the game stands still for that time and
 /// then goes on, it does not end.
 const STALL: std::time::Duration = std::time::Duration::from_secs(90);
-/// The most frame events read while waiting for one reply.
+/// How long [`Scene::settle`] waits: shorter than [`STALL`], so that a
+/// first draw that never ends is told from a worker that is gone, and longer
+/// than the 60 s a GPU driver holds back a client after a reset, which it
+/// follows if that changes.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(75);
+/// The most events read while waiting for one reply, or in one look for
+/// input.
 const MAX_EVENTS_PER_REPLY: u32 = 4096;
 
 #[derive(Debug)]
@@ -53,6 +65,9 @@ pub enum Error {
     Refused(String),
     /// The worker answered with something this client does not understand.
     Protocol(&'static str),
+    /// The worker did not show the scene in the time [`Scene::settle`]
+    /// gives it. The scene is of no more use: the answer may still come.
+    Unsettled,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,6 +75,7 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "scene channel: {e}"),
             Self::Refused(why) => write!(f, "refused: {why}"),
             Self::Protocol(what) => write!(f, "worker protocol: {what}"),
+            Self::Unsettled => write!(f, "the worker did not show the scene within {} s", SETTLED.as_secs()),
         }
     }
 }
@@ -149,6 +165,10 @@ impl Batch {
     pub fn rows(&self) -> u32 {
         self.rows
     }
+    /// The row a pick found, if it found one of this batch's.
+    pub fn hit_by(&self, hit: &Hit) -> Option<u32> {
+        hit.row.filter(|_| hit.node == self.node)
+    }
 }
 
 /// One of a batch's rows: where it is, and a tint, 0..=255 for zero to
@@ -166,7 +186,34 @@ impl Row {
     }
 }
 
-/// Rows a record carries.
+/// The targets of a mesh in the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Targets(u32);
+
+/// A geometry with its targets, each at a weight. A model, a skinned model
+/// or a batch draws it by its [`Morph::geometry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Morph {
+    node: u32,
+    base: Geometry,
+    targets: Targets,
+    weights: u32,
+}
+
+impl Morph {
+    /// What a model names to be drawn as the weights have it.
+    pub fn geometry(&self) -> Geometry {
+        Geometry(self.node)
+    }
+    /// The mesh with every weight at zero.
+    pub fn base(&self) -> Geometry {
+        self.base
+    }
+    pub fn targets(&self) -> Targets {
+        self.targets
+    }
+}
+
 /// A pose: a table of joints that skinned models are drawn under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pose {
@@ -183,6 +230,19 @@ pub struct Skinned {
     pose: Pose,
 }
 
+impl Skinned {
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+    pub fn material(&self) -> Material {
+        self.material
+    }
+    /// Whether a pick found this model.
+    pub fn hit_by(&self, hit: &Hit) -> bool {
+        hit.node == self.node
+    }
+}
+
 const JOINTS_PER_RECORD: usize = (MAX_RECORD - ROWS_HEADER) / POSE_JOINT_BYTES;
 
 fn joint_bytes(joints: &[Joint], out: &mut Vec<u8>) {
@@ -197,6 +257,10 @@ impl Model {
     }
     pub fn material(&self) -> Material {
         self.material
+    }
+    /// Whether a pick found this model.
+    pub fn hit_by(&self, hit: &Hit) -> bool {
+        hit.node == self.node
     }
 }
 
@@ -262,6 +326,12 @@ pub struct Scene {
     frames: u64,
     shown: u64,
     sent: u64,
+    /// The picture's size in pixels, once the worker tells of input.
+    listening: Option<(u32, u32)>,
+    /// The worker may send one batch of input that has not come yet.
+    let_come: bool,
+    /// Input that came and was not taken: one batch at most.
+    told: Vec<Input>,
 }
 
 impl Scene {
@@ -282,6 +352,9 @@ impl Scene {
             frames: 0,
             shown: 0,
             sent: 0,
+            listening: None,
+            let_come: false,
+            told: Vec::new(),
         };
         let hello = scene.ask(HELLO, &[])?;
         scene.handle = hello.as_slice().try_into().map_err(|_| Error::Protocol("greeting"))?;
@@ -326,24 +399,111 @@ impl Scene {
         Ok(())
     }
 
-    /// Send a request and read up to its reply, noting frame events.
+    /// Note what the worker says of itself: a frame it presented, or input
+    /// it was let send. False for anything else.
+    fn event(&mut self, h: &Header, p: &[u8]) -> Result<bool> {
+        if h.opcode_class != CLASS_DISPLAY {
+            return Err(Error::Protocol("class"));
+        }
+        if h.op == FRAME && h.flags == 0 {
+            let shown = p.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok());
+            let count = p.get(8..16).and_then(|b| <[u8; 8]>::try_from(b).ok());
+            let (Some(shown), Some(count)) = (shown, count) else {
+                return Err(Error::Protocol("frame event"));
+            };
+            self.shown = u64::from_le_bytes(shown);
+            self.frames = u64::from_le_bytes(count);
+            return Ok(true);
+        }
+        if h.op == INPUT && h.flags == 0 {
+            if !std::mem::take(&mut self.let_come) {
+                return Err(Error::Protocol("input nobody let come"));
+            }
+            self.told.extend(fresco_3d::input_batch(p).ok_or(Error::Protocol("input"))?);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Whether the worker has sent something not read yet.
+    fn speaks(&self) -> Result<bool> {
+        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `poll` is one valid pollfd and the count is one.
+        match unsafe { libc::poll(&mut poll, 1, 0) } {
+            n if n >= 0 => Ok(n > 0),
+            _ => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+                e => Err(e.into()),
+            },
+        }
+    }
+
+    /// Ask to be told what the player does over the picture. The answer is
+    /// the picture's size in pixels, which every place is in; `None` where
+    /// the worker shows no window.
+    pub fn listen(&mut self) -> Result<Option<(u32, u32)>> {
+        if self.listening.is_none() {
+            let size = match self.ask(INPUT, &[]) {
+                Err(Error::Refused(why)) if why == "unsupported" => return Ok(None),
+                size => size?,
+            };
+            let ([width, height], []) = size.as_chunks::<4>() else {
+                return Err(Error::Protocol("picture size"));
+            };
+            let (width, height) = (u32::from_le_bytes(*width), u32::from_le_bytes(*height));
+            if width == 0 || height == 0 {
+                return Err(Error::Protocol("picture size"));
+            }
+            self.listening = Some((width, height));
+            self.let_come = true;
+        }
+        Ok(self.listening)
+    }
+
+    /// What the player did over the picture since the last look, oldest
+    /// first, without waiting: nothing before [`Scene::listen`]. The worker
+    /// keeps what does not fit one look for the next, and says
+    /// [`Input::Lost`] where it had to drop some.
+    pub fn input(&mut self) -> Result<Vec<Input>> {
+        if self.listening.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut buf = [0u8; MAX_RECORD];
+        for _ in 0..MAX_EVENTS_PER_REPLY {
+            if !self.speaks()? {
+                break;
+            }
+            let (h, p) = envelope::read_message(&mut self.stream, &mut buf)?;
+            if !self.event(&h, p)? {
+                return Err(Error::Protocol("an answer nobody asked for"));
+            }
+        }
+        if !self.let_come {
+            self.send(INPUT, 0, &[])?;
+            self.let_come = true;
+        }
+        Ok(std::mem::take(&mut self.told))
+    }
+
+    /// What the scene as last committed has at a point of the picture, in
+    /// pixels from its top left corner: the nearest surface, passing through
+    /// what is cut away or wholly clear, and through particles.
+    pub fn pick(&mut self, x: f32, y: f32) -> Result<Option<Hit>> {
+        let reply = self.ask(PICK, &[x.to_le_bytes(), y.to_le_bytes()].concat())?;
+        match Hit::from_wire(&reply) {
+            Some((version, hit)) if version == self.version => Ok(hit),
+            _ => Err(Error::Protocol("pick")),
+        }
+    }
+
+    /// Send a request and read up to its reply, noting events.
     fn ask(&mut self, op: u16, payload: &[u8]) -> Result<Vec<u8>> {
         self.send(op, flag::RESPONSE_EXPECTED, payload)?;
         self.stream.flush()?;
         let mut buf = [0u8; MAX_RECORD];
         for _ in 0..=MAX_EVENTS_PER_REPLY {
             let (h, p) = envelope::read_message(&mut self.stream, &mut buf)?;
-            if h.opcode_class != CLASS_DISPLAY {
-                return Err(Error::Protocol("class"));
-            }
-            if h.op == FRAME && h.flags == 0 {
-                let shown = p.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok());
-                let count = p.get(8..16).and_then(|b| <[u8; 8]>::try_from(b).ok());
-                let (Some(shown), Some(count)) = (shown, count) else {
-                    return Err(Error::Protocol("frame event"));
-                };
-                self.shown = u64::from_le_bytes(shown);
-                self.frames = u64::from_le_bytes(count);
+            if self.event(&h, p)? {
                 continue;
             }
             if h.op != op {
@@ -367,6 +527,45 @@ impl Scene {
         Ok(Geometry(node))
     }
 
+    /// A mesh's cooked targets from the title's assets, by their SHA-256.
+    pub fn targets_asset(&mut self, hash: [u8; 32]) -> Result<Targets> {
+        let node = self.node()?;
+        self.set(node, TARGETS_ASSET, &TargetsAssetParams { hash })?;
+        Ok(Targets(node))
+    }
+
+    /// `base` changed by `targets`, a weight for each: from one to
+    /// [`MAX_TARGETS`] of them, none further from zero than
+    /// [`MAX_WEIGHT`].
+    pub fn morph(&mut self, base: Geometry, targets: Targets, weights: &[f32]) -> Result<Morph> {
+        let count = u32::try_from(weights.len()).ok().filter(|n| (1..=MAX_TARGETS).contains(n));
+        let count = count.ok_or(Error::Protocol("weights in a morph"))?;
+        let node = self.node()?;
+        self.set(node, MORPH, &MorphParams { geometry: base.0, targets: targets.0, weights: count })?;
+        let mut payload = node.to_le_bytes().to_vec();
+        payload.push(STREAM_ROWS);
+        payload.extend(weights.iter().flat_map(|weight| weight.to_le_bytes()));
+        self.send(DATA, 0, &payload)?;
+        Ok(Morph { node, base, targets, weights: count })
+    }
+
+    /// Replace the weights from `first` on with `weights`, all of which the
+    /// morph must already have. Only these are sent, and no vertex.
+    pub fn set_weights(&mut self, morph: Morph, first: u32, weights: &[f32]) -> Result<()> {
+        let end = u32::try_from(weights.len()).ok().and_then(|n| first.checked_add(n));
+        if end.is_none_or(|end| end > morph.weights) {
+            return Err(Error::Protocol("weights outside their morph"));
+        }
+        let mut payload = [morph.node.to_le_bytes(), first.to_le_bytes()].concat();
+        payload.extend(weights.iter().flat_map(|weight| weight.to_le_bytes()));
+        self.send(ROWS, 0, &payload)
+    }
+
+    /// Remove a morph. Every model that draws it must go in the same commit.
+    pub fn remove_morph(&mut self, morph: Morph) -> Result<()> {
+        self.clear(morph.node)
+    }
+
     /// A cooked texture from the title's assets, by its SHA-256.
     pub fn texture_asset(&mut self, hash: [u8; 32]) -> Result<Texture> {
         let node = self.node()?;
@@ -387,7 +586,20 @@ impl Scene {
     /// takes, and its finish. A model, a batch and a skinned model are
     /// drawn with it as with any material.
     pub fn finish(&mut self, base_colour: [f32; 3], texture: Option<Texture>, finish: &Finish) -> Result<Material> {
-        let node = self.node()?;
+        let made = Material(self.node()?);
+        self.set_finish(made, base_colour, texture, finish)?;
+        Ok(made)
+    }
+
+    /// Change a surface that [`Scene::finish`] made, on everything drawn
+    /// with it: its record alone is sent.
+    pub fn set_finish(
+        &mut self,
+        material: Material,
+        base_colour: [f32; 3],
+        texture: Option<Texture>,
+        finish: &Finish,
+    ) -> Result<()> {
         let named = |texture: Option<Texture>| texture.map_or(0, |t| t.0);
         let params = FinishParams {
             base_colour,
@@ -412,8 +624,7 @@ impl Scene {
                 _ => 0.0,
             },
         };
-        self.set(node, FINISH, &params)?;
-        Ok(Material(node))
+        self.set(material.0, FINISH, &params)
     }
 
     /// A cooked surface stage from the title's assets, by its SHA-256. The
@@ -571,6 +782,13 @@ impl Scene {
         self.set(model.node, SKINNED, &params)
     }
 
+    /// The same skinned model drawn with another material, at `at`.
+    pub fn dress_skinned(&mut self, model: Skinned, material: Material, at: Placement) -> Result<Skinned> {
+        let model = Skinned { material, ..model };
+        self.place_skinned(model, at)?;
+        Ok(model)
+    }
+
     fn clear(&mut self, node_id: u32) -> Result<()> {
         let payload =
             fresco_protocol::encode(&SceneNodeClearPayload { node_id }).map_err(|_| Error::Protocol("encode"))?;
@@ -673,6 +891,27 @@ impl Scene {
         Ok(self.version)
     }
 
+    /// Wait until the last commit is on show, with all the worker makes
+    /// for a scene when it first draws it. Returns the version shown, which
+    /// is an earlier one if the renderer refused the last.
+    pub fn settle(&mut self) -> Result<u64> {
+        self.settle_within(SETTLED)
+    }
+
+    fn settle_within(&mut self, bound: std::time::Duration) -> Result<u64> {
+        self.stream.set_read_timeout(Some(bound))?;
+        let reply = self.ask(SETTLE, &[]);
+        self.stream.set_read_timeout(Some(STALL))?;
+        let reply = reply.map_err(|e| match e {
+            Error::Io(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                self.shutdown();
+                Error::Unsettled
+            }
+            other => other,
+        })?;
+        reply.as_slice().try_into().map(u64::from_le_bytes).map_err(|_| Error::Protocol("settle reply"))
+    }
+
     /// Close the channel. Every later call fails; the worker sees its
     /// owner leave.
     pub fn shutdown(&mut self) {
@@ -722,5 +961,104 @@ impl Scene {
     pub fn quit(mut self) -> Result<(u64, u64)> {
         self.ask(QUIT, &[])?;
         Ok((self.frames, self.shown))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(stream: UnixStream) -> Scene {
+        Scene {
+            stream,
+            handle: [0; 24],
+            limits: Limits { record_bytes: 0, scene_bytes: 0, nodes: 0, geometry_triangles: 0, view_extent: 0 },
+            version: 0,
+            next_node: 1,
+            camera: None,
+            environment: None,
+            sun: None,
+            frames: 0,
+            shown: 0,
+            sent: 0,
+            listening: None,
+            let_come: false,
+            told: Vec::new(),
+        }
+    }
+
+    /// A worker that is there and does not answer is told from one that is
+    /// gone, and is not listened to again.
+    #[test]
+    fn a_scene_never_shown_is_not_a_lost_worker() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut stuck = scene(ours);
+        let bound = std::time::Duration::from_millis(50);
+        assert!(matches!(stuck.settle_within(bound), Err(Error::Unsettled)));
+        assert!(matches!(stuck.settle_within(bound), Err(Error::Io(_))));
+        drop(theirs);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        assert!(matches!(scene(ours).settle_within(bound), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn a_worker_is_let_send_one_batch_at_a_time_and_none_it_was_not_let() {
+        let key = |usage| Input::Key { usage, pressed: true, repeat: false, modifiers: 0 };
+        let tell = |to: &mut UnixStream, events: &[Input]| {
+            let bytes: Vec<u8> = events.iter().flat_map(Input::to_wire).collect();
+            let h = Header::new(CLASS_DISPLAY, INPUT, 0, bytes.len() as u32);
+            envelope::write_message(to, h, &bytes).unwrap();
+        };
+        // What the worker has been let send since it last looked.
+        let let_come = |from: &mut UnixStream| {
+            from.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 1024];
+            let mut times = 0;
+            while let Ok((h, p)) = envelope::read_message(from, &mut buf) {
+                assert_eq!((h.op, h.flags, p.len()), (INPUT, 0, 0));
+                times += 1;
+            }
+            from.set_nonblocking(false).unwrap();
+            times
+        };
+        let listening = || {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            (Scene { listening: Some((64, 36)), let_come: true, ..scene(ours) }, theirs)
+        };
+
+        // Looking does not wait, and asks for no second batch before the
+        // first has come.
+        let (mut held, mut worker) = listening();
+        for _ in 0..3 {
+            assert_eq!(held.input().unwrap(), []);
+        }
+        assert_eq!(let_come(&mut worker), 0);
+        tell(&mut worker, &[key(1), key(2)]);
+        assert_eq!(held.input().unwrap(), [key(1), key(2)]);
+        assert_eq!(held.input().unwrap(), []);
+        assert_eq!(let_come(&mut worker), 1);
+        // One that came before a reply is kept for the next look.
+        tell(&mut worker, &[key(3)]);
+        let stats = [0u8; 40];
+        let h = Header::new(CLASS_DISPLAY, STATS, flag::IS_RESPONSE, 40);
+        envelope::write_message(&mut worker, h, &stats).unwrap();
+        held.stats().unwrap();
+        assert_eq!(held.input().unwrap(), [key(3)]);
+
+        // Two batches for one: the second was not let come.
+        let (mut held, mut worker) = listening();
+        tell(&mut worker, &[key(1)]);
+        tell(&mut worker, &[key(2)]);
+        assert!(matches!(held.input(), Err(Error::Protocol(_))));
+        // A batch that is none, and one to a game that never asked.
+        let (mut held, mut worker) = listening();
+        tell(&mut worker, &[]);
+        assert!(matches!(held.input(), Err(Error::Protocol("input"))));
+        let (ours, mut worker) = UnixStream::pair().unwrap();
+        let mut deaf = scene(ours);
+        tell(&mut worker, &[key(1)]);
+        assert_eq!(deaf.input().unwrap(), []);
+        assert!(matches!(deaf.stats(), Err(Error::Protocol(_))));
     }
 }

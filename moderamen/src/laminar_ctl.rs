@@ -254,6 +254,7 @@ impl LaminarCtlBackend for DevLaminarCtl {
         self.fd = None;
     }
 
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
     fn read_power_policy(&self) -> Option<i32> {
         let c = CString::new("kern.sched.power_policy").ok()?;
         let mut val: i32 = 0;
@@ -273,6 +274,11 @@ impl LaminarCtlBackend for DevLaminarCtl {
         } else {
             None
         }
+    }
+
+    #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+    fn read_power_policy(&self) -> Option<i32> {
+        None
     }
 }
 

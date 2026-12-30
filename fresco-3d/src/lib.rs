@@ -10,12 +10,19 @@ use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
 mod emitter;
+mod input;
+mod morph;
 mod stage;
 mod render;
 pub mod shade;
 pub use emitter::{
     facing, sprayed, EmitterParams, Particle, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES, MAX_PARTICLE_VIEW,
     MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
+};
+pub use input::{input_batch, Hit, Input, HIT_BYTES, INPUT, INPUT_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PLACE, PICK};
+pub use morph::{
+    cook_targets, Morph, MorphParams, Target, Targets, TargetsAssetParams, COOKED_TARGETS_HEADER, COOKED_TARGETS_MAGIC,
+    MAX_SCENE_DELTAS, MAX_TARGETS, MAX_WEIGHT, MORPH, MORPH_WEIGHT_BYTES, TARGETS_ASSET,
 };
 pub use stage::{admit as admit_stage, Stage, MAX_STAGE_BYTES, MAX_STAGE_WORK, STAGE_INTERFACE, STAGE_OWN_BYTES};
 pub use render::{frame_at, primary_at, shaded_as, shaded_at, shaded_without_levels, SurfaceInputs, HEIGHT, MAX_EXTENT, WIDTH};
@@ -1702,17 +1709,24 @@ pub fn cell_slice(depth: f32) -> usize {
     if place >= 0.0 { (place as usize).min(CELLS[2] - 1) } else { 0 }
 }
 
-/// Sort a scene's lights into the cells of its view: the one rule for
-/// the reference and for a device. A light is in every cell its reach (a
-/// ball of its range) may touch, found from the ball's outline in the
-/// picture and its span in depth, and perhaps in a few it does not, which
-/// changes no picture since it lights nothing past its range. A cell
-/// with more than [`MAX_CELL_LIGHTS`] keeps the strongest at its centre
-/// (power over distance squared, the three channels summed, nothing for
-/// a light whose range ends short of the centre), equal ones by their
-/// number, and the rest are counted.
-pub fn clusters(snapshot: &Snapshot) -> Clusters {
+/// Bytes per packed cluster texel row (`1` count byte + [`MAX_CELL_LIGHTS`]
+/// light indices + `3` padding bytes = `36` bytes = `9` RGBA8 texels).
+pub const CLUSTER_TEXEL_ROW_BYTES: usize = 36;
+
+/// Flat internal clustering engine avoiding per-cell heap allocations and
+/// hoisting slice depths, frustum slopes, and light power sums out of the
+/// crowded-cell ranking loop.
+fn clusters_flat(snapshot: &Snapshot, mut emit_cell: impl FnMut(usize, &[u8])) -> usize {
+    const TOTAL_CELLS: usize = CELLS[0] * CELLS[1] * CELLS[2];
     let [across, down, slices] = CELLS;
+    let n_lights = snapshot.lights.len().min(MAX_LIGHTS);
+    if n_lights == 0 {
+        for cell in 0..TOTAL_CELLS {
+            emit_cell(cell, &[]);
+        }
+        return 0;
+    }
+
     let camera = &snapshot.camera;
     let (right, up, forward) = facing(camera);
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1752,8 +1766,12 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
         let (first, last) = (cell(a, 0), cell(b, count - 1));
         if flip { (count - 1 - last, count - 1 - first) } else { (first, last) }
     };
-    let mut cells: Vec<Vec<u8>> = vec![Vec::new(); across * down * slices];
-    for (number, light) in snapshot.lights.iter().enumerate().take(MAX_LIGHTS) {
+
+    // Single contiguous backing table: cell `c` owns `flat[c * n_lights .. c * n_lights + counts[c]]`.
+    let mut flat = vec![0u8; TOTAL_CELLS * n_lights];
+    let mut counts = [0u16; TOTAL_CELLS];
+    let mut any_crowded = false;
+    for (number, light) in snapshot.lights.iter().enumerate().take(n_lights) {
         let c = from_eye(light.position);
         let (x, y, z) = (dot(c, right), dot(c, up), dot(c, forward));
         let r = light.range;
@@ -1763,51 +1781,138 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
         let (x0, x1) = span(x, z, r, left, wide, across, false);
         let (y0, y1) = span(y, z, r, bottom, high, down, true);
         let (s0, s1) = (cell_slice(z - r), cell_slice(z + r));
+        let num_u8 = number as u8;
         for slice in s0..=s1 {
+            let slice_base = across * down * slice;
             for row in y0..=y1 {
-                let first = across * (row + down * slice);
-                for list in &mut cells[first + x0..=first + x1] {
-                    // At most a scene's lights: each number once.
-                    list.push(number as u8);
+                let row_base = slice_base + across * row;
+                for col in x0..=x1 {
+                    let cell = row_base + col;
+                    let idx = counts[cell] as usize;
+                    if idx < n_lights {
+                        flat[cell * n_lights + idx] = num_u8;
+                        let next = idx + 1;
+                        counts[cell] = next as u16;
+                        if next > MAX_CELL_LIGHTS {
+                            any_crowded = true;
+                        }
+                    }
                 }
             }
         }
     }
-    // A crowded cell keeps the strongest at its centre.
-    let mut left_out = 0;
+
+    if !any_crowded {
+        for cell in 0..TOTAL_CELLS {
+            let base = cell * n_lights;
+            let count = counts[cell] as usize;
+            emit_cell(cell, &flat[base..base + count]);
+        }
+        return 0;
+    }
+
+    // Hoist per-slice depths, per-axis slopes, and per-light power sums once
+    // before ranking crowded cells.
     let [near, far] = CELL_DEPTHS;
-    let mut ranked: Vec<(f32, u8)> = Vec::with_capacity(MAX_LIGHTS);
-    for (cell, list) in cells.iter_mut().enumerate() {
-        if list.len() <= MAX_CELL_LIGHTS {
+    let ratio = far / near;
+    let slice_depths: [f32; CELLS[2]] =
+        std::array::from_fn(|s| near * ratio.powf((s as f32 + 0.5) / slices as f32));
+    let u_slopes: [f32; CELLS[0]] =
+        std::array::from_fn(|col| left + wide * ((col as f32 + 0.5) / across as f32));
+    let v_slopes: [f32; CELLS[1]] =
+        std::array::from_fn(|row| bottom + high * (1.0 - (row as f32 + 0.5) / down as f32));
+    let light_info: Vec<([f32; 3], f32, f32)> = snapshot
+        .lights
+        .iter()
+        .take(n_lights)
+        .map(|l| (l.position, l.range, l.power[0] + l.power[1] + l.power[2]))
+        .collect();
+
+    let mut left_out = 0usize;
+    let mut ranked: Vec<(f32, u8)> = Vec::with_capacity(n_lights);
+    let mut top = [0u8; MAX_CELL_LIGHTS];
+    for cell in 0..TOTAL_CELLS {
+        let base = cell * n_lights;
+        let count = counts[cell] as usize;
+        let list = &flat[base..base + count];
+        if count <= MAX_CELL_LIGHTS {
+            emit_cell(cell, list);
             continue;
         }
-        let (column, row, slice) = (cell % across, cell / across % down, cell / (across * down));
-        // The middle of the slice's depths, by their logarithm.
-        let depth = near * (far / near).powf((slice as f32 + 0.5) / slices as f32);
-        let (u, v) = ((column as f32 + 0.5) / across as f32, 1.0 - (row as f32 + 0.5) / down as f32);
-        let centre: [f32; 3] = std::array::from_fn(|k| {
-            camera.origin[k] + depth * (forward[k] + right[k] * (left + wide * u) + up[k] * (bottom + high * v))
-        });
-        let strength = |number: usize| -> f32 {
-            let light = &snapshot.lights[number];
-            let squared: f32 = (0..3).map(|k| (light.position[k] - centre[k]).powi(2)).sum();
-            if squared.sqrt() >= light.range {
-                return 0.0;
-            }
-            let strength = light.power.iter().sum::<f32>() / squared;
-            if strength.is_nan() { 0.0 } else { strength }
-        };
+        let col = cell % across;
+        let row = (cell / across) % down;
+        let slice = cell / (across * down);
+        let depth = slice_depths[slice];
+        let us = u_slopes[col];
+        let vs = v_slopes[row];
+        let centre = [
+            camera.origin[0] + depth * (forward[0] + right[0] * us + up[0] * vs),
+            camera.origin[1] + depth * (forward[1] + right[1] * us + up[1] * vs),
+            camera.origin[2] + depth * (forward[2] + right[2] * us + up[2] * vs),
+        ];
         ranked.clear();
-        ranked.extend(list.iter().map(|&number| (strength(usize::from(number)), number)));
+        for &number in list {
+            let (pos, range, total_power) = light_info[usize::from(number)];
+            let dx = pos[0] - centre[0];
+            let dy = pos[1] - centre[1];
+            let dz = pos[2] - centre[2];
+            let squared = dx * dx + dy * dy + dz * dz;
+            let strength = if squared.sqrt() >= range {
+                0.0
+            } else {
+                let s = total_power / squared;
+                if s.is_nan() { 0.0 } else { s }
+            };
+            ranked.push((strength, number));
+        }
         // The order is total (strength, then number), so the strongest
         // thirty-two are the same set however they are found.
-        ranked.select_nth_unstable_by(MAX_CELL_LIGHTS - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        left_out += ranked.len() - MAX_CELL_LIGHTS;
-        list.clear();
-        list.extend(ranked[..MAX_CELL_LIGHTS].iter().map(|&(_, number)| number));
-        list.sort_unstable();
+        ranked.select_nth_unstable_by(MAX_CELL_LIGHTS - 1, |a, b| {
+            b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
+        });
+        left_out += count - MAX_CELL_LIGHTS;
+        for (dst, &(_, number)) in top.iter_mut().zip(&ranked[..MAX_CELL_LIGHTS]) {
+            *dst = number;
+        }
+        top.sort_unstable();
+        emit_cell(cell, &top);
     }
+    left_out
+}
+
+/// Sort a scene's lights into the cells of its view: the one rule for
+/// the reference and for a device. A light is in every cell its reach (a
+/// ball of its range) may touch, found from the ball's outline in the
+/// picture and its span in depth, and perhaps in a few it does not, which
+/// changes no picture since it lights nothing past its range. A cell
+/// with more than [`MAX_CELL_LIGHTS`] keeps the strongest at its centre
+/// (power over distance squared, the three channels summed, nothing for
+/// a light whose range ends short of the centre), equal ones by their
+/// number, and the rest are counted.
+pub fn clusters(snapshot: &Snapshot) -> Clusters {
+    const TOTAL_CELLS: usize = CELLS[0] * CELLS[1] * CELLS[2];
+    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(TOTAL_CELLS);
+    let left_out = clusters_flat(snapshot, |_cell, list| {
+        cells.push(list.to_vec());
+    });
     Clusters { cells, left_out }
+}
+
+/// Sort a scene's lights directly into packed RGBA8 cluster texture rows
+/// (`CELLS[0] * CELLS[1] * CELLS[2] * CLUSTER_TEXEL_ROW_BYTES` bytes),
+/// returning the count of lights left out of crowded cells without allocating
+/// per-cell `Vec<u8>`s.
+pub fn clusters_into_texels(snapshot: &Snapshot, out: &mut Vec<u8>) -> usize {
+    const TOTAL_CELLS: usize = CELLS[0] * CELLS[1] * CELLS[2];
+    let total_bytes = TOTAL_CELLS * CLUSTER_TEXEL_ROW_BYTES;
+    out.resize(total_bytes, 0);
+    out.fill(0);
+    clusters_flat(snapshot, |cell, list| {
+        let kept = list.len().min(MAX_CELL_LIGHTS);
+        let row = &mut out[cell * CLUSTER_TEXEL_ROW_BYTES..(cell + 1) * CLUSTER_TEXEL_ROW_BYTES];
+        row[0] = kept as u8;
+        row[1..1 + kept].copy_from_slice(&list[..kept]);
+    })
 }
 
 /// The cell of the view the point `at` is seen in, for [`Clusters::cells`];
@@ -1849,7 +1954,7 @@ pub struct PhysicalCameraParams {
 }
 
 /// Trusted scene resolved from the same candidate as the published frame.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub surfaces: Vec<(MeshParams, PhysicalSurfaceParams)>,
     /// Placements of [`Geometry`]. Not part of the captured scene file: the
@@ -1882,8 +1987,22 @@ pub struct Emitter {
     pub texture: Option<Arc<Texture>>,
 }
 
+/// The node each placement of a resolved scene was made from: the
+/// small-mesh surfaces, then the geometry placements, each in the
+/// snapshot's order.
+#[derive(Default)]
+struct Named {
+    surfaces: Vec<u32>,
+    geometry: Vec<u32>,
+}
+
 impl Snapshot {
     fn resolve(nodes: &Nodes) -> Result<Self, &'static str> {
+        Self::resolve_named(nodes).map(|(snapshot, _)| snapshot)
+    }
+
+    fn resolve_named(nodes: &Nodes) -> Result<(Self, Named), &'static str> {
+        let mut named = Named::default();
         let (mut camera, mut environment) = (None, None);
         let mut sun = None;
         let mut emitters = Vec::new();
@@ -1893,6 +2012,17 @@ impl Snapshot {
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
         let mut geometry_triangles = 0u64;
+        // Every morph is counted before the first is added up.
+        let deltas = nodes.values().map(|node| match node {
+            Node::Morph(morph) => match nodes.get(&morph.declared.targets) {
+                Some(Node::Targets(targets)) => targets.deltas(),
+                _ => 0,
+            },
+            _ => 0,
+        });
+        if deltas.fold(0usize, usize::saturating_add) > MAX_SCENE_DELTAS {
+            return Err("capacity");
+        }
         // What a model or a batch draws: its geometry, its material and
         // the material's texture, which needs a geometry with UVs.
         if nodes.values().filter(|n| matches!(n, Node::Stage(_))).count() > MAX_SCENE_STAGES {
@@ -1900,8 +2030,10 @@ impl Snapshot {
         }
         // The same, and the stage that draws the material if it has one.
         let staged = |geometry: u32, material: u32| {
-            let Some(Node::Geometry(g)) = nodes.get(&geometry) else {
-                return Err("invalid");
+            let g = match nodes.get(&geometry) {
+                Some(Node::Geometry(g)) => g.clone(),
+                Some(Node::Morph(morph)) => morphed(nodes, morph)?,
+                _ => return Err("invalid"),
             };
             let textured = |id: u32| match id {
                 0 => Ok(None),
@@ -1940,7 +2072,8 @@ impl Snapshot {
                 },
                 _ => return Err("invalid"),
             };
-            Ok((g, base_colour, textured(base_colour_texture)?, stage, finish))
+            let texture = textured(base_colour_texture)?;
+            Ok((g, base_colour, texture, stage, finish))
         };
         // What a batch or a skinned model draws: no stage draws those.
         let drawn = |geometry: u32, material: u32| match staged(geometry, material)? {
@@ -1956,13 +2089,14 @@ impl Snapshot {
                 Node::Stage(_) | Node::Staged(_) | Node::Finish(_) => continue,
                 Node::Model(model) => {
                     let (g, reflectance, texture, stage, finish) = staged(model.geometry, model.material)?;
-                    unskinned(g)?;
+                    unskinned(&g)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
+                    named.geometry.push(id);
                     geometry.push(GeometrySurface {
-                        geometry: g.clone(),
+                        geometry: g,
                         surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
                         world_from_mesh: Some(model.world_from_mesh),
                         texture,
@@ -1986,8 +2120,9 @@ impl Snapshot {
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
+                    named.geometry.push(id);
                     geometry.push(GeometrySurface {
-                        geometry: g.clone(),
+                        geometry: g,
                         surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
                         world_from_mesh: Some(model.world_from_mesh),
                         texture,
@@ -1996,6 +2131,11 @@ impl Snapshot {
                         stage: None,
                         finish,
                     });
+                    continue;
+                }
+                Node::Targets(_) => continue,
+                Node::Morph(morph) => {
+                    morphed(nodes, morph)?;
                     continue;
                 }
                 Node::Pose(pose) => {
@@ -2024,7 +2164,7 @@ impl Snapshot {
                         return Err("invalid");
                     }
                     let (g, base, texture, finish) = drawn(batch.declared.geometry, batch.declared.material)?;
-                    unskinned(g)?;
+                    unskinned(&g)?;
                     geometry_triangles +=
                         u64::from(g.declared.triangles) * u64::from(batch.declared.rows);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
@@ -2033,6 +2173,7 @@ impl Snapshot {
                     for (number, row) in (0u32..).zip(&batch.rows) {
                         // The tint as a shader reads it: a byte over 255.
                         let reflectance = [0, 1, 2].map(|c| base[c] * (f32::from(row.tint[c]) / 255.0));
+                        named.geometry.push(id);
                         geometry.push(GeometrySurface {
                             geometry: g.clone(),
                             surface: PhysicalSurfaceParams { mesh: batch.declared.geometry, reflectance },
@@ -2098,6 +2239,7 @@ impl Snapshot {
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
+                    named.geometry.push(id);
                     geometry.push(GeometrySurface {
                         geometry: g.clone(),
                         surface: surface.clone(),
@@ -2126,9 +2268,10 @@ impl Snapshot {
                     }
                 }
             }
+            named.surfaces.push(id);
             surfaces.push((resolved, surface.clone()));
         }
-        Ok(Self {
+        let snapshot = Self {
             surfaces,
             geometry,
             camera: camera.ok_or("invalid")?,
@@ -2136,7 +2279,8 @@ impl Snapshot {
             sun,
             emitters,
             lights,
-        })
+        };
+        Ok((snapshot, named))
     }
 }
 
@@ -2288,6 +2432,8 @@ enum Node {
     Model(ModelParams),
     Batch(Arc<Batch>),
     Pose(Arc<Pose>),
+    Targets(Arc<Targets>),
+    Morph(Arc<Morph>),
     Skinned(SkinnedParams),
     Emitter(EmitterParams),
     Stage(Arc<Stage>),
@@ -2304,6 +2450,8 @@ impl Node {
             Self::Stage(stage) => stage.charge(),
             Self::Batch(b) => b.charge().unwrap_or(usize::MAX),
             Self::Pose(p) => p.charge().unwrap_or(usize::MAX),
+            Self::Targets(t) => t.charge(),
+            Self::Morph(m) => m.charge(),
             // What a renderer holds for its particles: a row each.
             Self::Emitter(e) => 128usize.saturating_add((e.ceiling as usize).saturating_mul(BATCH_ROW_BYTES)),
             _ => 128,
@@ -2402,6 +2550,7 @@ impl Node {
                 }
                 Self::Pose(Arc::new(Pose { declared, joints: Vec::new() }))
             }
+            MORPH => Self::Morph(Arc::new(Morph::declare(decode_exact(&p.params)?)?)),
             BATCH => {
                 let declared: BatchParams = decode_exact(&p.params)?;
                 if !(1..=MAX_BATCH_ROWS).contains(&declared.rows) {
@@ -2472,6 +2621,8 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             Node::Model(m) => (MODEL, fresco_protocol::encode(m)),
             Node::Batch(b) => (BATCH, fresco_protocol::encode(&b.declared)),
             Node::Pose(p) => (POSE, fresco_protocol::encode(&p.declared)),
+            Node::Targets(t) => (TARGETS_ASSET, fresco_protocol::encode(&TargetsAssetParams { hash: t.asset })),
+            Node::Morph(m) => (MORPH, fresco_protocol::encode(&m.declared)),
             Node::Skinned(m) => (SKINNED, fresco_protocol::encode(m)),
             Node::Emitter(e) => (EMITTER, fresco_protocol::encode(e)),
         };
@@ -2498,6 +2649,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
                 (STREAM_SKIN, g.skin.iter().flatten().copied().collect()),
             ],
             Node::Pose(p) => vec![(STREAM_ROWS, p.to_wire())],
+            Node::Morph(m) => vec![(STREAM_ROWS, m.to_wire())],
             Node::Batch(b) => vec![(STREAM_ROWS, b.rows.iter().flat_map(BatchRow::to_wire).collect())],
             _ => Vec::new(),
         };
@@ -2525,6 +2677,28 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
 }
 
 type Nodes = BTreeMap<u32, Node>;
+
+/// What a scene is charged: each node, and for each morph the mesh its
+/// weights make, which is as large as the geometry it names.
+fn charged(nodes: &Nodes) -> usize {
+    let made = |node: &Node| match node {
+        Node::Morph(m) => match nodes.get(&m.declared.geometry) {
+            Some(Node::Geometry(g)) => g.charge().unwrap_or(usize::MAX),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    nodes.values().fold(0, |sum: usize, node| sum.saturating_add(node.charge()).saturating_add(made(node)))
+}
+
+/// The mesh a morph of the scene makes. What it names has to be there and
+/// fit, whether or not anything draws it.
+fn morphed(nodes: &Nodes, morph: &Morph) -> Result<Arc<Geometry>, &'static str> {
+    match (nodes.get(&morph.declared.geometry), nodes.get(&morph.declared.targets)) {
+        (Some(Node::Geometry(g)), Some(Node::Targets(t))) if g.complete() => morph.mesh(g, t),
+        _ => Err("invalid"),
+    }
+}
 
 pub struct Session {
     grant: usize,
@@ -2575,7 +2749,7 @@ impl Session {
     }
 
     pub fn used(&self) -> usize {
-        self.active.values().map(Node::charge).sum()
+        charged(&self.active)
     }
 
     pub fn invalidate(&mut self) {
@@ -2614,6 +2788,8 @@ impl Session {
                 Node::Geometry(self.asset(&p.params)?)
             } else if p.op_id == TEXTURE_ASSET {
                 Node::Texture(self.texture(&p.params)?)
+            } else if p.op_id == TARGETS_ASSET {
+                Node::Targets(self.targets(&p.params)?)
             } else if p.op_id == STAGE_ASSET {
                 Node::Stage(self.surface_stage(&p.params)?)
             } else {
@@ -2683,6 +2859,27 @@ impl Session {
         Ok(Arc::new(Texture::from_cooked(&assets.load(&hash, limit)?, hash)?))
     }
 
+    /// The targets named by a [`TARGETS_ASSET`] record, shared, read and
+    /// checked as a geometry asset is.
+    fn targets(&self, params: &[u8]) -> Result<Arc<Targets>, &'static str> {
+        let TargetsAssetParams { hash } = decode_exact(params)?;
+        let held = self
+            .edits
+            .values()
+            .filter_map(Option::as_ref)
+            .chain(self.active.values())
+            .find_map(|node| match node {
+                Node::Targets(t) if t.asset == hash => Some(t.clone()),
+                _ => None,
+            });
+        if let Some(targets) = held {
+            return Ok(targets);
+        }
+        let assets = self.assets.as_ref().ok_or("unavailable")?;
+        let limit = u64::try_from(self.grant.saturating_add(COOKED_TARGETS_HEADER)).map_err(|_| "capacity")?;
+        Ok(Arc::new(Targets::from_cooked(&assets.load(&hash, limit)?, hash)?))
+    }
+
     /// The stage named by a [`STAGE_ASSET`] record, shared, read as a
     /// texture asset is and admitted by [`admit_stage`].
     fn surface_stage(&self, params: &[u8]) -> Result<Arc<Stage>, &'static str> {
@@ -2726,6 +2923,7 @@ impl Session {
                 Some(Some(Node::Geometry(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
                 Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
                 Some(Some(Node::Pose(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                Some(Some(Node::Morph(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
                 _ => Err("invalid"),
             }
         })();
@@ -2735,8 +2933,8 @@ impl Session {
         result
     }
 
-    /// One [`ROWS`] record: replace rows a batch already has, or joints a
-    /// pose already has, staged in this transaction or committed. The
+    /// One [`ROWS`] record: replace rows a batch already has, joints a
+    /// pose already has or weights a morph already has, staged in this transaction or committed. The
     /// committed one is untouched until the commit; its copy is staged and
     /// charged like any edit.
     pub fn rows(&mut self, payload: &[u8]) -> Result<(), &'static str> {
@@ -2753,6 +2951,7 @@ impl Session {
                 let copy = match self.active.get(&id) {
                     Some(Node::Batch(held)) => Node::Batch(Arc::new(Batch::clone(held))),
                     Some(Node::Pose(held)) => Node::Pose(Arc::new(Pose::clone(held))),
+                    Some(Node::Morph(held)) => Node::Morph(Arc::new(held.edited())),
                     _ => return Err("invalid"),
                 };
                 self.stage(id, Some(copy))?;
@@ -2760,6 +2959,7 @@ impl Session {
             match self.edits.get_mut(&id) {
                 Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
                 Some(Some(Node::Pose(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
+                Some(Some(Node::Morph(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
                 _ => Err("invalid"),
             }
         })();
@@ -2893,7 +3093,7 @@ impl Session {
             }
         }
         if candidate.len() > 260
-            || candidate.values().map(Node::charge).sum::<usize>() > self.grant
+            || charged(&candidate) > self.grant
         {
             return Err("capacity");
         }
@@ -2938,6 +3138,30 @@ impl Session {
     /// How many accepted versions the published frame is behind.
     pub fn frames_behind(&self) -> u64 {
         self.version.saturating_sub(self.presented)
+    }
+
+    /// What the newest accepted version has at the point (`x`, `y`) of a
+    /// picture of it `width` by `height` pixels, and that version. The
+    /// nearest surface there: a cut-out one where it is there, and a
+    /// blended one, unlike in [`primary_at`], wherever it is not wholly
+    /// clear, for a pane is what one points at and not what is behind it.
+    /// Particles are nothing.
+    pub fn pick(&self, width: u32, height: u32, x: f32, y: f32) -> Result<(u64, Option<Hit>), &'static str> {
+        let (snapshot, named) = Snapshot::resolve_named(&self.active)?;
+        let hit = render::pick(&snapshot, [width, height], [x, y])?;
+        let hit = hit.map(|(placement, distance)| {
+            let small = named.surfaces.len();
+            // A placement number was made from a `u32`.
+            let at = placement as usize;
+            match at.checked_sub(small) {
+                None => named.surfaces.get(at).map(|&node| Hit { node, row: None, distance }),
+                Some(at) => named.geometry.get(at).zip(snapshot.geometry.get(at)).map(|(&node, placed)| {
+                    Hit { node, row: placed.batch.map(|batch| batch.row), distance }
+                }),
+            }
+            .ok_or("invalid")
+        });
+        Ok((self.version, hit.transpose()?))
     }
 
     /// For a worker with its own renderer: the newest accepted version and
@@ -4378,6 +4602,100 @@ mod geometry_tests {
     }
 
     #[test]
+    fn a_pick_names_what_the_reference_sees_at_every_pixel() {
+        let store = Store::new("pick");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let quad = store.put(&cook_geometry(&quad_positions(), &triangles, None, None).unwrap());
+        let held = store.put(
+            &cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&[[0, 1, 0, 0, 0, 255, 0, 0]; 4]))
+                .unwrap(),
+        );
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 6, GEOMETRY_ASSET, GeometryAssetParams { hash: held }).unwrap();
+        // A small mesh low on the left, half a metre behind the rest.
+        set(
+            &mut s,
+            40,
+            ATRIUM_CORE_MESH,
+            MeshParams { positions: vec![[-2., -2., -0.5], [0.5, -2., -0.5], [-2., 1.5, -0.5]], triangles: vec![[0, 1, 2]] },
+        )
+        .unwrap();
+        set(&mut s, 41, SURFACE, PhysicalSurfaceParams { mesh: 40, reflectance: [0.5; 3] }).unwrap();
+        // A batch above it, declared before the model that leans through it.
+        set(&mut s, 7, BATCH, BatchParams { geometry: 1, material: 3, rows: 12 }).unwrap();
+        let rows: Vec<u8> = (0..12u8)
+            .flat_map(|i| {
+                let x = f32::from(i % 4) * 0.7 - 0.6;
+                let y = f32::from(i / 4) * 0.6 - 0.2;
+                let z = f32::from(i) * 0.03 - 0.2;
+                BatchRow { world_from_mesh: [[0.3, 0., 0., x], [0., 0.12, 0., y], [0., 0., 0.3, z]], tint: [255; 4] }
+                    .to_wire()
+            })
+            .collect();
+        data(&mut s, 7, STREAM_ROWS, &rows).unwrap();
+        let leaning = [[0.4, 0., 0., 0.6], [0., 0.3, 0.5, 0.1], [0.3, -0.5, 0.4, 0.1]];
+        set(&mut s, 8, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: leaning }).unwrap();
+        // A skinned quad that rests out of view to the left; its pose
+        // brings it low on the right.
+        set(&mut s, 9, POSE, PoseParams { joints: 2 }).unwrap();
+        data(&mut s, 9, STREAM_ROWS, &joints(40.0)).unwrap();
+        let far = [[0.4, 0., 0., -14.6], [0., 0.2, 0., -1.2], [0., 0., 1., 0.]];
+        set(&mut s, 10, SKINNED, SkinnedParams { geometry: 6, material: 3, pose: 9, world_from_mesh: far }).unwrap();
+
+        let mut seen = Vec::new();
+        s.commit(0, |_, snapshot, _, _| {
+            let nodes: Vec<u32> = std::iter::once(41).chain(std::iter::repeat_n(7, 12)).chain([8, 10]).collect();
+            assert_eq!(nodes.len(), 1 + snapshot.geometry.len());
+            seen = render::primary_at(snapshot, 64, 48)
+                .unwrap()
+                .into_iter()
+                .map(|seen| {
+                    seen.map(|(at, distance)| {
+                        let at = at as usize;
+                        let row = at.checked_sub(1).and_then(|g| snapshot.geometry[g].batch).map(|b| b.row);
+                        Hit { node: nodes[at], row, distance }
+                    })
+                })
+                .collect();
+            Ok(())
+        })
+        .unwrap();
+        for (pixel, seen) in seen.iter().enumerate() {
+            let (x, y) = ((pixel % 64) as f32 + 0.5, (pixel / 64) as f32 + 0.5);
+            assert_eq!(s.pick(64, 48, x, y), Ok((1, *seen)), "at {x}, {y}");
+        }
+        // Every one of them is somewhere in that picture, as is nothing.
+        let named = |node: u32| seen.iter().flatten().filter(|hit| hit.node == node).count();
+        let rows: std::collections::BTreeSet<u32> = seen.iter().flatten().filter_map(|hit| hit.row).collect();
+        assert!(named(41) > 50 && named(8) > 50 && named(10) > 50, "{} {} {}", named(41), named(8), named(10));
+        assert_eq!(rows.len(), 12);
+        assert!(seen.iter().filter(|seen| seen.is_none()).count() > 50);
+
+        // A picture's edges are in it, and nothing past them or of no size.
+        assert!(s.pick(64, 48, 0.0, 0.0).is_ok() && s.pick(64, 48, 64.0, 48.0).is_ok());
+        for (w, h, x, y) in [
+            (64, 48, -0.1, 1.0),
+            (64, 48, 1.0, 48.1),
+            (64, 48, f32::NAN, 1.0),
+            (0, 48, 0.0, 1.0),
+            (64, u32::MAX, 1.0, 1.0),
+        ] {
+            assert_eq!(s.pick(w, h, x, y), Err("invalid"), "{w} {h} {x} {y}");
+        }
+        // Of an edit not committed nothing is said; a scene that never was
+        // has nothing to ask about.
+        set(&mut s, 8, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: far }).unwrap();
+        let on_model = seen.iter().position(|hit| hit.is_some_and(|hit| hit.node == 8)).unwrap();
+        let (x, y) = ((on_model % 64) as f32 + 0.5, (on_model / 64) as f32 + 0.5);
+        assert_eq!(s.pick(64, 48, x, y), Ok((1, seen[on_model])));
+        assert_eq!(Session::new(65_536).unwrap().pick(64, 48, 1.0, 1.0), Err("invalid"));
+    }
+
+    #[test]
     fn skins_and_poses_are_refused_where_they_do_not_fit() {
         let store = Store::new("skin-refused");
         let triangles = [[0, 1, 2], [0, 2, 3]];
@@ -4493,6 +4811,252 @@ mod geometry_tests {
             assert_eq!(s.commit(1, |_, _, _, _| panic!("drawn")).map(|_| ()), Err("invalid"));
             s.commit(1, |_, _, _, _| Ok(())).unwrap();
         }
+    }
+
+    /// Targets of the quad: the first carries all of it two along x and
+    /// leans its normals; the second lifts its first corner.
+    fn quad_targets() -> Vec<Target> {
+        vec![
+            Target { vertices: vec![0, 1, 2, 3], positions: vec![[2., 0., 0.]; 4], normals: vec![[0.5, 0., 0.]; 4] },
+            Target { vertices: vec![0], positions: vec![[0., 0.25, 1.]], normals: vec![[0., 1., -1.]] },
+        ]
+    }
+
+    fn weigh(s: &mut Session, first: u32, weights: &[f32]) -> Result<(), &'static str> {
+        s.rows(&[&9u32.to_le_bytes()[..], &first.to_le_bytes(), &le(weights)].concat())
+    }
+
+    #[test]
+    fn a_morph_is_its_mesh_with_each_target_added_at_its_weight() {
+        let store = Store::new("morph");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let quad = store.put(&cook_geometry(&quad_positions(), &triangles, Some(&[[0., 0., 1.]; 4]), None).unwrap());
+        let targets = store.put(&cook_targets(4, &quad_targets(), true).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights: 2 }).unwrap();
+        data(&mut s, 9, STREAM_ROWS, &le(&[0.0, 0.0])).unwrap();
+        // One is drawn from the morph, one from the geometry itself.
+        set(&mut s, 4, MODEL, ModelParams { geometry: 9, material: 3, world_from_mesh: place }).unwrap();
+        let away = [[1., 0., 0., 50.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        set(&mut s, 5, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: away }).unwrap();
+        let (left, right) = (32 * 64 + 16, 32 * 64 + 48);
+        let mut version = 0;
+        let mut look = |s: &mut Session| {
+            let mut out = None;
+            s.commit(version, |_, snapshot, graph, _| {
+                let seen = render::primary_at(snapshot, 64, 64).unwrap();
+                let [morphed, bare] = [0, 1].map(|i| snapshot.geometry[i].geometry.clone());
+                assert_eq!((&bare.positions, &bare.normals), (&quad_positions(), &vec![[0., 0., 1.]; 4]));
+                // Its meshes go by their names and its weights in 8 bytes.
+                assert!(graph.len() < 700, "{}", graph.len());
+                out = Some((morphed, bare, seen[left].is_some(), seen[right].is_some()));
+                Ok(())
+            })
+            .unwrap();
+            version += 1;
+            out.unwrap()
+        };
+        // Every weight at zero is the geometry itself.
+        let (morphed, bare, on_left, on_right) = look(&mut s);
+        assert!(Arc::ptr_eq(&morphed, &bare));
+        assert_eq!((on_left, on_right), (true, false));
+        // By hand, at three weights of the first and two of the second:
+        // x + 2a, and for the first corner y + b/4 and z + b; the normal
+        // (a/2, 0, 1), and for the first corner (a/2, b, 1 - b).
+        for (a, b, lies) in [(1.0f32, 0.0f32, (false, true)), (0.5, 0.0, (false, false)), (-0.25, 0.5, (true, false))] {
+            weigh(&mut s, 0, &[a, b]).unwrap();
+            let (morphed, _, on_left, on_right) = look(&mut s);
+            for (i, [x, y, z]) in quad_positions().into_iter().enumerate() {
+                let b = if i == 0 { b } else { 0.0 };
+                assert_eq!(morphed.positions[i], [x + 2.0 * a, y + b * 0.25, z + b], "{a} {b} {i}");
+                assert_eq!(morphed.normals[i], [a * 0.5, b, 1.0 - b], "{a} {b} {i}");
+            }
+            assert_eq!(morphed.triangles, triangles);
+            // Halfway it covers [-1, 1], neither place looked at.
+            if a != 0.5 {
+                assert_eq!((on_left, on_right), lies, "{a}");
+            }
+            // The same weights are the same mesh, whatever else moves; new
+            // ones, though equal, may be another.
+            set(&mut s, 5, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: away }).unwrap();
+            assert!(Arc::ptr_eq(&look(&mut s).0, &morphed));
+        }
+        // One weight alone; the other stays.
+        weigh(&mut s, 1, &[0.0]).unwrap();
+        assert_eq!(look(&mut s).0.positions[0], [-2.5, -2., 0.]);
+        // The mesh under it is replaced, and the morph with it.
+        let small: Vec<[f32; 3]> = quad_positions().iter().map(|p| p.map(|x| x * 0.5)).collect();
+        let small = store.put(&cook_geometry(&small, &triangles, Some(&[[0., 0., 1.]; 4]), None).unwrap());
+        set(&mut s, 6, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 5, MODEL, ModelParams { geometry: 6, material: 3, world_from_mesh: away }).unwrap();
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: small }).unwrap();
+        assert_eq!(look(&mut s).0.positions[0], [-1.5, -1., 0.]);
+        // A weight sent and taken back before a commit leaves the scene.
+        weigh(&mut s, 0, &[1.0]).unwrap();
+        s.rollback();
+        set(&mut s, 5, MODEL, ModelParams { geometry: 6, material: 3, world_from_mesh: away }).unwrap();
+        assert_eq!(look(&mut s).0.positions[0], [-1.5, -1., 0.]);
+    }
+
+    #[test]
+    fn a_pose_moves_what_a_morph_makes() {
+        let store = Store::new("morph-skin");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let skin = [[0, 1, 0, 0, 0, 255, 0, 0]; 4];
+        let quad = store.put(&cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&skin)).unwrap());
+        let up = Target { vertices: vec![1, 3], positions: vec![[0., 1., 0.]; 2], normals: vec![] };
+        let targets = store.put(&cook_targets(4, &[up], false).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 4, POSE, PoseParams { joints: 2 }).unwrap();
+        data(&mut s, 4, STREAM_ROWS, &joints(2.0)).unwrap();
+        set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights: 1 }).unwrap();
+        data(&mut s, 9, STREAM_ROWS, &le(&[0.5])).unwrap();
+        set(&mut s, 5, SKINNED, SkinnedParams { geometry: 9, material: 3, pose: 4, world_from_mesh: place }).unwrap();
+        s.commit(0, |_, snapshot, _, _| {
+            let placed = &snapshot.geometry[0];
+            let pose = &placed.pose.as_ref().unwrap().1.joints;
+            for (i, [x, y, z]) in quad_positions().into_iter().enumerate() {
+                let y = if i % 2 == 1 { y + 0.5 } else { y };
+                assert_eq!(placed.geometry.posed(i, pose), Some([x + 2.0, y, z]), "{i}");
+            }
+            Ok(())
+        })
+        .unwrap();
+        // A mesh with a skin is no more a plain model for being morphed.
+        set(&mut s, 6, MODEL, ModelParams { geometry: 9, material: 3, world_from_mesh: place }).unwrap();
+        assert_eq!(s.commit(1, |_, _, _, _| Ok(())), Err("invalid"));
+    }
+
+    #[test]
+    fn morphs_and_targets_are_refused_where_they_do_not_fit() {
+        let good = cook_targets(4, &quad_targets(), true).unwrap();
+        assert_eq!(Targets::from_cooked(&good, [7; 32]).unwrap().targets, quad_targets());
+        // Every shorter file, one with a byte over, and one word at a time
+        // set to what it may not be.
+        for n in 0..good.len() {
+            assert!(Targets::from_cooked(&good[..n], [0; 32]).is_err(), "{n} bytes");
+        }
+        assert!(Targets::from_cooked(&[&good[..], &[0]].concat(), [0; 32]).is_err());
+        let nan = f32::NAN.to_bits();
+        for (what, at, word) in [
+            ("format", 8, 2),
+            ("vertices", 12, 2),
+            ("fewer vertices than a target names", 12, 3),
+            ("no targets", 16, 0),
+            ("too many targets", 16, MAX_TARGETS + 1),
+            ("streams", 20, u32::from(HAS_UVS)),
+            ("more changes than bytes", 24, u32::MAX),
+            ("a vertex twice", 32, 0),
+            ("a vertex out of the mesh", 40, 4),
+            ("a change that is no number", 44, nan),
+            ("a change too far", 44, 1.1e6f32.to_bits()),
+            ("a normal too long", 92, 1.1e3f32.to_bits()),
+        ] {
+            let mut bad = good.clone();
+            bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(Targets::from_cooked(&bad, [0; 32]).is_err(), "{what}");
+        }
+        assert!(cook_targets(4, &[], false).is_err());
+        assert!(cook_targets(4, &quad_targets(), false).is_err());
+
+        let store = Store::new("morph-refused");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let bare = store.put(&cook_geometry(&quad_positions(), &triangles, None, None).unwrap());
+        let quad = store.put(&cook_geometry(&quad_positions(), &triangles, Some(&[[0., 0., 1.]; 4]), None).unwrap());
+        let targets = store.put(&good);
+        let fewer = Target { vertices: vec![0], positions: vec![[1.; 3]], normals: vec![] };
+        let fewer = store.put(&cook_targets(3, &[fewer.clone(), fewer], false).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let scene = |grant: usize, geometry: [u8; 32], targets: [u8; 32], weights: u32, sent: &[f32]| {
+            let mut s = Session::new(grant).unwrap();
+            s.set_assets(store.open());
+            view(&mut s);
+            set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: geometry }).unwrap();
+            set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+            set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+            set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights }).unwrap();
+            data(&mut s, 9, STREAM_ROWS, &le(sent)).unwrap();
+            set(&mut s, 4, MODEL, ModelParams { geometry: 9, material: 3, world_from_mesh: place }).unwrap();
+            s
+        };
+        let refused = |mut s: Session, what: &str| {
+            assert_eq!(s.commit(0, |_, _, _, _| panic!("{what} was drawn")), Err("invalid"), "{what}");
+        };
+        refused(scene(65_536, quad, targets, 2, &[1.0]), "a weight short");
+        refused(scene(65_536, quad, targets, 1, &[1.0]), "fewer weights than targets");
+        refused(scene(65_536, quad, targets, 3, &[1.0; 3]), "more weights than targets");
+        refused(scene(65_536, bare, targets, 2, &[1.0; 2]), "normals changed of a mesh without them");
+        refused(scene(65_536, quad, fewer, 2, &[1.0; 2]), "targets of a smaller mesh");
+        // Not drawn is refused too, and so are the wrong kinds of node.
+        for (geometry, by) in [(2, 2), (1, 1), (9, 2), (77, 2), (1, 77)] {
+            let mut s = scene(65_536, quad, targets, 2, &[1.0; 2]);
+            s.clear(4).unwrap();
+            set(&mut s, 9, MORPH, MorphParams { geometry, targets: by, weights: 2 }).unwrap();
+            data(&mut s, 9, STREAM_ROWS, &le(&[1.0; 2])).unwrap();
+            refused(s, "a morph of the wrong nodes");
+        }
+        // A surface draws no morph.
+        let mut s = scene(65_536, quad, targets, 2, &[1.0; 2]);
+        set(&mut s, 5, SURFACE, PhysicalSurfaceParams { mesh: 9, reflectance: [0.5; 3] }).unwrap();
+        refused(s, "a surface of a morph");
+        for weights in [0, MAX_TARGETS + 1] {
+            let mut s = Session::new(65_536).unwrap();
+            assert_eq!(set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights }), Err("invalid"));
+        }
+        // Weights out of range, past the end, or in part.
+        let mut s = scene(65_536, quad, targets, 2, &[1.0; 2]);
+        s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        for (first, weights) in [(0, &[f32::NAN][..]), (0, &[16.1]), (0, &[-16.1]), (1, &[1.0; 2]), (u32::MAX, &[1.0]), (0, &[])] {
+            assert_eq!(weigh(&mut s, first, weights), Err("invalid"), "{first} {weights:?}");
+            s.rollback();
+        }
+        weigh(&mut s, 0, &[16.0, -16.0]).unwrap();
+        s.commit(1, |_, _, _, _| Ok(())).unwrap();
+
+        // The mesh it makes is charged: a grant that holds all but one byte
+        // of it refuses the commit.
+        let all = s.used();
+        let quad_bytes = 128 + 4 * 24 + 2 * 12;
+        assert_eq!(all, 2 * quad_bytes + (128 + 256 + 5 * 28) + (128 + 8) + 4 * 128);
+        scene(all, quad, targets, 2, &[1.0; 2]).commit(0, |_, _, _, _| Ok(())).unwrap();
+        let mut s = scene(all - 1, quad, targets, 2, &[1.0; 2]);
+        assert_eq!(s.commit(0, |_, _, _, _| Ok(())), Err("capacity"));
+    }
+
+    #[test]
+    fn a_scene_adds_up_no_more_changes_than_its_bound() {
+        // Sixteen times 2^18 changes are the bound; one morph more passes it.
+        let vertices = 1u32 << 11;
+        let positions = vec![[0.; 3]; vertices as usize];
+        let store = Store::new("morph-bound");
+        let geometry = store.put(&cook_geometry(&positions, &[[0, 1, 2]], None, None).unwrap());
+        let every = Target { vertices: (0..vertices).collect(), positions: vec![[0.; 3]; vertices as usize], normals: vec![] };
+        let targets = store.put(&cook_targets(vertices, &vec![every; 128], false).unwrap());
+        let mut s = Session::new(64 << 20).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: geometry }).unwrap();
+        set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+        let add = |s: &mut Session, id: u32| {
+            set(s, id, MORPH, MorphParams { geometry: 1, targets: 2, weights: 128 }).unwrap();
+            data(s, id, STREAM_ROWS, &le(&[0.0; 128])).unwrap();
+        };
+        (10..26).for_each(|id| add(&mut s, id));
+        s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        add(&mut s, 26);
+        assert_eq!(s.commit(1, |_, _, _, _| Ok(())), Err("capacity"));
     }
 
     #[test]
@@ -4984,5 +5548,54 @@ mod geometry_tests {
         let mut other = wire;
         other[0] = 2;
         assert_eq!(Limits::from_wire(&other), None);
+    }
+
+    #[test]
+    fn clusters_into_texels_matches_clusters_on_crowded_96_light_scene() {
+        let camera = PhysicalCameraParams {
+            origin: [0.0, 2.0, 8.0],
+            lower_left: [-1.0, 1.0, 7.0],
+            horizontal: [2.0, 0.0, 0.0],
+            vertical: [0.0, 2.0, 0.0],
+        };
+        let mut lights = Vec::new();
+        for i in 0..96usize {
+            let a = (i as f32) * 0.27;
+            let r = 1.5 + (i % 7) as f32 * 0.6;
+            lights.push(LightParams {
+                position: [a.cos() * r, 1.0 + ((i % 5) as f32) * 0.4, -2.0 + a.sin() * r],
+                power: [20.0 + (i as f32), 15.0, 10.0],
+                range: 18.0,
+                spot: 0,
+                direction: [0.0, -1.0, 0.0],
+                cone: [0.0, 0.0],
+                shadow: 0,
+            });
+        }
+        let snap = Snapshot {
+            surfaces: Vec::new(),
+            geometry: Vec::new(),
+            camera,
+            environment: PhysicalEnvironmentParams { radiance: [0.1; 3] },
+            sun: None,
+            emitters: Vec::new(),
+            lights,
+        };
+
+        let cl = clusters(&snap);
+        assert!(cl.left_out > 0, "96 overlapping lights must crowd cells");
+        assert_eq!(cl.cells.len(), CELLS[0] * CELLS[1] * CELLS[2]);
+
+        let mut texels = vec![0xAA; 17]; // dirty pre-existing buffer must be overwritten cleanly
+        let left_out = clusters_into_texels(&snap, &mut texels);
+        assert_eq!(left_out, cl.left_out);
+        assert_eq!(texels.len(), cl.cells.len() * CLUSTER_TEXEL_ROW_BYTES);
+
+        for (i, cell) in cl.cells.iter().enumerate() {
+            let row = &texels[i * CLUSTER_TEXEL_ROW_BYTES..(i + 1) * CLUSTER_TEXEL_ROW_BYTES];
+            assert_eq!(row[0] as usize, cell.len());
+            assert_eq!(&row[1..1 + cell.len()], cell.as_slice());
+            assert!(row[1 + cell.len()..].iter().all(|&b| b == 0));
+        }
     }
 }

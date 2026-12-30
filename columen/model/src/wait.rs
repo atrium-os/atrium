@@ -49,9 +49,11 @@
 //! - **A waiting thread has no revoke in progress**: blocking gives it
 //!   up, as suspending does.
 
+use core::cmp::Reverse;
+
 use crate::clock::FOREVER;
 use crate::ipc::{Accept, Give, Items, Slots, MAX_MESSAGE_CAPS};
-use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::state::{Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 use crate::{Reach, SlotAddr};
 
 /// A slot as a thread names it: an address from its root CNode (kernel
@@ -94,10 +96,12 @@ pub enum Wait {
     Calling {
         /// The endpoint, and when it was made.
         ep: (ObjId, u64),
-        /// Its place in the queue: earlier is served first.
+        /// Its place in the queue: of one level, earlier is served
+        /// first.
         since: u64,
-        /// The caller's endpoint capability.
-        via: Named,
+        /// The caller's endpoint capability; `None` for the thread's
+        /// own, through which its faults are reported.
+        via: Option<Named>,
         /// The capabilities offered, still in the caller's slots.
         items: NamedItems,
         /// Where the caller takes capabilities that come with the answer.
@@ -129,9 +133,8 @@ pub enum Wait {
         /// What it accepts.
         accept: Accept,
         /// The notification it listens to meanwhile, which holds it
-        /// as its one waiter, and the receiver's capability to it
-        /// (kernel spec §6.3a).
-        also: Option<((ObjId, u64), Named)>,
+        /// as its one waiter (kernel spec §6.3a).
+        also: Option<(ObjId, u64)>,
     },
     /// In a call, delivered: held by the receiver's Reply object.
     Answering {
@@ -324,18 +327,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .count()
     }
 
-    /// The thread that has waited longest at the endpoint: a receiver,
-    /// or a caller.
+    /// The thread to be served first at the endpoint, a receiver or a
+    /// caller: of those of the highest level, whoever has waited
+    /// longest (kernel spec §8.3). The level is the one it has now.
     fn first_waiter(&self, endpoint: (ObjId, u64), receiver: bool) -> Result<Option<ObjId>, Error> {
-        let mut best: Option<(u64, usize)> = None;
+        let mut best: Option<((Reverse<u8>, u64), usize)> = None;
         for (i, t) in self.objs.iter().enumerate() {
             let since = match t.wait {
                 Some(Wait::Calling { ep, since, .. }) if !receiver && ep == endpoint => since,
                 Some(Wait::Receiving { ep, since, .. }) if receiver && ep == endpoint => since,
                 _ => continue,
             };
-            if best.is_none_or(|(s, _)| since < s) {
-                best = Some((since, i));
+            let place = (Reverse(t.level), since);
+            if best.is_none_or(|(p, _)| place < p) {
+                best = Some((place, i));
             }
         }
         match best {
@@ -371,7 +376,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             reply,
             into,
             accept,
-            also: Some((notification, _)),
+            also: Some(notification),
         }) = t.wait
         else {
             return Ok(());
@@ -419,11 +424,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // A caller let go with no answer: the thread that took
             // it is given the hint to ask (kernel spec §6.2d).
             let taker = r.taker.take();
+            // By the caller's doing, not by a server that has given its
+            // Reply object away.
+            let cut = taker.is_some() && r.caps != 0;
             if matches!(wait, Wait::Answering { .. }) {
                 self.hint(taker)?;
             }
             // The time it lent comes back with it.
-            self.unlend(reply.0, Some(thread))?;
+            self.unlend(reply.0, Some(thread), cut)?;
         }
         if let Wait::Notified { notification, .. } = wait {
             let born = self.obj(thread)?.born;
@@ -447,6 +455,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         t.wait = None;
         t.until = None;
         t.answer = (!fault).then_some(answer);
+        self.first_again(thread)?;
         self.woke(thread)?;
         Ok(())
     }
@@ -463,8 +472,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The sender's side of a message through `endpoint`: its capability
     /// must still name the endpoint and carry the rights. Returns the
     /// badge.
-    fn sender(&self, via: SlotRef, endpoint: ObjId, carries: bool) -> Result<u64, Error> {
-        let cap = self.cap(via)?.ok_or(Error::EmptySlot)?;
+    fn sender(cap: Cap, endpoint: ObjId, carries: bool) -> Result<u64, Error> {
         if cap.kind != Kind::Endpoint {
             return Err(Error::WrongKind);
         }
@@ -504,18 +512,32 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(slots)
     }
 
+    /// The endpoint capability a caller sends through: at the address
+    /// it named, or its own for a fault's report.
+    fn sends_through(&self, caller: ObjId, via: Option<Named>) -> Result<Cap, Error> {
+        let cap = match via {
+            Some(via) => self.cap(self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?)?,
+            None => {
+                let s = self.slot(Self::fault_slot(caller))?;
+                s.cap.filter(|_| !s.zombie)
+            }
+        };
+        cap.ok_or(Error::EmptySlot)
+    }
+
     /// The caller's side of a meeting, found again now: its endpoint
     /// capability, and each capability it offers reached with what
     /// moving or copying it needs. Returns the badge and the slots.
     fn caller_fit(
         &self,
-        via: Named,
+        caller: ObjId,
+        via: Option<Named>,
         endpoint: ObjId,
         items: &NamedItems,
     ) -> Result<(u64, Items), Error> {
-        let via = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
+        let via = self.sends_through(caller, via)?;
         let carries = items.iter().any(Option::is_some);
-        let badge = self.sender(via, endpoint, carries)?;
+        let badge = Self::sender(via, endpoint, carries)?;
         let mut given: Items = [None; MAX_MESSAGE_CAPS];
         for (place, item) in given.iter_mut().zip(items) {
             let Some((named, give)) = item else { continue };
@@ -637,10 +659,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// As [`State::may_block`], for a receive: a thread that lacks
-    /// nothing but a SchedContext may wait to receive, for it is by
-    /// waiting there that a passive server comes by time (kernel spec
-    /// §6.2). It is the receiving half of the call in which its
-    /// answer gave the caller's time back.
+    /// nothing but time may wait to receive, for it is by waiting
+    /// there that a passive server comes by time (kernel spec §6.2).
+    /// It is the receiving half of the call in which its answer gave
+    /// the caller's time back: it may be left with no SchedContext
+    /// or on its reserve, whatever is left in that (review finding
+    /// C-L-15).
     pub(crate) fn may_receive(&self, thread: ObjId) -> Result<u64, Error> {
         let t = self.obj(thread)?;
         let passive = t.kind == Some(Kind::Thread)
@@ -648,7 +672,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             && !t.dying
             && t.started
             && t.wait.is_none()
-            && t.sched.is_none();
+            && (t.sched.is_none() || self.on_reserve(thread)?);
         if !(passive || self.can_run(thread)) || self.thread_space(thread).is_none() {
             return Err(Error::NotConfigured);
         }
@@ -702,10 +726,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let via = self.name(via.cnode, own(via.index));
         self.call_named(
             caller,
-            via,
+            Some(via),
             named,
             (into, accept),
-            (budget, FOREVER, false, false),
+            (budget, FOREVER, false),
         )
     }
 
@@ -801,22 +825,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let via = self.name(root, via);
         self.call_named(
             caller,
-            via,
+            Some(via),
             named,
             (slots, accept),
-            (budget, deadline, long, false),
+            (budget, deadline, long),
         )
     }
 
+    /// A call, or (with `via` `None`) the report of a fault as one.
     fn call_named(
         &mut self,
         caller: ObjId,
-        via: Named,
+        via: Option<Named>,
         items: NamedItems,
         taking: (NamedSlots, Accept),
-        limits: (u32, u64, bool, bool),
+        limits: (u32, u64, bool),
     ) -> Result<Progress, Error> {
-        let (mut budget, until, long, fault) = limits;
+        let (mut budget, until, long) = limits;
+        let fault = via.is_none();
         let born = self.may_block(caller)?;
         // What does not fit in registers is sent from a buffer.
         if long && self.thread_buffer(caller).is_none() {
@@ -826,9 +852,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::TimedOut);
         }
         let (into, accept) = taking;
-        let own = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
-        let endpoint = self.cap(own)?.ok_or(Error::EmptySlot)?.obj;
-        let (badge, given) = self.caller_fit(via, endpoint, &items)?;
+        let endpoint = self.sends_through(caller, via)?.obj;
+        let (badge, given) = self.caller_fit(caller, via, endpoint, &items)?;
         self.receiving_slots(&into)?;
         self.may_wait_at(endpoint)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
@@ -842,6 +867,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // receivers away has changed something, so it reports that work
         // and meets its error when it is made again.
         let sent = budget != had;
+        let mut met = None;
+        let whom = self.makes_for(caller)?;
         let wait = match found {
             Some((receiver, theirs)) => {
                 let Some(Wait::Receiving {
@@ -865,6 +892,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 r.wait = None;
                 r.until = None;
                 r.answer = Some(Ok(badge));
+                self.takes_from(receiver, (badge, whom), Some(reply.1))?;
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
                 self.met(reply.0)?;
                 self.taken_by(reply.0, receiver)?;
@@ -872,6 +900,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // caller's (kernel spec §6.2).
                 self.lend(caller, receiver, reply)?;
                 self.woke(receiver)?;
+                met = Some(receiver);
                 Wait::Answering {
                     reply,
                     into,
@@ -896,6 +925,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.wait = Some(wait);
         c.answer = None;
         self.wait_has_deadline(caller, until)?;
+        // Whose time it is, is read from the caller's wait.
+        if let Some(receiver) = met {
+            self.first_again(receiver)?;
+        }
         Ok(Progress::Done)
     }
 
@@ -917,20 +950,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.may_block(thread)?;
         let none: NamedItems = [None; MAX_MESSAGE_CAPS];
         let nowhere: NamedSlots = [None; MAX_MESSAGE_CAPS];
-        let heard = match (self.thread_root(thread), self.obj(thread)?.fault_at) {
-            (Some(root), Some(addr)) => {
-                let via = self.name(root, addr);
-                let limits = (budget, FOREVER, false, true);
-                // It takes nothing of the answer.
-                let accept = Accept {
-                    moved: false,
-                    owner: false,
-                    kinds: crate::ipc::Kinds::NONE,
-                };
-                self.call_named(thread, via, none, (nowhere, accept), limits)
-            }
-            _ => Err(Error::NotConfigured),
+        // It takes nothing of the answer.
+        let accept = Accept {
+            moved: false,
+            owner: false,
+            kinds: crate::ipc::Kinds::NONE,
         };
+        let limits = (budget, FOREVER, false);
+        let heard = self.call_named(thread, None, none, (nowhere, accept), limits);
         match heard {
             Ok(Progress::Preempted) => return Ok(Progress::Preempted),
             Ok(Progress::Done) => {}
@@ -1032,17 +1059,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.recv_named(receiver, caps, (slots, accept), (budget, until))
     }
 
-    /// The bits at the notification the thread is bound to, as a
-    /// receive of its would find them; none where the address leads
-    /// to no such notification. For checkers.
+    /// The bits at the notification the thread is bound to. For
+    /// checkers.
     #[must_use]
     pub fn bound_bits(&self, thread: ObjId) -> u64 {
-        let found = self
-            .obj(thread)
-            .ok()
-            .and_then(|t| t.bound_at)
-            .and_then(|addr| self.listens_at(thread, addr).ok());
-        found.map_or(0, |(n, _)| self.bits_of(n.0))
+        self.bound_of(thread).map_or(0, |n| self.bits_of(n))
     }
 
     /// Answer a receive with the bits of the notification it listens
@@ -1050,9 +1071,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     fn hears_bits(
         &mut self,
         receiver: ObjId,
-        listens: Option<((ObjId, u64), Named)>,
+        listens: Option<(ObjId, u64)>,
     ) -> Result<bool, Error> {
-        let Some((n, _)) = listens else {
+        let Some(n) = listens else {
             return Ok(false);
         };
         let word = self.obj(n.0)?.signalled;
@@ -1063,34 +1084,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let r = self.obj_mut(receiver)?;
         r.answer = Some(Ok(word));
         r.heard = true;
+        // Whatever it went on with is behind it.
+        r.cut_for = None;
+        self.takes_from(receiver, (0, 0), None)?;
         Ok(true)
     }
 
-    /// The notification a receiver listens to, by the address it was
-    /// bound with: the capability must be a notification's with the
-    /// read right, its memory not being taken back, and its one
-    /// place not another thread's that can still be served.
-    fn listens_at(&self, receiver: ObjId, addr: SlotAddr) -> Result<((ObjId, u64), Named), Error> {
-        let root = self.thread_root(receiver).ok_or(Error::NotConfigured)?;
-        let named = self.name(root, addr);
-        let slot = self.resolve(root, addr, Reach::Use)?;
-        let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
-        if cap.kind != Kind::Notification {
-            return Err(Error::WrongKind);
-        }
-        if !cap.rights.contains(Rights::READ) {
-            return Err(Error::NoRights);
-        }
-        let n = *self.obj(cap.obj)?;
+    /// The notification a receiver listens to, which it has a
+    /// capability of its own to: with no bits there its memory must not
+    /// be being taken back, and its one place not be another thread's
+    /// that can still be served.
+    fn listens_to(&self, receiver: ObjId) -> Result<Option<(ObjId, u64)>, Error> {
+        let Some(id) = self.bound_of(receiver) else {
+            return Ok(None);
+        };
+        let n = *self.obj(id)?;
         if n.signalled == 0 {
-            self.may_wait_at(cap.obj)?;
+            self.may_wait_at(id)?;
             if let Some((held, _)) = n.holds {
-                if self.waiter_fit(self.waits_by(held)?, cap.obj).is_ok() {
+                if self.waiter_fit(held, id).is_ok() {
                     return Err(Error::AlreadyBound);
                 }
             }
         }
-        Ok(((cap.obj, n.born), named))
+        Ok(Some((id, n.born)))
     }
 
     fn recv_named(
@@ -1124,17 +1141,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let ep = (rcap.obj, self.obj(rcap.obj)?.born);
         let reply = (pcap.obj, robj.born);
         // The notification the receiver also listens to (kernel spec
-        // §6.3a) is found by its address now. Bits that are there
+        // §6.3a) is the one it has a capability of its own to. Bits that are there
         // are the answer before any caller, and nothing else changes;
         // but not twice running: after such an answer a caller that
         // waits is met first, so whoever may signal cannot keep the
         // callers out (review finding C-N-3). The flag stands through a
         // receive that is preempted, which so looks at the callers
         // again.
-        let listens = match self.obj(receiver)?.bound_at {
-            Some(addr) => Some(self.listens_at(receiver, addr)?),
-            None => None,
-        };
+        let listens = self.listens_to(receiver)?;
         if !self.obj(receiver)?.heard && self.hears_bits(receiver, listens)? {
             return Ok(Progress::Done);
         }
@@ -1162,7 +1176,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // a receiver without one cannot take what is long. Either
             // way the caller has the error and the receiver looks on.
             let met = self
-                .caller_fit(via, ep.0, &items)
+                .caller_fit(caller, via, ep.0, &items)
                 .and_then(|(badge, given)| {
                     if long && self.thread_buffer(caller).is_none() {
                         return Err(Error::NotConfigured);
@@ -1182,10 +1196,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
                     self.met(reply.0)?;
                     self.taken_by(reply.0, receiver)?;
+                    let whom = self.makes_for(caller)?;
                     self.lend(caller, receiver, reply)?;
+                    // Both on reserves: the work goes on for the
+                    // time the caller's was cut from.
+                    let goes_on = self.on_reserve(caller)? && self.on_reserve(receiver)?;
                     let r = self.obj_mut(receiver)?;
+                    r.cut_for = c.cut_for.filter(|_| goes_on);
                     r.answer = Some(Ok(badge));
                     r.heard = false;
+                    self.takes_from(receiver, (badge, whom), Some(reply.1))?;
                     return Ok(Progress::Done);
                 }
                 Err(Error::Internal) => return Err(Error::Internal),
@@ -1200,6 +1220,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     t.wait = None;
                     t.until = None;
                     t.answer = (!fault).then_some(Err(e));
+                    self.first_again(caller)?;
                     self.woke(caller)?;
                 }
             }
@@ -1226,10 +1247,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // The waiter's place at the notification: whoever has it and
         // can no longer be served is sent away now, as a thread that
         // comes to wait there would send it (review finding C-N-1).
-        if let Some((n, _)) = listens {
+        if let Some(n) = listens {
             if let Some((held, _)) = self.obj(n.0)?.holds {
-                let theirs = self.waits_by(held)?;
-                if let Err(why) = self.waiter_fit(theirs, n.0) {
+                if let Err(why) = self.waiter_fit(held, n.0) {
                     self.cancel_wait(held, why)?;
                 }
             }
@@ -1238,7 +1258,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // A thread that waits to receive has no need of its reserve.
         self.reserve_rests(receiver)?;
         let since = self.stamp()?;
-        if let Some((n, _)) = listens {
+        if let Some(n) = listens {
             self.obj_mut(n.0)?.holds = Some((receiver, born));
         }
         let t = self.obj_mut(receiver)?;
@@ -1254,6 +1274,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         });
         t.answer = None;
         t.heard = false;
+        t.cut_for = None;
+        self.takes_from(receiver, (0, 0), None)?;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
         self.wait_has_deadline(receiver, until)?;
         Ok(Progress::Done)
@@ -1354,6 +1376,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 Err(e) => answer = Err(e),
             }
         }
+        self.was_answered(pcap.obj)?;
         let p = self.obj_mut(pcap.obj)?;
         p.holds = None;
         p.taker = None;
@@ -1363,7 +1386,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.until = None;
         c.answer = (!fault).then_some(answer);
         // The time the caller lent comes back with the answer.
-        self.unlend(pcap.obj, Some(caller))?;
+        self.unlend(pcap.obj, Some(caller), false)?;
+        self.first_again(caller)?;
         self.woke(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
@@ -1385,11 +1409,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         items: &[(SlotRef, Give)],
         budget: u32,
     ) -> Result<Progress, Error> {
-        self.send_from(None, via, items, budget)
+        self.send_from((None, false), via, items, budget)
     }
 
-    /// [`State::send_now`] by the thread `sender`, with a message
-    /// that may be long (`Some`): the words registers do not hold
+    /// [`State::send_now`] by the thread `from.0`, with a message
+    /// that may be long (`from.1`): the words registers do not hold
     /// are in the sender's message buffer and go into the receiver's.
     ///
     /// # Errors
@@ -1398,7 +1422,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// waits has none, which then still waits.
     pub fn send_from(
         &mut self,
-        long: Option<ObjId>,
+        from: (Option<ObjId>, bool),
         via: SlotRef,
         items: &[(SlotRef, Give)],
         mut budget: u32,
@@ -1406,8 +1430,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let items = pack_items(items)?;
         let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
         let carries = items.iter().any(Option::is_some);
-        let badge = self.sender(via, endpoint, carries)?;
-        if long.is_some_and(|sender| self.thread_buffer(sender).is_none()) {
+        let badge = Self::sender(self.cap(via)?.ok_or(Error::EmptySlot)?, endpoint, carries)?;
+        let (sender, long) = from;
+        if long && sender.and_then(|t| self.thread_buffer(t)).is_none() {
             return Err(Error::NotConfigured);
         }
         let ep = (endpoint, self.obj(endpoint)?.born);
@@ -1430,7 +1455,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         };
         match self
-            .takes_words(receiver, long.is_some())
+            .takes_words(receiver, long)
             .and_then(|()| self.hand_over(items, into, accept))
         {
             Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
@@ -1438,10 +1463,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.obj_mut(reply.0)?.holds = None;
         self.stop_listening(receiver)?;
+        let whom = sender.map_or(Ok(0), |t| self.makes_for(t))?;
         let r = self.obj_mut(receiver)?;
         r.wait = None;
         r.until = None;
         r.answer = Some(Ok(badge));
+        self.takes_from(receiver, (badge, whom), None)?;
+        self.first_again(receiver)?;
         self.woke(receiver)?;
         Ok(Progress::Done)
     }

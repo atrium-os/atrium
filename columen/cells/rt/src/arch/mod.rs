@@ -6,3 +6,8 @@
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
+
+/// The module of the processor this is built for. Everything outside this
+/// directory uses that name and no processor's.
+#[cfg(target_arch = "x86_64")]
+pub use x86_64 as own;

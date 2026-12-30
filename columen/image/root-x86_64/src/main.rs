@@ -505,6 +505,70 @@ mod test {
         "mov r10, -1",
         "call qword ptr [rsp]",
         "jmp 2b",
+        // Where a thread goes on that is to jump to an address no
+        // page of a program can be at.
+        ".global columen_test_jumps",
+        "columen_test_jumps:",
+        "jmp rax",
+    );
+    // A program of another system, for an address space of its own:
+    // it makes two system calls by numbers of that system, the second
+    // of which is one of this kernel's traps too, keeps what they
+    // answered in r14 and r15, and ends at an instruction that is
+    // none. It has no stack. This program holds no call instruction
+    // but its two of the trap page, which the image script counts: two
+    // breakpoints stand where one goes, here and in the entry below,
+    // and are replaced as the pages are written.
+    core::arch::global_asm!(
+        ".balign 8",
+        ".global columen_test_foreign",
+        "columen_test_foreign:",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "mov edi, 0x1000",
+        "mov eax, 39",
+        ".byte 0xcc, 0xcc",
+        "mov r14, rax",
+        "mov eax, 6",
+        ".byte 0xcc, 0xcc",
+        ".global columen_test_foreign_back",
+        "columen_test_foreign_back:",
+        "mov r15, rax",
+        ".global columen_test_foreign_end",
+        "columen_test_foreign_end:",
+        "ud2",
+        // Another call, with the flag set that stops it after every
+        // instruction: that needs a stack, a page of its own.
+        ".global columen_test_foreign_steps",
+        "columen_test_foreign_steps:",
+        "mov esp, 0x403000",
+        "pushfq",
+        "or qword ptr [rsp], 0x100",
+        "popfq",
+        ".byte 0xcc, 0xcc",
+        ".global columen_test_foreign_stepped",
+        "columen_test_foreign_stepped:",
+        "ud2",
+        ".balign 8",
+    );
+    // What stands in for that system, at the entry of the trap page:
+    // it counts, keeps where the call came from and with which flags,
+    // makes a call of this kernel's own (`Yield`), and answers the sum
+    // of the number and the first argument.
+    core::arch::global_asm!(
+        ".balign 8",
+        ".global columen_test_stands_in",
+        "columen_test_stands_in:",
+        "inc r13",
+        "mov r8, rcx",
+        "mov r9, r11",
+        "mov rbx, rax",
+        "mov eax, 6",
+        ".byte 0xcc, 0xcc",
+        "or r12, rax",
+        "lea rax, [rbx + rdi]",
+        "jmp r8",
+        ".balign 8",
     );
     // An interrupt instruction for each number, four bytes each:
     // the instruction, and a jump to where the second register
@@ -532,7 +596,14 @@ mod test {
         fn columen_test_times_out();
         fn columen_test_serves();
         fn columen_test_faults();
+        fn columen_test_jumps();
         fn columen_test_ints();
+        fn columen_test_foreign();
+        fn columen_test_foreign_back();
+        fn columen_test_foreign_end();
+        fn columen_test_foreign_steps();
+        fn columen_test_foreign_stepped();
+        fn columen_test_stands_in();
     }
 
     /// Where a thread that runs one of them begins.
@@ -695,6 +766,83 @@ mod test {
             let [a, b, c] = seen;
             Line::new().text("  saw").hex(a).hex(b).hex(c).say(kernel);
         }
+    }
+
+    /// The machine's I/O ports (kernel spec §7.4), with the port of
+    /// the first serial line that the kernel leaves alone: a driver's
+    /// range is minted from an owner's copy, reads back what was
+    /// written, reaches nothing beside it, and is gone with the
+    /// owner's revoke; and what the kernel keeps nobody reaches.
+    fn ports(kernel: Kernel, info: &Info<'_>) {
+        use columen_abi::{ports::Ports, Rights};
+        let error = |e: Error| u64::from(e.raw());
+        const SCRATCH: u16 = 0x3ff;
+        let slot = |what| object(info, what).map_or(0, |o| o.slot);
+        let (every, root) = (slot(What::IoPorts), slot(What::Root));
+        let end = info.header().free_end;
+        let (owner, driver) = (end.wrapping_sub(1), end.wrapping_sub(2));
+        let all = u64::from(Rights::ALL.raw());
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let port = u64::from(SCRATCH);
+        let one = Ports::new(SCRATCH, 1).map_or(0, Ports::raw);
+        let copied = kernel.call(
+            root,
+            Method::CNodeCopyOwner,
+            &[at(every), u64::from(owner), all],
+        );
+        let mint = |from: u32, to: u32, range: u64| {
+            kernel.call(
+                root,
+                Method::CNodeMint,
+                &[at(from), u64::from(to), all, range],
+            )
+        };
+        let minted = mint(owner, driver, one);
+        let mut seen = [0; 2];
+        for (seen, byte) in seen.iter_mut().zip([0x5a, 0xa5]) {
+            let wrote = kernel.call(driver, Method::IoPortsWrite, &[port, 1, byte]);
+            *seen = match kernel.asked(driver, Method::IoPortsRead, &[port, 1]) {
+                (0, Some(read)) if wrote == 0 => read,
+                (status, _) => status | wrote << 32,
+            };
+        }
+        result(
+            kernel,
+            "port-read-back",
+            copied == 0 && minted == 0 && seen == [0x5a, 0xa5],
+            [copied | minted << 32, seen[0], seen[1]],
+        );
+        let bad = error(Error::BadArgument);
+        let beside = kernel.call(driver, Method::IoPortsRead, &[port - 1, 1]);
+        let across = kernel.call(driver, Method::IoPortsRead, &[port, 2]);
+        let spare = end.wrapping_sub(3);
+        let wider = mint(driver, spare, Ports::ALL.raw());
+        result(
+            kernel,
+            "port-range-holds",
+            [beside, across, wider] == [bad; 3],
+            [beside, across, wider],
+        );
+        // Three the kernel keeps on every machine, or because it
+        // writes there itself: the first with its last byte.
+        let space = kernel.call(owner, Method::IoPortsRead, &[0xcf5, 4]);
+        let reset = kernel.call(owner, Method::IoPortsWrite, &[0xcf9, 1, 0]);
+        let line = kernel.call(owner, Method::IoPortsRead, &[0x3f8, 1]);
+        result(
+            kernel,
+            "port-kept",
+            [space, reset, line] == [bad; 3],
+            [space, reset, line],
+        );
+        let revoked = kernel.call(root, Method::CNodeRevoke, &[u64::from(owner)]);
+        let gone = kernel.call(driver, Method::IoPortsRead, &[port, 1]);
+        let deleted = kernel.call(root, Method::CNodeDelete, &[u64::from(owner)]);
+        result(
+            kernel,
+            "port-revoked",
+            [revoked, gone, deleted] == [0, error(Error::EmptySlot), 0],
+            [revoked, gone, deleted],
+        );
     }
 
     /// The processor's count of time, which a deadline is a count
@@ -885,6 +1033,14 @@ mod test {
     const EDU_STORM: u64 = 0xa0;
     /// How many interrupts the storm that is left to run out has.
     const STORM: u32 = 200_000;
+    /// What the device sends in the storm that has no end: like
+    /// [`EDU_VECTOR`] beyond the end of the group's table.
+    const STORM_VECTOR: u16 = 0xb6;
+    /// How many calls are made for the storm to begin, at most.
+    const STORM_LOOKS: u32 = 1 << 20;
+    /// How many refused writes nobody answers for: more than the
+    /// kernel lets by (`columen_core::MOST_UNANSWERED`).
+    const UNANSWERED: u32 = 5;
     /// How many calls are made while the kernel measures.
     const ASKS: u32 = 512;
 
@@ -902,9 +1058,20 @@ mod test {
         /// The next slot with nothing in it, and the end of them.
         next: u32,
         end: u32,
-        /// Three pages of the program's addresses with nothing at
-        /// them: for configuration space, the registers, the buffer.
+        /// Five pages of the program's addresses with nothing at
+        /// them: for a device's configuration space, its registers
+        /// and the buffer, and the first two of another device.
         pages: u64,
+    }
+
+    /// A second device of the kind, in a group of its own, and what
+    /// hears of what the IOMMU refuses it.
+    struct Other {
+        device: u32,
+        bell: u32,
+        handler: u32,
+        number: u16,
+        registers: u64,
     }
 
     impl Driver {
@@ -1053,6 +1220,322 @@ mod test {
             } else {
                 Err((43, 0))
             }
+        }
+
+        /// A handler for what the IOMMU refuses the group of this
+        /// Device (kernel spec §7.5), and the notification it has.
+        /// Nothing where the kernel has no control of interrupts.
+        fn hears(&mut self, device: u32) -> Result<Option<(u32, u32)>, (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let Some(irq) = self.irq else {
+                return Ok(None);
+            };
+            let bell = self.make(81, self.block, ObjectType::Notification, 0)?;
+            let handler = self.slot()?;
+            let issue = [at(self.block), at(device), 64, 1, 0, at(handler)];
+            self.did(82, irq, Method::IrqControlIssueHandler, &issue)?;
+            self.did(83, handler, Method::IrqHandlerSetNotification, &[at(bell)])?;
+            Ok(Some((bell, handler)))
+        }
+
+        /// The unit has refused the group a write to the page: the
+        /// program waits for the notification, answers, and asks
+        /// what it was.
+        fn told(
+            &self,
+            device: u32,
+            (bell, handler): (u32, u32),
+            number: u16,
+        ) -> Result<(), (u64, u64)> {
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((84, status << 8 | bits)),
+            }
+            self.did(85, handler, Method::IrqHandlerAck, &[])?;
+            let what = self.kernel.asked(device, Method::DeviceRefused, &[]);
+            let Some(what) = what.1.filter(|_| what.0 == 0) else {
+                return Err((37, what.0));
+            };
+            // An emulated unit may say one transfer more than once.
+            let write = columen_abi::refused::WRITE | u64::from(number) << 32;
+            if !(1..=4).contains(&(what & 0xffff_ffff)) || what & !0xffff_ffff != write {
+                return Err((37, what));
+            }
+            // QEMU's unit writes no address at all (hardware layer
+            // design, quirk Q-40): nought is taken too, and nothing
+            // else that is not the page.
+            match self.kernel.asked(device, Method::DeviceRefusedAddress, &[]) {
+                (0, Some(address)) if address == 0 || address & !0xfff == REACHED_AT => Ok(()),
+                (status, address) => Err((38, address.unwrap_or(status))),
+            }
+        }
+
+        /// Nothing left that was noted for these, once whatever they
+        /// caused has stopped: each asks until its answer is nought
+        /// (the unit may interrupt again), and then answers for its
+        /// notification.
+        fn quiet(&self, who: &[(u32, u32, u32)]) -> Result<(), (u64, u64)> {
+            use columen_abi::refused::{LOST, SILENT};
+            for (device, ..) in who {
+                let mut looks = 0u32;
+                loop {
+                    match self.asks(*device)? {
+                        0 => break,
+                        word if word & !(LOST | SILENT) == 0 && looks < STORM_LOOKS => looks += 1,
+                        word => return Err((100, word)),
+                    }
+                }
+            }
+            for (_, bell, handler) in who {
+                let _ = self.kernel.wait_until(*bell, 0);
+                self.did(101, *handler, Method::IrqHandlerAck, &[])?;
+            }
+            Ok(())
+        }
+
+        /// What the unit refused the group since the last question.
+        fn asks(&self, device: u32) -> Result<u64, (u64, u64)> {
+            let (status, word) = self.kernel.asked(device, Method::DeviceRefused, &[]);
+            word.ok_or((99, status))
+        }
+
+        /// Interrupts as fast as the device can send them, all of which
+        /// the IOMMU refuses. Its log says each, and that is told to
+        /// nobody; but the unit interrupts for it, and the kernel lets
+        /// only so many of those come in a time (kernel spec §7.5):
+        /// then whoever hears a group is told that something may be
+        /// missing. The question says that the unit cannot interrupt
+        /// until some time has passed, and then there is nothing left.
+        ///
+        /// That holds for every group behind the unit (review finding
+        /// C-RF-5). The holder of the `other`, whose device behaves,
+        /// is told once as well, and while the storm lasts it finds by
+        /// asking what its own device was refused. When the storm is
+        /// over it is signalled again.
+        fn stormed(
+            &self,
+            device: u32,
+            (bell, handler): (u32, u32),
+            (config_at, registers): (u64, u64),
+            other: Option<&Other>,
+        ) -> Result<(), (u64, u64)> {
+            use columen_abi::refused::{LOST, SILENT, WRITE};
+            let storm = registers.wrapping_add(EDU_STORM);
+            // No storm on a device that cannot make one.
+            if read32(storm) == u32::MAX {
+                return Ok(());
+            }
+            // The storms before this one had the unit refuse
+            // interrupts too: what is heard below is of this one.
+            let own = (device, bell, handler);
+            let all = [own, other.map_or(own, |o| (o.device, o.bell, o.handler))];
+            let who = all.get(..if other.is_some() { 2 } else { 1 });
+            let who = who.unwrap_or(&all);
+            self.quiet(who)?;
+            let (entry, off) = self.message_on(config_at, (0, STORM_VECTOR))?;
+            write32(storm, u32::MAX);
+            for (device, bell, _) in who {
+                match self.kernel.wait(*bell) {
+                    (0, 1) => {}
+                    (status, bits) => return Err((98, status << 8 | bits)),
+                }
+                match self.asks(*device)? {
+                    word if word & !SILENT == LOST => {}
+                    word => return Err((102, word)),
+                }
+            }
+            if let Some(other) = other {
+                self.refused_write(other)?;
+                let mut looks = 0u32;
+                let word = loop {
+                    let word = self.asks(other.device)?;
+                    if word & 0xffff_ffff != 0 {
+                        break word;
+                    }
+                    looks += 1;
+                    if looks == STORM_LOOKS {
+                        return Err((104, word));
+                    }
+                };
+                let from = WRITE | u64::from(other.number) << 32;
+                if word & 0xffff_ffff > 4 || word & !(0xffff_ffff | LOST | SILENT) != from {
+                    return Err((105, word));
+                }
+                let asked = Method::DeviceRefusedAddress;
+                match self.kernel.asked(other.device, asked, &[]) {
+                    (0, Some(address)) if address & !0xfff == REACHED_AT => {}
+                    (status, address) => return Err((106, address.unwrap_or(status))),
+                }
+                // Neither is told of a refused interrupt as of a
+                // refused access.
+                let word = self.asks(device)?;
+                if word & !(LOST | SILENT) != 0 {
+                    return Err((107, word));
+                }
+            }
+            // All of that was while the device still sent.
+            if read32(storm) == 0 {
+                return Err((108, 0));
+            }
+            write32(storm, 0);
+            write16(entry.wrapping_add(2), u16::from_le_bytes(off));
+            self.quiet(who)?;
+            Line::new()
+                .text("device-refused storm-ended ok")
+                .say(self.kernel);
+            if let Some(other) = other {
+                // The unit may interrupt again: the next one is told.
+                self.refused_write(other)?;
+                self.told(other.device, (other.bell, other.handler), other.number)?;
+                Line::new()
+                    .text("device-refused heard-in-anothers-storm ok")
+                    .say(self.kernel);
+            }
+            Ok(())
+        }
+
+        /// The other device writes to a page no domain gives it.
+        fn refused_write(&self, other: &Other) -> Result<(), (u64, u64)> {
+            if self.transfer(other.registers, EDU_BUFFER, REACHED_AT, true) {
+                Ok(())
+            } else {
+                Err((103, 0))
+            }
+        }
+
+        /// The other device's group issued, behind no domain, and
+        /// whoever hears of what it is refused.
+        fn other(
+            &mut self,
+            info: &Info<'_>,
+            (function, group): (Function, u16),
+            config_at: u64,
+            registers: u64,
+        ) -> Result<Option<Other>, (u64, u64)> {
+            self.open(info, function, config_at, registers)?;
+            let device = self.slot()?;
+            self.did(
+                109,
+                self.control,
+                Method::IommuControlIssueDevice,
+                &[u64::from(group), SlotAddr::root(device).raw()],
+            )?;
+            Ok(self.hears(device)?.map(|(bell, handler)| Other {
+                device,
+                bell,
+                handler,
+                number: function.number,
+                registers,
+            }))
+        }
+
+        /// The registers of a function mapped at `registers`, and the
+        /// function let to answer there and to start transfers. Its
+        /// configuration space is mapped at `config_at`. The command
+        /// register's low half before the transfers.
+        fn open(
+            &mut self,
+            info: &Info<'_>,
+            function: Function,
+            config_at: u64,
+            registers: u64,
+        ) -> Result<[u8; 4], (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let write_access = u64::from(Access::Write.raw());
+            let [bus, low] = function.number.to_be_bytes();
+            let first = Identity::Pci {
+                segment: function.segment,
+                bus,
+                device: low >> 3,
+                function: low & 7,
+                bar: 0,
+            };
+            let Some(range) = info.entries::<Device>().find(|d| d.of == first) else {
+                return Err((5, 0));
+            };
+            let page = self.make(6, range.slot, ObjectType::Frame, 12)?;
+            self.did(
+                7,
+                page,
+                Method::FrameMap,
+                &[at(self.space), registers | write_access, NO_SLOT],
+            )?;
+            // The device answers at its registers: firmware need not
+            // have left that on for a device it drives nothing of.
+            let command = config_at.wrapping_add(4);
+            let was = read32(command).to_le_bytes();
+            write16(command, u16::from_le_bytes([was[0] | 0b010, was[1]]));
+            // The registers are the device's: it says what it is.
+            let says = read32(registers);
+            if says >> 24 != 1 || says & 0xff != 0xed {
+                return Err((34, u64::from(says)));
+            }
+            // And it may start transfers: the loader took that from
+            // it.
+            let was = read32(command).to_le_bytes();
+            write16(command, u16::from_le_bytes([was[0] | 0b110, was[1]]));
+            Ok(was)
+        }
+
+        /// The group stands behind nothing and its device goes on
+        /// writing (`sends`: one write, that does not arrive).
+        /// Nobody answers for the first of them: the unit is told to
+        /// say no more, and says no more, until the handler is
+        /// answered for. Then the Device is given back while a write
+        /// is on record and is issued again, with the device as it
+        /// was: the next holder hears of its own time only.
+        fn refusals(
+            &mut self,
+            group: u16,
+            device: u32,
+            (bell, handler): (u32, u32),
+            number: u16,
+            sends: impl Fn(&Self) -> Result<(), (u64, u64)>,
+        ) -> Result<(), (u64, u64)> {
+            let count = |d: &Self| {
+                let word = d.kernel.asked(device, Method::DeviceRefused, &[]).1;
+                word.map(|w| w & 0xffff_ffff)
+            };
+            for _ in 0..UNANSWERED {
+                sends(self)?;
+            }
+            // (An emulated unit may still be saying the last.)
+            for _ in 0..INTERRUPT_LOOKS {
+                let _ = count(self);
+            }
+            sends(self)?;
+            if let Some(more @ 1..) = count(self) {
+                return Err((88, more));
+            }
+            self.did(89, handler, Method::IrqHandlerAck, &[])?;
+            // The bit of the first, which is taken before the next.
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((90, status << 8 | bits)),
+            }
+            sends(self)?;
+            self.told(device, (bell, handler), number)?;
+
+            sends(self)?;
+            self.did(91, self.root, Method::CNodeDelete, &[u64::from(handler)])?;
+            self.did(92, self.root, Method::CNodeDelete, &[u64::from(device)])?;
+            sends(self)?;
+            self.did(
+                93,
+                self.control,
+                Method::IommuControlIssueDevice,
+                &[u64::from(group), SlotAddr::root(device).raw()],
+            )?;
+            let Some((bell, handler)) = self.hears(device)? else {
+                return Err((94, 0));
+            };
+            if let Some(more @ 1..) = count(self) {
+                return Err((95, more));
+            }
+            sends(self)?;
+            self.told(device, (bell, handler), number)?;
+            self.did(96, self.root, Method::CNodeDelete, &[u64::from(handler)])?;
+            self.did(97, self.root, Method::CNodeDelete, &[u64::from(bell)])
         }
 
         /// A device's interrupt reaches the driver that holds its
@@ -1210,6 +1693,13 @@ mod test {
                 .say(self.kernel);
             measure(self);
             write32(storm, u32::MAX);
+            // The device starts when it starts, which can be after
+            // as many calls as are measured: those are made once its
+            // first interrupt has been counted.
+            let cost = |d: &Driver| d.kernel.asked(handler, Method::IrqHandlerAck, &[]);
+            if !(0..STORM_LOOKS).any(|_| cost(self).1 > before.1) {
+                return Err((80, before.1.unwrap_or(0)));
+            }
             asks(self, 75)?;
             write32(storm, 0);
             Line::new()
@@ -1267,11 +1757,13 @@ mod test {
                 self.pages.wrapping_add(0x1000),
                 self.pages.wrapping_add(0x2000),
             );
+            let other_at = self.pages.wrapping_add(0x3000);
             // The functions come in the order of their numbers, and
             // so do the pieces of configuration space: pages are
             // taken from a piece's front until the function's own.
             let mut piece: Option<(Config, u64)> = None;
-            let mut found = None;
+            let mut found = [None; 2];
+            let mut place = config_at;
             for function in info.entries::<Function>() {
                 let Some(group) = function.group else {
                     continue;
@@ -1307,49 +1799,25 @@ mod test {
                     3,
                     page,
                     Method::FrameMap,
-                    &[at(self.space), config_at | write_access, NO_SLOT],
+                    &[at(self.space), place | write_access, NO_SLOT],
                 )?;
-                if read32(config_at) == EDU {
-                    found = Some((function, group));
+                if read32(place) == EDU {
+                    let [first, second] = &mut found;
+                    if first.is_none() {
+                        *first = Some((function, group));
+                        place = other_at;
+                        continue;
+                    }
+                    *second = Some((function, group));
                     break;
                 }
                 self.did(4, page, Method::FrameUnmap, &[])?;
             }
-            let Some((function, group)) = found else {
+            let [Some((function, group)), other] = found else {
                 return Ok(false);
             };
-            let [bus, low] = function.number.to_be_bytes();
-            let first = Identity::Pci {
-                segment: function.segment,
-                bus,
-                device: low >> 3,
-                function: low & 7,
-                bar: 0,
-            };
-            let Some(range) = info.entries::<Device>().find(|d| d.of == first) else {
-                return Err((5, 0));
-            };
-            let page = self.make(6, range.slot, ObjectType::Frame, 12)?;
-            self.did(
-                7,
-                page,
-                Method::FrameMap,
-                &[at(self.space), registers | write_access, NO_SLOT],
-            )?;
-            // The device answers at its registers: firmware need not
-            // have left that on for a device it drives nothing of.
+            let was = self.open(info, function, config_at, registers)?;
             let command = config_at.wrapping_add(4);
-            let was = read32(command).to_le_bytes();
-            write16(command, u16::from_le_bytes([was[0] | 0b010, was[1]]));
-            // The registers are the device's: it says what it is.
-            let says = read32(registers);
-            if says >> 24 != 1 || says & 0xff != 0xed {
-                return Err((34, u64::from(says)));
-            }
-            // And it may start transfers: the loader took that from
-            // it.
-            let was = read32(command).to_le_bytes();
-            write16(command, u16::from_le_bytes([was[0] | 0b110, was[1]]));
 
             let device = self.slot()?;
             let domain = self.slot()?;
@@ -1397,6 +1865,9 @@ mod test {
             self.did(18, theirs, Method::FrameMap, &reach)?;
             self.did(19, domain, Method::DmaDomainAttach, &[at(device)])?;
 
+            // Who hears of what the unit refuses the group.
+            let hears = self.hears(device)?;
+
             // From the page to the device, and back.
             const SENT: u64 = 0x0dd5_eed5_c01d_cafe;
             write(buffer, SENT);
@@ -1428,6 +1899,10 @@ mod test {
             if before != 0 {
                 return Err((35, before));
             }
+            if let (_, Some(refused @ 1..)) = self.kernel.asked(device, Method::DeviceRefused, &[])
+            {
+                return Err((36, refused));
+            }
             // Out of the domain: when the call is back, nothing the
             // device sends arrives.
             self.did(23, theirs, Method::FrameUnmap, &[])?;
@@ -1435,21 +1910,10 @@ mod test {
             if kept != 0x1111 {
                 return Err((25, kept));
             }
-            // And the unit said so in its log (H5-10): an access
-            // refused (code 2), of this device, at that address. An
-            // emulated unit may say one transfer more than once.
-            let (logged, [code, by, at_address]) = self.kernel.events();
-            if logged == 0 || logged > 4 || code != 2 {
-                return Err((36, logged << 8 | code));
-            }
-            if by != u64::from(function.number) {
-                return Err((37, by));
-            }
-            // QEMU's unit writes no address at all (hardware layer
-            // design, quirk Q-40): nought is taken too, and nothing
-            // else that is not the page.
-            if at_address != 0 && at_address & !0xfff != REACHED_AT {
-                return Err((38, at_address));
+            // And whoever hears for the group is told (kernel spec
+            // §7.5): a write, of this device, at that address.
+            if let Some(who) = hears {
+                self.told(device, who, function.number)?;
             }
             // In again: it arrives, so the device still sends.
             self.did(26, theirs, Method::FrameMap, &reach)?;
@@ -1522,11 +1986,34 @@ mod test {
                     .say(self.kernel),
                 Err(failed) => return Err(failed),
             }
+            if let Some(who) = hears {
+                let other = match other {
+                    Some(other) => {
+                        self.other(info, other, other_at, self.pages.wrapping_add(0x4000))?
+                    }
+                    None => None,
+                };
+                self.stormed(device, who, (config_at, registers), other.as_ref())?;
+                if let Some(other) = other {
+                    for slot in [other.handler, other.bell, other.device] {
+                        self.did(110, self.root, Method::CNodeDelete, &[u64::from(slot)])?;
+                    }
+                }
+            }
             // The group away from the domain: nothing arrives.
             self.did(29, domain, Method::DmaDomainDetach, &[at(device)])?;
             let kept = back(self, 30, 0x3333)?;
             if kept != 0x3333 {
                 return Err((31, kept));
+            }
+            if let Some(who) = hears {
+                self.told(device, who, function.number)?;
+                let sends = |d: &Driver| match back(d, 86, 0x4444)? {
+                    0x4444 => Ok(()),
+                    kept => Err((87, kept)),
+                };
+                self.refusals(group, device, who, function.number, sends)?;
+                Line::new().text("device-refused told ok").say(self.kernel);
             }
             // As it was: the device may start nothing.
             write16(command, u16::from_le_bytes([was[0] & !0b100, was[1]]));
@@ -2057,7 +2544,10 @@ mod test {
         // The time such a thread has: without an end, until a test
         // says a budget and a period.
         let time = core::cell::Cell::new((columen_abi::ENDLESS, 0u64));
+        // And the two slots it and its time are made in.
+        let places = core::cell::Cell::new((thread, sched));
         let begin = |kernel: Kernel, core: u64, code: u64, words: &[AtomicU64; 16]| {
+            let (thread, sched) = places.get();
             let (budget, period) = time.get();
             let stack = words
                 .get(8)
@@ -2091,6 +2581,7 @@ mod test {
             made.iter().all(|status| ok(*status))
         };
         let end = |kernel: Kernel| {
+            let (thread, sched) = places.get();
             [
                 kernel.method(thread, Method::ThreadSuspend),
                 kernel.call(root, Method::CNodeDelete, &[u64::from(thread)]),
@@ -2126,7 +2617,62 @@ mod test {
                 && [before, waiting, ready, woken] == [0, 0, 0, 1],
             [first << 8 | rung << 4 | second, ready, woken],
         );
+        // The same with the second thread at a level above this one's
+        // (kernel spec §8.3): it takes the core in the call that
+        // raises it, and at every signal, with no yield. Its own
+        // level set back to this one's, it is ready and no more.
+        count.store(0, Ordering::Relaxed);
+        let words = block_of(0);
+        let begun = begin(kernel, here, begins_at(columen_test_waits), &words);
+        let level = |kernel: Kernel, level: u64| {
+            let words = [at(sched), level, level];
+            kernel.call(control, Method::SchedControlSetPriority, &words)
+        };
+        let raised = level(kernel, 1);
+        let rung = signal(kernel);
+        let at_once = count.load(Ordering::Relaxed);
+        let lowered = level(kernel, 0);
+        let again = signal(kernel);
+        let ready = count.load(Ordering::Relaxed);
+        let yielded = yields(kernel);
+        let woken = count.load(Ordering::Relaxed);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "higher-thread-takes-the-core",
+            begun
+                && ended
+                && [raised, rung, lowered, again, yielded] == [0; 5]
+                && [at_once, ready, woken] == [1, 1, 2],
+            [at_once, ready, woken],
+        );
         if let Some(core) = other {
+            // This thread runs on, with no call and no clock, and one
+            // of a higher level waits on its core. A thread on
+            // another core signals: this core is interrupted, and
+            // the higher one counts the bit.
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_waits), &words);
+            let raised = level(kernel, 1);
+            let before = count.load(Ordering::Relaxed);
+            let rings = block_of(BEFORE_SIGNAL);
+            let said = AtomicU64::new(0);
+            let told = core::ptr::from_ref(&said).expose_provenance();
+            rings[10].store(u64::try_from(told).unwrap_or(0), Ordering::Relaxed);
+            places.set((free.wrapping_add(3), free.wrapping_add(4)));
+            let ringing = begin(kernel, core, begins_at(columen_test_signals), &rings);
+            let (moved, last) = moves(&count, 0);
+            let silent = end(kernel);
+            places.set((thread, sched));
+            let ended = end(kernel);
+            result(
+                kernel,
+                "other-core-wakes-a-higher",
+                [begun, ringing, moved, silent, ended] == [true; 5]
+                    && [raised, before, last] == [0, 0, 1],
+                [raised, before, last],
+            );
             // A thread on another core that waits: each signal from
             // here wakes that core for it, and it counts the bit.
             count.store(0, Ordering::Relaxed);
@@ -2162,6 +2708,9 @@ mod test {
         } else {
             Line::new()
                 .text("other-core-waits none-to-run-on")
+                .say(kernel);
+            Line::new()
+                .text("other-core-wakes-a-higher none-to-run-on")
                 .say(kernel);
         }
         // A wait with a deadline (kernel spec §8.1). Nobody signals:
@@ -2227,6 +2776,7 @@ mod test {
             rate_slot != 0 && again == error(Error::WrongKind) && sealed == error(Error::WrongKind),
             [again, sealed, 0],
         );
+        ports(kernel, info);
         // A deadline that has passed is an answer at once, nought
         // only asks, and bits that are there win over both.
         let late = kernel.wait_until(bell, now().wrapping_sub(1)).0;
@@ -2319,6 +2869,59 @@ mod test {
                 && again != ran,
             [away, ran, again.wrapping_sub(ran)],
         );
+        // With a second SchedContext (kernel spec §8.4) it goes on
+        // when the first is used up: this thread has the core back at
+        // the end of the first, the other runs at its next yield,
+        // on the second, and does not at the one after that. The
+        // call that would make a chain of the two is refused.
+        {
+            let more = free.wrapping_add(3);
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+            let link = |kernel: Kernel, first: u32, second: u64| {
+                let words = [at(first), second];
+                kernel.call(control, Method::SchedControlSetSecond, &words)
+            };
+            let made = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(more)],
+                ),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(more), budget, period, here],
+                ),
+                link(kernel, sched, at(more)),
+            ];
+            let chain = link(kernel, more, at(sched));
+            let mut seen = [0u64; 3];
+            let start = now();
+            for place in &mut seen {
+                let _ = yields(kernel);
+                *place = spun(&words);
+            }
+            let took = now().wrapping_sub(start);
+            let cut = link(kernel, sched, NO_SLOT);
+            let ended = end(kernel);
+            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(more)]);
+            let [first, second, third] = seen;
+            result(
+                kernel,
+                "second-budget-goes-on",
+                begun
+                    && ended
+                    && made == [0; 3]
+                    && chain != 0
+                    && [cut, gone] == [0, 0]
+                    && first != 0
+                    && second > first
+                    && third == second
+                    && took >= budget.saturating_mul(2),
+                [first, second, third],
+            );
+        }
         if let Some(core) = other {
             // The same on the other core, where it is alone: it runs
             // for its budget of every period and stands still for
@@ -2398,6 +3001,33 @@ mod test {
                 && second == [0, header, 30, 20]
                 && served == 2,
             [first[0], first[2], served],
+        );
+        // A call to a server of a lower level is answered as well, and
+        // the kernel counts it (kernel spec §8.3): the one such call in
+        // this program, which the boot check looks for.
+        count.store(0, Ordering::Relaxed);
+        let words = block_of(0);
+        serves(&words);
+        let begun = begin(kernel, here, begins_at(columen_test_serves), &words);
+        let mine = slot(What::Sched).map_or(0, |(s, _)| s);
+        let level = |kernel: Kernel, level: u64| {
+            let words = [at(mine), level, level];
+            kernel.call(control, Method::SchedControlSetPriority, &words)
+        };
+        let raised = level(kernel, 1);
+        let above = kernel.message(Trap::Call, (door, 0), [3, 4], u64::MAX);
+        let lowered = level(kernel, 0);
+        let alike = kernel.message(Trap::Call, (door, 0), [10, 20], u64::MAX);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "lower-server-answers",
+            begun
+                && ended
+                && [raised, lowered] == [0, 0]
+                && above == [0, header, 7, 4]
+                && alike == [0, header, 30, 20],
+            [raised << 8 | lowered, above[2], alike[2]],
         );
         // Longer messages and capabilities (kernel spec §6.1.3).
         // Without a message buffer a thread sends neither. With one
@@ -2504,6 +3134,44 @@ mod test {
                     && served >> 32 != 0
                     && ended,
                 [second[0], heard.1, served],
+            );
+            // A thread with a budget of ten microseconds, which on a
+            // slow machine is less than the kernel's way out to it,
+            // runs all the same when it has the core (kernel spec §8.2,
+            // review finding C-B-16): what its time was charged is
+            // read into this thread's buffer after each yield, and in
+            // every turn that was charged it counted on. A few may be
+            // lost to interrupts that were on their way already, or to a
+            // host that took the processor. What
+            // it runs beyond its budget is owed, so it has a turn in few
+            // of its periods.
+            time.set((hz / 100_000, hz / 20_000));
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+            let charged = |kernel: Kernel| {
+                let status = kernel.method(sched, Method::SchedContextConsumed);
+                (status, read(word(place, buffer::MESSAGE)))
+            };
+            let (asked, mut ran) = charged(kernel);
+            let (mut last, start) = (spun(&words), now());
+            let (mut turns, mut lost) = (0u64, 0u64);
+            while turns < 96 && now().wrapping_sub(start) < hz.saturating_mul(10) {
+                let _ = yields(kernel);
+                let (now_ran, seen) = (charged(kernel).1, spun(&words));
+                if now_ran != ran {
+                    turns = turns.wrapping_add(1);
+                    lost = lost.wrapping_add(u64::from(seen == last));
+                }
+                (ran, last) = (now_ran, seen);
+            }
+            let took = now().wrapping_sub(start);
+            let ended = end(kernel);
+            time.set((columen_abi::ENDLESS, 0));
+            result(
+                kernel,
+                "tiny-budget-runs",
+                begun && ended && asked == 0 && turns >= 4 && lost <= turns / 3,
+                [turns, lost, took],
             );
             // The frame taken back from everybody who has it from
             // this capability: this thread has no buffer again.
@@ -2811,9 +3479,12 @@ mod test {
                     let yielded = yields(kernel);
                     // Nothing was said of that fault but its count,
                     // which this thread reads into its own buffer
-                    // with the address the faults go to (none).
+                    // with whether they are reported (no).
                     let asked = kernel.method(thread, Method::ThreadReadFaults);
                     let counted = [read(image(0)), read(image(1))];
+                    const NUMBER: u64 = 0x4242_0000_0051;
+                    let words = [at(sched), NUMBER];
+                    let numbered = kernel.call(control, Method::SchedControlSetNumber, &words);
                     let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
                     let again = kernel.method(thread, Method::ThreadResume);
                     let third = kernel.heard(Trap::Recv, (door, reply), until);
@@ -2821,11 +3492,56 @@ mod test {
                         kernel,
                         "fault-nowhere",
                         [unset, resumed, yielded, asked, set, again] == [0; 6]
-                            && counted == [3, NO_SLOT]
+                            && counted == [3, 0]
                             && third[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
                             && third[3] == second[3]
                             && third[4..] == [0, 0, 6, 4],
                         [third[0], third[2], third[7]],
+                    );
+                    // Of itself this thread now reads that it was
+                    // called through that badge, for the number the
+                    // other's time was given before (§4.3c).
+                    let asked = kernel.method(own, Method::ThreadReadFaults);
+                    let whom = [read(image(2)), read(image(3)), read(image(4))];
+                    result(
+                        kernel,
+                        "called-by-and-for-whom",
+                        numbered == 0 && asked == 0 && whom == [BADGE, NUMBER, 0],
+                        [asked, whom[0], whom[1]],
+                    );
+                    // The thread, held at its fault, is sent to jump
+                    // into the kernel's half. It faults there, with
+                    // its next instruction at that address, and is
+                    // answered: it makes the same fault again, and
+                    // the machine goes on (review finding C-FW-2).
+                    // Then it is put back where it was.
+                    const THERE: u64 = 0xffff_8000_0000_1234;
+                    let moves_to = |rax: u64, instruction: u64| {
+                        write(image(0), rax);
+                        write(image(16), instruction);
+                        kernel.method(thread, Method::ThreadWriteRegisters)
+                    };
+                    let got = kernel.method(thread, Method::ThreadReadRegisters);
+                    let was = [read(image(0)), read(image(16))];
+                    let sent = moves_to(THERE, begins_at(columen_test_jumps));
+                    let jumped = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let again = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let [rax, instruction] = was;
+                    let back = kernel.method(thread, Method::ThreadReadRegisters)
+                        | moves_to(rax, instruction) << 8;
+                    let home = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let there = |heard: [u64; 8], count: u64| {
+                        heard == [0, BADGE, kind(Fault::Page), THERE, THERE, 0b101, 14, count]
+                    };
+                    result(
+                        kernel,
+                        "fault-in-the-kernels-half-made-again",
+                        [got, sent, back] == [0; 3]
+                            && there(jumped, 5)
+                            && there(again, 6)
+                            && home[1..4] == [BADGE, kind(Fault::UndefinedInstruction), second[3]]
+                            && home[7] == 7,
+                        [jumped[3], again[0], again[7]],
                     );
                 }
                 // The handler moves the thread on (kernel spec
@@ -2884,6 +3600,161 @@ mod test {
                     },
                     after == 0x1_0101 && ended && unmapped == 0,
                     [after, unmapped, 0],
+                );
+            }
+            // Trap dispatch (kernel spec §5.2): a program in an
+            // address space of its own, whose trap page has an entry
+            // for calls that are not this kernel's.
+            {
+                const AT: u64 = 0x40_0000;
+                const ENTRY: u64 = 0xfc0;
+                const TABLES: usize = 1;
+                const PAGE: usize = 5;
+                const CODE: usize = 6;
+                const STACK: usize = 9;
+                let (grant, _) = slot(What::ExecGrant).unwrap_or((0, 0));
+                let slots: [u32; 10] = core::array::from_fn(|n| {
+                    buffer
+                        .wrapping_add(1)
+                        .wrapping_add(u32::try_from(n).unwrap_or(0))
+                });
+                let of = |n: usize| slots.get(n).map_or(0, |slot| at(*slot));
+                let named = |n: usize| slots.get(n).copied().unwrap_or(0);
+                let mut bad = [0u64; 3];
+                let mut step = 0u64;
+                let mut did = |status: u64| {
+                    step = step.wrapping_add(1);
+                    if !ok(status) && bad == [0; 3] {
+                        bad = [step, status, 0];
+                    }
+                };
+                let kinds = [ObjectType::AddressSpace]
+                    .into_iter()
+                    .chain([ObjectType::PageTable; 4])
+                    .chain([ObjectType::Frame; 2]);
+                for (n, kind) in kinds.enumerate() {
+                    let bits = if kind == ObjectType::Frame { 12 } else { 0 };
+                    let words = [u64::from(kind.raw()), bits, of(n)];
+                    did(kernel.call(block, Method::UntypedRetype, &words));
+                }
+                for (n, level) in (TABLES..PAGE).zip(1u64..) {
+                    let address = if level == 4 { AT } else { 0 };
+                    let words = [of(n), address, level];
+                    did(kernel.call(named(0), Method::AddressSpaceMapTable, &words));
+                }
+                // Each page is written where this thread sees it, and
+                // sealed; then it is the other space's to run.
+                let program = begins_at(columen_test_foreign);
+                let pages = [
+                    (PAGE, ENTRY, begins_at(columen_test_stands_in), AT),
+                    (CODE, 0, program, AT.wrapping_add(0x1000)),
+                ];
+                for (n, offset, from, to) in pages {
+                    let (page, ticket) = (named(n), of(n.wrapping_add(2)));
+                    let mine = [at(space), fresh | u64::from(Access::Write.raw()), NO_SLOT];
+                    did(kernel.call(page, Method::FrameMap, &mine));
+                    let mut code = [0u8; 64];
+                    for (bytes, word) in code.chunks_exact_mut(8).zip(0u64..) {
+                        let from = from.wrapping_add(word.wrapping_mul(8));
+                        bytes.copy_from_slice(&read(from).to_le_bytes());
+                    }
+                    for n in 0..code.len() {
+                        if let Some(call @ [0xcc, 0xcc]) = code.get_mut(n..n.wrapping_add(2)) {
+                            call.copy_from_slice(&[0x0f, 0x05]);
+                        }
+                    }
+                    for (bytes, word) in code.chunks_exact(8).zip(0u64..) {
+                        let to = fresh
+                            .wrapping_add(offset)
+                            .wrapping_add(word.wrapping_mul(8));
+                        let word = bytes.try_into().map_or(0, u64::from_le_bytes);
+                        write(to, word);
+                    }
+                    did(kernel.method(page, Method::FrameUnmap));
+                    did(kernel.method(page, Method::FrameSeal));
+                    did(kernel.call(grant, Method::ExecGrantEndorse, &[of(n), ticket]));
+                    let theirs = [of(0), to | u64::from(Access::Exec.raw()), ticket];
+                    did(kernel.call(page, Method::FrameMap, &theirs));
+                }
+                let words = [u64::from(ObjectType::Frame.raw()), 12, of(STACK)];
+                did(kernel.call(block, Method::UntypedRetype, &words));
+                let stack = AT.wrapping_add(0x2000) | u64::from(Access::Write.raw());
+                let words = [of(0), stack, NO_SLOT];
+                did(kernel.call(named(STACK), Method::FrameMap, &words));
+                let words = [of(PAGE), ENTRY];
+                did(kernel.call(named(0), Method::AddressSpaceSetTrapPage, &words));
+                // On this core, so that it has not run yet when it is
+                // stopped and moved to its own space and code.
+                let begun = begin(kernel, here, program, &block_of(0));
+                did(kernel.method(thread, Method::ThreadSuspend));
+                did(kernel.call(thread, Method::ThreadSetSpace, &[of(0)]));
+                did(kernel.method(thread, Method::ThreadReadRegisters));
+                write(image(16), AT.wrapping_add(0x1000));
+                did(kernel.method(thread, Method::ThreadWriteRegisters));
+                did(kernel.method(thread, Method::ThreadResume));
+                // It yields twice, in its entry, and is stopped at
+                // its last instruction: nobody hears of its faults.
+                let mut got = u64::MAX;
+                for _ in 0..8 {
+                    yields(kernel);
+                    got = kernel.method(thread, Method::ThreadReadRegisters);
+                    if ok(got) {
+                        break;
+                    }
+                }
+                did(got);
+                let there = |code: u64| {
+                    let into = code.wrapping_sub(program);
+                    AT.wrapping_add(0x1000).wrapping_add(into)
+                };
+                let has = |n: u16| read(image(n));
+                let answers = [has(14), has(15)];
+                result(
+                    kernel,
+                    "foreign-calls-reach-the-entry",
+                    bad == [0; 3]
+                        && begun
+                        && answers == [0x1000 + 39, 0x1000 + 6]
+                        && [has(12), has(13)] == [0, 2]
+                        && has(8) == there(begins_at(columen_test_foreign_back))
+                        && has(9) & 0x202 == 0x202
+                        && has(16) == there(begins_at(columen_test_foreign_end)),
+                    if bad == [0; 3] {
+                        [answers[0], answers[1], has(16)]
+                    } else {
+                        bad
+                    },
+                );
+                // A third call, told to stop after each
+                // instruction: the call itself is taken as any other,
+                // and what stops the program is the first instruction
+                // of the entry (three bytes, and it has counted).
+                write(image(16), there(begins_at(columen_test_foreign_steps)));
+                let put = kernel.method(thread, Method::ThreadWriteRegisters);
+                let resumed = kernel.method(thread, Method::ThreadResume);
+                yields(kernel);
+                let got = kernel.method(thread, Method::ThreadReadRegisters);
+                result(
+                    kernel,
+                    "foreign-call-in-single-steps",
+                    [put, resumed, got] == [0; 3]
+                        && has(16) == AT.wrapping_add(ENTRY).wrapping_add(3)
+                        && has(13) == 3
+                        && has(1) == there(begins_at(columen_test_foreign_stepped))
+                        && has(17) & TRAP_FLAG != 0,
+                    [has(16), has(13), has(17)],
+                );
+                let ended = end(kernel);
+                let gone = slots
+                    .iter()
+                    .rev()
+                    .map(|slot| kernel.call(root, Method::CNodeDelete, &[u64::from(*slot)]))
+                    .fold(0, |all, status| all | status);
+                result(
+                    kernel,
+                    "foreign-program-ended",
+                    ended && gone == 0,
+                    [gone, 0, 0],
                 );
             }
             let gone = [

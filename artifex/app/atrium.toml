@@ -19,9 +19,10 @@ network        = "none"
 # Asset previews (dev-tools.md §3.5): pictures are decoded by the system's
 # image decoder in a jail of its own, never in Artifex.
 decoders       = ["image"]
-# Limen: only its plugins (dev-tools.md §3.8). The terminal button asks
-# portcullisd for the workspace's console, not an embed.
-embeds         = ["editor-extension"]
+# Limen: its plugins (dev-tools.md §3.8) and the scene worker that draws a
+# game's level (ludus.md §9.38). The terminal button asks portcullisd for
+# the workspace's console, not an embed.
+embeds         = ["editor-extension", "scene"]
 
 [supervision]
 restart   = "on-crash"

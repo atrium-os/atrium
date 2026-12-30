@@ -360,13 +360,9 @@ fn config_path() -> PathBuf {
 // and reboot. Config `[assign]` seeds the placement; the state file overlays it
 // (a move wins over a config default). Delete the state file to forget moves.
 
-/// `$FORUM_STATE` → `/var/db/atrium/<user>/forum-spaces.state`.
+/// `$FORUM_STATE` → [`forum_wm::state_file`].
 fn state_path() -> String {
-    if let Ok(p) = std::env::var("FORUM_STATE") {
-        return p;
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
-    format!("/var/db/atrium/{user}/forum-spaces.state")
+    std::env::var("FORUM_STATE").unwrap_or_else(|_| forum_wm::state_file("forum-spaces.state"))
 }
 
 #[derive(Default, Serialize, Deserialize)]

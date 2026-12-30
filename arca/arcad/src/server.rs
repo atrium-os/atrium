@@ -33,7 +33,11 @@ pub struct State {
     dir: PathBuf,
     /// The parameters new users get. Tests lower it; shipped builds use
     /// [`KdfParams::NO_TPM`] until TPM sealing lands (A4).
+    /// Set at the start only: a store is saved with the ones answered just
+    /// before it was made.
     pub kdf_default: KdfParams,
+    /// None: the file is damaged ([`salt_seed`]).
+    salt_seed: Option<[u8; 32]>,
     stores: HashMap<String, Store>,
     audit: Option<File>,
     handles: crate::handles::Handles,
@@ -87,6 +91,8 @@ pub struct State {
     tpm: Option<crate::tpm::TpmRuntime>,
     /// Latched when an enrolled TPM store or pinned key fails validation.
     tpm_failed: bool,
+    /// Wrong passcodes in a row, per store.
+    guesses: crate::guess::Guesses,
 }
 
 fn system_now() -> u64 {
@@ -184,12 +190,45 @@ fn print_pin_binding<'a>(r: &mut Reader<'a>) -> Result<(&'a str, &'a str, [u8; 3
 
 mod mail_refresh;
 
+/// Random bytes of this machine's, in arcad's folder `dir`, that the salts of
+/// new stores come from. Made at the first start and never again: a store is
+/// opened with the salt answered before it was made, so a seed that is there
+/// but can't be read is an error, not a reason for a new one.
+fn salt_seed(dir: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    let path = dir.join("salt-seed");
+    match std::fs::read(&path) {
+        Ok(b) => return b.try_into().map_err(|_| std::io::Error::other("salt-seed is not 32 bytes")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).map_err(std::io::Error::other)?;
+    write_whole(&path, &seed)?;
+    Ok(seed)
+}
+
+/// `bytes` at `path`, 0600: all of them or, after a crash, none; there for
+/// good once this returns. For arcad's own 0700 folders: the temporary name
+/// beside it is a fixed one.
+fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(path.parent().unwrap_or(path))?.sync_all()
+}
+
 impl State {
     /// `dir` holds one store directory per user, plus `audit.log`.
     pub fn new(dir: PathBuf) -> std::io::Result<State> {
         std::fs::DirBuilder::new().recursive(true).create(&dir)?;
         let audit = OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("audit.log")).ok();
+        let salt_seed = salt_seed(&dir)
+            .inspect_err(|e| eprintln!("arcad: salt-seed: {e}: no new store can be made; the ones there are not affected"))
+            .ok();
         Ok(State {
+            salt_seed,
             mail_leases: Default::default(),
             mail_sign_ins: Default::default(),
             #[cfg(all(feature = "legacy-smime-integration", any(target_os = "freebsd", all(test, feature = "host-openssl-tests"))))]
@@ -221,6 +260,7 @@ impl State {
             boot_config_failed: false,
             tpm: None,
             tpm_failed: false,
+            guesses: Default::default(),
         })
     }
 
@@ -2945,7 +2985,71 @@ impl State {
         self.dir.join("users").join(user)
     }
 
+    /// Vestibulum's ops. Those that try a passcode's key against a store are
+    /// counted first ([`crate::guess`]).
     fn vestibulum_op(&mut self, op: u16, body: &[u8]) -> Reply {
+        let mut r = Reader::new(body);
+        let Ok(user) = r.str(caps::USER) else { return malformed() };
+        if !valid_user(user) {
+            return malformed();
+        }
+        let tries = matches!(op, op::V_UNLOCK | op::V_VERIFY | op::V_REWRAP) && r.remaining() > 0;
+        let dir = self.user_dir(user);
+        if !tries || !dir.join("header").exists() {
+            let user = user.to_string();
+            let rep = self.vestibulum_op_counted(op, body);
+            if op == op::V_RECOVER && rep.status == status::OK {
+                self.guesses.right(&user, &dir, std::time::Instant::now());
+            }
+            return rep;
+        }
+        if let Err(r) = self.can_try(op, user) {
+            return r;
+        }
+        match self.guesses.begin(user, &dir, std::time::Instant::now()) {
+            Ok(()) => {}
+            Err(crate::guess::Refused::Wait(left)) => {
+                let secs = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+                return Reply { status: status::TOO_MANY_GUESSES, body: Body::Plain(secs.to_le_bytes().to_vec()) };
+            }
+            Err(crate::guess::Refused::Unsaved(e)) => {
+                eprintln!("arcad: no passcode of {user}'s is tried: the try can't be counted: {e:?}");
+                return reply(status::INTERNAL);
+            }
+        }
+        // Whatever goes wrong from here on, a fault too, stays counted: the
+        // passcode may have been used by then.
+        let rep = self.vestibulum_op_counted(op, body);
+        if rep.status == status::OK {
+            self.guesses.right(user, &dir, std::time::Instant::now());
+        }
+        rep
+    }
+
+    /// What stops a passcode from being looked at, found before it is counted:
+    /// a machine whose TPM is not ready must not use up its owner's tries.
+    fn can_try(&mut self, op: u16, user: &str) -> Result<(), Reply> {
+        let dir = self.user_dir(user);
+        let opened = match self.stores.get(user) {
+            Some(s) if op == op::V_REWRAP && s.state() != LockState::Unlocked => return Err(reply(status::LOCKED)),
+            Some(_) => None,
+            None if op == op::V_REWRAP => return Err(reply(status::LOCKED)),
+            None => Some(Store::open(&dir, user).map_err(map_err)?),
+        };
+        let sealed = dir.join("user.tpm").exists();
+        if !sealed && !opened.as_ref().or(self.stores.get(user)).is_some_and(Store::is_tpm_enrolled) {
+            return Ok(());
+        }
+        if !self.ensure_tpm().map_err(map_err)? || !sealed {
+            return Err(reply(status::INTERNAL));
+        }
+        if let (Some(c), Some(s)) = (self.read_tpm_counter().map_err(map_err)?, opened) {
+            s.check_rollback(c).map_err(map_err)?;
+        }
+        Ok(())
+    }
+
+    fn vestibulum_op_counted(&mut self, op: u16, body: &[u8]) -> Reply {
         let mut r = Reader::new(body);
         let Ok(user) = r.str(caps::USER) else { return malformed() };
         if !valid_user(user) {
@@ -3130,6 +3234,52 @@ impl State {
                 if let Err(e) = self.purge_deleted(&user) {
                     eprintln!("arcad: purging Recently deleted for {user}: {e:?}");
                 }
+                ok(Vec::new())
+            }
+            op::V_VERIFY => {
+                let user_dir = self.user_dir(&user);
+                if !self.stores.contains_key(&user) && !user_dir.join("header").exists() {
+                    return reply(status::NO_STORE);
+                }
+                if r.remaining() == 0 {
+                    return ok(Vec::new());
+                }
+                let a = match root(&mut r) {
+                    Ok(k) => k,
+                    Err(e) => return e,
+                };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                // Not kept: a check leaves the store as closed as it was.
+                let opened = match self.stores.contains_key(&user) {
+                    true => None,
+                    false => Some(tri!(Store::open(&user_dir, &user))),
+                };
+                // The same refusal as V_UNLOCK's: a store put back from an older
+                // copy would answer for a passcode that was changed since.
+                if let (Some(c), Some(s)) = (tri!(self.read_tpm_counter()), opened.as_ref().or(self.stores.get(&user))) {
+                    tri!(s.check_rollback(c));
+                }
+                let enrolled = opened.as_ref().or(self.stores.get(&user)).is_some_and(Store::is_tpm_enrolled);
+                let key = if enrolled || user_dir.join("user.tpm").exists() {
+                    if !tri!(self.ensure_tpm()) {
+                        return reply(status::INTERNAL);
+                    }
+                    let auth = crate::tpm::derive_user_tpm_auth(&a);
+                    let Some(rt) = self.tpm.as_mut() else { return reply(status::INTERNAL) };
+                    let tpm_s = match rt.unseal_user_secret(&user_dir, &auth) {
+                        Ok(s) => s,
+                        Err(crate::tpm::UserUnsealError::WrongPasscode) => return reply(status::WRONG_ROOT),
+                        Err(crate::tpm::UserUnsealError::Lockout) => return reply(status::TPM_LOCKOUT),
+                        Err(crate::tpm::UserUnsealError::Other(e)) => return map_err(e),
+                    };
+                    tri!(crate::tpm::derive_user_root(&a, &tpm_s, None))
+                } else {
+                    a
+                };
+                let Some(store) = opened.as_ref().or(self.stores.get(&user)) else { return reply(status::INTERNAL) };
+                tri!(store.verify_root(&key));
                 ok(Vec::new())
             }
             op::V_LOCK => {
@@ -3492,39 +3642,44 @@ impl State {
         }
     }
 
-    /// The user's root-key derivation parameters, made on first ask.
+    /// The user's root-key derivation parameters. A name without a store gets
+    /// the ones its store would be made with, and nothing is kept for it: the
+    /// salt comes from [`salt_seed`], so it is the same at the next ask and
+    /// after a restart.
     fn kdf(&self, user: &str) -> Result<([u8; arca_store::root::SALT_LEN], KdfParams), Error> {
-        let dir = self.user_dir(user);
-        let path = dir.join("kdf");
-        if let Ok(b) = std::fs::read(&path) {
-            let mut r = Reader::new(&b);
-            let salt = r.array::<{ arca_store::root::SALT_LEN }>()?;
-            let k = KdfParams { m_kib: r.u32()?, t_cost: r.u32()?, p_cost: r.u32()? };
-            r.end()?;
-            // Editing this record gains an attacker nothing: other parameters
-            // or another salt give another root key, which fails to unwrap
-            // the master. Only sanity is checked.
-            if k.t_cost == 0 || k.p_cost == 0 || k.m_kib < 8 * k.p_cost {
-                return Err(Error::Corrupt("kdf parameters"));
+        match std::fs::read(self.user_dir(user).join("kdf")) {
+            Ok(b) => {
+                let mut r = Reader::new(&b);
+                let salt = r.array::<{ arca_store::root::SALT_LEN }>()?;
+                let k = KdfParams { m_kib: r.u32()?, t_cost: r.u32()?, p_cost: r.u32()? };
+                r.end()?;
+                // Editing this record gains an attacker nothing: other parameters
+                // or another salt give another root key, which fails to unwrap
+                // the master. Only sanity is checked.
+                if k.t_cost == 0 || k.p_cost == 0 || k.m_kib < 8 * k.p_cost {
+                    return Err(Error::Corrupt("kdf parameters"));
+                }
+                return Ok((salt, k));
             }
-            return Ok((salt, k));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let salt = arca_store::root::new_salt()?;
-        let k = self.kdf_default;
+        let mut salt = [0u8; arca_store::root::SALT_LEN];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(self.salt_seed.as_ref().ok_or(Error::Corrupt("salt seed"))?), user.as_bytes())
+            .expand(b"atrium-arca-kdf-salt-v1", &mut salt)
+            .map_err(|_| Error::Corrupt("hkdf"))?;
+        Ok((salt, self.kdf_default))
+    }
+
+    /// Keep the parameters `user`'s new store was made with beside it.
+    fn save_kdf(&self, user: &str) -> Result<(), Error> {
+        let (salt, k) = self.kdf(user)?;
         let mut w = Writer::new();
         w.raw(&salt);
         w.u32(k.m_kib);
         w.u32(k.t_cost);
         w.u32(k.p_cost);
-        let tmp = dir.join("kdf.tmp");
-        {
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&w.buf)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)?;
-        Ok((salt, k))
+        Ok(write_whole(&self.user_dir(user).join("kdf"), &w.buf)?)
     }
 
     // ── trusted UI ───────────────────────────────────────────────────────

@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod sys;
+pub mod trust_store;
 
 pub use portcullis_jail::JailConfig;
 

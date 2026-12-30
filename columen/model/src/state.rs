@@ -131,6 +131,9 @@ pub enum Kind {
     /// The right to make interrupt handlers. A control object, like
     /// `ExecGrant` (review finding C14-1).
     IrqControl,
+    /// The machine's I/O ports. A control object, like `ExecGrant`; the
+    /// badge of a capability to it is a range of them (`ports.rs`).
+    IoPorts,
     /// One interrupt of one group of devices, delivered to a
     /// notification. Made only by `IrqControl.IssueHandler`, from the
     /// caller's memory.
@@ -170,7 +173,8 @@ impl Kind {
             | Kind::IommuControl
             | Kind::SchedControl
             | Kind::Device
-            | Kind::IrqControl => Some(EXEC_GRANT_BITS),
+            | Kind::IrqControl
+            | Kind::IoPorts => Some(EXEC_GRANT_BITS),
             Kind::IrqHandler => Some(IRQ_HANDLER_BITS),
             Kind::Thread => Some(THREAD_BITS),
             Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
@@ -189,12 +193,13 @@ impl Kind {
                 | Kind::SchedControl
                 | Kind::Device
                 | Kind::IrqControl
+                | Kind::IoPorts
         )
     }
 
     /// Whether capabilities to this kind may carry a badge.
     pub const fn badgeable(self) -> bool {
-        matches!(self, Kind::Endpoint | Kind::Notification)
+        matches!(self, Kind::Endpoint | Kind::Notification | Kind::IoPorts)
     }
 }
 
@@ -565,15 +570,9 @@ pub(crate) struct Obj {
     pub(crate) sched: Option<(ObjId, u64)>,
     /// Thread: resumed and not suspended since.
     pub(crate) started: bool,
-    /// Thread: where its faults are reported, as an address from its
-    /// root CNode (kernel spec §4.3a), and how many it has had that
-    /// were reported or stopped it.
-    pub(crate) fault_at: Option<crate::SlotAddr>,
+    /// Thread: how many faults it has had that were reported or stopped
+    /// it (kernel spec §4.3a).
     pub(crate) faults: u32,
-    /// Thread: the notification it also listens to while it waits to
-    /// receive at an endpoint, as an address from its root CNode
-    /// (kernel spec §6.3a).
-    pub(crate) bound_at: Option<crate::SlotAddr>,
     /// Its last receive was answered at once by the bits of its
     /// bound notification: the next takes a caller that waits first
     /// (kernel spec §6.3a, review finding C-N-3).
@@ -590,11 +589,19 @@ pub(crate) struct Obj {
     /// Thread: the queue of ready threads it is in, by its core, and
     /// its turn there (smaller is earlier).
     pub(crate) queued: Option<(u8, u64)>,
+    /// Thread: its level, which queue of its core it joins, and its
+    /// most, the highest level its authority gives. SchedContext: the
+    /// two that go to the thread with it (kernel spec §8.3).
+    pub(crate) level: u8,
+    pub(crate) most: u8,
     /// Thread: when something last happened that can make it able to
     /// run (a wait ended, resumed, time given, bound to time, taken
     /// off a core). Threads that join a queue at the end of one call
     /// join in this order.
     pub(crate) woken: u64,
+    /// Thread: since when it can run and no core runs it: the time
+    /// at the end of the call that made it so.
+    pub(crate) ready_at: Option<u64>,
     /// Thread: the slot of its revoke in progress.
     pub(crate) revoking: Option<SlotRef>,
     /// Thread: what it is blocked in.
@@ -616,10 +623,49 @@ pub(crate) struct Obj {
     /// nought the context is out of time, and `until` says when it
     /// is filled again.
     pub(crate) left: u64,
+    /// Of a SchedContext with a budget: the budget the period that
+    /// runs counts by. The words may have been changed since: a
+    /// larger budget counts from the next period on, a smaller one at
+    /// once (review finding C-B-10).
+    pub(crate) whole: u64,
+    /// What threads ran on it past the end of its budget, as far as
+    /// it has not come off a later one.
+    pub(crate) owes: u64,
     /// Of a SchedContext with a budget: the count at which the
     /// period ends that its thread is running in or last ran in.
     /// `None` when the next period starts as the thread next runs.
     pub(crate) period: Option<u64>,
+    /// And then: the count at which the last one ended, before which
+    /// the next one does not start (0 where there was none).
+    pub(crate) ended: u64,
+    /// How many counts threads have run on it since it was made, and
+    /// how many times nothing was left of its budget.
+    pub(crate) ran: u64,
+    /// The counts run past its budgets that nobody owes.
+    pub(crate) forgiven: u64,
+    pub(crate) emptied: u64,
+    /// SchedContext: how many turns of its level whoever has it has yet
+    /// to give up, for budgets that ended while it was lent. Thread, as a caller that
+    /// waits with the time it lent: how many that time will owe when
+    /// it comes back.
+    pub(crate) turns_owed: u8,
+    /// Thread: the SchedContext a call was cut from that this server
+    /// goes on with on its reserve, which owes what that costs
+    /// (kernel spec §6.2e).
+    pub(crate) cut_for: Option<(ObjId, u64)>,
+    /// SchedContext: how much more reserves may charge it for calls
+    /// cut from it, in parts of its budget ([`crate::clock`]).
+    pub(crate) cut_left: u16,
+    /// SchedContext: the number the holder of the SchedControl gave it
+    /// (kernel spec §4.3c).
+    pub(crate) number: u64,
+    /// Thread: who called it, by the badge of the message it took last,
+    /// and for whom; nought once it waits to receive the next.
+    pub(crate) whom: (u64, u64),
+    /// Thread: when the Reply object was made that it took that message
+    /// with, and one, if there is an answer to give; all ones once it
+    /// was given.
+    pub(crate) took: u64,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -647,6 +693,12 @@ pub(crate) struct Obj {
     /// SchedContext: the thread whose reserve it is (kernel spec
     /// §6.2b).
     pub(crate) reserve: Option<(ObjId, u64)>,
+    /// SchedContext: the other of the pair it is in (kernel spec
+    /// §8.4), whether it is the first of the two, and whether it
+    /// rests while the other is current.
+    pub(crate) second: Option<(ObjId, u64)>,
+    pub(crate) is_first: bool,
+    pub(crate) rests: bool,
     /// Notification: the bits signalled and not yet taken.
     pub(crate) signalled: u64,
     /// Device: the DMA domain it is attached to and when that was made.
@@ -707,15 +759,16 @@ impl Obj {
         adrift: false,
         sched: None,
         started: false,
-        fault_at: None,
         faults: 0,
-        bound_at: None,
         heard: false,
         untold: crate::wait::Answered::Whole,
         budget: false,
         core: 0,
         queued: None,
+        level: 0,
+        most: 0,
         woken: 0,
+        ready_at: None,
         revoking: None,
         wait: None,
         answer: None,
@@ -723,7 +776,19 @@ impl Obj {
         timed: 0,
         slice: None,
         left: 0,
+        whole: 0,
+        owes: 0,
         period: None,
+        ended: 0,
+        ran: 0,
+        forgiven: 0,
+        emptied: 0,
+        turns_owed: 0,
+        cut_for: None,
+        cut_left: 0,
+        number: 0,
+        whom: (0, 0),
+        took: 0,
         holds: None,
         lent: None,
         outer: None,
@@ -733,6 +798,9 @@ impl Obj {
         hinted: 0,
         depth: 0,
         reserve: None,
+        second: None,
+        is_first: false,
+        rests: false,
         signalled: 0,
         attached: None,
         devices: 0,
@@ -853,10 +921,17 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// written, and states of worlds that never ask for them do not
     /// differ by them.
     pub(crate) queues: bool,
+    /// How many threads one look at a queue passes over
+    /// ([`State::pass_over`]).
+    pub(crate) passes: usize,
     /// The count of the time counter ([`State::advance`]).
     pub(crate) time: u64,
     /// The next number to give a wait with a deadline.
     pub(crate) timed_waits: u64,
+    /// The most counts one run past a budget is owed
+    /// ([`State::owe_at_most`]), and the counts nobody owes.
+    pub(crate) most_owed: u64,
+    pub(crate) forgiven: u64,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -936,8 +1011,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             handler_cores: crate::irq::MOST_CORES_U8,
             turn: 0,
             queues: false,
+            passes: crate::ready::MOST_PASSED,
             time: 0,
             timed_waits: 0,
+            most_owed: u64::MAX,
+            forgiven: 0,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),
@@ -1600,7 +1678,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     #[must_use]
     pub fn slots_to_scan(&self, cnode: ObjId) -> usize {
         self.obj(cnode).map_or(0, |o| {
-            // A thread is destroyed the same way, with two slots.
+            // A thread is destroyed the same way, with its own few.
             let all = if o.kind == Some(Kind::Thread) {
                 usize::from(crate::threads::THREAD_SLOTS)
             } else {

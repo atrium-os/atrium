@@ -158,6 +158,7 @@ comma-separated `uid=purpose+purpose` entries, purposes by name or number (`0=op
 - An expired token answers `EXPIRED`, then `UNKNOWN` once it has been dropped.
 - `GRANT` spends a `BUTTON` press in one of Forum's own windows. It mints a `GRANTED` token for
   `for_uid` that can be spent on that one purpose (`PASTE`, `SHARE` or `ACTION`) within 1 s.
+  A person's shelf (§5.1) may grant too, only to a uid the launch registry lists under the same person.
 
 Tests are the table's unit tests in frescod and `atrium-activation-probe` (atrium-test-client).
 The probe runs end to end over the real sockets, in direct and split mode, and checks:
@@ -240,7 +241,7 @@ Reachable by apps whose manifest says `clipboard = true` (portcullis.md). Payloa
   an app could probe whether content exists on the machine (aqueduct.md §6.6).
 - **Limits.** Per format 16 MiB (one aqueduct upload), per entry 64 MiB and 16 formats, mime names ≤ 127 bytes of `[a-z0-9.+/-]`; per app
   one live entry and one pending drag; `tabulad` runs in its own jail as `_tabula` with no
-  network.
+  network. As built 2026-12-28: `tabula/etc/services.d`, in the installed image.
 - **Sensitive entries.** `SET` may mark an entry `sensitive` (Arca does, for a copied password):
   it is cleared after 60 s, never kept in history, and `OFFERS` shows it as `text/plain` only.
 - **Privacy mode.** A jail marked private (aqueduct.md §6.5) gets its own clipboard; its copies
@@ -369,8 +370,11 @@ the Portcullis launch registry from the peer uid (an unlaunched process gets `NO
 title ≤ 64 and body ≤ 512 bytes, cut on a character boundary; control, bidi-override and
 zero-width characters dropped (so "invoice‮txt.exe" cannot read as a different name); markup is
 kept as literal text; 3 a burst, 5 a minute per app; `WITHDRAW` only one's own; `SUBSCRIBE` only
-for the uids in `PRAECO_SUBSCRIBERS` (Forum's), which get the history (500) then a stream.
-Each notification carries the registry's user, and Forum shows only its own user's. System
+for a signed-in person's shelf, which gets the history (500) then a stream. praecod knows it by its line in the
+launch registry: the session component `org.atrium.forum-shelf`, and whose it is. No package can take a
+component's id. A person's shelf is sent only what is theirs or the system's, and acts only on that (2026-12-28;
+before, every subscriber heard everything and the shelf left out what wasn't its person's). `PRAECO_SUBSCRIBERS`
+adds uids that hear everyone's, for tests and hosts without a session layer. System
 services that are not apps post as a name praecod is configured with, never one they send:
 `PRAECO_SYSTEM_POSTERS` lists `uid:name` pairs, and their posts carry the user `*`
 (`proto::SYSTEM_USER`), which every user's shelf shows. Forum posts this way (forum-wm, as
@@ -382,17 +386,20 @@ images, per-app mute. Actions: §5.5.
 user's only, three at a time from the top right, low 3 s, normal 5 s, high until dismissed and
 first in the queue; the first line of a toast is the registry's app id, so a title claiming to
 be the system reads as a title under the app's real name. A click dismisses. It asks for a
-band-wide window (420 px) and draws at whatever size frescod gives it, following resizes. Its uid
-must be listed in both `PRAECO_SUBSCRIBERS` and `FRESCOD_NOTIFY_UIDS`. Not run on frescod yet.
+band-wide window (420 px) and draws at whatever size frescod gives it, following resizes. frescod gives it the
+notification role, and lets it pass a press on to the app that posted, by the same registry line. Ostiarius starts
+one for each signed-in person, after the dock. On an installed system `atrium-praecod` runs in a jail as `_praeco`
+(65019, `praeco/etc/services.d`).
 
 ### 5.2 The notification layer, as built in frescod (2026-11-06)
 
 `WmRole::Notification` is appended to fresco-protocol's roles. In split mode it is `Role::Notification`
-(5). frescod grants it only to the uids in `FRESCOD_NOTIFY_UIDS`, and the default is none.
-Forum's shelf runs under its app's own uid, so the session lists that uid there, as it does for
-`PRAECO_SUBSCRIBERS`. Any other client asking for the role gets `Document`. Every frame, before
-anything is drawn or sent to renderers, frescod applies two rules:
+(5). frescod grants it only to a signed-in person's shelf (§5.1), and to the uids in
+`FRESCOD_NOTIFY_UIDS` (tests; the default is none). Any other client asking for the role gets `Document`. Every frame, before
+anything is drawn or sent to renderers, frescod applies three rules:
 
+- **Person:** a shelf's windows are on screen only while the seat file names its person. With two people signed in,
+  the other one's stay hidden, whatever that shelf asks for (2026-12-28).
 - **Order:** notification windows sit above every other window, but stay below frescod's own
   strip. The same holds after a WM layout, a raise or a new window. Hit testing follows the same
   order.

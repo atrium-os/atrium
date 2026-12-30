@@ -54,6 +54,9 @@ impl<M: Mem> Kernel<M> {
         receiver: Header,
         reply: Header,
     ) -> Result<(), Fault> {
+        if self.level_of(caller)? > self.level_of(receiver)? {
+            self.below = self.below.saturating_add(1);
+        }
         let rests = self.on_reserve(receiver)?;
         if receiver.sched(&self.mem, self.keys)?.is_some() && !rests {
             return Ok(());
@@ -75,6 +78,13 @@ impl<M: Mem> Kernel<M> {
         // The caller's deadline stays on the timer of the core its
         // time was on.
         self.timer_stays(caller, s.sched_core(&self.mem)?)?;
+        // What the time owes is owed at the caller's level, and waits
+        // with the caller.
+        let owed = self.time_owes(s)?;
+        if owed != 0 {
+            self.set_turns_lent(caller, owed)?;
+            self.set_time_owes(s, 0)?;
+        }
         caller.set_sched(&mut self.mem, None)?;
         receiver.set_sched(&mut self.mem, Some(s))?;
         s.set_sched(&mut self.mem, Some(receiver))?;
@@ -84,11 +94,28 @@ impl<M: Mem> Kernel<M> {
         s.set_lent_depth(&mut self.mem, depth.saturating_add(1))
     }
 
+    /// How many calls and fault reports met a receiver of a lower
+    /// level than their maker's. A lend changes no level, so while
+    /// such a call lasts every thread of a level between the two goes
+    /// before it (kernel spec §8.3): on a machine whose servers have
+    /// the levels they need this is nought.
+    #[must_use]
+    pub const fn met_below(&self) -> u64 {
+        self.below
+    }
+
     /// The Reply object `reply` lets its caller go: a SchedContext
     /// lent through it is taken from whoever has it and bound to
     /// `caller`, if that thread can have it. Reply objects further
-    /// along the chain forget it.
-    pub(crate) fn unlend(&mut self, reply: Header, caller: Option<Header>) -> Result<(), Fault> {
+    /// along the chain forget it. Where the call was `cut`, by
+    /// nobody's answer, each server that loses the time goes on for
+    /// it on its reserve (kernel spec §6.2e).
+    pub(crate) fn unlend(
+        &mut self,
+        reply: Header,
+        caller: Option<Header>,
+        cut: bool,
+    ) -> Result<(), Fault> {
         let Some(s) = reply.lent(&self.mem, self.keys)? else {
             return Ok(());
         };
@@ -96,6 +123,17 @@ impl<M: Mem> Kernel<M> {
         let mut at = s.lent(&self.mem, self.keys)?;
         let mut depth = s.lent_depth(&self.mem)?;
         let mut found = false;
+        // What this caller's level is owed goes with the time from here
+        // on. If a server cut off here had some of its own to give up,
+        // they are for the same budgets.
+        if let Some(t) = caller {
+            let owed = self.turns_lent(t)?;
+            if owed != 0 {
+                self.set_turns_lent(t, 0)?;
+                let more = owed.max(self.time_owes(s)?);
+                self.set_time_owes(s, more)?;
+            }
+        }
         for _ in 0..MAX_LEND_DEPTH {
             let Some(top) = at else {
                 break;
@@ -104,6 +142,14 @@ impl<M: Mem> Kernel<M> {
                 return Err(corrupt);
             }
             at = top.lent_outer(&self.mem, self.keys)?;
+            if let Some(t) = top.held(&self.mem, self.keys)? {
+                if self.turns_lent(t)? != 0 {
+                    self.set_turns_lent(t, 0)?;
+                }
+                if cut && top != reply {
+                    self.cut_off(t, s)?;
+                }
+            }
             top.set_lent(&mut self.mem, None)?;
             top.set_lent_outer(&mut self.mem, None)?;
             depth = depth.checked_sub(1).ok_or(corrupt)?;
@@ -121,13 +167,16 @@ impl<M: Mem> Kernel<M> {
         if let Some(holder) = s.sched(&self.mem, self.keys)? {
             // As for a thread whose SchedContext is unbound.
             self.give_up(holder)?;
+            if cut {
+                self.cut_off(holder, s)?;
+            }
             self.timer_stays(holder, s.sched_core(&self.mem)?)?;
             holder.set_sched(&mut self.mem, None)?;
             s.set_sched(&mut self.mem, None)?;
             self.requeue(holder)?;
         }
         let Some(caller) = caller else {
-            return Ok(());
+            return self.cut_if_free(s);
         };
         if caller.kind(&self.mem)? == ObjectType::Thread
             && caller.caps(&self.mem)? != 0
@@ -136,6 +185,26 @@ impl<M: Mem> Kernel<M> {
         {
             caller.set_sched(&mut self.mem, Some(s))?;
             s.set_sched(&mut self.mem, Some(caller))?;
+        }
+        self.cut_if_free(s)
+    }
+
+    /// Each thread that waits for an answer with this time, the one
+    /// that lent it last first.
+    pub(crate) fn each_lender(
+        &mut self,
+        s: Header,
+        mut f: impl FnMut(&mut Self, Header) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        let mut at = s.lent(&self.mem, self.keys)?;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some(reply) = at else {
+                break;
+            };
+            if let Some(caller) = reply.held(&self.mem, self.keys)? {
+                f(self, caller)?;
+            }
+            at = reply.lent_outer(&self.mem, self.keys)?;
         }
         Ok(())
     }
@@ -189,8 +258,8 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the thread has a reserve, or the
-    /// SchedContext is bound, lent or a reserve; `NotMapped` when
-    /// there is none to clear.
+    /// SchedContext is bound, lent or a reserve; `NotConfigured` for
+    /// one that has no time; `NotMapped` when there is none to clear.
     pub fn set_reserve(&mut self, thread: SlotName, sched: Option<SlotName>) -> Result<(), Stop> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         let has = t.reserve(&self.mem, self.keys)?;
@@ -202,11 +271,20 @@ impl<M: Mem> Kernel<M> {
             || s.sched(&self.mem, self.keys)?.is_some()
             || s.lent(&self.mem, self.keys)?.is_some()
             || s.reserve(&self.mem, self.keys)?.is_some()
+            || s.second(&self.mem, self.keys)?.is_some()
         {
             return Err(Error::AlreadyMapped.into());
         }
+        // A reserve without time would leave its thread where it is
+        // for good, with the caller it holds (review finding C-L-16).
+        if !s.has_time(&self.mem)? {
+            return Err(Error::NotConfigured.into());
+        }
         t.set_reserve(&mut self.mem, Some(s))?;
         s.set_reserve(&mut self.mem, Some(t))?;
+        if self.ranked_by(s)? == Some(t) {
+            self.ranks(t)?;
+        }
         self.requeue(t)?;
         Ok(())
     }
@@ -217,12 +295,17 @@ impl<M: Mem> Kernel<M> {
         let r = t
             .reserve(&self.mem, self.keys)?
             .ok_or(Stop::Refused(Error::NotMapped))?;
+        let ranked = self.ranked_by(r)?.is_some();
         if self.on_reserve(t)? {
             self.give_up(t)?;
             self.reserve_rests(t)?;
         }
         r.set_reserve(&mut self.mem, None)?;
         t.set_reserve(&mut self.mem, None)?;
+        self.set_cut_for(t, None)?;
+        if ranked {
+            self.ranks(t)?;
+        }
         self.requeue(t)?;
         Ok(())
     }
@@ -239,6 +322,18 @@ impl<M: Mem> Kernel<M> {
     /// A lent SchedContext is called back: the call of the thread it
     /// was first lent by ends with `Cancelled`, which returns it.
     pub(crate) fn recall(&mut self, s: Header) -> Result<(), Fault> {
+        let Some(owner) = self.first_lender(s)? else {
+            return Ok(());
+        };
+        self.cancel_wait(owner, Error::Cancelled)?;
+        if s.lent(&self.mem, self.keys)?.is_some() {
+            return Err(Fault::Corrupt(s.at()));
+        }
+        Ok(())
+    }
+
+    /// The thread the SchedContext was first lent by, if it is lent.
+    pub(crate) fn first_lender(&self, s: Header) -> Result<Option<Header>, Fault> {
         let mut at = s.lent(&self.mem, self.keys)?;
         let mut first = None;
         for _ in 0..MAX_LEND_DEPTH {
@@ -249,16 +344,12 @@ impl<M: Mem> Kernel<M> {
             at = reply.lent_outer(&self.mem, self.keys)?;
         }
         let Some(first) = first else {
-            return Ok(());
+            return Ok(None);
         };
-        let owner = first
+        first
             .held(&self.mem, self.keys)?
-            .ok_or(Fault::Corrupt(first.at()))?;
-        self.cancel_wait(owner, Error::Cancelled)?;
-        if s.lent(&self.mem, self.keys)?.is_some() {
-            return Err(Fault::Corrupt(s.at()));
-        }
-        Ok(())
+            .map(Some)
+            .ok_or(Fault::Corrupt(first.at()))
     }
 
     /// The time of a lent SchedContext is on `core` from now on: the

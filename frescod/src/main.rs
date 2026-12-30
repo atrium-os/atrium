@@ -35,6 +35,7 @@
 
 mod activation;
 mod bootfb_scanout;
+mod broker_client;
 mod caps;
 mod credential;
 mod presentation;
@@ -76,7 +77,7 @@ mod viewed;
 mod frame_stats;
 mod game_mode;
 
-use atrium_gpu::amd::{Display, EventWatch, Gpu, ModeV2, OutputCommit, MODE_PREFERRED, NOTE_HOTPLUG, NOTE_RESET};
+use atrium_gpu::amd::{Display, EventWatch, ModeV2, OutputCommit, MODE_PREFERRED, NOTE_HOTPLUG, NOTE_RESET};
 
 use fresco_scene_server::cas::store::CasStore;
 use fresco_scene_server::command::envelope_frontend::EnvelopeFrontend;
@@ -141,16 +142,39 @@ fn main() -> std::io::Result<()> {
         return run_headless(&png);
     }
 
-    match bootfb_scanout::select_scanout_from_env().map_err(io_other)? {
+    let bootfb_dev = match bootfb_scanout::select_scanout_from_env().map_err(io_other)? {
         (bootfb_scanout::ScanoutMode::BootFb, dev) => return bootfb_scanout::run_bootfb(&dev),
-        (bootfb_scanout::ScanoutMode::Display, _) => {}
-    }
+        (bootfb_scanout::ScanoutMode::Display, dev) => dev,
+    };
 
     /* ── Display + scanout (GPU ABI 'A' + display ABI v2) ────────────
-     * The GPU and display are decoupled and share only fds: the compositor
-     * renders into a Scanout (System staging BO -> CP DMA copy -> VRAM BO)
-     * and commits the VRAM BO to the display by its fd. */
-    let gpu = Gpu::open()?;
+     * The GPU and display are decoupled and share only fds: frescod has no
+     * raw /dev/atrium-gpu0 in [atrium_display=23], so it obtains its
+     * ATRIUM_GPU_CLIENT_COMPOSITOR fd from atrium-gpu-brokerd (1.5 s bounded
+     * backoff). If the broker is unavailable and /dev/atrium-bootfb0 exists
+     * (and FRESCOD_SCANOUT did not force display), fall back cleanly to
+     * BootFb so the login/recovery screen stays usable (gpu-brokerd.md §3.2.2). */
+    let gpu = match broker_client::mint_compositor_gpu() {
+        Ok(g) => g,
+        Err(e) => {
+            let forced_display = std::env::var("FRESCOD_SCANOUT")
+                .ok()
+                .map(|v| {
+                    let t = v.trim();
+                    t.eq_ignore_ascii_case("display")
+                        || t.eq_ignore_ascii_case("gpu")
+                        || t.eq_ignore_ascii_case("native")
+                })
+                .unwrap_or(false);
+            if !forced_display && std::path::Path::new(&bootfb_dev).exists() {
+                eprintln!(
+                    "frescod: gpu-brokerd compositor mint failed ({e}); falling back to BootFb ({bootfb_dev})"
+                );
+                return bootfb_scanout::run_bootfb(&bootfb_dev);
+            }
+            return Err(e);
+        }
+    };
     let vm = gpu.create_vm()?;
     let dpy = Display::open()?;
 
@@ -242,7 +266,7 @@ fn main() -> std::io::Result<()> {
     comp.lock().unwrap().set_event_sink(ev_tx.clone());
 
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
-    frontend.lock().unwrap().set_notification_uids(Some(notify::uids().to_vec()));
+    frontend.lock().unwrap().set_notification_may(Some(Box::new(notify::may)));
     frontend.lock().unwrap().set_chrome_may(Some(Box::new(notify::chrome_may)));
     frontend.lock().unwrap().set_hud_may(Box::new(notify::hud_may));
     /* Publish the desktop's size, so clients can ASK (OP_DISPLAY_INFO)
@@ -262,7 +286,7 @@ fn main() -> std::io::Result<()> {
      * recomposes on change instead of spinning at TARGET_FPS. */
     let redraw = redraw::RedrawSignal::new();
     activation::set_redraw(redraw.clone());
-    lock::watch(comp.clone(), redraw.clone());
+    lock::watch(comp.clone(), redraw.clone(), notify::shown);
     viewed::set_redraw(redraw.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
     route::watch(redraw.clone());
@@ -1638,7 +1662,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     /* Real input in headless mode too, when tactusd runs (VM input tests). */
     tactus_client::spawn(ev_tx.clone(), comp.clone(), tactus_client::socket(), (W, H));
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
-    frontend.lock().unwrap().set_notification_uids(Some(notify::uids().to_vec()));
+    frontend.lock().unwrap().set_notification_may(Some(Box::new(notify::may)));
     frontend.lock().unwrap().set_chrome_may(Some(Box::new(notify::chrome_may)));
     frontend.lock().unwrap().set_hud_may(Box::new(notify::hud_may));
     /* Headless has no connector, but clients still need an answer — the surface
@@ -1657,7 +1681,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     let wm_sock = Some(std::env::var("FRESCOD_WM_SOCK").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/atrium/sockets/fresco-wm/fresco-wm.sock")));
     let redraw2 = redraw::RedrawSignal::new();
-    lock::watch(comp.clone(), redraw2.clone());
+    lock::watch(comp.clone(), redraw2.clone(), notify::shown);
     route::watch(redraw2.clone());
     viewed::set_redraw(redraw2.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
@@ -1977,6 +2001,68 @@ pub(crate) fn fenestra_uids() -> std::io::Result<Vec<u32>> {
     }
 }
 
+/// The last whole frame of each window drawn from the live scene (single-process
+/// mode), by window id, with its owner: an id used again by another client
+/// never shows the first one's.
+#[derive(Default)]
+struct WholeFrames(HashMap<u32, (u32, u32, WindowFrame)>);
+
+impl WholeFrames {
+    /// What to draw for `id` now. Between a client's FRAME_BEGIN and FRAME_END
+    /// its old scene is cleared and its new one incomplete, so the window keeps
+    /// its last whole frame, or is left out if it has none. Nothing waits: a
+    /// client that never ends its frame holds up only its own window.
+    fn pick(&mut self, id: u32, owner: (u32, u32), in_frame: bool, packed: impl FnOnce() -> Option<WindowFrame>) -> Option<WindowFrame> {
+        if in_frame {
+            return self.0.get(&id).filter(|(c, u, _)| (*c, *u) == owner).map(|(.., w)| w.clone());
+        }
+        let w = packed();
+        match &w {
+            Some(w) => drop(self.0.insert(id, (owner.0, owner.1, w.clone()))),
+            None => drop(self.0.remove(&id)),
+        }
+        w
+    }
+
+    /// Windows that are gone or hidden keep nothing.
+    fn retain(&mut self, shown: &[u32]) {
+        self.0.retain(|id, _| shown.contains(id));
+    }
+}
+
+static WHOLE_FRAMES: std::sync::LazyLock<Mutex<WholeFrames>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+mod whole_frame_tests {
+    use super::*;
+
+    fn at(w: u32) -> Option<WindowFrame> {
+        Some(WindowFrame { id: 1, size: (w, 1), ..Default::default() })
+    }
+    fn width(w: Option<WindowFrame>) -> Option<u32> {
+        w.map(|w| w.size.0)
+    }
+
+    #[test]
+    fn a_window_in_mid_frame_keeps_its_last_and_holds_up_no_other() {
+        let mut f = WholeFrames::default();
+        let never = || -> Option<WindowFrame> { panic!("half a frame was packed") };
+        // Window 2 opens a frame before it ever ended one, and never ends it.
+        assert_eq!(width(f.pick(2, (2, 60), true, never)), None);
+        for n in 1..=50 {
+            assert_eq!(width(f.pick(1, (1, 50), false, || at(n))), Some(n), "the other window's every frame is drawn");
+            assert_eq!(width(f.pick(2, (2, 60), true, never)), None);
+        }
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), Some(50));
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), Some(50), "again, as long as it takes");
+        // The id is another client's, or another uid's, now.
+        assert_eq!(width(f.pick(1, (3, 50), true, never)), None);
+        assert_eq!(width(f.pick(1, (1, 51), true, never)), None);
+        f.retain(&[2]);
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), None, "a window that went away keeps nothing");
+    }
+}
+
 pub(crate) fn render_one_frame(
     renderer: &mut Backend<'_>,
     frontend: &Arc<Mutex<EnvelopeFrontend>>,
@@ -2003,9 +2089,15 @@ pub(crate) fn render_one_frame(
     /* The lock screen (lock-screen.md §3): while the seat is locked only
      * its windows and Sigillum's sheets are in the z-order. */
     let lock = lock::current();
+    /* Read for every frame: an old answer could show one person's
+     * notification to another, or hide the first one of a new shelf. */
+    let notifiers = notify::shown(&lock::seat_path());
+    let seat = lock::seat_of(&lock::seat_path());
     let layers: Vec<(u32, (f32, f32), (f32, f32))> = {
         let mut g = comp.lock().unwrap();
         g.set_lock(lock);
+        g.set_seat(seat);
+        g.set_notifiers(notifiers);
         let mut out = Vec::with_capacity(g.windows.len());
         /* Window 0 first (the WM's background scene), except while
          * locked: the screen behind the lock is blank. */
@@ -2035,6 +2127,10 @@ pub(crate) fn render_one_frame(
     let promote = renderer.takes_pixels();
     /* Clients' socket threads wait on this lock to apply their ops, so
      * how long packing holds it is how long frescod stops reading them. */
+    let owners: HashMap<u32, (u32, u32)> = comp.lock().unwrap().windows.iter()
+        .map(|(&id, w)| (u32::from(id), (w.owner, w.owner_uid))).collect();
+    let mut whole = WHOLE_FRAMES.lock().unwrap();
+    whole.retain(&layers.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
     let t_pack = Instant::now();
     {
         let mut fe = frontend.lock().unwrap();
@@ -2052,13 +2148,14 @@ pub(crate) fn render_one_frame(
                 w.pos = *pos;
                 Some((commit, w))
             } else {
+                let in_frame = fe.window_state(*win_id).is_some_and(|s| s.in_frame);
                 let commit = fe.window_state(*win_id).filter(|s| !s.in_frame && s.track_presentation).map_or(0, |s| s.committed_frames);
-                let w = if promote {
-                    pack::window_frame_promoted(&fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
+                let w = whole.pick(*win_id, owners.get(win_id).copied().unwrap_or_default(), in_frame, || if promote {
+                    pack::window_frame_promoted(fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
                 } else {
-                    pack::window_frame(&fe, *win_id, *pos, *size)
-                };
-                w.map(|w| (commit, w))
+                    pack::window_frame(fe, *win_id, *pos, *size)
+                });
+                w.map(|mut w| { w.pos = *pos; (commit, w) })
             };
             if let Some((commit, w)) = drawing {
                 if let Some(&(token, presented)) = guards.get(win_id) {
@@ -2080,10 +2177,10 @@ pub(crate) fn render_one_frame(
     if std::env::var_os("FRESCOD_RENDER_TIMES").is_some() {
         eprintln!("frescod: snapshot {:.1} ms ({} windows)", held.as_secs_f64() * 1e3, windows.len());
     }
-    let (uploads, clears) = {
+    let ((uploads, clears), passed_over) = {
         let mut fe = frontend.lock().unwrap();
         fenrec::draw();
-        fe.take_pending_uploads()
+        (fe.take_pending_uploads(), fe.updates_passed_over())
     };
     if held >= Duration::from_millis(20) {
         let ops: usize = windows.iter().map(|w| w.rects.len() + w.paths.len() + w.fills.len() + w.run_ids.iter().map(|r| r.len()).sum::<usize>()).sum();
@@ -2299,7 +2396,7 @@ pub(crate) fn render_one_frame(
         windows.iter().filter(|w| w.pixels.is_some()).map(|w| w.id).collect();
     let owners: HashMap<u32, u32> = {
         let c = comp.lock().unwrap();
-        frame_stats::frame(windows.iter().filter(|w| w.id != 0).map(|w| {
+        frame_stats::frame(passed_over, windows.iter().filter(|w| w.id != 0).map(|w| {
             let key = match (&w.pixels, split.and_then(|b| b.frame(w.id))) {
                 (Some(p), _) => p.gen,
                 (None, Some(f)) => Arc::as_ptr(&f) as u64,

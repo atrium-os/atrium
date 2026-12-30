@@ -130,6 +130,7 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
     if id.is_empty() || id.contains('/') || id.starts_with('.') {
         return Err(format!("{id:?}: not an app id"));
     }
+    o.trust.not_a_component(&id)?;
     let sig_bytes = content::read_optional_regular_nofollow(&bundle.join(SIG), content::MAX_SIG)?;
     // 1. The signature, through the launch gate (using in-memory bytes).
     if let Some(pem) = o.catalog_key {
@@ -463,6 +464,13 @@ mod tests {
         let sk = keys(&d.join("pubs"));
         let trust = portcullis_trust::Trust::new(d.join("pubs"), true);
         let root = d.join("root");
+        // The id of one of the platform's components, however well signed.
+        let b = bundle("r0", MAN);
+        let id = pack(&b, Some(&sk)).unwrap().app.id;
+        fs::create_dir_all(d.join("components").join(&id)).unwrap();
+        fs::write(d.join("components").join(&id).join(MANIFEST), MAN).unwrap();
+        let held = trust.clone().with_components_dir(d.join("components"));
+        assert!(stage(&b, &opts(&root, &held, true)).unwrap_err().contains("part of the system"));
         // A file changed after signing.
         let b = bundle("r1", MAN);
         pack(&b, Some(&sk)).unwrap();

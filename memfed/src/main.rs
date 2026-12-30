@@ -39,6 +39,7 @@ fn has(flag: &str) -> bool {
 }
 
 /// Physical RAM in MiB.
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn physmem_mib() -> u64 {
     let mut v: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
@@ -50,6 +51,11 @@ fn physmem_mib() -> u64 {
         libc::sysctlbyname(name.as_ptr(), &mut v as *mut _ as *mut std::os::raw::c_void, &mut len, std::ptr::null_mut(), 0);
     }
     v / (1024 * 1024)
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+fn physmem_mib() -> u64 {
+    0
 }
 
 /// A jail's current RSS in MiB, via `rctl -u jail:<name>` (raw bytes — NOT `-hu`,
@@ -76,6 +82,7 @@ fn jail_jid(name: &str) -> Option<i32> {
 /// uses the delta as a HIDDEN-DEMAND correction: boost a thrashing jail's demand so
 /// the weighted water-fill gives it more budget *if its weight earns it* (a low-
 /// weight thrasher still loses the competition and stays contained).
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
     let mut m = std::collections::HashMap::new();
     let Ok(name) = std::ffi::CString::new("kern.pressure.memory.jails") else {
@@ -109,6 +116,11 @@ fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
         }
     }
     m
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
+    std::collections::HashMap::new()
 }
 
 // ── /dev/pressure: the jailed sensing path ──────────────────────────────────
@@ -475,10 +487,144 @@ fn set_cap(broker: Option<&str>, name: &str, cap: u64) {
     }
 }
 
+// ── GPU broker memory accounting (`gpu-brokerd` `memfed.sock`, AGBP v1) ──────
+
+const DEFAULT_GPU_BROKER_MEMFED_SOCK: &str = "/var/run/atrium/gpu-broker-memfed/memfed.sock";
+const AGBP_MAGIC: [u8; 4] = *b"AGBP";
+const AGBP_VERSION: u16 = 1;
+const AGBP_HEADER_LEN: usize = 12;
+const AGBP_MAX_FRAME: usize = 16 * 1024;
+const AGBP_OP_GET_GPU_MEM_USAGE: u16 = 0x0301;
+const AGBP_OP_GPU_MEM_USAGE: u16 = 0x0302;
+const AGBP_OP_MEM_PRESSURE: u16 = 0x0304;
+const GPU_POLL_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const GPU_BROKER_IO_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Default, Deserialize)]
+struct GpuBrokerUsageReply {
+    #[serde(default)]
+    total_gpu_system_bytes: u64,
+}
+
+/// Subtract system-RAM-backed GPU allocations (`total_gpu_system_bytes`) from
+/// the global CPU RAM budget, clamped at `sum_floors` so per-jail CPU
+/// `rctl memoryuse:sigkill` floors and current RSS are never shrunk below
+/// safe levels (`docs/spec/gpu-brokerd.md` §6.2, R2-H2).
+const fn adjust_cpu_budget_for_gpu_system(
+    base_budget_mib: u64,
+    gpu_system_mib: u64,
+    sum_floors_mib: u64,
+) -> u64 {
+    let reduced = base_budget_mib.saturating_sub(gpu_system_mib);
+    let floor_bound = if sum_floors_mib < base_budget_mib {
+        sum_floors_mib
+    } else {
+        base_budget_mib
+    };
+    if reduced < floor_bound {
+        floor_bound
+    } else {
+        reduced
+    }
+}
+
+struct GpuBrokerMemClient {
+    sock_path: std::path::PathBuf,
+    last_poll: Option<Instant>,
+    last_gpu_sys_mib: u64,
+}
+
+impl GpuBrokerMemClient {
+    fn from_env() -> Self {
+        let sock_path = std::env::var_os("ATRIUM_GPU_BROKER_MEMFED_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_GPU_BROKER_MEMFED_SOCK));
+        Self {
+            sock_path,
+            last_poll: None,
+            last_gpu_sys_mib: 0,
+        }
+    }
+
+    fn write_agbp(stream: &mut UnixStream, op: u16, body: &[u8]) -> std::io::Result<()> {
+        let mut hdr = [0u8; AGBP_HEADER_LEN];
+        hdr[0..4].copy_from_slice(&AGBP_MAGIC);
+        hdr[4..6].copy_from_slice(&AGBP_VERSION.to_le_bytes());
+        hdr[6..8].copy_from_slice(&op.to_le_bytes());
+        hdr[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        stream.write_all(&hdr)?;
+        if !body.is_empty() {
+            stream.write_all(body)?;
+        }
+        stream.flush()
+    }
+
+    fn read_agbp(stream: &mut UnixStream) -> std::io::Result<(u16, Vec<u8>)> {
+        let mut hdr = [0u8; AGBP_HEADER_LEN];
+        stream.read_exact(&mut hdr)?;
+        if hdr[0..4] != AGBP_MAGIC {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad AGBP magic"));
+        }
+        let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let op = u16::from_le_bytes([hdr[6], hdr[7]]);
+        let len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        if ver != AGBP_VERSION || len > AGBP_MAX_FRAME {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad AGBP header"));
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut body)?;
+        }
+        Ok((op, body))
+    }
+
+    /// Rate-limited (`<= 2 Hz`) query of `total_gpu_system_bytes` in MiB.
+    /// Fails open (`None`) when `gpu-brokerd` is absent.
+    fn poll_gpu_system_mib(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        if let Some(prev) = self.last_poll {
+            if now.duration_since(prev) < GPU_POLL_MIN_INTERVAL {
+                return Some(self.last_gpu_sys_mib);
+            }
+        }
+        self.last_poll = Some(now);
+        let mut stream = UnixStream::connect(&self.sock_path).ok()?;
+        let _ = stream.set_read_timeout(Some(GPU_BROKER_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(GPU_BROKER_IO_TIMEOUT));
+        Self::write_agbp(&mut stream, AGBP_OP_GET_GPU_MEM_USAGE, b"").ok()?;
+        let (op, body) = Self::read_agbp(&mut stream).ok()?;
+        if op != AGBP_OP_GPU_MEM_USAGE {
+            return None;
+        }
+        let rep: GpuBrokerUsageReply = serde_json::from_slice(&body).ok()?;
+        let mib = rep.total_gpu_system_bytes / (1024 * 1024);
+        self.last_gpu_sys_mib = mib;
+        Some(mib)
+    }
+
+    /// Emit `OP_MEM_PRESSURE` to `gpu-brokerd` (best-effort, fail-open).
+    fn notify_pressure(&self, level: u32, target_evict_bytes: u64) {
+        let Ok(mut stream) = UnixStream::connect(&self.sock_path) else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(GPU_BROKER_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(GPU_BROKER_IO_TIMEOUT));
+        let level_str = if level >= 2 { "evict_occluded" } else { "trim" };
+        let body = format!(
+            "{{\"jail_name\":\"\",\"jail_gen\":0,\"level\":\"{level_str}\",\"target_reclaim_bytes\":{target_evict_bytes}}}"
+        );
+        if Self::write_agbp(&mut stream, AGBP_OP_MEM_PRESSURE, body.as_bytes()).is_ok() {
+            let _ = Self::read_agbp(&mut stream);
+        }
+    }
+}
+
 /// One federation tick: read each jail's RSS and per-jail `full`, demand-aware
 /// water-fill the budget (a thrashing jail's demand is boosted), and (if armed) set
 /// the per-jail RCTL caps. Returns the per-jail `full` snapshot to use as the next
 /// tick's baseline for the thrash delta.
+#[allow(clippy::too_many_arguments)]
 fn rebudget(
     base_jails: &[Jail],
     pools: &[Pool],
@@ -490,6 +636,7 @@ fn rebudget(
     armed: bool,
     broker: Option<&str>,
     pressure: Option<&Pressure>,
+    mut gpu_broker: Option<&mut GpuBrokerMemClient>,
 ) -> std::collections::HashMap<String, u64> {
     let jails = merge_weight_overrides(base_jails, overrides);
     let sensed_pair = pressure.and_then(|p| p.read());
@@ -587,7 +734,27 @@ fn rebudget(
     }
     let floors: Vec<u64> = jails.iter().map(|j| j.floor).collect();
     let weights: Vec<f64> = jails.iter().map(|j| j.weight).collect();
-    let grants = water_fill(budget, &demands, &floors, &weights);
+    let sum_floors: u64 = floors.iter().sum();
+    let gpu_sys_mib = gpu_broker
+        .as_deref_mut()
+        .and_then(|c| c.poll_gpu_system_mib())
+        .unwrap_or(0);
+    // Spec §6.2 (R2-H2): subtract system-RAM-backed GPU allocations from global
+    // CPU RAM headroom (clamped at sum_floors so per-jail CPU `rctl` floors and
+    // current RSS are NEVER shrunk into false SIGKILLs).
+    let effective_budget = adjust_cpu_budget_for_gpu_system(budget, gpu_sys_mib, sum_floors);
+    if gpu_sys_mib > 0 {
+        eprintln!(
+            "  gpu-broker: gpu_system={}MB -> effective CPU budget={}MB (base {}MB)",
+            gpu_sys_mib, effective_budget, budget
+        );
+        if armed && budget.saturating_sub(gpu_sys_mib) <= sum_floors {
+            if let Some(c) = gpu_broker.as_deref() {
+                c.notify_pressure(1, gpu_sys_mib.saturating_mul(1024 * 1024) / 4);
+            }
+        }
+    }
+    let grants = water_fill(effective_budget, &demands, &floors, &weights);
 
     for (i, j) in jails.iter().enumerate() {
         if i >= base {
@@ -614,8 +781,8 @@ fn rebudget(
         if armed { set_cap(broker, &j.name, cap); }
     }
     let total: u64 = grants.iter().sum();
-    eprintln!("  Σ grants = {}MB / {}MB budget{}", total, budget,
-        if total <= budget { "" } else { " (floors exceed budget!)" });
+    eprintln!("  Σ grants = {}MB / {}MB budget{}", total, effective_budget,
+        if total <= effective_budget { "" } else { " (floors exceed budget!)" });
     cur_full
 }
 
@@ -718,6 +885,7 @@ fn main() {
     }
 
     let mut prev_full = std::collections::HashMap::new();
+    let mut gpu_broker = GpuBrokerMemClient::from_env();
     loop {
         let now = Instant::now();
         let (overrides, next_expiry, generation) = {
@@ -726,7 +894,7 @@ fn main() {
             (ov, exp, tbl.generation)
         };
         prev_full = rebudget(&jails, &pools, &overrides, budget, headroom, thrash_boost, &prev_full, armed,
-            broker.as_deref(), pressure.as_ref());
+            broker.as_deref(), pressure.as_ref(), Some(&mut gpu_broker));
         if interval == 0 {
             break;
         }
@@ -1682,6 +1850,36 @@ mod w22_tests {
         assert!(!is_valid_ctl_frame_len(0));
         assert!(is_valid_ctl_frame_len(MAX_CTL_FRAME_BYTES));
         assert!(!is_valid_ctl_frame_len(MAX_CTL_FRAME_BYTES + 1));
+    }
+
+    #[test]
+    fn gpu_broker_budget_deduction_never_breaks_floors_and_speaks_agbp() {
+        assert_eq!(adjust_cpu_budget_for_gpu_system(8192, 1024, 1024), 7168);
+        assert_eq!(adjust_cpu_budget_for_gpu_system(8192, 8000, 1024), 1024);
+        assert_eq!(adjust_cpu_budget_for_gpu_system(512, 1000, 1024), 512);
+
+        let dir = std::env::temp_dir().join(format!("memfed-gpu-broker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("memfed.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (op, _) = GpuBrokerMemClient::read_agbp(&mut conn).unwrap();
+            assert_eq!(op, AGBP_OP_GET_GPU_MEM_USAGE);
+            let rep = br#"{"total_gpu_system_bytes":536870912,"total_gpu_vram_bytes":0,"entries":[]}"#;
+            GpuBrokerMemClient::write_agbp(&mut conn, AGBP_OP_GPU_MEM_USAGE, rep).unwrap();
+        });
+        let mut client = GpuBrokerMemClient {
+            sock_path: sock,
+            last_poll: None,
+            last_gpu_sys_mib: 0,
+        };
+        assert_eq!(client.poll_gpu_system_mib(), Some(512));
+        // Second call within 500 ms hits <= 2 Hz rate-limit cache without reconnecting.
+        assert_eq!(client.poll_gpu_system_mib(), Some(512));
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

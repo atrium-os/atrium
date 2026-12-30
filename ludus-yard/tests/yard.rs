@@ -70,7 +70,8 @@ fn play_with(dir: &Path, bundle: &Path, tag: &str, input: &str, more: &[&str]) -
         .arg("--bundle").arg(bundle)
         .arg("--worker").arg(env("LUDUS_WORKER"))
         .arg("--shaders").arg(env("LUDUS_SHADERS"))
-        .args(["--frames", "300", "--extent", "640x360"])
+        .args(["--extent", "640x360"])
+        .args(if more.contains(&"--frames") { &[][..] } else { &["--frames", "300"] })
         .arg("--input").arg(&script)
         .arg("--dump-last").arg(&dump)
         .args(more)
@@ -172,13 +173,29 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         }
     }
     // A finish's numbers are sixty-four bytes, held once however many
-    // materials have the same ones.
-    let mut numbers: Vec<[u32; 8]> = index
+    // materials have the same ones; which of its textures it names is
+    // among them, since a stage reads no other.
+    let named = |there: bool| if there { 1.0f32 } else { 0.0 };
+    let mut numbers: Vec<[u32; 12]> = index
         .finishes
         .iter()
         .map(|f| {
-            [f.metallic, f.roughness, f.normal_scale, f.occlusion_strength, f.emissive[0], f.emissive[1], f.emissive[2], if f.normal.is_some() { 1.0 } else { 0.0 }]
-                .map(f32::to_bits)
+            let base = index.materials.get(f.material as usize).is_some_and(|m| m.texture.is_some());
+            [
+                f.metallic,
+                f.roughness,
+                f.normal_scale,
+                f.occlusion_strength,
+                f.emissive[0],
+                f.emissive[1],
+                f.emissive[2],
+                named(f.normal.is_some()),
+                named(f.measures.is_some()),
+                named(f.occlusion.is_some()),
+                named(f.emissive_texture.is_some()),
+                named(base),
+            ]
+            .map(f32::to_bits)
         })
         .collect();
     numbers.sort_unstable();
@@ -196,8 +213,9 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         assert_eq!(count("device-bytes-at-open"), device, "{tag}");
         assert_eq!(count("device-bytes-at-end"), device, "{tag}");
         // The channel carried placements and commits and nothing else: 64
-        // bytes a placement, 42 a commit, after the commit that opened.
-        assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
+        // bytes a placement, 42 a commit, after the commit that opened; and
+        // once, before the first step, the 10 that ask for the level shown.
+        assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1) + 10, "{tag}");
         // Each material's finish is 44 bytes more than a plain material's.
         assert!(count("level-bytes") < 1280, "{tag}: eight models and their finishes are named in {} bytes", count("level-bytes"));
         // The last commit was drawn, and frames in which nothing moved
@@ -609,6 +627,70 @@ fn the_waver_sways_by_its_cooked_clip_and_costs_its_joints() {
 }
 
 #[test]
+fn the_walker_stands_with_both_feet_on_the_ramp_and_falls_when_the_ball_comes() {
+    let dir = Dir::new("walker");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "walker", &["--walker"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let stood = play(&dir.0, &bundle, "stood", "");
+    let near = |a: [f32; 3], b: [f32; 3], far: f32| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < far);
+    // The ramp's top goes through (0.1 + 0.1 / cos 0.2) at z = 2.5 and up
+    // by tan 0.2 a metre; it faces (0, cos 0.2, -sin 0.2). The feet are
+    // 0.2 m either way of its middle, each ankle 0.08 m off it.
+    let (sin, cos) = 0.2f32.sin_cos();
+    let top = |z: f32| 0.1 + 0.1 / cos + (z - 2.5) * sin / cos;
+    let ankle = |z: f32| [-5.25, top(z) + 0.08 * cos, z - 0.08 * sin];
+    let (left, right) = (stood.at["walker-ankle.l"], stood.at["walker-ankle.r"]);
+    assert!(near(left, ankle(2.3), 1e-3), "{left:?} is not {:?}", ankle(2.3));
+    assert!(near(right, ankle(2.7), 1e-3), "{right:?} is not {:?}", ankle(2.7));
+    // The left leg, on the lower side, is straight as drawn; the right one
+    // bends forward, and the hips are over the middle still.
+    let (straight, bent) = (stood.at["walker-knee.l"], stood.at["walker-knee.r"]);
+    assert!((straight[0] + 5.25).abs() < 2e-2 && bent[0] > -5.25 + 0.1, "{straight:?} {bent:?}");
+    let hips = stood.at["walker-hips"];
+    let over = (0.84f32 * 0.84 - (0.08 * sin) * (0.08 * sin)).sqrt();
+    assert!(near(hips, [-5.25, ankle(2.3)[1] + over, 2.5], 1e-3), "{hips:?}");
+    // Standing costs nothing: every joint was sent once, for the first
+    // step, and none after.
+    assert_eq!(stood.counts["joints"], 13);
+    assert_eq!(stood.counts["placements"], plain.counts["placements"]);
+    assert!(!stood.counts.contains_key("fallen"));
+    let changed = |a: &Played, b: &Played| {
+        a.frame.2.iter().zip(&b.frame.2).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02)).count()
+    };
+    let shown = changed(&stood, &plain);
+    assert!(shown > 300, "the walker changed {shown} pixels");
+
+    // The ball rolled over the ramp on the course's own route fells it.
+    let route = "60 press left\n128 release left\n128 press right\n196 release right\n196 press down\n";
+    let fell = play_with(&dir.0, &bundle, "felled", route, &["--frames", "900"]);
+    let step = fell.counts["fallen"];
+    assert!(step > 196 && step < 400, "{step}");
+    let joints: Vec<_> = fell.at.iter().filter(|(name, _)| name.starts_with("walker-")).collect();
+    assert_eq!(joints.len(), 13);
+    for (name, at) in &joints {
+        assert!(at[1] > 0.0 && at[1] < 0.6, "{name} ends at {at:?}");
+    }
+    // Bones keep their lengths.
+    let long = |a: &str, b: &str| {
+        let (a, b) = (fell.at[a], fell.at[b]);
+        a.iter().zip(&b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+    };
+    for (a, b, want) in [("walker-hip.l", "walker-knee.l", 0.42), ("walker-knee.r", "walker-ankle.r", 0.42), ("walker-arm.l", "walker-elbow.l", 0.28)] {
+        assert!((long(a, b) - want).abs() < 1e-3, "{a} to {b} is {}", long(a, b));
+    }
+
+    // The course started again finds it standing where it stood.
+    let again = play_with(&dir.0, &bundle, "again", &format!("{route}500 release down\n500 press action\n520 release action\n"), &["--frames", "560"]);
+    assert_eq!(again.counts["restarts"], 1);
+    assert!(near(again.at["walker-ankle.l"], left, 1e-3) && near(again.at["walker-hips"], hips, 1e-3), "{:?}", again.at);
+    println!(
+        "the walker: feet at {left:?} and {right:?}, {shown} pixels; felled at step {step}, {} joints sent",
+        fell.counts["joints"]
+    );
+}
+
+#[test]
 fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
     let dir = Dir::new("fountain");
     let plain_bundle = bundle(&dir.0);
@@ -623,7 +705,8 @@ fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
     assert_eq!(count("sprays"), 300);
     assert_eq!(count("placements"), plain.counts["placements"]);
     assert_eq!(sprayed.at["ball"], plain.at["ball"]);
-    assert_eq!(count("commits"), 301);
+    // The level, the level with its fountain, and one a step.
+    assert_eq!(count("commits"), 302);
     assert_eq!(count("shown"), count("commits"));
     // A step costs the channel the emitter's record and a commit: far
     // less than one particle row each for the 135 that are alive.
@@ -686,4 +769,55 @@ fn the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte() {
     let all = toon.frame.2.len();
     assert!(differ > 100 && differ < all / 20, "the stage changed {differ} of {all} pixels of the last frame");
     println!("the toon ball: {more} bytes with the level, {differ} of {all} pixels of the last frame");
+}
+
+#[test]
+fn the_yard_written_as_a_level_plays_as_its_gltf_does_and_its_value_is_the_push() {
+    let dir = Dir::new("level");
+    let options = ["--fountain", "--toon", "--lit"];
+    let gltf = bundle_of(&dir.0, "gltf", &options);
+    let source = dir.0.join("source");
+    assert!(Command::new("python3").arg(env("LUDUS_YARD_FIXTURE")).arg(&source).args(options).status().unwrap().success());
+    let text = std::fs::read_to_string(env("LUDUS_YARD_FIXTURE").with_file_name("yard.toml")).unwrap();
+    let level = |name: &str, push: &str| {
+        assert_eq!(text.matches("\npush = 0.05\n").count(), 1);
+        let written = source.join(format!("{name}.toml"));
+        std::fs::write(&written, text.replace("\npush = 0.05\n", &format!("\npush = {push}\n"))).unwrap();
+        let cooked = dir.0.join(name);
+        let cook = Command::new(env("LUDUS_COOK")).arg(written).arg(&cooked).output().unwrap();
+        assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
+        cooked
+    };
+    let held = "60 press left\n75 release left\n";
+    let from_gltf = play(&dir.0, &gltf, "gltf", held);
+    let same = play(&dir.0, &level("same", "0.05"), "same", held);
+    let harder = play(&dir.0, &level("harder", "0.1"), "harder", held);
+    let wrong = level("wrong", "\"hard\"");
+
+    // The same play: every body ends where it did, and the picture is the
+    // same but for rounding in the placements.
+    assert!(from_gltf.at["ball"][0] < -0.5, "the ball was pushed: {:?}", from_gltf.at["ball"]);
+    for (name, at) in &from_gltf.at {
+        let now = same.at[name];
+        assert!(at.iter().zip(&now).all(|(a, b)| (a - b).abs() < 0.01), "{name}: {at:?} {now:?}");
+    }
+    let differ = same.frame.2.iter().zip(&from_gltf.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    let all = same.frame.2.len();
+    assert!(differ < all / 500, "{differ} of {all} pixels differ");
+    println!("the yard as a level: {differ} of {all} pixels of the last frame differ from the glTF scene's");
+
+    // The one number in the text is what the game pushes with.
+    assert!(harder.at["ball"][0] < from_gltf.at["ball"][0] - 0.3, "{:?} {:?}", harder.at["ball"], from_gltf.at["ball"]);
+    // And a value of another kind stops the game, which says why.
+    let out = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+        .arg("--bundle").arg(&wrong)
+        .arg("--worker").arg(env("LUDUS_WORKER"))
+        .arg("--shaders").arg(env("LUDUS_SHADERS"))
+        .args(["--frames", "3"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("the level's value \"push\" is text, not a number"), "{said}");
 }

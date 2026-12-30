@@ -503,6 +503,10 @@ pub fn mounted_volume(pl: &Place) -> Option<String> {
     }
 }
 
+/// The one tool here that is not in the base system. Named by its whole path:
+/// a service started at boot has rc's PATH, which has no `/usr/local/bin`.
+const MKFS_TESSERA: &str = "/usr/local/bin/mkfs-tessera";
+
 fn have(tool: &str) -> bool {
     Command::new("which").arg(tool).output()
         .map(|o| o.status.success()).unwrap_or(false)
@@ -627,8 +631,8 @@ pub fn ensure_mounted(pl: &Place, app_id: &str, quota_bytes: u64) -> Result<Back
         }
     };
 
-    if !have("mdconfig") || !have("mkfs-tessera") {
-        return fail("mdconfig(8) or mkfs-tessera is not available".into());
+    if !have("mdconfig") || !Path::new(MKFS_TESSERA).is_file() {
+        return fail(format!("mdconfig(8) or {MKFS_TESSERA} is not available"));
     }
 
     /* MIGRATION GUARD. An app installed under the old layout has its state in
@@ -676,7 +680,7 @@ pub fn ensure_mounted(pl: &Place, app_id: &str, quota_bytes: u64) -> Result<Back
             }
         }
         let mib = image_mib_for_quota(quota);
-        let out = Command::new("mkfs-tessera")
+        let out = Command::new(MKFS_TESSERA)
             .args(["--create", "-s", &mib.to_string()])
             .arg(&img)
             .output();

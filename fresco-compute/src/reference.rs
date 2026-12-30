@@ -6,7 +6,7 @@ use crate::{Frame, Op, KIND_PATH, KIND_RECT, KIND_TEXTURE, TILE};
 /// Branch counters (feature `coverage`): what a corpus actually exercised.
 pub mod coverage {
     /// The branches counted, by index.
-    pub const NAMES: [&str; 37] = [
+    pub const NAMES: [&str; 39] = [
         "bin: empty bbox",
         "bin: bbox clipped to the target",
         "bin: bbox inside the target",
@@ -44,6 +44,8 @@ pub mod coverage {
         "turned colour glyph",
         "texture_xf: outside its box",
         "texture_xf",
+        "texture_persp: outside its box",
+        "texture_persp",
     ];
     #[cfg(feature = "coverage")]
     static HITS: [std::sync::atomic::AtomicU64; NAMES.len()] =
@@ -321,43 +323,11 @@ fn premul(c: [f32; 4]) -> [f32; 4] {
     [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
 }
 
-/// raster.comp's `texture_xf`: a textured quad under a 2x3 affine, UV sub-rect,
-/// analytic 1-pixel edge anti-aliasing, premultiplied bilinear filtering, and
-/// straight-alpha opacity ([`crate::KIND_TEXTURE_XF`]).
-fn texture_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
-    let (p0, p1, p2) = (o.p0, o.p1, o.p2);
-    let d = [pc[0] - p0[0], pc[1] - p0[1]];
-    let lx = p2[0] * d[0] + p2[1] * d[1];
-    let ly = p2[2] * d[0] + p2[3] * d[1];
-    let sx = (p2[0] * p2[0] + p2[1] * p2[1]).sqrt();
-    let sy = (p2[2] * p2[2] + p2[3] * p2[3]).sqrt();
-    if !(sx > 0.0 && sy > 0.0) {
-        hit(35);
-        return [0.0; 4];
-    }
-    let dx_px = min_(lx, p0[2] - lx) / sx;
-    let dy_px = min_(ly, p0[3] - ly) / sy;
-    if !(dx_px > -0.5 && dy_px > -0.5) {
-        hit(35);
-        return [0.0; 4];
-    }
-    let ti = o.meta[1];
-    if ti >= f.header.tex_count {
-        hit(11);
-        return [0.0; 4];
-    }
-    let t = f.tex[ti as usize];
-    if t[1] == 0 || t[2] == 0 || t[1] > crate::MAX_TEX_DIM || t[2] > crate::MAX_TEX_DIM {
-        hit(12);
-        return [0.0; 4];
-    }
-    hit(36);
-    let edge_cov = clamp_(dx_px + 0.5, 0.0, 1.0) * clamp_(dy_px + 0.5, 0.0, 1.0);
-    let u0 = clamp_(p1[0], 0.0, 1.0);
-    let v0 = clamp_(p1[1], 0.0, 1.0);
-    let u1 = clamp_(p1[2], u0, 1.0);
-    let v1 = clamp_(p1[3], v0, 1.0);
-    let q = [clamp_(lx / p0[2], 0.0, 1.0), clamp_(ly / p0[3], 0.0, 1.0)];
+fn sample_subrect_premul(f: &Frame, t: [u32; 4], uv_rect: [f32; 4], q: [f32; 2]) -> [f32; 4] {
+    let u0 = clamp_(uv_rect[0], 0.0, 1.0);
+    let v0 = clamp_(uv_rect[1], 0.0, 1.0);
+    let u1 = clamp_(uv_rect[2], u0, 1.0);
+    let v1 = clamp_(uv_rect[3], v0, 1.0);
     let uv = [u0 + q[0] * (u1 - u0), v0 + q[1] * (v1 - v0)];
     let (fw, fh) = (t[1] as f32, t[2] as f32);
     let (max_x, max_y) = (t[1] as i32 - 1, t[2] as i32 - 1);
@@ -374,7 +344,70 @@ fn texture_xf(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     let (cy0, cy1) = (y.max(y0).min(y1), (y + 1).max(y0).min(y1));
     let a = mix4(premul(texel(f, t, cx0, cy0)), premul(texel(f, t, cx1, cy0)), fr[0]);
     let b = mix4(premul(texel(f, t, cx0, cy1)), premul(texel(f, t, cx1, cy1)), fr[0]);
-    let c = mix4(a, b, fr[1]);
+    mix4(a, b, fr[1])
+}
+
+/// raster.comp's `texture_quad`: affine ([`crate::KIND_TEXTURE_XF`]) and
+/// projective ([`crate::KIND_TEXTURE_PERSP`]) textured quads with analytic
+/// 1-pixel edge anti-aliasing, clamped premultiplied bilinear sub-rect
+/// sampling, and straight-alpha opacity.
+fn texture_quad(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
+    let is_xf = o.meta[0] == crate::KIND_TEXTURE_XF;
+    let (p0, p1, p2) = (o.p0, o.p1, o.p2);
+    let (mut dx_px, mut dy_px) = (-1.0f32, -1.0f32);
+    let mut q = [0.0f32; 2];
+    let uv_rect = if is_xf {
+        let d = [pc[0] - p0[0], pc[1] - p0[1]];
+        let lx = p2[0] * d[0] + p2[1] * d[1];
+        let ly = p2[2] * d[0] + p2[3] * d[1];
+        let sx = (p2[0] * p2[0] + p2[1] * p2[1]).sqrt();
+        let sy = (p2[2] * p2[2] + p2[3] * p2[3]).sqrt();
+        if sx > 0.0 && sy > 0.0 {
+            dx_px = min_(lx, p0[2] - lx) / sx;
+            dy_px = min_(ly, p0[3] - ly) / sy;
+            if dx_px > -0.5 && dy_px > -0.5 {
+                q = [clamp_(lx / p0[2], 0.0, 1.0), clamp_(ly / p0[3], 0.0, 1.0)];
+            }
+        }
+        p1
+    } else {
+        let xp = p0[0] * pc[0] + p0[1] * pc[1] + p0[2];
+        let yp = p1[0] * pc[0] + p1[1] * pc[1] + p1[2];
+        let wp = p0[3] * pc[0] + p1[3] * pc[1] + f32::from_bits(o.meta[3]);
+        if wp > 1e-6 && wp < 1e38 {
+            let qx = xp / wp;
+            let qy = yp / wp;
+            let ax = p0[0] - qx * p0[3];
+            let bx = p0[1] - qx * p1[3];
+            let ay = p1[0] - qy * p0[3];
+            let by = p1[1] - qy * p1[3];
+            let sx_w = (ax * ax + bx * bx).sqrt();
+            let sy_w = (ay * ay + by * by).sqrt();
+            if sx_w > 0.0 && sx_w < 1e38 && sy_w > 0.0 && sy_w < 1e38 {
+                dx_px = (min_(qx, 1.0 - qx) * wp) / sx_w;
+                dy_px = (min_(qy, 1.0 - qy) * wp) / sy_w;
+                q = [clamp_(qx, 0.0, 1.0), clamp_(qy, 0.0, 1.0)];
+            }
+        }
+        p2
+    };
+    if !(dx_px > -0.5 && dy_px > -0.5) {
+        hit(if is_xf { 35 } else { 37 });
+        return [0.0; 4];
+    }
+    let edge_cov = clamp_(dx_px + 0.5, 0.0, 1.0) * clamp_(dy_px + 0.5, 0.0, 1.0);
+    let ti = o.meta[1];
+    if ti >= f.header.tex_count {
+        hit(11);
+        return [0.0; 4];
+    }
+    let t = f.tex[ti as usize];
+    if t[1] == 0 || t[2] == 0 || t[1] > crate::MAX_TEX_DIM || t[2] > crate::MAX_TEX_DIM {
+        hit(12);
+        return [0.0; 4];
+    }
+    hit(if is_xf { 36 } else { 38 });
+    let c = sample_subrect_premul(f, t, uv_rect, q);
     if c[3] <= 0.0 {
         return [0.0; 4];
     }
@@ -410,8 +443,8 @@ pub fn shade(f: &Frame, o: &Op, pc: [f32; 2]) -> [f32; 4] {
     if kind == crate::KIND_GLYPH_XF {
         return glyph_xf(f, o, pc);
     }
-    if kind == crate::KIND_TEXTURE_XF {
-        return texture_xf(f, o, pc);
+    if kind == crate::KIND_TEXTURE_XF || kind == crate::KIND_TEXTURE_PERSP {
+        return texture_quad(f, o, pc);
     }
     if !inside(o.p0, pc) {
         hit(5);

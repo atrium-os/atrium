@@ -104,6 +104,39 @@ rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
 	    (uid_a != RDNA2_NO_UID && uid_a == uid_b));
 }
 
+/*
+ * Monotonic nanosecond timestamp when `jail` or `uid`'s active reset ban
+ * expires (0 if not currently banned). hq_mtx held.
+ */
+uint64_t
+rdna2_ban_until_ns(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
+{
+	sbintime_t now = sbinuptime();
+	sbintime_t latest = 0;
+	u_int i;
+
+	for (i = 0; i < nitems(sc->banned); i++) {
+		if (!ban_live(sc, i))
+			continue;
+		if ((jail != 0 && sc->banned[i].who == jail) ||
+		    (uid != RDNA2_NO_UID && sc->banned[i].who == uid_tag(uid))) {
+			sbintime_t exp = sc->banned[i].at +
+			    (sbintime_t)RDNA2_BAN_S * SBT_1S;
+			if (exp > now && exp > latest)
+				latest = exp;
+		}
+	}
+	if (latest == 0 || latest <= now)
+		return (0);
+	{
+		struct timespec ts;
+		uint64_t rem_ms = (uint64_t)((latest - now) / SBT_1MS);
+		getnanouptime(&ts);
+		return ((uint64_t)ts.tv_sec * 1000000000ULL +
+		    (uint64_t)ts.tv_nsec + rem_ms * 1000000ULL);
+	}
+}
+
 /* Are mints paused (too many charged resets in the last minute)? hq_mtx. */
 bool
 rdna2_mint_paused(struct rdna2_softc *sc)

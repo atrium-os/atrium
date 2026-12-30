@@ -562,7 +562,7 @@ fn create_new_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 }
 
 /// Atomically replace/write a private (`0600`) file via an `O_CREAT | O_EXCL` temp file.
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let dir = path.parent().ok_or(Error::BadInput("path"))?;
     let tmp = temp_path_for(path)?;
     {

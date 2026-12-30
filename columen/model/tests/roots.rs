@@ -49,7 +49,7 @@ const INTO: u16 = 4;
 const SPARE: u16 = 5;
 
 struct W {
-    s: S,
+    s: Box<S>,
     a: ObjId,
     b: ObjId,
     x: ObjId,
@@ -63,7 +63,7 @@ fn obj(s: &S, r: SlotRef) -> ObjId {
 
 /// Thread A has the home CNode as its root, thread B the root task's.
 fn world() -> W {
-    let mut s = S::boot_with_sched(24).unwrap();
+    let mut s = Box::new(S::boot_with_sched(24).unwrap());
     s.retype(U, Kind::Thread, 0, &[root(A), root(B)]).unwrap();
     s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
     s.retype(U, Kind::Untyped, 16, &[root(MEMORY)]).unwrap();

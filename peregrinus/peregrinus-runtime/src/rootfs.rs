@@ -135,20 +135,91 @@ pub fn resolve_overlay_base(
     ))
 }
 
-fn random_hex(n_bytes: usize) -> String {
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+fn fill_random(dst: &mut [u8]) -> io::Result<()> {
+    // SAFETY: `dst` is a valid mutable byte slice of length `dst.len()`;
+    // `arc4random_buf` is infallible and writes exactly `dst.len()` bytes on BSD/macOS.
+    unsafe {
+        libc::arc4random_buf(dst.as_mut_ptr().cast(), dst.len());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fill_random(dst: &mut [u8]) -> io::Result<()> {
+    const MAX_GETRANDOM_ATTEMPTS: usize = 64;
+    let mut filled = 0usize;
+    let mut attempts = 0usize;
+    while filled < dst.len() {
+        if attempts >= MAX_GETRANDOM_ATTEMPTS {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "getrandom exceeded retry bound",
+            ));
+        }
+        attempts += 1;
+        let rem = &mut dst[filled..];
+        // SAFETY: `rem` is a valid mutable byte slice of length `rem.len()`;
+        // `libc::getrandom` writes at most `rem.len()` bytes into it and returns
+        // the byte count written or -1 with errno set.
+        let rc = unsafe { libc::getrandom(rem.as_mut_ptr().cast(), rem.len(), 0) };
+        if rc > 0 {
+            let n = usize::try_from(rc)
+                .map_err(|_| io::Error::other("getrandom returned invalid count"))?;
+            if n > rem.len() {
+                return Err(io::Error::other(
+                    "getrandom returned more bytes than requested",
+                ));
+            }
+            filled += n;
+        } else if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "getrandom returned 0 bytes",
+            ));
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ENOSYS) {
+                File::open("/dev/urandom")?.read_exact(&mut dst[filled..])?;
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+)))]
+fn fill_random(dst: &mut [u8]) -> io::Result<()> {
+    File::open("/dev/urandom")?.read_exact(dst)
+}
+
+fn random_hex(n_bytes: usize) -> Result<String, RootfsError> {
     let mut buf = [0u8; 16];
     let len = n_bytes.min(buf.len());
-    // SAFETY: `buf` is a valid mutable stack buffer of at least `len` bytes;
-    // `arc4random_buf` is available in libc on both macOS and FreeBSD.
-    unsafe {
-        libc::arc4random_buf(buf.as_mut_ptr().cast(), len);
-    }
+    fill_random(&mut buf[..len])?;
     let mut out = String::with_capacity(len * 2);
     for &b in &buf[..len] {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
 }
 
 fn create_private_dir_with_len(
@@ -185,7 +256,7 @@ fn create_private_dir_with_len(
 
     let pid = std::process::id();
     for _ in 0..16 {
-        let rnd = random_hex(rand_bytes);
+        let rnd = random_hex(rand_bytes)?;
         let name = if include_pid {
             format!("{tag}-{pid}-{rnd}")
         } else {

@@ -12,6 +12,8 @@ Canonical vocabulary for the Atrium platform. Every component in this table has 
 | **IPC substrate** | **Aqueduct** | Roman water-distribution structure | OS-agnostic envelope + class registry + CAS upload that all Atrium services ride; portable across BSDs / Linux / non-POSIX |
 | **Content-addressed filesystem** | **Tessera** | a single mosaic tile | per-file content-addressed dedup |
 | **Microkernel** *(research track, design only, 2026-12-18)* | **Columen** | ridge beam of a roof; the mainstay | the new Rust capability microkernel ([spec](spec/atrium-microkernel.md)); FreeBSD remains the shipped kernel. Its isolation unit is the *cell* |
+| **Log on Columen** *(proposed 2026-12-29)* | **Acta** | the *Acta diurna*, Rome's posted daily record | the cell that keeps the last lines of every service, `columen/cells/log` ([spec](spec/columen-log.md)) |
+| **Machine description** *(proposed 2026-12-30)* | **Forma** | the Roman land surveyors' official map of a place | Atrium's own files that say what a board has, in place of device trees ([spec](spec/forma.md)) |
 | **Kernel/userspace GPU ABI** | (unnamed; just "Atrium GPU ABI") | — | the boundary the Fresco server uses to talk to native FreeBSD GPU drivers |
 | **Third-party app platform** | **Insula** | Roman multi-unit apartment building | the contract + services third-party apps target; umbrella over Limen / Tabellarius / Loculus / Concursus / Nomenclator |
 

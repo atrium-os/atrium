@@ -4,6 +4,7 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
+use crate::ports::{narrower, range};
 use crate::state::{
     Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, HEADER_BITS, MAX_DEPTH, MAX_FRAME_BITS,
     MAX_TABLE_LEVELS, PARK,
@@ -280,12 +281,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 continue;
             };
             let holder = self.objs.get(usize::from(r.cnode.0));
-            // A thread holds three capabilities of its own, to its
-            // address space, to its root CNode and to its message
-            // buffer: plain leaves that a revoke from above reaches.
-            // The second may be the last to its CNode, and so a zombie.
-            // The third names ordinary memory of one page that nothing
-            // seals: the kernel writes it (kernel spec §6.1.3).
+            // A thread holds five capabilities of its own, to its
+            // address space, to its root CNode, to its message buffer,
+            // to its fault endpoint and to its bound notification: plain
+            // leaves that a revoke from above reaches. The second and the fourth may be the
+            // last to their objects, and so zombies. The third names
+            // ordinary memory of one page that nothing seals: the
+            // kernel writes it (kernel spec §6.1.3). The fourth is to
+            // send with and no more (§4.3a), the fifth to take bits
+            // with (§6.3a).
             let own_kind = match r.index {
                 0 => cap.kind == Kind::AddressSpace && !s.zombie,
                 1 => cap.kind == Kind::CNode,
@@ -300,6 +304,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                                 && f.bits == crate::state::FRAME_BITS
                         })
                 }
+                3 => cap.kind == Kind::Endpoint && cap.rights == Rights::WRITE,
+                4 => cap.kind == Kind::Notification && !s.zombie && cap.rights == Rights::READ,
                 _ => false,
             };
             let in_thread = holder.and_then(|o| o.kind) == Some(Kind::Thread)
@@ -347,7 +353,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if target.kind != Some(cap.kind) {
                 return Err(Violation::BadCap(r));
             }
-            if !cap.kind.badgeable() && cap.badge != 0 {
+            let bad_range = cap.kind == Kind::IoPorts && range(cap.badge).is_none();
+            if (!cap.kind.badgeable() && cap.badge != 0) || bad_range {
                 return Err(Violation::BadCap(r));
             }
             if (s.prev.is_none() && s.prev_is_parent)
@@ -446,7 +453,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // §3.3), which marks the untyped object adrift.
                 let narrowed = cap.obj == pc.obj
                     && cap.rights.subset_of(pc.rights)
-                    && (pc.badge == 0 || pc.badge == cap.badge);
+                    && match cap.kind {
+                        Kind::IoPorts => narrower(pc.badge, cap.badge),
+                        _ => pc.badge == 0 || pc.badge == cap.badge,
+                    };
                 let direct = self.made_past_adrift(target.parent, pc.obj);
                 let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
                 let carved = cap.obj != pc.obj && pc.kind == Kind::Untyped && (direct || doomed);
@@ -828,7 +838,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             (None, _) => {}
             (Some(irq), Some(cap)) => {
                 if self.group_of(cap.obj) != Some(irq.group)
-                    || irq.vector >= self.vectors
+                    || irq.of_refusals() != (irq.vector == crate::irq::NO_VECTOR)
+                    || (irq.vector >= self.vectors && !irq.of_refusals())
                     || !irq.count.is_power_of_two()
                     || o.caps == 0
                 {
@@ -851,7 +862,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 i != usize::from(id.0)
                     && other.kind == Some(Kind::IrqHandler)
                     && other.irq.is_some_and(|x| {
-                        x.meets(&irq) || (x.core == irq.core && x.vector == irq.vector)
+                        x.meets(&irq)
+                            || (!irq.of_refusals() && x.core == irq.core && x.vector == irq.vector)
                     })
             });
             if clash {
@@ -868,9 +880,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// there, and a Reply object that names a SchedContext is in
     /// that one's chain.
     /// A thread and its reserve name each other; a reserve is bound
-    /// to its thread or to nobody and is never lent; a thread that
-    /// has one is not left with no time and no wait; and a thread
-    /// that waits to receive does not hold it (kernel spec §6.2b).
+    /// to its thread or to nobody, is never lent and has time in it; a
+    /// thread that has one is not left with no time and no wait; and a
+    /// thread that waits to receive does not hold it (kernel spec
+    /// §6.2b).
     fn check_reserve(&self, id: ObjId, o: &Obj) -> Check {
         let bad = Err(Violation::Thread(id));
         let Some((other, born)) = o.reserve else {
@@ -887,7 +900,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if x.born != born || x.reserve != Some((id, o.born)) {
             return bad;
         }
-        if s.lent.is_some() || s.depth != 0 || s.sched.is_some_and(|(b, _)| b != thread) {
+        if s.lent.is_some()
+            || s.depth != 0
+            || !s.budget
+            || s.sched.is_some_and(|(b, _)| b != thread)
+        {
             return bad;
         }
         let on = t.sched.is_some_and(|(b, _)| b == sched);
@@ -895,6 +912,41 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return bad;
         }
         if on && matches!(t.wait, Some(crate::wait::Wait::Receiving { .. })) {
+            return bad;
+        }
+        Ok(())
+    }
+
+    /// The two of a pair of SchedContexts name each other; one is the
+    /// first and one is current; both have time and are on one core;
+    /// neither is a reserve; they have one number; the one that rests is nobody's and on no
+    /// timer; somebody has the pair or it was never bound; and whoever
+    /// has it is held only while neither has time, until the earlier
+    /// of the two is filled (kernel spec §8.4).
+    fn check_second(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let Some((other, born)) = o.second else {
+            return if o.is_first || o.rests { bad } else { Ok(()) };
+        };
+        let Some(x) = self.objs.get(usize::from(other.0)) else {
+            return bad;
+        };
+        let pair = o.kind == Some(Kind::SchedContext)
+            && x.kind == o.kind
+            && x.born == born
+            && x.second == Some((id, o.born))
+            && x.is_first != o.is_first
+            && x.rests != o.rests
+            && x.core == o.core
+            && x.number == o.number;
+        if !pair || !o.budget || o.caps == 0 || o.reserve.is_some() {
+            return bad;
+        }
+        if o.rests && (o.sched.is_some() || o.lent.is_some() || o.depth != 0 || o.until.is_some()) {
+            return bad;
+        }
+        let held = |s: &Obj| s.slice.is_some() && s.left == 0;
+        if !o.rests && held(o) && (!held(x) || x.period < o.period) {
             return bad;
         }
         Ok(())
@@ -972,6 +1024,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !is_thread && (o.started || o.revoking.is_some()) {
             return bad;
         }
+        let ranks = is_thread || is_sched;
+        if o.level.max(o.most) > crate::MOST_LEVEL || (!ranks && o.level.max(o.most) != 0) {
+            return bad;
+        }
+        // A thread's most is that of the time it has its level from,
+        // and none is left over (review finding C-P-2).
+        if is_thread && o.caps != 0 && !o.dying {
+            let given = self.ranks_by(id).ok().flatten();
+            let given = given.and_then(|s| self.objs.get(usize::from(s.0)));
+            if o.most != given.map_or(0, |s| s.most) {
+                return bad;
+            }
+        }
         if (!is_sched && o.budget) || (!is_thread && !is_sched && o.sched.is_some()) {
             return bad;
         }
@@ -991,6 +1056,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.check_lent(id, o)?;
         self.check_reserve(id, o)?;
+        self.check_second(id, o)?;
         // A deadline is a waiting thread's, for as long as it waits
         // (kernel spec §8.1), whatever it waits in.
         // And the count at which a SchedContext that is out of time
@@ -1006,39 +1072,53 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 budget <= period && o.left <= budget && o.budget == (budget != 0)
             });
             let filled = o.until.map(|(until, _)| until);
-            if !whole || (out && (filled.is_none() || filled != o.period)) {
+            if !whole || (out && !o.rests && (filled.is_none() || filled != o.period)) {
                 return bad;
             }
             if o.slice.is_none() && (o.left != 0 || o.period.is_some()) {
                 return bad;
             }
-        } else if o.slice.is_some() || o.left != 0 || o.period.is_some() {
+            // Only a budget owes, for what ran past it or for calls cut
+            // from it.
+            let counted = o.budget && o.slice.is_some();
+            if !counted && (o.owes != 0 || o.cut_left != 0) {
+                return bad;
+            }
+        } else if o.slice.is_some()
+            || o.left != 0
+            || o.owes != 0
+            || o.cut_left != 0
+            || o.period.is_some()
+        {
+            return bad;
+        }
+        // A server goes on for a call that was cut on its reserve, and
+        // not while it waits to receive the next.
+        let receives = matches!(o.wait, Some(crate::wait::Wait::Receiving { .. }));
+        if o.cut_for.is_some() && (!is_thread || o.reserve.is_none() || receives) {
             return bad;
         }
         // A thread being destroyed is one no longer: all that is left of
-        // it is the slot with its root CNode.
+        // it is the slots of its root CNode and its fault endpoint.
         if is_thread && o.dying {
-            let space = self
-                .slots
-                .get(usize::from(id.0))
-                .and_then(|row| row.first())
-                .is_some_and(|s| s.cap.is_some());
-            if o.sched.is_some() || o.wait.is_some() || o.revoking.is_some() || space {
+            let own = |index: u16| self.slot_at(SlotRef { cnode: id, index });
+            let gone = [0, 2, 4]
+                .iter()
+                .any(|i| own(*i).is_some_and(|s| s.cap.is_some()));
+            if o.sched.is_some() || o.wait.is_some() || o.revoking.is_some() || gone {
                 return bad;
             }
-            // And that slot holds what kept it from going at once: the
-            // last capability to the CNode, or its zombie. Nothing is
-            // ever put there again.
-            let root = self.slot_at(SlotRef {
-                cnode: id,
-                index: 1,
-            });
-            if let Some(cap) = root.filter(|s| !s.zombie).and_then(|s| s.cap) {
-                let last = self
-                    .objs
-                    .get(usize::from(cap.obj.0))
-                    .is_some_and(|c| c.caps == 1);
-                if !last {
+            // And those hold what kept it from going at once: the last
+            // capability to the CNode or the endpoint, or its zombie.
+            // Nothing is ever put there again.
+            for index in [1, 3] {
+                let kept = own(index).filter(|s| !s.zombie).and_then(|s| s.cap);
+                let last = |cap: crate::Cap| {
+                    self.objs
+                        .get(usize::from(cap.obj.0))
+                        .is_some_and(|c| c.caps == 1)
+                };
+                if kept.is_some_and(|cap| !last(cap)) {
                     return bad;
                 }
             }
@@ -1048,8 +1128,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
-        if !is_thread && (o.fault_at.is_some() || o.faults != 0 || o.bound_at.is_some() || o.heard)
-        {
+        let took = o.whom != (0, 0) || o.took != 0;
+        if (receives || !is_thread) && took {
+            return bad;
+        }
+        if o.number != 0 && o.kind != Some(Kind::SchedContext) {
+            return bad;
+        }
+        if !is_thread && (o.faults != 0 || o.heard) {
             return bad;
         }
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
@@ -1071,7 +1157,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         if let Some(wait) = o.wait {
             let sound = match wait {
-                Wait::Calling { ep, .. } => exists(ep, Kind::Endpoint),
+                // A call names its endpoint's capability by an address,
+                // a fault's report goes through the thread's own, which
+                // it does not outlive (review finding C-F-5).
+                Wait::Calling { ep, via, fault, .. } => {
+                    exists(ep, Kind::Endpoint)
+                        && via.is_none() == fault
+                        && (!fault || self.fault_endpoint(id) == Some(ep.0))
+                }
                 // A notification it listens to holds it, as one it
                 // waits at would.
                 Wait::Receiving {
@@ -1079,8 +1172,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 } => {
                     exists(ep, Kind::Endpoint)
                         && held_by(reply)
-                        && also.is_none_or(|(n, _)| {
+                        && also.is_none_or(|n| {
                             exists(n, Kind::Notification)
+                                && self.bound_of(id) == Some(n.0)
                                 && self.objs.get(usize::from(n.0 .0)).is_some_and(|n| {
                                     n.holds == Some((id, o.born)) && n.signalled == 0
                                 })
@@ -1133,9 +1227,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 t.kind == Some(Kind::Thread)
                     && t.born == born
                     && match t.wait {
-                        Some(Wait::Receiving {
-                            also: Some((n, _)), ..
-                        }) if o.kind == Some(Kind::Notification) => n == (id, o.born),
+                        Some(Wait::Receiving { also: Some(n), .. })
+                            if o.kind == Some(Kind::Notification) =>
+                        {
+                            n == (id, o.born)
+                        }
                         Some(Wait::Receiving { reply, .. } | Wait::Answering { reply, .. }) => {
                             o.kind == Some(Kind::Reply) && reply == (id, o.born)
                         }

@@ -454,6 +454,51 @@ pub fn bind_slot(comp: &Mutex<fresco_scene_server::window::Compositor>, b: &fres
     }
 }
 
+/// The person whose shelf runs as `uid` (tabula.md §5), if it is one:
+/// started as the declared session component, which an app installed under
+/// the same id never is. It draws notifications, and grants its own
+/// window's presses.
+///
+/// The registry is read each time. It is only appended to, so what a read
+/// can miss is its last, unfinished line, and that uid is then no shelf.
+pub fn person_of_shelf(uid: u32) -> Option<String> {
+    portcullis_peer::AppRegistry::load(&registry()).ok()?.person_of_component(uid, "org.atrium.forum-shelf").map(str::to_owned)
+}
+
+fn registry() -> String {
+    std::env::var("FRESCOD_APP_REGISTRY").unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into())
+}
+
+/// Whose apps a caller may `GRANT` its own window's presses to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Grants {
+    Nobody,
+    /// Forum's own uid, where one process serves the machine.
+    Anyone,
+    /// A shelf: what the registry lists under its person, itself included.
+    Person(String),
+}
+
+impl Grants {
+    /// Whether a press may go to `for_uid`, by the registry at `path`. One
+    /// that can't be read, doesn't list `for_uid`, or lists it for two people,
+    /// says no.
+    fn reach(&self, for_uid: u32, path: &str) -> bool {
+        match self {
+            Grants::Nobody => false,
+            Grants::Anyone => true,
+            Grants::Person(p) => portcullis_peer::AppRegistry::load(path).is_ok_and(|r| !r.disputed(for_uid) && r.resolve(for_uid).is_some_and(|(user, _)| user == p)),
+        }
+    }
+}
+
+fn grants_of(uid: u32, forum: Option<u32>) -> Grants {
+    if forum == Some(uid) {
+        return Grants::Anyone;
+    }
+    person_of_shelf(uid).map_or(Grants::Nobody, Grants::Person)
+}
+
 /// Forum's uid: FRESCOD_FORUM_UID, else `_forum`'s.
 pub fn forum_uid() -> Option<u32> {
     if let Some(ids) = launcher_peers() {
@@ -655,7 +700,8 @@ pub fn link_old(new: &std::path::Path, old: &std::path::Path) {
 }
 
 /// Serve the activation socket on `path`: `CONSUME` for the uids in
-/// `allowed`, `GRANT` for Forum's uid only; one aqueduct connection per
+/// `allowed`, `GRANT` for Forum's uid, and for a
+/// person's shelf to that person's apps, only; one aqueduct connection per
 /// caller, peer uid checked on connect. `focused(window)` answers from
 /// the compositor's focus.
 pub fn serve(path: &std::path::Path, allowed: Callers, focused: Arc<dyn Fn(u32) -> bool + Send + Sync>, comp: Arc<Mutex<fresco_scene_server::window::Compositor>>) -> std::io::Result<()> {
@@ -677,7 +723,7 @@ pub fn serve(path: &std::path::Path, allowed: Callers, focused: Arc<dyn Fn(u32) 
                 eprintln!("frescod: activation socket: no peer uid");
                 continue;
             };
-            let (focused, may_consume, may_grant) = (focused.clone(), allowed.consumers.get(&uid).cloned(), allowed.forum == Some(uid));
+            let (focused, may_consume, may_grant) = (focused.clone(), allowed.consumers.get(&uid).cloned(), grants_of(uid, allowed.forum));
             let binder = allowed.binders.contains(&uid).then(|| comp.clone());
             let binders = allowed.binders.clone();
             let all = comp.clone();
@@ -821,8 +867,8 @@ fn raise(comp: &Mutex<fresco_scene_server::window::Compositor>, uid: u32) -> fre
 }
 
 /// One caller's requests: `CONSUME` on its purposes if it is a consumer, `GRANT` (with
-/// its own uid as the granter) if it is Forum; anything else is refused.
-pub(super) fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume: Option<Option<Vec<u8>>>, may_grant: bool, focused: &(dyn Fn(u32) -> bool + Send + Sync), binder: Option<&Mutex<fresco_scene_server::window::Compositor>>, binders: &[u32], comp: &Mutex<fresco_scene_server::window::Compositor>) -> std::io::Result<()> {
+/// its own uid as the granter) as far as `may_grant` reaches; anything else is refused.
+pub(super) fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume: Option<Option<Vec<u8>>>, may_grant: Grants, focused: &(dyn Fn(u32) -> bool + Send + Sync), binder: Option<&Mutex<fresco_scene_server::window::Compositor>>, binders: &[u32], comp: &Mutex<fresco_scene_server::window::Compositor>) -> std::io::Result<()> {
     use aqueduct::envelope::flag;
     use fresco_protocol::activation::{op, Consume, Grant, RaiseResult};
     let raw = s.try_clone()?;
@@ -907,7 +953,7 @@ pub(super) fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume
                 })
             }
             op::GRANT => fresco_protocol::encode(&match fresco_protocol::decode::<Grant>(&msg.payload) {
-                Ok(g) if may_grant => table().lock().unwrap().grant(now_ns(), &g.token, uid, g.for_uid, g.purpose),
+                Ok(g) if may_grant.reach(g.for_uid, &registry()) => table().lock().unwrap().grant(now_ns(), &g.token, uid, g.for_uid, g.purpose),
                 Ok(_) => GrantResult::Refused { reason: refusal::NOT_ALLOWED },
                 Err(_) => GrantResult::Refused { reason: refusal::UNKNOWN },
             }),
@@ -970,6 +1016,28 @@ pub(super) fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shelf_grants_only_to_its_own_persons_apps() {
+        let d = std::env::temp_dir().join(format!("frescod-grant-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let reg = d.join("app-registry");
+        let reg = reg.to_str().unwrap();
+        portcullis_peer::register_session(reg, 50007, "ana", "org.atrium.forum-shelf").unwrap();
+        portcullis_peer::register_session(reg, 50016, "ben", "org.atrium.forum-shelf").unwrap();
+        portcullis_peer::register(reg, 50010, "ana", "org.test.chat").unwrap();
+        portcullis_peer::register(reg, 50020, "ben", "org.test.chat").unwrap();
+        let ana = Grants::Person("ana".into());
+        assert!(ana.reach(50010, reg) && ana.reach(50007, reg), "her app, and her shelf itself (an alarm)");
+        assert!(!ana.reach(50020, reg) && !ana.reach(50016, reg), "Ben's app and shelf");
+        portcullis_peer::register(reg, 50030, "ben", "org.test.mail").unwrap();
+        portcullis_peer::register(reg, 50030, "ana", "org.test.mail").unwrap();
+        assert!(!ana.reach(50030, reg), "listed for two people, it is neither's");
+        assert!(!ana.reach(65019, reg) && !ana.reach(0, reg), "nobody the registry lists");
+        assert!(!ana.reach(50010, d.to_str().unwrap()), "a registry that can't be read");
+        assert!(!Grants::Nobody.reach(50010, reg) && Grants::Anyone.reach(50020, reg));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn key(hid: u16, mods: u8, at: u64) -> Entry {
         Entry { window_id: 5, uid: 1001, kind: kind::KEY, hid, mods, minted_ns: at, counter: 0, drag_id: 0, purpose: 0, parent_window: 0, parent_uid: 0 }

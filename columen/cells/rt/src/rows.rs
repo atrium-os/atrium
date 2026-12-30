@@ -19,7 +19,7 @@ pub struct Rows<T, const N: usize> {
 // `T: Send` allows.
 unsafe impl<T: Send, const N: usize> Sync for Rows<T, N> {}
 
-impl<T: Copy, const N: usize> Rows<T, N> {
+impl<T, const N: usize> Rows<T, N> {
     /// Rows nobody has taken.
     #[must_use]
     #[allow(clippy::new_without_default, reason = "for a `static` alone")]
@@ -33,7 +33,18 @@ impl<T: Copy, const N: usize> Rows<T, N> {
     /// The rows, each of them `row`. Nothing for whoever comes second.
     #[must_use]
     #[allow(clippy::mut_from_ref, reason = "given out once")]
-    pub fn take(&'static self, row: T) -> Option<&'static mut [T]> {
+    pub fn take(&'static self, row: T) -> Option<&'static mut [T]>
+    where
+        T: Copy,
+    {
+        self.take_each(|| row)
+    }
+
+    /// The rows, each of them made by `row`. Nothing for whoever comes
+    /// second.
+    #[must_use]
+    #[allow(clippy::mut_from_ref, reason = "given out once")]
+    pub fn take_each(&'static self, mut row: impl FnMut() -> T) -> Option<&'static mut [T]> {
         if self.taken.swap(true, Ordering::Relaxed) {
             return None;
         }
@@ -41,7 +52,7 @@ impl<T: Copy, const N: usize> Rows<T, N> {
         // nothing else makes a reference to them.
         let rows = unsafe { &mut *self.rows.get() };
         for place in rows.iter_mut() {
-            place.write(row);
+            place.write(row());
         }
         // SAFETY: each of them was just written.
         Some(unsafe { rows.assume_init_mut() })

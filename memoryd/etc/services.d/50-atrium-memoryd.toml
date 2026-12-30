@@ -68,6 +68,10 @@ kind   = "ro_nullfs"
 source = "/var/run/atrium/moderamen-status"
 dest   = "var/run/atrium/moderamen-status"
 kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-memfed"
+dest   = "var/run/atrium/gpu-broker-memfed"
+kind   = "rw_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-memoryd"

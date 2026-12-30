@@ -169,6 +169,11 @@ reviewer reads lists every program the bundle can run (`opifex/src/app.rs` `bin_
 
 ### 4.3 Ids and versions
 
+An id that one of the platform's own components has (`/usr/local/share/atrium/apps/<id>/atrium.toml`: the dock, the
+bar, the login screen) is refused for a package ([ostiarius-privsep.md §2.1](ostiarius-privsep.md)). Open: a platform
+update can add a component whose id an installed app already has. That app no longer launches, and its overlay stays
+with no owner; opifex must report it at the update instead of leaving it silent.
+
 - Ids are reverse-DNS (`org.atrium.prelum`, `com.example.weather`). A publisher may publish
   only ids under the prefixes registered for it (§5.2). `org.atrium.` is the platform's.
   `dev.` ids are the machine's dev publisher's (homes.md) and are refused by the catalog and

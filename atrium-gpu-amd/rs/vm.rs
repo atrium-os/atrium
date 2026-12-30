@@ -46,6 +46,8 @@ pub struct Vm {
     pub account: AccountKey,
     pub minted: bool,
     pub allow_user_queues: bool,
+    /// True iff minted with ATRIUM_GPU_CLIENT_COMPOSITOR after compositor_lease verification.
+    pub is_compositor: bool,
     /// Per-VM scheduler weight (1..=10000; default 100), applied to queues on creation/SET_WEIGHT.
     pub sched_weight: AtomicU32,
     /// vm_setup succeeded, so drop must run vm_teardown.
@@ -138,7 +140,7 @@ const VA_SIZE: u64 = sys::ATRIUM_AMD_VM_MAX_BO as u64 * bindings::PAGE_SIZE as u
 
 /// VM_CREATE: stand up a hardware address space and return it as an fd.
 pub fn create_fd(dev: Dev) -> Result<c_int> {
-    create_fd_with_profile(dev, AccountKey::Uid(dev.cur_ruid()), false, false, 100)
+    create_fd_with_profile(dev, AccountKey::Uid(dev.cur_ruid()), false, false, false, 100)
 }
 
 pub fn create_fd_with_profile(
@@ -146,6 +148,7 @@ pub fn create_fd_with_profile(
     account: AccountKey,
     minted: bool,
     allow_user_queues: bool,
+    is_compositor: bool,
     sched_weight: u32,
 ) -> Result<c_int> {
     let weight = if sched_weight == 0 { 100 } else { sched_weight.min(10_000) };
@@ -171,6 +174,10 @@ pub fn create_fd_with_profile(
     // which all-zero is the state vm_setup expects (the C front-end used M_ZERO).
     let mut hw: sys::atrium_amd_vm = unsafe { MaybeUninit::zeroed().assume_init() };
     hw.sc = dev.raw();
+    hw.jail_id = match account {
+        AccountKey::Jail(j) => j,
+        AccountKey::Uid(_) => 0,
+    };
     let mut vm: Box<Vm> = Box::new(
         Vm {
             hw,
@@ -181,6 +188,7 @@ pub fn create_fd_with_profile(
             account,
             minted,
             allow_user_queues,
+            is_compositor,
             sched_weight: AtomicU32::new(weight),
             live: false,
         },

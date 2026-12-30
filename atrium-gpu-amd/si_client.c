@@ -105,6 +105,7 @@ struct si_uq {
 	bool	 hung;			/* lost to the hang check (no progress) */
 	bool	 user;			/* user mode: the client's ring (step 3) */
 	bool	 stale;			/* of a generation a GPU re-init ended */
+	int32_t	 jail_id;		/* client jail id (0 = host/unminted) */
 	uid_t	 ruid;			/* its creator's real uid (reset blame) */
 	uint32_t prog_rptr;		/* user mode's hang clock: rptr at prog_tick */
 	uint32_t prog_fence;		/* hang clock: fence at prog_tick */
@@ -1451,6 +1452,7 @@ amd_si_uq_create2(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
 	memset(u, 0, sizeof(*u));
 	u->busy = true;
 	u->kvmid = vm->vmid;
+	u->jail_id = vm->jail_id;
 	u->ruid = curthread->td_ucred->cr_ruid;
 	u->prio_tier = tier;
 	u->mes_prio = mes_prio;
@@ -2011,8 +2013,8 @@ amd_si_uq_evict_end(struct atrium_amd_softc *sc)
 }
 
 int
-amd_si_uq_suspend_low(struct atrium_amd_softc *sc, uint32_t max_tier,
-    uint32_t *suspended_count)
+amd_si_uq_suspend_low_jail(struct atrium_amd_softc *sc, uint32_t max_tier,
+    int32_t target_jail, uint32_t *suspended_count)
 {
 	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
 	struct amd_uq *hw;
@@ -2032,7 +2034,9 @@ amd_si_uq_suspend_low(struct atrium_amd_softc *sc, uint32_t max_tier,
 	for (i = 0; i < AMD_UQ_SLOTS; i++) {
 		mtx_lock(&sc->lock);
 		hw = (c->uq[i].busy && !c->uq[i].dead && !c->uq[i].stale &&
-		    c->uq[i].prio_tier <= max_tier) ? c->uq[i].hw : NULL;
+		    c->uq[i].prio_tier <= max_tier &&
+		    (target_jail < 0 || c->uq[i].jail_id == target_jail))
+		    ? c->uq[i].hw : NULL;
 		mtx_unlock(&sc->lock);
 		if (hw == NULL)
 			continue;
@@ -2048,6 +2052,99 @@ amd_si_uq_suspend_low(struct atrium_amd_softc *sc, uint32_t max_tier,
 	amd_si_gfx_release(sc);
 	*suspended_count = count;
 	return (first_err);
+}
+
+int
+amd_si_uq_suspend_low(struct atrium_amd_softc *sc, uint32_t max_tier,
+    uint32_t *suspended_count)
+{
+	return (amd_si_uq_suspend_low_jail(sc, max_tier, -1, suspended_count));
+}
+
+int
+amd_si_uq_set_jail_sched(struct atrium_amd_softc *sc, int32_t jail_id,
+    uint32_t tier, uint32_t mes_prio, uint64_t proc_quantum,
+    uint64_t gang_quantum, uint32_t weight, int suspend_occluded)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	struct amd_uq *hw;
+	u_int i;
+	int err = 0, first_err = 0, held;
+
+	if (!amd_is_si(sc))
+		return (0);
+	if (c == NULL || !amd_si_usable(sc))
+		return (ENXIO);
+	sx_slock(&c->evict_sx);
+	held = amd_si_gfx_hold(sc);
+	if (held != 0) {
+		sx_sunlock(&c->evict_sx);
+		return (held);
+	}
+	sx_xlock(&c->uq_sx);
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		mtx_lock(&sc->lock);
+		hw = (c->uq[i].busy && !c->uq[i].dead && !c->uq[i].stale &&
+		    c->uq[i].jail_id == jail_id &&
+		    c->uq[i].prio_tier < ATRIUM_GPU_PRIORITY_CRITICAL)
+		    ? c->uq[i].hw : NULL;
+		mtx_unlock(&sc->lock);
+		if (hw == NULL)
+			continue;
+		err = amd_mes12_uq_reconfigure(hw, mes_prio, proc_quantum,
+		    gang_quantum);
+		if (err == 0) {
+			mtx_lock(&sc->lock);
+			c->uq[i].prio_tier = tier;
+			c->uq[i].mes_prio = mes_prio;
+			c->uq[i].proc_quantum = proc_quantum;
+			c->uq[i].gang_quantum = gang_quantum;
+			c->uq[i].weight = weight;
+			c->uq[i].deadline_boosted = false;
+			c->uq[i].deadline_active = false;
+			mtx_unlock(&sc->lock);
+			if (suspend_occluded)
+				(void)amd_mes12_uq_suspend_hold(hw);
+			else if (amd_mes12_uq_suspended(hw))
+				(void)amd_mes12_uq_resume_hold(hw);
+		} else if (first_err == 0) {
+			first_err = err;
+		}
+	}
+	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
+	sx_sunlock(&c->evict_sx);
+	return (first_err);
+}
+
+uint64_t
+amd_si_ban_until_ns(struct atrium_amd_softc *sc, uint32_t uid)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	uint64_t out = 0;
+	u_int i;
+
+	if (!amd_is_si(sc) || c == NULL || uid == 0 || uid == UINT32_MAX)
+		return (0);
+	mtx_lock(&sc->lock);
+	for (i = 0; i < SI_BLAME_SLOTS; i++) {
+		if (c->blame[i].used && c->blame[i].uid == (uid_t)uid) {
+			int rem = (int)(c->blame[i].until - ticks);
+			if (rem > 0) {
+				struct timespec ts;
+				uint64_t now_ns;
+				getnanouptime(&ts);
+				now_ns = (uint64_t)ts.tv_sec * 1000000000ULL +
+				    (uint64_t)ts.tv_nsec;
+				out = now_ns +
+				    ((uint64_t)rem * 1000000000ULL) /
+				    (uint64_t)(hz > 0 ? hz : 1000);
+			}
+			break;
+		}
+	}
+	mtx_unlock(&sc->lock);
+	return (out);
 }
 
 int

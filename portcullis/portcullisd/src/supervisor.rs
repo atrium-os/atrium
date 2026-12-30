@@ -124,6 +124,10 @@ pub struct ServiceState {
     /// When to stop waiting for "READY" and count it failed for its
     /// dependents (boot path).
     pub ready_deadline: Option<Instant>,
+    /// Next scheduled watchdog probe time (None when watchdog is disabled).
+    pub watchdog_next: Option<Instant>,
+    /// Consecutive failed watchdog probes for the current live instance.
+    pub watchdog_missed: u32,
     /// Tombstone flag. Set by `retire()` instead of removing the
     /// entry, keeping Vec indices stable for kqueue udata.
     pub retired: bool,
@@ -731,6 +735,9 @@ impl Supervisor {
             manifest.name
         );
         let initial_budget = manifest.supervision.failure_budget_secs as f64;
+        let watchdog_next = (manifest.supervision.watchdog_interval_secs > 0
+            && manifest.supervision.watchdog_socket.is_some())
+        .then(|| Instant::now() + Duration::from_secs(manifest.supervision.watchdog_interval_secs));
         self.services.push(ServiceState {
             manifest,
             procdesc_fd,
@@ -744,6 +751,8 @@ impl Supervisor {
             listeners,
             ready_rd: None,
             ready_deadline: None,
+            watchdog_next,
+            watchdog_missed: 0,
             retired: false,
         });
         Ok(())
@@ -968,6 +977,87 @@ impl Supervisor {
         }
     }
 
+    /// Bounded liveness ping over the service's status socket (`AGBP` v1
+    /// `OP_WATCHDOG_PING = 0xFFFF` -> `OP_WATCHDOG_PONG = 0xFFFE`).
+    fn probe_watchdog_socket(path: &str) -> bool {
+        use std::io::{Read, Write};
+        const PING_FRAME: [u8; 12] = [
+            b'A', b'G', b'B', b'P', // magic
+            1, 0, // version = 1 LE
+            0xFF, 0xFF, // op = OP_WATCHDOG_PING LE
+            0, 0, 0, 0, // len = 0
+        ];
+        const PONG_FRAME: [u8; 12] = [
+            b'A', b'G', b'B', b'P', // magic
+            1, 0, // version = 1 LE
+            0xFE, 0xFF, // op = OP_WATCHDOG_PONG LE
+            0, 0, 0, 0, // len = 0
+        ];
+        let Ok(mut stream) = UnixStream::connect(path) else {
+            return false;
+        };
+        let timeout = Some(Duration::from_millis(500));
+        if stream.set_write_timeout(timeout).is_err() || stream.set_read_timeout(timeout).is_err() {
+            return false;
+        }
+        if stream.write_all(&PING_FRAME).is_err() {
+            return false;
+        }
+        let mut resp = [0u8; 12];
+        if stream.read_exact(&mut resp).is_err() {
+            return false;
+        }
+        resp == PONG_FRAME
+    }
+
+    /// Probe live services that opted into `[supervision].watchdog_interval_secs`.
+    /// After `watchdog_misses` consecutive failed probes, send `SIGKILL` so the
+    /// existing exit handler restarts the wedged service without dropping live
+    /// client descriptors held by peers.
+    fn check_watchdogs(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(usize, String, String, u64, u32)> = (0..self.services.len())
+            .filter_map(|i| {
+                let s = &self.services[i];
+                if s.retired || !s.alive {
+                    return None;
+                }
+                let interval = s.manifest.supervision.watchdog_interval_secs;
+                if interval == 0 {
+                    return None;
+                }
+                let sock = s.manifest.supervision.watchdog_socket.as_ref()?;
+                let next = s.watchdog_next?;
+                if now < next {
+                    return None;
+                }
+                let misses = s.manifest.supervision.watchdog_misses.max(1);
+                Some((i, s.manifest.name.clone(), sock.clone(), interval, misses))
+            })
+            .collect();
+
+        for (idx, name, sock, interval, max_misses) in due {
+            self.services[idx].watchdog_next = Some(now + Duration::from_secs(interval));
+            if Self::probe_watchdog_socket(&sock) {
+                self.services[idx].watchdog_missed = 0;
+            } else {
+                self.services[idx].watchdog_missed =
+                    self.services[idx].watchdog_missed.saturating_add(1);
+                let missed = self.services[idx].watchdog_missed;
+                warn!("{name}: watchdog probe failed ({missed}/{max_misses}) on {sock}");
+                if missed >= max_misses {
+                    error!(
+                        "{name}: missed {missed} consecutive watchdog probes; sending SIGKILL for recovery"
+                    );
+                    self.services[idx].watchdog_missed = 0;
+                    if let Err(e) = self.signal_instance(idx, libc::SIGKILL) {
+                        warn!("{name}: watchdog SIGKILL failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     fn write_status(&mut self) {
         let Some(g) = &self.graph else { return };
         let mut text = String::new();
@@ -1112,6 +1202,7 @@ impl Supervisor {
                 self.handle_admin_connections();
             }
             self.check_ready_deadlines();
+            self.check_watchdogs();
             self.process_pending_restarts();
             self.launch_ready();
             self.release_client();
@@ -1469,6 +1560,13 @@ impl Supervisor {
                         s.burst_pause_until = None;
                         s.ready_rd = None;
                         s.ready_deadline = None;
+                        s.watchdog_missed = 0;
+                        s.watchdog_next = (s.manifest.supervision.watchdog_interval_secs > 0
+                            && s.manifest.supervision.watchdog_socket.is_some())
+                        .then(|| {
+                            Instant::now()
+                                + Duration::from_secs(s.manifest.supervision.watchdog_interval_secs)
+                        });
                     }
                     match self.wait_replacement_ready(idx, rd, overall_deadline) {
                         Ok(()) => {
@@ -1542,6 +1640,12 @@ impl Supervisor {
             s.ready_rd = None;
             s.ready_deadline = None;
             s.failure_budget_remaining = s.manifest.supervision.failure_budget_secs as f64;
+            s.watchdog_missed = 0;
+            s.watchdog_next = (s.manifest.supervision.watchdog_interval_secs > 0
+                && s.manifest.supervision.watchdog_socket.is_some())
+            .then(|| {
+                Instant::now() + Duration::from_secs(s.manifest.supervision.watchdog_interval_secs)
+            });
         }
         let rb_deadline = Instant::now() + total_timeout.max(Duration::from_secs(2));
         if let Err(rb_err) = self.wait_replacement_ready(idx, rb_rd, rb_deadline) {
@@ -2094,6 +2198,13 @@ impl Supervisor {
                 s.alive = true;
                 s.launched_at = Instant::now();
                 s.burst_pause_until = None;
+                s.watchdog_missed = 0;
+                s.watchdog_next = (s.manifest.supervision.watchdog_interval_secs > 0
+                    && s.manifest.supervision.watchdog_socket.is_some())
+                .then(|| {
+                    Instant::now()
+                        + Duration::from_secs(s.manifest.supervision.watchdog_interval_secs)
+                });
                 if let Some(rd) = rd {
                     if ffi::register_read(self.kq, rd.as_raw_fd(), idx).is_ok() {
                         self.services[idx].ready_rd = Some(rd);
@@ -2133,6 +2244,7 @@ mod tests {
                 uid: 1001,
                 gid: 1001,
                 env: vec![],
+                person_option: None,
             }),
             sockets: vec![],
             after: vec![],
@@ -2383,6 +2495,7 @@ mod reload_tests {
                     key: "TEST_ROLE".into(),
                     value: role.into(),
                 }],
+                person_option: None,
             }),
             sockets: vec![ManifestSocket {
                 path: sock_path.to_string_lossy().into_owned(),

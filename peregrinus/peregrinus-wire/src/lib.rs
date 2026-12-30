@@ -8,6 +8,7 @@
 pub mod frame;
 pub mod input;
 pub mod scene;
+pub mod v2;
 
 use std::io::{self, Read, Write};
 
@@ -15,11 +16,27 @@ pub use frame::{
     read_record, try_read_record, write_record, Record, RecordDecoder, WindowHeader,
     WINDOW_HEADER_LEN, WINDOW_MAGIC,
 };
-pub use input::{Ack, InputEvent, PadState, ACK_LEN, MAX_PADS};
+pub use input::{focus_cause, Ack, InputEvent, PadState, ACK_LEN, MAX_PADS};
 pub use scene::{
     clipboard_record_decode, clipboard_record_encode, cursor_hint, op, pointer_lock_decode,
     pointer_lock_encode, rumble_decode, rumble_encode, Cursor, FrameBegin, GuestSgSeg, MeshTri,
     OpRecord, PixelFormat, SceneOp, ShmSurfaceDesc,
+};
+pub use v2::{
+    app_menu_flags, appearance_scheme, fill_rule, fill_verb, font_close_decode, font_close_encode,
+    group_flags, popup_align, popup_close_decode, popup_close_encode, popup_dismiss, popup_side,
+    AppMenuItem, AppMenuMessage, AppMenuPicked, AppMenuSection, Appearance, FillPaint, FontOpen,
+    FontReply, GlyphInstance, GradientStop, PopupEvent, PopupOpen, PopupPlace, TextMeasure,
+    TextMeasureReply, APPEARANCE_LEN, APP_MENU_PICKED_LEN, COLOR_ATLAS_SLOT_XOR, FONT_CLOSE_LEN,
+    FONT_REPLY_LEN, GLYPH_COLOR_FLAG, GLYPH_INSTANCE_LEN, GLYPH_RUN_HEADER_LEN, MAX_APP_MENU_ITEMS,
+    MAX_APP_MENU_LABEL_BYTES, MAX_APP_MENU_NAME_BYTES, MAX_APP_MENU_SECTIONS,
+    MAX_APP_MENU_TITLE_BYTES, MAX_FILL_POINTS, MAX_FILL_STOPS, MAX_FILL_VERBS,
+    MAX_FONT_NAME_BYTES, MAX_GLYPH_RUN_GLYPHS, MAX_GROUP_SCALE, MAX_LINEAR_TRANSFORM,
+    MAX_SCENE_COORD, MAX_TEXTURE_PERSP_HOMOG_XY, MAX_TEXTURE_PERSP_PROJ, MAX_TEXT_RUN_BYTES,
+    MAX_TEXT_SIZE_MILLI, MAX_TEXT_SIZE_PX, MIN_GROUP_SCALE, MIN_TEXTURE_PERSP_DET,
+    MIN_TEXTURE_PERSP_W, MIN_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_PX, MIN_TEXTURE_XF_DET,
+    NODE_SET_TEXTURE_PERSP_LEN, POPUP_CLOSE_LEN, POPUP_EVENT_LEN, POPUP_OPEN_LEN, POPUP_PLACE_LEN,
+    TEXT_MEASURE_REPLY_LEN,
 };
 
 /// Maximum record length (`1 + body.len()`): 16 MiB.
@@ -50,6 +67,20 @@ pub const MAX_CURSOR_SIDE: u16 = 256;
 pub const FEATURE_MESH_VIEW: u32 = 1 << 0;
 /// `BEGIN.features` flag: local-VM single-pass `ShmSurface` slot extension.
 pub const FEATURE_SHM_SURFACE: u32 = 1 << 1;
+/// `BEGIN.features` flag: zero-copy exported host GPU resource blob (Vaahana).
+pub const FEATURE_GPU_RESOURCE: u32 = 1 << 2;
+/// `BEGIN.features` flag: FEN1 v2 retained scenegraph ops (`0x0014..=0x001A`) & font/text RPC.
+pub const FEATURE_SCENE_V2: u32 = 1 << 3;
+/// `BEGIN.features` flag: FEN1 v2 host-to-guest live appearance push (`TAG_APPEARANCE`).
+pub const FEATURE_APPEARANCE: u32 = 1 << 4;
+/// `BEGIN.features` flag: FEN1 v2 top-level app menu lifting (`TAG_APP_MENU` <-> `TAG_APP_MENU_PICKED`).
+pub const FEATURE_APP_MENU: u32 = 1 << 5;
+/// `BEGIN.features` flag: FEN1 v2 compositor-placed popups (`TAG_POPUP_*` <-> `TAG_POPUP_EVENT`).
+pub const FEATURE_POPUPS: u32 = 1 << 6;
+/// `BEGIN.features` flag: projective 3x3 homography textured quads (`NODE_SET_TEXTURE_PERSP`, `0x001C`).
+pub const FEATURE_TEXTURE_PERSP: u32 = 1 << 7;
+/// `BEGIN.features` flag: R8 glyph atlas format (`PixelFormat::R8`) and shaped glyph runs (`NODE_SET_GLYPH_RUN`, `0x001B`).
+pub const FEATURE_GLYPH_RUN: u32 = 1 << 8;
 
 /// FEN1 record tags (`len: u32 LE | tag: u8 | body`).
 pub mod tag {
@@ -65,10 +96,33 @@ pub mod tag {
     pub const CURSOR: u8 = 10;
     pub const POINTER_LOCK: u8 = 11;
     pub const RUMBLE: u8 = 12;
+    /// Reserved (Vaahana GPU zero-copy surface).
+    pub const GPU_SURFACE: u8 = 13;
+    /// Reserved (Vaahana fullscreen toggle).
+    pub const FULLSCREEN: u8 = 14;
+    /// Reserved (Vaahana shader compilation progress).
+    pub const SHADER_PROGRESS: u8 = 15;
 
+    // FEN1 v2 guest-to-host tags.
+    pub const FONT_OPEN: u8 = 16;
+    pub const FONT_CLOSE: u8 = 17;
+    pub const TEXT_MEASURE: u8 = 18;
+    pub const POPUP_OPEN: u8 = 19;
+    pub const POPUP_PLACE: u8 = 20;
+    pub const POPUP_CLOSE: u8 = 21;
+    pub const APP_MENU: u8 = 22;
+
+    // Host-to-guest tags.
     pub const ACK: u8 = 0x81;
     pub const INPUT: u8 = 0x82;
     pub const HOST_CLIPBOARD: u8 = 0x83;
+
+    // FEN1 v2 host-to-guest tags.
+    pub const APPEARANCE: u8 = 0x84;
+    pub const FONT_REPLY: u8 = 0x85;
+    pub const TEXT_MEASURE_REPLY: u8 = 0x86;
+    pub const POPUP_EVENT: u8 = 0x87;
+    pub const APP_MENU_PICKED: u8 = 0x88;
 }
 
 /// Errors returned by FEN1 framing, decoding, encoding, or validation.
@@ -90,7 +144,7 @@ pub enum WireError {
     UnknownTag(u8),
     #[error("invalid field value: {0}")]
     InvalidField(&'static str),
-    #[error("invalid UTF-8 in clipboard payload")]
+    #[error("invalid UTF-8 in wire payload")]
     InvalidUtf8,
 }
 
@@ -107,6 +161,13 @@ pub enum GuestMessage {
     Cursor(Cursor),
     PointerLock { window: u32, on: bool },
     Rumble { pad: u8, low: u16, high: u16 },
+    FontOpen(FontOpen),
+    FontClose { font_id: u32 },
+    TextMeasure(TextMeasure),
+    PopupOpen(PopupOpen),
+    PopupPlace(PopupPlace),
+    PopupClose { popup_id: u32 },
+    AppMenu(AppMenuMessage),
 }
 
 impl GuestMessage {
@@ -154,6 +215,17 @@ impl GuestMessage {
                 let (pad, low, high) = rumble_decode(&rec.body)?;
                 Ok(Self::Rumble { pad, low, high })
             }
+            tag::FONT_OPEN => Ok(Self::FontOpen(FontOpen::decode(&rec.body)?)),
+            tag::FONT_CLOSE => Ok(Self::FontClose {
+                font_id: font_close_decode(&rec.body)?,
+            }),
+            tag::TEXT_MEASURE => Ok(Self::TextMeasure(TextMeasure::decode(&rec.body)?)),
+            tag::POPUP_OPEN => Ok(Self::PopupOpen(PopupOpen::decode(&rec.body)?)),
+            tag::POPUP_PLACE => Ok(Self::PopupPlace(PopupPlace::decode(&rec.body)?)),
+            tag::POPUP_CLOSE => Ok(Self::PopupClose {
+                popup_id: popup_close_decode(&rec.body)?,
+            }),
+            tag::APP_MENU => Ok(Self::AppMenu(AppMenuMessage::decode(&rec.body)?)),
             other => Err(WireError::UnknownTag(other)),
         }
     }
@@ -181,6 +253,17 @@ impl GuestMessage {
             Self::Rumble { pad, low, high } => {
                 Record::new(tag::RUMBLE, rumble_encode(*pad, *low, *high)?.to_vec())
             }
+            Self::FontOpen(f) => Record::new(tag::FONT_OPEN, f.encode()?),
+            Self::FontClose { font_id } => {
+                Record::new(tag::FONT_CLOSE, font_close_encode(*font_id)?.to_vec())
+            }
+            Self::TextMeasure(tm) => Record::new(tag::TEXT_MEASURE, tm.encode()?),
+            Self::PopupOpen(po) => Record::new(tag::POPUP_OPEN, po.encode()?.to_vec()),
+            Self::PopupPlace(pp) => Record::new(tag::POPUP_PLACE, pp.encode()?.to_vec()),
+            Self::PopupClose { popup_id } => {
+                Record::new(tag::POPUP_CLOSE, popup_close_encode(*popup_id).to_vec())
+            }
+            Self::AppMenu(am) => Record::new(tag::APP_MENU, am.encode()?),
         }
     }
 
@@ -203,6 +286,11 @@ pub enum HostMessage {
     Ack(Ack),
     Input(InputEvent),
     HostClipboard { window: u32, text: String },
+    Appearance(Appearance),
+    FontReply(FontReply),
+    TextMeasureReply(TextMeasureReply),
+    PopupEvent(PopupEvent),
+    AppMenuPicked(AppMenuPicked),
 }
 
 impl HostMessage {
@@ -217,6 +305,13 @@ impl HostMessage {
                     text: text.to_owned(),
                 })
             }
+            tag::APPEARANCE => Ok(Self::Appearance(Appearance::decode(&rec.body)?)),
+            tag::FONT_REPLY => Ok(Self::FontReply(FontReply::decode(&rec.body)?)),
+            tag::TEXT_MEASURE_REPLY => {
+                Ok(Self::TextMeasureReply(TextMeasureReply::decode(&rec.body)?))
+            }
+            tag::POPUP_EVENT => Ok(Self::PopupEvent(PopupEvent::decode(&rec.body)?)),
+            tag::APP_MENU_PICKED => Ok(Self::AppMenuPicked(AppMenuPicked::decode(&rec.body)?)),
             other => Err(WireError::UnknownTag(other)),
         }
     }
@@ -228,6 +323,13 @@ impl HostMessage {
             Self::HostClipboard { window, text } => {
                 Record::new(tag::HOST_CLIPBOARD, clipboard_record_encode(*window, text)?)
             }
+            Self::Appearance(a) => Record::new(tag::APPEARANCE, a.encode()?.to_vec()),
+            Self::FontReply(fr) => Record::new(tag::FONT_REPLY, fr.encode().to_vec()),
+            Self::TextMeasureReply(tmr) => {
+                Record::new(tag::TEXT_MEASURE_REPLY, tmr.encode()?.to_vec())
+            }
+            Self::PopupEvent(pe) => Record::new(tag::POPUP_EVENT, pe.encode()?.to_vec()),
+            Self::AppMenuPicked(amp) => Record::new(tag::APP_MENU_PICKED, amp.encode().to_vec()),
         }
     }
 

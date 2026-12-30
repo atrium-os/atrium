@@ -85,6 +85,24 @@ impl Running {
     }
 }
 
+/// Waits for the exit of a process whose descriptor somebody else holds. No
+/// copy of it is kept, since the last close is what kills the process; once
+/// the holder closes it this never fires, so wait in turns and look again.
+pub struct ExitWatch(OwnedFd);
+
+impl ExitWatch {
+    pub fn new(procdesc: &OwnedFd) -> io::Result<ExitWatch> {
+        let kq = kqueue()?;
+        watch_exit(&kq, procdesc)?;
+        Ok(ExitWatch(kq))
+    }
+
+    /// Whether it ended within `turn`.
+    pub fn ended(&self, turn: Duration) -> io::Result<bool> {
+        Ok(next_exit(&self.0, Some(turn))?.is_some())
+    }
+}
+
 /// An exit status as `ExitStatus::code` reads it: the code of a normal exit,
 /// `None` for a signal.
 pub fn exit_code(status: i32) -> Option<i32> {
@@ -105,25 +123,44 @@ pub fn create(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>) -> Result<Opt
 /// [`create`], passing `extra` on to the entry at fd 3, 4, ... (jaild
 /// takes them only with the three stdio).
 pub fn create_with(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: Vec<OwnedFd>) -> Result<Option<Running>, String> {
+    create_with_gpu_pref(req, stdio, extra, None)
+}
+
+/// [`create_with`], attaching an optional manifest `[capabilities.gpu] preference`
+/// hint to the jail's door metadata and binding the authoritative `jail_gen`
+/// returned by `jaild` before delivering `Response::Door`.
+pub fn create_with_gpu_pref(
+    req: CreateJailRequest,
+    stdio: Option<[OwnedFd; 3]>,
+    extra: Vec<OwnedFd>,
+    gpu_preference: Option<String>,
+) -> Result<Option<Running>, String> {
     let has_exec = req.exec.is_some();
     if !extra.is_empty() && (stdio.is_none() || !has_exec) {
         return Err("descriptors for the entry need its stdio".into());
     }
     // The jail's own doors to jailed services, made before the jail (their
-    // directories are among its mounts), bound to its id once jaild has made
-    // it, and closed by [`remove`].
+    // directories are among its mounts), bound to its id and authoritative
+    // `jail_gen` once jaild has made it, and closed by [`remove`].
     let (name, doors) = (req.name.clone(), doors_of(&req));
     if !doors.is_empty() {
         let uid = req.exec.as_ref().map(|e| e.uid)
             .ok_or_else(|| format!("{name}: a jail made with nothing running gets no door"))?;
-        portcullis_oneshot::doors().open_all(&name, uid, &doors).map_err(|e| format!("door: {e}"))?;
+        let meta = portcullis_doors::DoorMeta {
+            jail_gen: 0,
+            owner_uid: uid,
+            gpu_preference,
+        };
+        portcullis_oneshot::doors()
+            .open_all_with_meta(&name, uid, &doors, meta)
+            .map_err(|e| format!("door: {e}"))?;
     }
     let made = create_in_jaild(req, stdio, extra, has_exec);
     match &made {
-        Ok((_, jid)) => portcullis_oneshot::doors().bound(&name, *jid),
+        Ok((_, jid, jail_gen)) => portcullis_oneshot::doors().bound_with_gen(&name, *jid, *jail_gen),
         Err(_) => portcullis_oneshot::doors().close(&name),
     }
-    made.map(|(running, _)| running)
+    made.map(|(running, _, _)| running)
 }
 
 /// The doors a request mounts: each mount whose source is under the doors'
@@ -138,9 +175,9 @@ fn doors_of(req: &CreateJailRequest) -> Vec<(String, std::path::PathBuf)> {
     }).collect()
 }
 
-/// The jail jaild made, with its entry when one was asked for.
+/// The jail jaild made, with its entry when one was asked for, plus `(jid, jail_gen)`.
 fn create_in_jaild(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: Vec<OwnedFd>, has_exec: bool)
-                   -> Result<(Option<Running>, i32), String> {
+                   -> Result<(Option<Running>, i32, u64), String> {
     let mut client = connect()?;
     let req = Request::CreateJail(req);
     let sent = match (&stdio, has_exec) {
@@ -160,9 +197,11 @@ fn create_in_jaild(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: V
         Response::JailCreated(r) if has_exec => {
             let pd = got.pop().filter(|_| r.procdesc_attached)
                 .ok_or_else(|| "jaild started the entry and sent no process descriptor".to_string())?;
-            Running::new(r.pid, pd).map(|running| (Some(running), r.jid)).map_err(|e| format!("watch the entry: {e}"))
+            Running::new(r.pid, pd)
+                .map(|running| (Some(running), r.jid, r.jail_gen))
+                .map_err(|e| format!("watch the entry: {e}"))
         }
-        Response::JailCreated(r) => Ok((None, r.jid)),
+        Response::JailCreated(r) => Ok((None, r.jid, r.jail_gen)),
         other => Err(refusal(other)),
     }
 }

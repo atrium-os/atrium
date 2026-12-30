@@ -8,7 +8,7 @@ use crate::handle::{Header, SlotAt};
 use crate::layout::{
     endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS, SLOT_BITS,
 };
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use crate::wait::{Answered, Message, MESSAGE_WORDS};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
@@ -38,12 +38,22 @@ fn small(h: Header, value: u64) -> Result<u32, Fault> {
 }
 
 impl Header {
-    fn expect<M: Mem>(self, m: &M, kind: ObjectType) -> Result<(), Fault> {
+    pub(crate) fn expect<M: Mem>(self, m: &M, kind: ObjectType) -> Result<(), Fault> {
         if self.kind(m)? == kind {
             Ok(())
         } else {
             Err(Fault::Corrupt(self.at()))
         }
+    }
+
+    /// Where the body is of an object that has to be of this kind:
+    /// the kind and the address are in one word, read once.
+    pub(crate) fn body_of<M: Mem>(self, m: &M, kind: ObjectType) -> Result<Phys, Fault> {
+        let word = get(m, self, header::BODY)?;
+        if header::KIND.get(word) != u64::from(kind.raw()) {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Phys::new(ADDRESS.get(word)).ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Capabilities to the object with a revoke in progress.
@@ -695,9 +705,7 @@ impl Header {
     fn table_word<M: Mem>(self, m: &M, half: u64, index: u64) -> Result<Phys, Fault> {
         self.expect(m, ObjectType::PageTable)?;
         let corrupt = Fault::Corrupt(self.at());
-        if index >= TABLE_ENTRIES {
-            return Err(corrupt);
-        }
+        let index = within(index, TABLE_ENTRIES).ok_or(corrupt)?;
         let n = half
             .checked_mul(TABLE_ENTRIES)
             .and_then(|w| w.checked_add(index))
@@ -780,14 +788,16 @@ impl Header {
 
 impl Header {
     pub(crate) fn thread_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::Thread)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::Thread)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Where word `n` of a SchedContext's body is.
     pub(crate) fn sched_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::SchedContext)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::SchedContext)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Thread: its SchedContext. SchedContext: its thread. `None` for
@@ -885,6 +895,22 @@ impl Header {
             header::SCHED_CORE,
             u64::from(core),
         )
+    }
+
+    /// SchedContext: the number its threads work for (kernel spec
+    /// §4.3c).
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a SchedContext; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn number<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        get(m, self, header::SCHED_NUMBER)
+    }
+
+    pub(crate) fn set_number<M: Mem>(self, m: &mut M, number: u64) -> Result<(), Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        put(m, self, header::SCHED_NUMBER, number)
     }
 
     /// Thread: the core in whose queue of ready threads it is.
@@ -993,7 +1019,7 @@ impl Header {
     /// Thread: what it is blocked in. `None` for any other kind.
     ///
     /// The Reply object that holds a thread names it, and that end is
-    /// read too; the endpoint's queue is the list's business
+    /// read too; the endpoint's queue is the tree's business
     /// (`Kernel::first_waiter` and what takes a thread out).
     ///
     /// # Errors
@@ -1115,11 +1141,13 @@ impl Header {
             return Ok(None);
         }
         let other = Header::from_link(m, keys, raw)?;
-        let pair = matches!(
-            (self.kind(m)?, other.kind(m)?),
+        let pair = match (self.kind(m)?, other.kind(m)?) {
+            // The other of a pair (`Header::second`), and no reserve.
+            (ObjectType::SchedContext, ObjectType::SchedContext) => return Ok(None),
             (ObjectType::Thread, ObjectType::SchedContext)
-                | (ObjectType::SchedContext, ObjectType::Thread)
-        );
+            | (ObjectType::SchedContext, ObjectType::Thread) => true,
+            _ => false,
+        };
         if !pair || m.load(other.reserve_word(m)?)? != self.at().raw() {
             return Err(corrupt);
         }
@@ -1129,6 +1157,30 @@ impl Header {
     pub(crate) fn set_reserve<M: Mem>(self, m: &mut M, other: Option<Header>) -> Result<(), Fault> {
         let at = self.reserve_word(m)?;
         m.store(at, other.map_or(0, |o| o.at().raw()))
+    }
+
+    /// SchedContext: the other of the pair it is in (kernel spec
+    /// §8.4). Both ends are read: each names the other. The word is
+    /// that of the thread whose reserve it is, which one in a pair is
+    /// not.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is no SchedContext or the two ends
+    /// disagree; `NotAnObject`, `NoMemory`.
+    pub fn second<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        let raw = m.load(self.reserve_word(m)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        if other.kind(m)? != ObjectType::SchedContext {
+            return Ok(None);
+        }
+        if other == self || m.load(other.reserve_word(m)?)? != self.at().raw() {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Ok(Some(other))
     }
 
     /// Reply: its count of meetings (`answered` false) or of
@@ -1235,13 +1287,14 @@ impl Header {
     /// `NoMemory`.
     pub fn lent_depth<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         self.expect(m, ObjectType::SchedContext)?;
-        m.load(self.lend_word(m, true)?)
+        Ok(sched::THROUGH.get(m.load(self.lend_word(m, true)?)?))
     }
 
     pub(crate) fn set_lent_depth<M: Mem>(self, m: &mut M, depth: u64) -> Result<(), Fault> {
         self.expect(m, ObjectType::SchedContext)?;
         let at = self.lend_word(m, true)?;
-        m.store(at, depth)
+        let word = sched::THROUGH.set(m.load(at)?, depth);
+        m.store(at, word.ok_or(Fault::Corrupt(self.at()))?)
     }
 
     /// Write the Reply object's end.
@@ -1282,8 +1335,9 @@ impl Header {
     }
 
     fn notification_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::Notification)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::Notification)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Notification: the bits signalled and not yet taken.
@@ -1350,12 +1404,14 @@ impl Header {
         m.store(at, thread.map_or(0, |t| t.at().raw()))
     }
 
-    fn endpoint_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::Endpoint)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    pub(crate) fn endpoint_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+        self.body_of(m, ObjectType::Endpoint)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
-    /// Endpoint: the first and the last thread waiting, and whether
+    /// Endpoint: the thread to be served first and the root of the
+    /// tree of those that wait, and whether
     /// the threads waiting are receivers; `None` when none waits.
     ///
     /// # Errors
@@ -1364,14 +1420,14 @@ impl Header {
     pub fn queue<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<(Header, Header, bool)>, Fault> {
         let corrupt = Fault::Corrupt(self.at());
         let head = m.load(self.endpoint_word(m, endpoint::HEAD)?)?;
-        let tail = m.load(self.endpoint_word(m, endpoint::TAIL)?)?;
-        if head == 0 && tail == 0 {
+        let root = m.load(self.endpoint_word(m, endpoint::ROOT)?)?;
+        if head == 0 && root == 0 {
             return Ok(None);
         }
         let first = ADDRESS.get(head);
         let receivers = endpoint::RECEIVERS.get(head);
         if first == 0
-            || tail == 0
+            || root == 0
             || ADDRESS
                 .set(0, first)
                 .and_then(|w| endpoint::RECEIVERS.set(w, receivers))
@@ -1380,37 +1436,34 @@ impl Header {
             return Err(corrupt);
         }
         let first = Header::from_link(m, keys, first)?;
-        let last = Header::from_link(m, keys, tail)?;
+        let root = Header::from_link(m, keys, root)?;
         first.expect(m, ObjectType::Thread)?;
-        last.expect(m, ObjectType::Thread)?;
-        Ok(Some((first, last, receivers != 0)))
+        root.expect(m, ObjectType::Thread)?;
+        Ok(Some((first, root, receivers != 0)))
     }
 
-    /// Write the two ends of the endpoint's queue.
-    pub(crate) fn set_queue<M: Mem>(
+    /// Write which thread is to be served first, and whether the
+    /// threads that wait are receivers.
+    pub(crate) fn set_first<M: Mem>(
         self,
         m: &mut M,
-        ends: Option<(Header, Header, bool)>,
+        first: Option<(Header, bool)>,
     ) -> Result<(), Fault> {
-        let (head, tail) = match ends {
-            None => (0, 0),
-            Some((first, last, receivers)) => (
-                ADDRESS
-                    .set(0, first.at().raw())
-                    .and_then(|w| endpoint::RECEIVERS.set(w, u64::from(receivers)))
-                    .ok_or(Fault::Corrupt(self.at()))?,
-                last.at().raw(),
-            ),
+        let head = match first {
+            None => 0,
+            Some((first, receivers)) => ADDRESS
+                .set(0, first.at().raw())
+                .and_then(|w| endpoint::RECEIVERS.set(w, u64::from(receivers)))
+                .ok_or(Fault::Corrupt(self.at()))?,
         };
         let at = self.endpoint_word(m, endpoint::HEAD)?;
-        m.store(at, head)?;
-        let at = self.endpoint_word(m, endpoint::TAIL)?;
-        m.store(at, tail)
+        m.store(at, head)
     }
 
     /// Thread: the thread before it (`after` false) or after it in the
-    /// queue it waits in. Whoever follows the link checks the other
-    /// end.
+    /// queue of ready threads it is in; in an endpoint's queue the one
+    /// to its left or to its right. Whoever follows the link checks
+    /// the other end.
     ///
     /// # Errors
     /// `Corrupt` if the object is not a thread or the link leads to
@@ -1605,6 +1658,13 @@ pub struct Irq {
 }
 
 impl Irq {
+    /// Whether it is for what the IOMMU refuses the group, and so for
+    /// no entry of its table and no vector (kernel spec §7.5).
+    #[must_use]
+    pub fn of_refusals(&self) -> bool {
+        self.index == crate::irq::REFUSED
+    }
+
     /// The word a handler's header and a record's entry keep it in.
     pub(crate) fn word(&self) -> Option<u64> {
         header::IRQ_BOUND

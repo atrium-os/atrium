@@ -269,9 +269,11 @@ bytes like any other, and no header has room for it. So an endpoint's body is
 | words | what |
 |---|---|
 | 0 to 15 | the kernel's own slot, as the first slot of a CNode or a thread: the park slot |
-| 16, 17 | the first and the last thread waiting, by header; a flag in word 16 says whether they are callers or receivers |
+| 16 | the thread to be served first, by header; a flag says whether those that wait are callers or receivers |
+| 17 | the root of the tree they are in (§4s) |
+| 18 | how many ever joined it |
 
-which is 144 bytes, so 256 (`2^8`): 320 bytes of memory an endpoint with its header.
+which is 152 bytes, so 256 (`2^8`): 320 bytes of memory an endpoint with its header.
 The model's `ENDPOINT_BITS` becomes 8 to match. An endpoint never has callers and
 receivers waiting at once (each arrival serves or sends away the other kind until none
 is left), so one queue is enough. The destruction words of the header (zombie slot or
@@ -296,7 +298,7 @@ after the three it has now:
 | word | what |
 |---|---|
 | 51 | what it waits in (none, calling, receiving, answering) and the header of the endpoint or the Reply object |
-| 52, 53 | the thread before and after it in the endpoint's queue |
+| 52, 53 | the thread to its left and to its right in the endpoint's queue, a tree since 2026-12-27 (§4s) |
 | 54, 55 | its root CNode when it began to wait, by header and birth stamp: a link that may dangle, followed with `Header::lookup` |
 | 56 | the address of its endpoint capability |
 | 57 | receiving: the address of its Reply capability |
@@ -1183,7 +1185,7 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 ## 4i. The message buffer (kernel spec §6.1.3; built 2026-12-24)
 
 - **A fourth slot.** A thread object has four slots (`thread::SLOTS`,
-  `thread::BUFFER` the last); every word of the thread after them moved up by
+  `thread::BUFFER` the last then; six since 2026-12-27); every word of the thread after them moved up by
   16. `Kernel::set_buffer` puts a child copy of the frame capability there
   with read and write and without the owner's right, after ending the thread's
   wait. The frame must be an ordinary 4 KiB frame: no device frame, not the
@@ -1226,17 +1228,27 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 
 ## 4j. Faults as messages (kernel spec §4.3a; built 2026-12-24)
 
-- **Two words of the thread.** `thread::FAULT_AT` is the slot address its
-  faults are reported through; `thread::FAULTS` has the count in its low 32
-  bits, a bit for "an address is set" and a bit for "the wait this thread is
-  in is a fault's". `Kernel::set_fault_endpoint` writes the first two and
-  looks nothing up; `faults_of` and `fault_wait` read them.
+- **A slot and a word of the thread** (C-F-5, 2026-12-27; a slot address before).
+  `thread::FAULT` is the thread's fifth slot, a child copy of the endpoint
+  capability its owner named, with the write right only and the badge kept.
+  `thread::FAULTS` has the count in its low 32 bits and a bit for "the wait
+  this thread is in is a fault's". `Kernel::set_fault_endpoint` empties the
+  slot and fills it; `fault_cap`, `faults_of` and `fault_wait` read them.
+- **Emptying the slot can take steps.** The copy may be the last capability to
+  an endpoint with waiters. `slot_stays` and `thread_stays` say which slots of a
+  thread its detaching leaves to the bounded part of the destruction (the root
+  CNode's and this one), as for a root CNode; `set_fault_endpoint` answers
+  `Preempted` and begins again from what is left.
+- **A fault's wait names no slot of the caller's CNode.** `call_as` takes the
+  thread's own slot, so a thread without a root CNode is heard; the names kept
+  for the wait have no root (nought for the object and its stamp). `bereave`
+  ends the report if it is in the queue when the slot is emptied, and leaves
+  one that a Reply object holds.
 - **`Kernel::faulted(thread, budget, message)`.** For a thread a core runs.
   It counts, writes the count into the message's fifth word, and makes a call
   for the thread through `call_as`, the body `call_until` shares, with no
-  deadline, nothing given and nothing accepted. A refusal of that call (no
-  root, nothing at the address, another kind, no send right, memory under a
-  revoke) stops the thread: its revoke is given up, it is no longer started,
+  deadline, nothing given and nothing accepted. A refusal of that call (an
+  empty slot, memory under a revoke) stops the thread: its revoke is given up, it is no longer started,
   it has no answer and no message. `Preempted` leaves it as it was, the count
   too.
 - **No answer on any end.** `cancel_wait`, the meeting in `recv_until` that
@@ -1247,17 +1259,15 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 - **How it is checked.** The model has the same step (`State::faulted`) and
   the mark on its two waits; its invariant says a fault's wait gives and
   takes nothing, is not long and has no deadline. The lockstep harness
-  compares address, count and mark of every thread after every step, and
+  compares slot, count and mark of every thread after every step, and
   that a thread which waits in nothing and is owed nothing carries no
   message. The walk `faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both`
-  mixes faults, resumes, changes of the address and a revoke of all memory a
+  mixes faults, resumes, changes of the endpoint and a revoke of all memory a
   step at a time into the walk of calls and receives. 17 planted faults
   found, after two lines that no test could tell from their absence were
   removed (a second refusal of capabilities in `reply`, a second clearing of
-  the address on detach).
-- **A new root forgets the address** (C-F-2): `set_root` clears it in the
-  step that sets the root, in the model too; the walk sets roots again and
-  must see an address forgotten. Two more planted faults found.
+  the address on detach). The walk revokes the capability the endpoint was set
+  from and must see threads that lost it by that.
 - **Registers** (kernel spec §4.3b): `read_registers` and `write_registers`
   take a thread that is not started or is in a fault's wait; the write drops
   the answer and the message of a thread that is not started (S-1f).
@@ -1280,12 +1290,15 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
 Kernel spec §6.3a. In the model (`wait.rs`, `notify.rs`, `threads.rs`) and here,
 compared in lockstep.
 
-- **Words.** A thread keeps the address it is bound by (`BOUND_AT`, with a flag
-  in the word of its fault count) and, while it waits to receive, the header of
-  the notification it listens to (`LISTENS`); that notification names the
-  thread as its waiter. `Header::waiter` and `Header::listens` each read both
-  ends. In the model the wait `Receiving` carries the notification and the
-  name it is listened by.
+- **Words.** A thread has a sixth slot, `thread::BOUND`: a child copy, with the read
+  right, of the notification capability it was bound with (until 2026-12-27 it kept
+  an address from its root CNode). `set_own` puts it there and ends no wait;
+  `bereave` ends with `PeerGone` a receive that listens when the slot is emptied
+  under it. While it waits to receive it also keeps the header of the notification
+  it listens to (`LISTENS`), which names the thread as its waiter.
+  `Header::waiter` and `Header::listens` each read both ends. The saved registers
+  moved from byte 1024 to byte 2048 of the body to make room, so there is room for 256
+  words of them.
 - **One place to let go.** `stop_listening` frees the notification's place and
   the thread's word. `leave_place` calls it for a receiver, so every end of a
   receive goes through it; `bind_notification` calls it and leaves the receive
@@ -1294,16 +1307,16 @@ compared in lockstep.
   receiver writes the message `Message::NOTIFIED` (the kernel's mark, no word)
   beside the answer, which the way out of the kernel puts in the header
   register as it does a message's header.
-- **A receive** follows the address after its own checks and before it looks at
-  the queue (`listens_at`): the bits, if any, are the answer (`hears_bits`),
+- **A receive** looks at that notification after its own checks and before it looks
+  at the queue (`listens_to`): the bits, if any, are the answer (`hears_bits`),
   unless the thread's last receive was answered so (`HEARD`, a flag in the word
   of its fault count; `Kernel::heard_last`): then the callers are looked at
   first and the bits answer only if none is met (C-N-3). `AlreadyBound`
   for a place another thread holds rightly. Before it waits it sends away a
   holder that can no longer be served, as `Wait` does.
-- **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`,
-  or by the bound address for a receiver.
-- **Compared:** after every step each thread's bound address and what it
+- **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`; a
+  receiver listens no longer than it has its own.
+- **Compared:** after every step each thread's own slot and what it
   listens to, each notification's waiter from both ends, and what a thread
   woken that way is to find in its registers (the harness tells the mock
   hardware to expect the mark and no word). The walk
@@ -1321,7 +1334,8 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
 `ready.rs`, `joined.rs`) and here (`lend.rs`, hooks in `wait.rs`,
 `threads.rs`, `ready.rs`, `clock.rs`, `cores.rs`), compared in lockstep.
 
-- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH`. Reply
+- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH` (its low eight bits;
+  the rest is `FORGIVEN`, the counts run past its budgets that nobody owes, C-B-14). Reply
   object: `LENT` (the SchedContext) and `OUTER` (the Reply object below). All
   are cleared by the step that ends the lending, so none outlives the object
   it names; the model keeps birth stamps beside the names and its invariants
@@ -1393,6 +1407,9 @@ Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
 - **Off.** `reserve_rests` after `give_up` where a receive comes to wait, and
   in `lend` before a caller's time is bound. The thread's deadline stays on
   the reserve's core (`timer_stays`), as at any unbinding.
+- **Receiving with nothing left.** `may_receive` asks for no time from a thread
+  that is on its reserve (C-L-15): it may be used up when the answer in the same
+  call gives lent time back.
 - **Lending decided.** `lend_fit` and `lend` treat a receiver on its reserve
   as one without time (so the depth limit applies to it), and a caller on its
   reserve as one with nothing to lend: `NotConfigured` if the receiver has no
@@ -1403,7 +1420,8 @@ Kernel spec §6.2b. `columen/core/src/lend.rs`, with one line each in
   left in one entry must not count as gained, or an idle core is woken for
   nothing. The walk found this (the two sides disagreed on which core was
   told), and finds it again when the line is put back, at four times the
-  length the walks had: the walks that lend time are that long now.
+  length the walks had: the walks that lend time are that long now. The same
+  holds if the lender goes on on its reserve, in another core's queue.
 - **Longest hold.** Nothing here walks: each step is a fixed number of word
   writes. The step that takes a thread to run moves the deadlines of at most
   `MAX_LEND_DEPTH` (8) lenders to the core, a removal and an insertion in a
@@ -1487,6 +1505,496 @@ compare both words of every Reply object with the model's after every step.
   `three_cores_zeroing_in_small_steps…` by 512 among three cores), and two
   written tests: memory that held data through a reset and through a smaller
   untyped object, and the gap.
+
+## 4q. Levels (2026-12-27; kernel spec §8.3, step 1)
+
+- **Words.** `thread::RANK` (135) holds the level and the most, `sched::RANK` (13) the two
+  a SchedContext gives; `sched::WHOLE` (12) the budget its running period began with
+  (C-B-10). A core's block has one word with a bit for each level that has a ready thread
+  and the two ends of 64 lists; a thread's own links are as before.
+- **Which context a thread has them from** is worked out (`rank.rs`, `ranks_by`): its own,
+  the one it has lent, its reserve. `ranks` is called wherever that answer can change:
+  binding, taking away, setting and clearing a reserve, and `SetPriority` on the context.
+- **`settle`** runs at the end of every step a core makes, whatever it was. It puts off the
+  core's thread if a higher one it can run waits, takes the first one it can run, and
+  puts in `woken` the cores that have gained a thread above the one they run, or whose own
+  was lowered. A call that waits for other cores settles as it leaves.
+- **The turn** (`Kernel::turn`) is the SchedContext the core ran on as its step began.
+  `turn_ended` puts whoever has it at the step's end at the front of its level; a yield
+  and a budget's end clear it.
+- **Turns owed** (`sched::TURNS_OWED`, 8 bits of `TIMER`; kernel spec §8.3 point 7) are the context's. While it is lent
+  each lender keeps its own count, of its own level, in its word `RANK` (`thread::TURNS_OWED`): `lend` puts what the context owes there, and `unlend`
+  gives the context the larger of that and what a server that was cut off left. `trade` takes them over to the other of a pair. `emptied` adds one to
+  each lender whose level is not the holder's if a thread of that level was in the queue of the context's
+  core as the step began (`Kernel::waited`, the levels read in `turn_begins`, since the step may have woken others by then), and makes it one at least.
+  `ready_join` puts one that owes at the tail. `take` asks `whose_turn` of the first thread it could run: who comes to the front gives one up, and goes to the
+  tail again if it owes more; if all in the queue do, as many as the one that owes the least are taken off each first. A turn given up is taken off
+  every lender of the same level further back as well, whose turn it is too (`gives_up_turns`; kernel spec §8.3 point 7 says why). At most `MOST_PASSED`, 8, are passed over in one look.
+  A build for tests can ask for fewer (`Kernel::pass_over`, `State::pass_over`): the comparison takes 2 or 1, so that few threads are a long queue there.
+  The unit tests of `ready.rs` have exactly 8, 9 and 11 threads that owe at the kernel's own 8.
+- `met_below` counts the meetings of a call or a fault with a lower receiver. It is a
+  counter only: the model has none.
+
+## 4r. What a budget is overrun by (2026-12-27; kernel spec §8.2 point 3a)
+
+`sched::OWES` (14) is nought unless `LEFT` is. `charge` adds to it what it took more
+than was left; `fill` takes it off the budget it puts in (`repaid`), and where that is
+more than half of it leaves nothing, begins a period at once and puts the context back
+on the timer; `Configure` carries it, and where a budget was filled and no period runs
+yet it carries what came off that. A period that begins no longer makes the budget whole
+if it was filled already: what a core that still counted on the context took from it in
+between stays taken.
+
+**What is charged is what the core took the thread with**, never what the thread has at the
+end of the entry. A core counts at the end of an entry (`settle`), and by then a call may
+have given the thread other time: a `ReplyRecv` that gives back one caller's and is lent the
+next one's, an `Unbind` of its own, a cancelled call that goes on on the reserve, a fault
+that lends the faulter's time, another core's `Bind` between two steps. In each `still_runs`
+finds, before that count, that the context bound now is not the one of the run (C-B-9,
+C-T-5), and `stand_down` clears the run and leaves the count's own word. So a count that is
+made while the core still names its thread has the thread's context, and one made after it
+has only the recorded one: there is no moment at which the wrong one is there to be charged.
+That is why a plant that charges the bound context changes nothing.
+
+## 4s. Who waits at an endpoint (2026-12-27; kernel spec §8.3, step 2)
+
+- **`line.rs`** has the queue: the balanced tree of the timers (`tree.rs`) over words of
+  the threads that wait. The key is how far the level lies below 63, then the number the
+  thread came with, so the least is served first. The two links down are the words that
+  link a ready thread into its core's queue; three words are new: `QUEUE_UP` (136),
+  `QUEUE_NUMBER` (137), `QUEUE_HEIGHT` (138). The number is the endpoint's own count of
+  who joined (word 18), so two of one level never have the same key. It has 64 bits and
+  never wraps.
+- **The endpoint names the first** besides the root, so a meeting finds its thread with no
+  walk. `first_waiter` believes it only if the thread waits there in the way the endpoint
+  says, has nothing to its left, and is the root or to the left of the thread above it.
+- **A change of level** (`set_level`, the one place the level's word is written) takes a
+  thread that waits out of the tree before the word changes and puts it back after, with
+  the number it had. A key never changes inside the tree.
+- **In the model** nothing is kept: `first_waiter` looks through all threads for the
+  highest level and the earliest stamp. The comparison walks the kernel's tree in order,
+  every link up included, and it must be the model's order. One walk of its own keeps up
+  to seven threads at one endpoint while their levels change.
+
+## 4t. When a period starts, and what was run (2026-12-27; kernel spec §8.2 point 4, §8.3 points 10 and 11)
+
+- **When.** `thread::READY_AT` (139) is written by `requeue` as a thread joins a queue of
+  ready threads that was in none: moving to another core's queue or another level's leaves
+  it. `begins`, which a core calls as it takes the thread, starts the period there, or where
+  the last one ended if that was later, or now if it would be over. Nothing is done at the
+  moment the thread becomes ready but that one store.
+- **The end of the last period** stays in `sched::UNTIL` when the budget is filled
+  (`PERIOD_RUNS` says that none runs), and `Configure` keeps it. Without it a context filled
+  while its thread was ready on other time, its reserve, could start two periods too close.
+- **What was run.** `charge` adds to `sched::RAN` (15) before anything else, also for a
+  context whose budget was taken while the thread ran. `sched::EMPTIED` (48 bits of word 13)
+  counts in `wait_for_period`, which every way of being out of time goes through, and where a
+  budget ends with its period. A SchedContext's 16 words are all used now.
+- **`consumed`** goes through the cores, 64 at most, for those that count on the context. It also
+  says whether the context is the first or the second of a pair (kernel spec §8.4).
+- **In the model** the same, with `ready_at` set at the end of a call; every state of the
+  walk with budgets is asked that no period starts before the one before it has ended.
+
+## 4u. A second SchedContext (2026-12-28; kernel spec §8.4)
+
+- **Two words, none new.** The link is in `sched::RESERVE` (word 11), the header of the other:
+  a reserve is never one of a pair, and the kind of what the word names says which it is
+  (`Header::reserve`, `Header::second`; both ends are read). Two flags in `sched::TIMER` say
+  which is the first and which rests.
+- **The place.** The one that does not rest is bound, lent and on the timer as any SchedContext;
+  `trade` (`second.rs`) moves all that to the other: the holder's word, the Reply objects of the
+  lend, the depth, the level. No other code asks whether a context is one of two, but where it
+  is bound, unbound, configured, made a reserve or deleted.
+- **When.** `first_again` at every end of a wait, before `requeue`; `go_on` from `runs_out`, which
+  is where a budget ends; and where a held one is given more. A context that rests is on no
+  timer: its budget is filled when it is looked at, if its period has ended.
+- **No way back into itself.** `runs_out` calls `go_on`, which may have to fill the other: it
+  calls `filled`, the books of `fill` without what follows from them, or the calls would make a
+  circle. The check of the image's call graph found the circle as first written.
+- **The turn of a core** (kernel spec §8.3) is the pair's: a thread put off by a higher one goes
+  on with it, whichever of the two it has by then; a budget that ends ends the turn, and the
+  thread joins the tail.
+- **A core that waits in a call is not told** to set its timer: it sets it as it leaves. The
+  model said it was told, at a moment when the kernel did not run; both are without it now.
+- **One that joins a queue, changes level and leaves it in one step** was counted as having
+  joined twice, so an idle core could be told of a thread that was not there. `set_level` counts
+  it once.
+- **What a call waited** is two words of the core's block: `WAITS_FROM` (37), one more than the count
+  from which on the wait has yet to be counted, 0 for no wait, written as the record is posted and
+  cleared as it is retired; and `WAITED` (38), what is counted since `SINCE`. A count in the middle of a
+  wait (the core stops its thread there) moves the first on, so nothing is counted twice. `charge`
+  adds `WAITED` to the bound on what one overrun is owed (kernel spec §8.2, point 3a). `Corrupt`
+  is said for a wait that begins twice or ends without having begun, for a core that takes a
+  thread while it waits, and for more waited than the time that is counted with it.
+
+## 4v. Decision C-D9 (agreed with the reviewer, measured and kept 2026-12-30): the short path of a call and its answer
+
+**Why.** A switch between two cells costs 18 µs under KVM; 6 of them are the predictor barrier
+and what it leaves cold, and most of the rest is 46 KiB of kernel code met cold (hardware layer
+spec, §10zl). Doing the same steps faster no longer helps. The usual call takes almost none of
+the turns the general path is built for, so it gets a path that has none of them. This is the
+fast path of kernel spec §5.2.
+
+**What it is.** Two functions of the core, one for a `Call` and one for a `ReplyRecv`. Each has
+two parts. The first only reads: it answers "not this one" at the first thing that is not the
+usual case, and the trap goes on to the general path as if nothing had been asked. The second
+only writes, and can fail only as a fault of the kernel. There is no third state: a short path
+that has written has made the whole call.
+
+**Where it begins.** After what every trap is asked first: whether the counter stands, whether the
+address of the trap is one the program may trap from, whether the thread still runs. It replaces none of that.
+
+**The usual case**, all of it, or it is "not this one":
+
+1. Threads are queued by cores; the core has no record to wait for, its idle word is not set,
+   no other core's request is unanswered, and the thread it runs still runs there.
+2. The message is in registers: no capability is sent, no word beyond the registers; and the
+   call waits: its deadline is "for ever" or later than now. Slots it names for capabilities that
+   may come are free.
+3. The names are found in the thread's root CNode itself, with the rights the general path asks for.
+4. `Call`: a receiver waits alone in the endpoint's line, what it named still names that endpoint
+   and its Reply object, and the slots it named are free.
+   `ReplyRecv`: the Reply object holds a caller that waits for this answer;
+   the line of the endpoint has no caller in it, and no notification of the server's has anything.
+5. The thread that goes on has its time on this core (its own, or, for a server without any,
+   what the caller lends, also when that was lent to the caller), neither side is on a reserve,
+   has a second SchedContext or
+   is held at the end of a budget, and the budget of each that is counted has more left than was run.
+6. No thread is ready on this core at the level of the one that goes on, or above it. So the general
+   path would take that thread next, and no fairness is given up.
+7. Neither thread is being stopped or moved. (A revoke of its own that the thread has not finished
+   is given up, as every wait gives it up.) The endpoint, the Reply object and the address space the core goes to are live, none is being taken back or
+   destroyed, and none is held by a record.
+8. The general path would write nothing into a message buffer for this message.
+
+**What it keeps.** Every header, slot and link it uses is proven as the general path proves it,
+and memory is reached through `Mem` alone. No rule of the kernel is checked less; there are only
+fewer questions, because each answer but one leaves the path. A number out of a register reaches a
+table through the same function as on the general path, the one that cuts it (hardware layer spec,
+§3, C-SP-1): the first part reads before anything is decided, on every call.
+
+**How it is checked.** The claim is one sentence: *where the short path answers, all of the
+kernel's memory, every register it writes and everything it tells the hardware are, word for word,
+what the general path would have made of the same state.* That is tested as it is said:
+
+- In the lockstep, every `Call` and `ReplyRecv` of every walk is made twice from copies of the same
+  state, with the short path and without it, and the two memories are compared whole. The
+  model is compared with the result as before. A walk fails that never took the short path, and
+  one that never declined for each of the conditions above.
+- In that comparison the clock moves on at each time it is read, so a path that reads it once more or
+  at another moment differs; and what the hardware is told is compared in its order.
+  Eighteen forms are counted apart (a reserve on another core, a deadline another core keeps, lent time, time lent on, a listener, a reserve, a deadline
+  set and one ended, named slots, a revoke given up, budgets, levels), and each must be met.
+  One difference is let through: where another core's timer was late before the entry, and
+  that core has been asked already, the general path asks it again at every entry and the short
+  path does not.
+- **Where the walks are blind.** These are reached by directed tests only, so a change to one of them needs its test
+  looked at, not a longer walk: for whom the server works and that it answered, read back from the thread after the short
+  path (`the_short_path_says_for_whom_and_whether_it_was_answered`), and the three named next.
+- What the walks do not come to has tests of its own (`the_short_path_sees_what_changed_since_the_receive`,
+  `a_short_answer_takes_the_deadlines_of_the_lenders_along`,
+  `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with`), and at every short call
+  the same registers are tried from an address outside the trap page.
+- **Other cores** (review finding C-FW-4). The long walks never came to a call after which another core has
+  to be told. `the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores` is for that: the pair, the
+  server's reserve or its own time, and a third thread that waits, begin on every choice of three cores;
+  the caller's time, the reserve and the deadlines move. Each trap is compared as above, so in every core's
+  timer, queue and count, and in whom the kernel tells.
+  What the short path does to another core is little, and the steps are functions both paths call:
+  it says on which core the server's deadline is (`timer_stays`), ends the other's deadline wherever that is kept
+  (`timer_end`), brings the lenders' deadlines here (`lenders_follow`) and tells the core that keeps the
+  server's next one (`tell_keeper`, by the same question as the general path's look at all cores). It wakes
+  nobody elsewhere: it asks that the time and the registers of the thread it goes on with are not on another core.
+  Each of the six is taken out of the short path alone, and a test notices: this walk the first,
+  the second, the fourth and the question for the time, `a_short_answer_takes_the_deadlines_of_the_lenders_along` the
+  lenders', `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with` the registers.
+- The first part is given memory that cannot be written (`&self`), so "not this one" has changed
+  nothing by its type. That a store in it does not compile is one of the plants.
+- Each condition and each store is taken out in turn (103 plants), and a test must notice. 90 are
+  noticed. The depth limit is noticed by the kernel's `lending_ends_at_the_depth_limit_in_the_kernel`, a revoke
+  that is not given up by the walk (its form "a revoke given up").
+- Of the other 13, ten ask what the other rules of the kernel keep true already: whoever makes a
+  trap waits for nothing and has its registers on this core, a line has no thread above its only
+  one, what a Reply object holds is a thread that waits by it and has no time if that is lent, a
+  reserve rests while its server is on lent time. They stay, and each that fails answers `Odd`: every walk
+  that makes calls as traps fails at one `Odd`, so a change elsewhere that ends such a rule is found, and
+  the test image counts them ("the kernel's own"). Two more: that threads are queued by cores, which only a
+  test's kernel does not do; and the address space of a caller that another core changed, which the
+  question for its trap page finds as well. The last was the store that said on which core a lender's
+  deadline stays: the deadline is put on this core a few lines later for every lender, so it is gone (2026-12-30).
+- That a pair which only calls and answers is stopped at the end of its budget (review finding C-D9-2)
+  has a test: `a_pair_that_only_takes_the_short_path_is_stopped_at_the_end_of_its_budget`. The short path sets the
+  timer of its own core at every call, for the earliest of the core's deadlines and the end of what
+  the next thread has left, and does not begin with a budget that is used up. What it leaves out is only
+  the second word to **another** core whose timer was late already.
+- The image's boot test runs with the short path; a build without it runs the same tests.
+- How often each condition sent a call away is counted, and the test image prints it: that says
+  whether the case is drawn too narrowly for real programs.
+- This is a test and not a proof. If the Verus proofs reach this code, what is owed is: the short path
+  refines the general one.
+
+**What was drawn too narrowly at first.** As agreed, the case had no deadline, no named slot, no time lent
+twice and no revoke in progress. In the cells' boot test not one call of 51,200 was such: a
+server names slots for what may come, the memory manager leaves revokes for later, a
+service's own call lends on what was lent to it. With those four taken in, 46,900 of them (92%) go by the short
+path. The counts per condition, which the reviewer asked for, are what showed it.
+
+**What it counts to** (the host's rig, optimised for speed, a client and a server that call and
+answer, both ways): 94,800 instructions a round, against 227,400 on the general path; code met, with
+the rig's own, 944 cache lines against 1,484. The short path's own functions are 14.8 KB. A call of the kernel's
+own never asks for it: its time limit is nought, and that is seen before a name is read.
+
+**When it stays.** It is a second way to do one thing, which is a cost for good. It stays only if
+it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
+without it, as C-D8 was, and its code is counted beside it (bytes, and cache lines met), so the reason
+is seen and not only the time. Otherwise it is dropped and the measurement kept.
+
+**It stays** (2026-12-30, 828df6a11 under KVM on a Ryzen 9 9900X, 4.4 GHz, one guest at a time, load 1 to 2.5; the cells' boot test
+eight times, with it and without it in turn; the kernel proper's part of a trap that goes on to another thread, means of the boots):
+
+| trap | general path | with the short path | |
+|---|---|---|---|
+| a `Call` | 90,352 counts, 20.5 µs | 49,942, 11.4 µs | 45% off |
+| a `ReplyRecv` | 87,864, 20.0 µs | 50,618, 11.5 µs | 42% off |
+| all that go on to another thread | 89,081, 20.2 µs | 50,282, 11.4 µs | 44% off |
+
+The boots of one kind lie within 1.5% of each other. In the boots with it 1.4 million calls and as many answers went by it, and the ones it sent
+away were mostly for a message that is not in registers. In the same minute the programs made 1.6 times as many switches. The test for a
+cut call failed in all eight, with it and without it: its cut comes after fewer counts than one switch takes on this processor, which is the test's.
+
+## 4x. Who pays for a call that was cut (2026-12-29; kernel spec §6.2e)
+
+- **Words.** `thread::CUT_FOR` (140, 141): the context a server goes on for on its reserve, by address and stamp. `sched::CUT_LEFT` (bits 48 to 63 of `TIMER`): how much more reserves may
+  charge that context, in parts of its budget (`cut_unit`: the budget over 2^16, and one). The core's block has `COUNT_CUT` (39, 40): the mark as the core last counted.
+- **Set** by `unlend` with `cut`, which `leave_place` tells from two things: the Reply object still names who took the caller (`TAKER`: an answer has cleared it first), and capabilities still name the Reply object.
+  `cut_off` marks one server and adds its bound to `CUT_LEFT`.
+- **Cleared** in `recv_until` where it comes to wait, meets a caller (or takes that caller's mark over, both on reserves) or is told of bits (`hears_bits`); with the reserve; and by `owes_for_cut` when the bound is used up.
+- **Charged** by `charge_core` after the reserve was, from `COUNT_CUT`: `OWES` and `RAN` of the context, nothing else. `counts_cut` writes `COUNT_CUT` as a core takes a thread and after each
+  count; `cut_owner` is what it should be, which the sweep asks too.
+- **`begins`** takes what is owed off a budget that starts as a period went by, at most half of it.
+- The work of a cut grows by a few words for each of the eight servers a context can be lent through at most.
+
+## 4y. For whom a thread works (2026-12-29; kernel spec §4.3c)
+
+- **Words.** `thread::CALLED_BY` (142) and `thread::WORKS_FOR` (143), in the thread, and `thread::TOOK` (144): the birth stamp of the Reply object it took the message with, `ANSWERED` once that caller was answered (`was_answered`, by the thread that object names as its taker); the number of a SchedContext in word 5 of its header, since its body is full: it is
+  under the header's check, and the header is cleared when the object is made. The two of a pair have the same (rule `Pair` of the sweep).
+- **Written** at the three places where a thread takes a message (`call_as` with a receiver that waits, `recv_until` with a caller that waits, `send_now`), by `takes_from` with the badge and
+  `makes_for(maker)`. That is asked before the meeting lends anything: after it the maker has no time of its own.
+- **Cleared** where `recv_until` comes to wait and in `hears_bits`, beside `CUT_FOR`.
+- **The short path** (§4v) does the same three things at its meeting, its answer and its wait: `the_short_path_says_for_whom_and_whether_it_was_answered`.
+
+## 4w. The sweep of the checking build (C-D10)
+
+Kernel spec §11 has a build that checks its own state. A call finds a damaged link only where it
+passes, and the comparison with the model runs on a host, over an array. The sweep asks of the whole
+state whether it is whole.
+
+- **What it is:** `Kernel::sweep(&self, boot, count) -> Result<Swept, Broken>`, in `core/src/sweep.rs`
+  and the files below it, there with the feature `checking` only. It takes the kernel by shared
+  reference, so it repairs and changes nothing, needs no memory of its own and does not recurse. It
+  is one walk in one hold of the lock: nothing to resume, no cursor that a call could pull a slot out
+  from under. What it finds is a rule and the header or slot at which the rule does not hold.
+- **The walk** begins at the memory and not at a capability: in each untyped object the headers lie in
+  the order in which they were made, so every object is found whether or not anything leads to it,
+  and one that nothing accounts for is a leak.
+- **Counts that belong to the whole** (capabilities, revokes, holds, writers, runners, entries, tables,
+  devices) need one more walk for each object. A caller asks for them of all, or of the object
+  the walk comes to as number `n`, and so comes round to all with one more walk each time.
+- **What it does not show:** that the state is the *right* one, only that it is whole. That is the
+  model's part.
+
+What it asks, by the names in `Rule`:
+
+| rule | what holds |
+|---|---|
+| `Reads` | Everything read along the way verifies. |
+| `Header` | A header's place holds a header or nothing, and the header, read a second way, says the same and nothing its kind can't. |
+| `Place` | An object lies where the sizes of those made before it put it, in the part of its untyped object that was handed out. |
+| `Marks` | The marks of an untyped object leave room for each other. |
+| `Children` | An untyped object counts what was made from it. |
+| `Leak` | Each object is accounted for: a capability, a record, a destruction, or something made from it. |
+| `Slot` | An empty slot is empty, and a slot holds what its place may. |
+| `Row` | The rows of the derivation tree link both ways, and every capability is in one. |
+| `Derived` | A capability gives no more than the one above it. |
+| `Stamp` | Birth stamps lie in the past, a child's behind its parent's, and depth grows downwards. |
+| `Zombie` | A zombie and the object that is being destroyed name each other, and every member of a destruction is on a list. |
+| `Revoke` | A revoke, its slot and its thread name each other. |
+| `Frame` | No frame can be written and run, and a sealed one not written. |
+| `Mapping` | A mapping is one its capability allows, and the table says it. |
+| `Ticket` | A ticket is for a sealed frame. |
+| `Wait` | A thread that waits is one that may, where it says it does. |
+| `Line` | The queue at an endpoint is a tree in order. |
+| `Ready` | A thread that can run is run or in its core's queue, and the queues link both ways. |
+| `Timer` | Each core's tree of deadlines holds those that have one. |
+| `Blank` | What an object's kind or state gives no meaning to is zero, and a page table has no entry that nothing put there. |
+| `Level` | A level is that of the time it comes from. |
+| `Budget` | A budget's words agree, and no more is owed, or owed by nobody, than was run. |
+| `Pair` | A reserve and its thread, and a pair of contexts. |
+| `Lent` | Lent time and the Reply objects it went through. |
+| `Core` | What a core says it runs, what its record names, and its handlers, are there. |
+| `Counts` | The counts of one object, or of all: capabilities, revokes, holds, writers, runners, entries, tables, devices. |
+
+**How the sweep itself is checked.** The comparison with the model runs it after every step of its
+random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by_the_sweep` changes
+one bit of one word after each step of six of those walks, several hundred thousand times, sweeps, and puts the
+word back. Where a header or a slot has a check over its words, half of the changes come with a check
+that goes with them, so that only the rest of the state can tell. Each rule must be the one that
+notices something. A bit of which half the changes go unnoticed must be in the list
+below, and so must enough of a word that of the rest no more than one change in twenty does; each row must be
+missed at times. The test has the same list, and another test compares this section with both. The list goes by
+bits because it went by words at first: a flag beside a number was then as unjudged as the number, and
+nobody saw it (the review asked for each counter and flag; a dozen were none that nothing else says).
+
+**The sweep's own reading.** A helper that reads a header wrongly does so in the kernel and in a sweep that asks it. So the
+sweep reads the header a second time (`sweep/view.rs`), by the numbers of its layout (§2) written out and
+not by the fields of `layout.rs`, and compares: kind, size, address, parent, marks and counts. It has its own table of the
+sizes each kind can have. And it places every object by its own arithmetic: at the first multiple of its size
+behind the end of the one made before it, if that is there, and with the last one's end the mark of what was
+handed out. The comparison with the model holds the same helpers against the model's objects after every step.
+
+| what it can't judge | words | bits | of |
+|---|---|---|---|
+| a stamp may be any of the past | 2 | all | untyped header, cnode header, frame header, table header, space header, thread header, context header, endpoint header, notification header, reply header, handler header, device header, domain header, other header |
+| where the memory of boot lies, how large it is and whether it is a device's | 0 | 0 to 57 | untyped header |
+| whether the memory of boot is a device's | 1 | 52 | untyped header |
+| how much was handed out, when the last object made is gone; how far the memory is clear | 4 | all | untyped header |
+| a seal is the owner's word | 1 | 56 | frame header |
+| the slot its destruction looks at next | 5 | 0 to 17 | cnode header |
+| which core its time is on is the owner's word | 4 | 53 to 58 | context header |
+| its number is the owner's word | 5 | all | context header |
+| which entries of its group's table are its own | 4 | 13 to 25 | handler header |
+| whether an interrupt came is the device's to say | 5 | 0 to 15 | handler header |
+| a table names what it was in when that has gone | 4 to 5 | all | table header |
+| rights may be fewer than those above | 0 | 58 to 61 | slot |
+| a badge is the owner's word | 1 | all | slot |
+| depth may be more than the row above and one | 6 | all | slot |
+| a stamp may be any between two others | 7 | all | slot |
+| the trap page is the hardware layer's | 0 to 2 | all | space |
+| the processor marks what it used | 0 | 5 to 6 | table entry, upper half |
+| how many ever joined | 18 | all | endpoint |
+| counts what was spent | 48 | all | handler |
+| bits a program has sent | 0 | all | notification |
+| which meeting it was, by number | 3 | all | reply |
+| the stamp of a thread that may be gone | 6 | all | reply |
+| what the owner set: a budget, a period | 0 to 1 | all | context |
+| what time has done to it: what is left, when it ends, what it owes and ran | 2 to 4, 12, 14 to 15 | all | context |
+| whether a period runs | 5 | 33 | context |
+| how many turns it owes, which is known only while it runs | 5 | 40 to 47 | context |
+| how much more it may be charged for calls cut from it | 5 | 48 to 63 | context |
+| counts nobody owes | 10 | 8 to 63 | context |
+| its level is one up to its most | 13 | 0 to 15 | context |
+| how often it was out of time | 13 | 16 to 63 | context |
+| started or not is the owner's word | 98 | 0 | thread |
+| what it waits with is read when it is met: names, gifts, the message | 102 to 115, 125 to 131 | all | thread |
+| until when it waits, and the order of two alike | 118 to 119 | all | thread |
+| the core it was on last | 120 | 24 to 29 | thread |
+| when it joined a queue | 124, 139 | all | thread |
+| counts faults, and what it has yet to be told | 132 | 0 to 31, 58 to 60 | thread |
+| its level is one up to its most | 135 | 0 to 15 | thread |
+| who called it, for whom and with what, which says nothing of anything else | 142 to 144 | all | thread |
+| place in a queue it may have left | 137 to 138 | all | thread |
+| who has yet to answer | 0 | all | core |
+| what the call that waits returns | 1 | all | core |
+| a number of the past | 2 | all | core |
+| a yes or a no | 3, 14, 34 | 0 | core |
+| counts and times of the clock | 13, 18, 21 to 23, 25 to 33, 37 to 38 | all | core |
+| where the next vector is looked for | 15 | all | core |
+| a vector's last handler may be gone | 0 to 1 | all | vector |
+| a vector may name a handler that is gone | 0 | all | no vector |
+
+Most of these say what a program or the clock put there, and any value is a state the kernel can be in;
+the model knows which. The words of a wait are read only when it is met. A stamp or a mark that is
+wrong by a little is a state that another order of calls could have made.
+
+**What no state says by itself.** Two things are asked beside the sweep:
+
+- *Counts that only grow* (a thread's faults, what ran on a context, how often it was out of time, what nobody
+  owes, an endpoint's joins, a Reply object's numbers, a handler's and a core's counts) are no less after a step of the random walks than
+  before it, for as long as their object is the same one. And what a context owes grows by no more than what was run on
+  it in that step, but where its budget is made smaller than what was used of it. A boot has no memory for the last values and does not ask.
+- *What a core has beside the memory* is compared with the block the kernel keeps for it: that the top table it has loaded
+  is the one of what it runs, and that its timer is set for the count written down, or fired after it (or just before, with its interrupt on the way: C-T-19)
+  (`Machine::agrees` in the hardware layer). Each core asks that of itself, under the lock, at every entry of an image that
+  sweeps. No other core has to stop for it: what a core holds without the lock is its own, and at an entry of its own it is
+  between two of them.
+
+But what it holds names objects that all share: the thread it runs, the address space and the top table it runs it in,
+and the thread whose registers it has loaded. The sweep asks for every core that each of these is there and that
+capabilities name it, or a record that this core has yet to answer (rule `Core`, `sweep_loaded`). And a record waits
+only once it is posted, never for its own core, and for the IOMMU only where it names something of a device. In the
+walks, wherever such an object is held by one record alone, the core is taken out of those the record waits for, and the
+sweep must say so; each of the four comes about.
+
+## 4z. Programs that run freely (2026-12-29)
+
+A walk that chooses a call and then looks for somebody to make it reaches only the states its author thought of asking for. Here programs run,
+and a program picks its next trap from its own state. There are two of these, one beside the model and one on the machine.
+
+**Beside the model** (`columen/lockstep/tests/lockstep/free.rs`). Three cores run programs. A maker builds a cell from memory of its own in 31
+steps, lets it run, and takes the memory back with one revoke, most often while another core runs the cell or a server runs on its time; then
+it builds the next one from the same memory. A server answers calls and is the cell's supervisor: it stops it, starts it, reads its registers and deletes it.
+A client calls with deadlines. The cell calls, serves, makes and unmakes objects of its own, faults, and makes another system's calls. Every program errs now and
+then. Between any two entries processors read memory, interrupts come late, and timers fire; budgets are small in two worlds of three. The model
+makes every step too, and the sweep (§4w) looks at everything after each.
+
+**On the machine** (`scripts/columen-cells-free.sh`). Five cells of one program (`columen/cells/probe/src/free.rs`) run on three cores under the root task
+(`columen/cells/root/src/free.rs`), on the kernel that sweeps its whole state every 64th entry. A cell makes any method the runtime has, on what it has or on
+what it has not; it gives and takes capabilities; a second thread of its own serves the others on their time. The root task answers, stops and moves cells, gives them
+other budgets, takes shared objects from all of them, and takes cells down and builds them again. What is asked: no sweep finds a fault, the machine never stops, every
+cell can be taken down whatever it did, and no slot or grant of it is left. There is no model beside it. What it has instead is the real entry code, address
+translation, timers and interrupts, and cores that run at the same moment.
+
+The machine's half found C-FW-2 on its first day: a program could stop the machine by a jump into the kernel's half. It runs on the kernel without the sweep too
+(`COLUMEN_FREE_KERNEL=test-cells`): a sweep takes 30 to 50 ms on the software machine, in which nobody else is in the kernel, and without it the same programs
+do some ten times as much in the same time. Three minutes with the sweep (software machine, 29 December 2026): 831 cells begun and all of them ended, 23,953 traps of
+theirs told of, 27 of 45 methods answered, 6,118 sweeps, all whole. Of three faults planted in the kernel two were seen by the sweep within 40 s (time taken back that stays bound; a revoke that does
+not tell the core that runs what it took); a stop that goes by a record already answered was not, it changes no state the sweep judges, and the walk beside the model finds it.
+
+**Levels and pairs (the reviewer's first condition).** In half of the worlds beside the model every thread has a level, and the server is a scheduler as well: it gives the time of the cell, of the
+client and of itself a level and a most, sets the level of a thread on the authority of another, and links a second budget to one of these times and cuts it again. The cell sets its own level within
+its most. Every call then lends time from one level to another, now and then the time of a pair. On the machine the root task gives cells levels below its own and moves one second budget from cell to cell.
+
+**By chance alone (its second).** In a quarter of the worlds the cell and the client make any method on anything they can name, with arguments of any kind and any number. Before many traps of all
+worlds goes one that is wrong on purpose, with random words for its header, address and arguments (`World::probe`), and a trap with a number that is none carries any such number, those included that are a trap's but for one bit.
+On the machine a cell makes traps of which no word comes from a list: trap numbers, addresses, headers and arguments of every size.
+
+**At every entry (its third).** The checking kernel asks before the work of each entry whether any core runs a thread that may not run there and that the core was not told of (`Kernel::sweep_runs`); the whole sweep
+comes at one entry in 64, and by then the core may have come in by itself. Both read the records on their own: the kernel's own reading, `told_to_stop`, was believed before, and so a fault in it was not seen.
+
+With all three, three minutes on the machine (29 December 2026, the seventh seed): 719 cells begun and all ended, 18,731 traps told of and 561 of them by chance alone, 2,306 levels given, 750 pairs linked, 5,315 sweeps, all whole.
+
+**Under KVM** (2026-12-30) the same programs do about a hundred times as much in a minute. The third boot found C-SC-21, a deleted thread that a budget went on naming; with that fixed 32 boots had no finding of the kernel's checks. Two of them did not end, because the root task had the lowest level
+and a cell that never waits kept the core from it: the root task is above the cells now (`levels::ROOT`). The kernel that sweeps says of a run of more than 90 s what each core and the root task do. `COLUMEN_FREE_WITHOUT` leaves methods out of the cells' lists, to see what a run is without them. With both changes 19 boots passed, of 19.
+
+**What neither does:** devices and DMA. They come with the device manager.
+
+## 4za. A range of I/O ports (2026-12-30; kernel spec §7.4)
+
+`core/src/ports.rs`. The object is a header like the other control objects' (`Boot::io_ports`), with the slot below the published page's
+(`Boot::io_ports_index`). What is new is its badge: the one the kernel reads, and the one that can be set again.
+
+- **Where a badge is set.** `derivable` is the one place where a capability gets a badge, for `Copy`, `CopyOwner`, `Mint`, the capabilities of a message and the copies the kernel keeps in a
+  thread or a handler. It asks `may_badge`: for ports, both badges must be ranges and the new one inside the old; for an endpoint or a notification the old one must be nought; nothing else has a
+  badge. `Move` carries the badge with the slot.
+- **What an access asks** (`may_reach_ports`): the kind, the right (read or write), the width, and every port touched inside the range. The sum of port and width is made in 32 bits and one past the last
+  port is refused, so nothing wraps.
+- **The model** (`model/src/ports.rs`) reads and compares ranges by its own code. Its invariant is that every capability to the ports has a range and that a capability's range is
+  inside that of the one it was made from; it is asked after every step. The sweep asks the same of the kernel's own slots (`badge_stands`, `badge_follows`).
+- **Tests.** `no_call_that_makes_a_capability_widens_a_range` tries each call that makes one (the reviewer's request); the walk `a_range_of_ports_is_narrowed_and_reached_alike_in_both` makes about 24,000 calls
+  on ranges beside, across and inside one another at the first port, the last and in between.
+
+## 4zb. A handler for what the IOMMU refuses (2026-12-30; kernel spec §7.5)
+
+`core/src/irq.rs`. `IRQControl.IssueHandler` with index `REFUSED` (64, one past the table), a count of one and core 0 makes a handler that has no vector
+(`NO_VECTOR`). Everything else about it is a handler's: the two capabilities of its own, `Ack`, the storm rule, what a revoke does.
+
+- **Its name is kept beside its group's.** Two words more for each group, after the one that says which domain it was told: the handler's address and birth stamp (`hears`).
+  Set when the handler is issued, cleared in the same step that unbinds it. One group, one such handler: the second is `AlreadyBound`.
+- **`Kernel::refused(core, groups)`** is the arrival. The hardware layer has read the logs and says which groups; for each, in one hold of the lock, the handler is looked up by address and
+  stamp and is signalled, counted or switched off as by an interrupt of a device. Whose the refusal is is asked then: a handler that went before that hears nothing, and a group with none is nobody's.
+- **On and off** go by `Hardware::irq_set` as for a table's entries, with the handler's own words. `irq_forget` has nothing to do for one: no unit keeps an entry for it.
+- **The model** has the same place (`irq::REFUSED`) and the step `JoinStep::Refused`, for any set of groups at once. The lockstep walk of interrupts issues such handlers among the others
+  and has the IOMMU speak on any core; after every step the set of groups whose refusals are to be said is the model's. The sweep asks that each name leads to a live handler of that group and that place, and that each such handler is named.
 
 ## 5. Order of building
 

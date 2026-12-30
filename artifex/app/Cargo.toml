@@ -25,6 +25,11 @@ portcullis-ipc = { path = "../../portcullis/portcullis-ipc" }
 # Previews: the system's image decoder, never a decoder in Artifex.
 atrium-assets = { path = "../../sdk/atrium-assets" }
 atrium-worker = { path = "../../sdk/atrium-worker" }
+# The Level view: a game's level through the game's own renderer, in the
+# system's scene worker (ludus.md §9.38).
+ludus = { path = "../../ludus" }
+ludus-edit = { path = "../../ludus-edit" }
+ludus-level = { path = "../../ludus-level" }
 serde_json = "1"
 toml = "0.8"
 libc = "0.2"

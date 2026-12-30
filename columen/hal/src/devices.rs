@@ -16,7 +16,7 @@
 use crate::acpi::{self, ConfigSpaces, IoApic, Iommus, MAX_IOMMUS, MAX_IO_APICS, MAX_SEGMENTS};
 use crate::ioapic;
 use crate::paging::PAGE;
-use crate::pci::Config;
+use crate::pci::{self, Config};
 
 /// One access to registers at a physical address. Made by the code
 /// that touches hardware, through the device region; called by
@@ -165,6 +165,25 @@ fn within((base, long): (u64, u64), at: u64, bytes: u64) -> bool {
             .is_some_and(|(end, last)| end <= last)
 }
 
+/// The capability of a PCI function to interrupt by a message, as far
+/// as a unit's own is set (PCI Local Bus Specification 3.0, 6.8.1).
+mod message {
+    /// Its number in the list.
+    pub const ID: u16 = 0x05;
+    pub const CONTROL: u64 = 2;
+    pub const ADDRESS: u64 = 4;
+    pub const VALUE: u64 = 8;
+    /// The upper half of the address, in the wide form.
+    pub const ABOVE: u64 = 8;
+    pub const WIDE_VALUE: u64 = 12;
+    pub const ON: u16 = 1 << 0;
+    /// How many messages are used, as a power of two.
+    pub const MANY: u16 = 0b111 << 4;
+    pub const WIDE: u16 = 1 << 7;
+    /// Where the processors' interrupt controllers take messages.
+    pub const CONTROLLERS: u32 = 0xfee0_0000;
+}
+
 /// The one way to a device's registers.
 #[derive(Clone, Debug)]
 pub struct Reach<R> {
@@ -223,6 +242,57 @@ impl<R: Raw> Reach<R> {
                 false
             }
         }
+    }
+
+    /// Have the unit send its own interrupt as `vector` to the
+    /// processor whose controller has the number `to`: the address and
+    /// the value go into the message capability of the unit's own PCI
+    /// function, one message, and it is switched on, as is the
+    /// function's right to write memory, which is how it sends one.
+    /// Nothing else of such a function is ever written, and this
+    /// before the unit is on. `false` if
+    /// the function has no such capability or is not to be reached, or
+    /// the message does not read back as written.
+    pub fn set_message(&mut self, unit: u64, to: u8, vector: u8) -> bool {
+        let place = self.driven.units().iter().position(|base| *base == unit);
+        let page = place.and_then(|n| self.driven.own.get(n)).copied();
+        let made = page.filter(|page| *page != u64::MAX).and_then(|page| {
+            let at = pci::capability(&*self, page, message::ID)?;
+            let inside = |at: u64, o: u64| at.checked_add(o).filter(|a| self.driven.own(*a));
+            let word = |o: u64| inside(at, o);
+            let (control, address) = (word(message::CONTROL)?, word(message::ADDRESS)?);
+            let was = self.config_at(control, 2).map(|c| self.raw.read16(c))?;
+            // With the wide form the value comes after a second word of
+            // the address, which is nought: the message goes to the
+            // first 4 GiB, where the controllers are.
+            let wide = was & message::WIDE != 0;
+            let value = word(if wide {
+                message::WIDE_VALUE
+            } else {
+                message::VALUE
+            })?;
+            let above = word(message::ABOVE)?;
+            let there = message::CONTROLLERS | u32::from(to) << 12;
+            // A message is a write of the function's own, which takes
+            // its bit for those as any function's does.
+            let command = inside(page, pci::offset::COMMAND)?;
+            let may = self.config_at(command, 2).map(|c| self.raw.read16(c))?;
+            self.raw.write16(command, may | pci::command::MASTER);
+            let off = was & !(message::ON | message::MANY);
+            self.raw.write16(control, off);
+            self.raw.write32(address, there);
+            if wide {
+                self.raw.write32(above, 0);
+            }
+            self.raw.write16(value, u16::from(vector));
+            self.raw.write16(control, off | message::ON);
+            let reads = self.raw.read16(command) & pci::command::MASTER != 0
+                && self.raw.read32(address) == there
+                && self.raw.read16(value) == u16::from(vector)
+                && self.raw.read16(control) & (message::ON | message::MANY) == message::ON;
+            reads.then_some(())
+        });
+        made.is_some()
     }
 
     fn pin_at(&self, controller: u64, index: u32) -> Option<(u64, u64)> {
@@ -390,6 +460,59 @@ mod tests {
         let spaces = one_space(ECAM, 0, 3);
         let iommus = iommus_with_unit_at(UNIT, 0, 2);
         Driven::of(Some(&spaces), Some(&iommus))
+    }
+
+    /// All that is written of a unit's own function: it may write
+    /// memory, and its message goes to one processor at one vector and
+    /// is switched on last.
+    #[test]
+    fn a_units_own_message_is_set_in_either_form_and_nothing_else_of_its_function() {
+        // The wide form, and the narrow; eight messages asked for.
+        for (control, value, upper) in [(0x00b6u16, 0x6cu64, true), (0x0036, 0x68, false)] {
+            let fake = Fake::default();
+            {
+                let mut b = fake.bytes.borrow_mut();
+                for o in 0..0x100 {
+                    b.insert(OWN + o, 0);
+                }
+                // A list, with something else before what is sought.
+                b.insert(OWN + 0x04, 0x02);
+                b.insert(OWN + 0x05, 0x04);
+                b.insert(OWN + 0x06, 0x10);
+                b.insert(OWN + 0x34, 0x40);
+                b.insert(OWN + 0x40, 0x0f);
+                b.insert(OWN + 0x41, 0x60);
+                b.insert(OWN + 0x60, 0x05);
+                b.insert(OWN + 0x62, control.to_le_bytes()[0]);
+                b.insert(OWN + 0x68, 0xee);
+            }
+            let mut reach = Reach::new(&fake, driven());
+            assert!(reach.set_message(UNIT, 7, 0xb0));
+            assert_eq!(reach.read32(OWN + 0x64), Some(0xfee0_7000));
+            assert_eq!(reach.read16(OWN + value), Some(0xb0));
+            if upper {
+                assert_eq!(reach.read32(OWN + 0x68), Some(0));
+            }
+            let on = (control & !0x70) | 1;
+            assert_eq!(reach.read16(OWN + 0x62), Some(on));
+            assert_eq!(reach.read16(OWN + 0x04), Some(0x0406));
+            let made = fake.made.borrow();
+            let wrote: Vec<_> = made.iter().filter(|m| m.0 == 'w').map(|m| m.1).collect();
+            // The function may make its writes, and nothing else of
+            // its command register changes.
+            assert_eq!(wrote.first(), Some(&(OWN + 0x04)));
+            assert_eq!(wrote.last(), Some(&(OWN + 0x62)));
+            let rest = wrote.get(1..).unwrap();
+            assert!(rest.iter().all(|at| (OWN + 0x62..OWN + 0x70).contains(at)));
+            assert_eq!(reach.refused(), 0);
+        }
+        // A unit of no list, one with no such capability, and one that
+        // does not take what is written.
+        let fake = Fake::default();
+        let mut reach = Reach::new(&fake, driven());
+        assert!(!reach.set_message(UNIT + 0x1000, 7, 0xb0));
+        assert!(!reach.set_message(UNIT, 7, 0xb0));
+        assert!(fake.made.borrow().iter().all(|m| m.0 == 'r'));
     }
 
     /// The list is the units' registers and configuration space as

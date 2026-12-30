@@ -24,6 +24,7 @@
 //!   forum-ctl status-pick APP I   pick entry I of APP's bar menu
 //!   forum-ctl status-press APP ID press button ID of APP's bar panel
 //!   forum-ctl app-menu            show the focused app's top-bar menus
+//!   forum-ctl app-menu-pick APP M I  pick entry I of APP's top-bar menu M
 //!   forum-ctl game-mode [on|off|status] toggle, set, or query Game Mode
 
 use forum_ctl::{default_socket_path, encode, read_frame, request, status_socket_path, write_frame, AppMenuSection, DockMode, GameModeCommand, Intent, Reply, StatusEntry, ToStatus};
@@ -32,7 +33,7 @@ fn usage() -> ! {
     eprintln!("usage: forum-ctl surfaces | focus ID | modes | mode WxH[@Hz] | outputs \
                | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance [light|dark] | dock-size [8|10|12|15] | dock-mode [auto|always] | dock-reveal on|off | mirror A B|off \
                | zoom | span A [B..] [gap PX | bezel MM] | spans | span-app APP on|off \
-               | pads | take-back [ID] | status | status-pick APP I | status-press APP ID | app-menu | demo-app-menu NAME | game-mode [on|off|status]");
+               | pads | take-back [ID] | status | status-pick APP I | status-press APP ID | app-menu | app-menu-pick APP M I | demo-app-menu NAME | game-mode [on|off|status]");
     std::process::exit(2)
 }
 
@@ -150,6 +151,11 @@ fn main() {
         ["take-back"] => Intent::TakeBackPad { device_id: 0 },
         ["take-back", id] => Intent::TakeBackPad { device_id: id.parse().ok().filter(|&d| d != 0).unwrap_or_else(|| usage()) },
         ["app-menu"] => Intent::GetAppMenu,
+        ["app-menu-pick", app, m, i] => Intent::PickAppMenu {
+            app_id: app.to_string(),
+            menu: m.parse().unwrap_or_else(|_| usage()),
+            index: i.parse().unwrap_or_else(|_| usage()),
+        },
         ["game-mode"] => Intent::GameMode { action: GameModeCommand::Toggle },
         ["game-mode", "on"] => Intent::GameMode { action: GameModeCommand::On },
         ["game-mode", "off"] => Intent::GameMode { action: GameModeCommand::Off },

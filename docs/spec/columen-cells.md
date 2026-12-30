@@ -35,8 +35,8 @@ Checked in the tree:
 - A program reaches the kernel only by a `call` into its trap page, which holds
   `syscall; ret` at offset 0 (`columen_hal::syscall::TRAP_PAGE_CODE`).
 - Methods without an argument row answer `Unsupported` (`columen_abi::arguments`):
-  among them `MapBatch`, `Thread.Configure`, `SetTimeoutEndpoint`, `SetPriority`,
-  `SchedContext.Consumed` and `YieldTo`. Nothing in slices 1 and 2 needs them.
+  among them `MapBatch`, `Thread.Configure`, `SetTimeoutEndpoint` and
+  `SchedContext.YieldTo`. Nothing in slices 1 and 2 needs them.
 - An ordinary kernel gives a program no way to say anything: the `SAY` trap exists only
   in a test image's kernel (`columen_abi::test_image`), and x86 serial ports are I/O
   ports, for which there is no object.
@@ -243,7 +243,9 @@ derivation tree is the authority.
 ### 4.4 Faults of last resort
 
 Every thread the root task starts reports its faults at one endpoint of the root
-task's, through a capability minted with a badge that names the cell. The loop
+task's, through a capability minted with a badge that names the cell. The thread itself holds a
+copy of it (`Thread.SetFaultEndpoint`), so nothing the cell does to the one in its own
+CNode, which it calls the root task with, stops or redirects its reports. The loop
 receives a fault report (kernel §4.3a), records it, suspends the thread and leaves it
 suspended: the first policy is "stop and say", and restart policy belongs to the
 supervisor. A fault of the root task's own thread stops the machine (kernel §4.3);
@@ -394,7 +396,8 @@ with slice 3. So the order is:
    interface). Design note: [columen-memory-manager.md](columen-memory-manager.md).
 4. The loader cell, which gets its memory from the memory manager. Design note:
    [columen-loader.md](columen-loader.md).
-5. The first service cells.
+5. The first service cells, beginning with the scheduler (Shankar, 2026-12-27). Design note:
+   [columen-scheduler.md](columen-scheduler.md).
 
 The root task then never hands memory to an ordinary cell itself, and §4.1's
 "for now" shrinks to starting the memory manager and the loader.
@@ -546,6 +549,6 @@ With `test-kernel` it starts the second thread and makes the tour of §12.3.
 - **Memory given back is not free again in the root task's block.** The kernel lets a
   block begin again only when nothing made from it is left. That accounting is the
   memory manager's.
-- `Thread.SetPriority` and the time-out endpoint are not laid out in the ABI, so
+- The time-out endpoint is not laid out in the ABI (`Thread.SetPriority` is, since 2026-12-27, and nothing here sets a level yet), so
   neither is offered.
 - Not run under KVM.

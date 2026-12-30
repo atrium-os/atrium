@@ -241,6 +241,13 @@ human. The new surface arrives at Fresco; forum-wm places it by role. The dock h
 no special capability — launching is a request to the TCB, authorized by the user's
 grants, exactly like everywhere else.
 
+### 6.0 The window manager's sockets and settings (2026-12-28)
+
+`forum-ctl`, `forum-status`, `forum-capture` and `display-settings` are bound by portcullisd when it launches the
+window manager ([ostiarius-privsep.md](ostiarius-privsep.md) §2.1), because its jail's user can't make files in
+those folders. Started by hand, `forum-wm` still binds them itself. Its display and dock settings are in the
+component's own state folder (`$ATRIUM_STATE_DIR`), else in `/var/db/atrium/<user>/`.
+
 ### 6.1 The Applications view (built 2026-11-14)
 
 Shankar (2026-11-14): apps are found in Forum, as a grid of every installed app,

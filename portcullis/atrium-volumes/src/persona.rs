@@ -14,7 +14,9 @@
 //!   the old copy is deleted. An interrupted move finishes next time.
 //!   Before the old copy goes, a scrub of its volume is queued, and it
 //!   runs once the folders are handed out (scrub.rs, E4.7): deleting
-//!   leaves the old bytes on disk until something overwrites them.
+//!   leaves the old bytes on disk until something overwrites them. An
+//!   empty folder has nothing to scrub, so a new person's first sign-in
+//!   doesn't write the disk full.
 //! - A folder that was in the group and isn't any more, or is in another
 //!   group, or whose record doesn't verify, is refused (§5.4 expected
 //!   groups): portcullisd doesn't hand it out.
@@ -323,6 +325,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         }
         let mut moved = Vec::new();
         let mut waiting = Vec::new();
+        let mut scrub = false;
         for f in &folders {
             let fs_ = f.display().to_string();
             let expected = e.folders.contains(&fs_);
@@ -402,9 +405,15 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                     return error(format!("moving {} into {}: {err}", p.display(), f.display()));
                 }
                 // Queued before the delete, so a crash in between still
-                // gets its scrub.
-                if let Err(err) = self.scrub.want(&probe) {
-                    return error(format!("queueing a scrub of {}: {err}", probe.display()));
+                // gets its scrub. An empty folder leaves nothing behind to
+                // scrub, and a scrub writes the volume's whole free space.
+                if !empty_dir(&p) {
+                    if let Err(err) = self.scrub.want(&probe) {
+                        return error(format!("queueing a scrub of {}: {err}", probe.display()));
+                    }
+                    scrub = true;
+                } else {
+                    info!("persona folders: {} was empty: no scrub", p.display());
                 }
                 if let Err(err) = fs::remove_dir_all(&p) {
                     return error(format!("{}: {err}", p.display()));
@@ -413,7 +422,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                 moved.push(fs_);
             }
         }
-        if !moved.is_empty() {
+        if scrub {
             self.scrub.kick();
         }
         Response::FoldersReady { encrypted: true, moved, waiting, restore_pending: e.restore_pending }
@@ -1219,6 +1228,24 @@ mod tests {
         assert_eq!(t.fake.0.borrow().kicks, 1);
         // Nothing moves twice, and nothing more is scrubbed.
         assert_eq!(ready(&run(&mut t, &r)), (true, vec![]));
+        assert_eq!(t.fake.0.borrow().kicks, 1);
+    }
+
+    #[test]
+    fn an_empty_folder_moves_in_without_a_scrub() {
+        let mut t = setup();
+        let docs = t.home.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        let r = req(&t, "personal");
+        assert_eq!(ready(&run(&mut t, &r)), (true, vec![docs.display().to_string()]));
+        assert!(!parked(&docs).exists());
+        assert_eq!(t.fake.0.borrow().scrubs, vec![]);
+        assert_eq!(t.fake.0.borrow().kicks, 0);
+        // A folder with only a name in it does need one.
+        let mut t = setup();
+        fs::create_dir_all(t.home.join("Documents/a name")).unwrap();
+        let r = req(&t, "personal");
+        ready(&run(&mut t, &r));
         assert_eq!(t.fake.0.borrow().kicks, 1);
     }
 

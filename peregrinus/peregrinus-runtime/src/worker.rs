@@ -14,8 +14,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "vaahana-engine")]
-use std::sync::atomic::Ordering;
+#[cfg(any(feature = "vaahana-engine", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 #[cfg(feature = "vaahana-engine")]
@@ -25,8 +25,8 @@ use std::time::Duration;
 use atrium_worker::Workers;
 #[cfg(feature = "mock-guest")]
 use peregrinus_bridge::{BridgeError, CliGuestBackend};
-use peregrinus_bridge::{FrescoBridgeConfig, TabulaClient};
-use peregrinus_manifest::{IsolationMode, Mode, PeregrinusManifest, Target};
+use peregrinus_bridge::{ForumMenuClient, FrescoBridgeConfig, TabulaClient};
+use peregrinus_manifest::{AppearancePolicy, IsolationMode, Mode, PeregrinusManifest, Target};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge_server;
@@ -52,9 +52,9 @@ const WORKER_INIT_HEADER_LEN: usize = 12;
 const WORKER_CLI_STATUS_LEN: usize = 8;
 #[cfg(feature = "vaahana-engine")]
 const MAX_UNIX_SOCK_PATH_BYTES: usize = 100;
-#[cfg(feature = "vaahana-engine")]
+#[cfg(any(feature = "vaahana-engine", test))]
 const RELAY_BUF_CAP: usize = 256 * 1024;
-#[cfg(feature = "vaahana-engine")]
+#[cfg(any(feature = "vaahana-engine", test))]
 const RELAY_POLL_MS: i32 = 10;
 
 /// Selected execution backend sent from bridge parent to worker child.
@@ -206,10 +206,10 @@ fn select_engine_mode() -> Result<WorkerEngineMode, String> {
     }
 }
 
-fn build_worker_init(extra_args: &[String]) -> Result<WorkerInit, String> {
+fn build_worker_init(extra_args: &[String], theme: Option<String>) -> Result<WorkerInit, String> {
     let init = WorkerInit {
         engine: select_engine_mode()?,
-        theme: crate::theme_from_env().map(str::to_owned),
+        theme,
         args: extra_args.to_vec(),
     };
     init.validate()?;
@@ -230,19 +230,40 @@ pub fn run_worker_bridge_parent(
     manifest
         .validate()
         .map_err(|e| format!("invalid peregrinus.toml: {e}"))?;
-    let init = build_worker_init(extra_args)?;
     let workers = load_workers(bundle_root)?;
 
     match manifest.mode {
-        Mode::Cli => run_worker_bridge_parent_cli(&workers, &init),
+        Mode::Cli => {
+            let theme = if manifest.appearance == AppearancePolicy::LightOnly {
+                Some("atrium-light".to_owned())
+            } else {
+                crate::theme_from_env().map(str::to_owned)
+            };
+            let init = build_worker_init(extra_args, theme)?;
+            run_worker_bridge_parent_cli(&workers, &init)
+        }
         Mode::Gui => {
-            let fresco = fresco_client::Connection::connect_default()
+            let mut fresco = fresco_client::Connection::connect_default()
                 .map_err(|e| format!("connect frescod: {e}"))?;
+            let theme = crate::resolve_theme(
+                manifest.appearance,
+                crate::theme_from_env(),
+                Some(&mut fresco),
+            );
+            let init = build_worker_init(extra_args, Some(theme.to_owned()))?;
             let tabula = peregrinus_bridge::TabulaClient::connect(
                 &peregrinus_bridge::default_tabula_socket(),
             )
             .ok();
-            run_worker_bridge_parent_gui_with_fresco(manifest, &workers, &init, fresco, tabula)
+            let forum_menu = ForumMenuClient::try_connect_default();
+            run_worker_bridge_parent_gui_with_clients(
+                manifest,
+                &workers,
+                &init,
+                fresco,
+                tabula,
+                forum_menu,
+            )
         }
     }
 }
@@ -282,6 +303,28 @@ pub fn run_worker_bridge_parent_gui_with_fresco(
     fresco: fresco_client::Connection,
     tabula: Option<TabulaClient>,
 ) -> Result<i32, String> {
+    run_worker_bridge_parent_gui_with_clients(manifest, workers, init, fresco, tabula, None)
+}
+
+/// Run the GUI worker bridge parent with caller-supplied `fresco_client::Connection`,
+/// optional `TabulaClient`, and optional `ForumMenuClient`.
+pub fn run_worker_bridge_parent_gui_with_clients(
+    manifest: &PeregrinusManifest,
+    workers: &Workers,
+    init: &WorkerInit,
+    mut fresco: fresco_client::Connection,
+    tabula: Option<TabulaClient>,
+    forum_menu: Option<ForumMenuClient>,
+) -> Result<i32, String> {
+    init.validate()?;
+    let effective_theme = crate::resolve_theme(
+        manifest.appearance,
+        init.theme.as_deref(),
+        Some(&mut fresco),
+    );
+    let mut effective_init = init.clone();
+    effective_init.theme = Some(effective_theme.to_owned());
+
     let mut worker = workers
         .spawn_socket(WORKER_NAME, &[])
         .map_err(|e| format!("spawn {WORKER_NAME}: {e}"))?;
@@ -289,7 +332,7 @@ pub fn run_worker_bridge_parent_gui_with_fresco(
         .sock
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| format!("set write timeout on worker socket: {e}"))?;
-    if let Err(e) = write_worker_init(&mut worker.sock, init) {
+    if let Err(e) = write_worker_init(&mut worker.sock, &effective_init) {
         worker.kill();
         return Err(e);
     }
@@ -305,7 +348,18 @@ pub fn run_worker_bridge_parent_gui_with_fresco(
         translate_hid_to_evdev: manifest.target == Target::WindowsX86_64,
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let serve_res = bridge_server::serve_stream(sock_for_bridge, fresco, tabula, config, &stop);
+    let serve_res = bridge_server::serve_stream_with_options(
+        sock_for_bridge,
+        fresco,
+        config,
+        bridge_server::BridgeServerOptions {
+            tabula,
+            forum_menu,
+            force_light_only: manifest.appearance == AppearancePolicy::LightOnly,
+            push_initial_appearance: effective_init.engine == WorkerEngineMode::Engine,
+        },
+        &stop,
+    );
     if let Err(e) = serve_res {
         worker.kill();
         return Err(format!("FEN1 worker bridge error: {e}"));
@@ -743,18 +797,25 @@ fn relay_listener_to_parent(
     relay_bidirectional(&mut guest_conn, &mut parent_sock, &stop_flag)
 }
 
-#[cfg(feature = "vaahana-engine")]
+#[cfg(any(feature = "vaahana-engine", test))]
 fn pump_read(src: &mut UnixStream, dst: &mut Vec<u8>, eof: &mut bool) -> io::Result<()> {
     let mut chunk = [0u8; 16 * 1024];
     while dst.len() < RELAY_BUF_CAP {
         let room = RELAY_BUF_CAP - dst.len();
         let max_read = room.min(chunk.len());
-        match src.read(&mut chunk[..max_read]) {
+        let Some(buf) = chunk.get_mut(..max_read) else {
+            break;
+        };
+        match src.read(buf) {
             Ok(0) => {
                 *eof = true;
                 break;
             }
-            Ok(n) => dst.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if let Some(read_bytes) = chunk.get(..n) {
+                    dst.extend_from_slice(read_bytes);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -763,10 +824,13 @@ fn pump_read(src: &mut UnixStream, dst: &mut Vec<u8>, eof: &mut bool) -> io::Res
     Ok(())
 }
 
-#[cfg(feature = "vaahana-engine")]
+#[cfg(any(feature = "vaahana-engine", test))]
 fn pump_write(dst: &mut UnixStream, buf: &mut Vec<u8>, off: &mut usize) -> io::Result<()> {
     while *off < buf.len() {
-        match dst.write(&buf[*off..]) {
+        let Some(slice) = buf.get(*off..) else {
+            break;
+        };
+        match dst.write(slice) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "relay write zero")),
             Ok(n) => {
                 *off = off.saturating_add(n);
@@ -786,11 +850,55 @@ fn pump_write(dst: &mut UnixStream, buf: &mut Vec<u8>, off: &mut usize) -> io::R
     Ok(())
 }
 
-#[cfg(feature = "vaahana-engine")]
+#[cfg(any(feature = "vaahana-engine", test))]
+fn pump_discard(src: &mut UnixStream, eof: &mut bool) -> io::Result<()> {
+    let mut chunk = [0u8; 4096];
+    let mut discarded = 0usize;
+    while discarded < RELAY_BUF_CAP {
+        let max_read = (RELAY_BUF_CAP - discarded).min(chunk.len());
+        let Some(buf) = chunk.get_mut(..max_read) else {
+            break;
+        };
+        match src.read(buf) {
+            Ok(0) => {
+                *eof = true;
+                break;
+            }
+            Ok(n) => {
+                discarded = discarded.saturating_add(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "vaahana-engine", test))]
+fn parent_socket_error(parent_sock: &UnixStream) -> String {
+    match parent_sock.take_error() {
+        Ok(Some(e)) => format!("read parent relay socket: {e}"),
+        Ok(None) => "parent relay socket error (POLLERR/POLLNVAL)".to_string(),
+        Err(e) => format!("read parent relay socket: {e}"),
+    }
+}
+
+#[cfg(any(feature = "vaahana-engine", test))]
 fn relay_bidirectional(
     guest_conn: &mut UnixStream,
     parent_sock: &mut UnixStream,
     stop_flag: &AtomicBool,
+) -> Result<(), String> {
+    relay_bidirectional_inner(guest_conn, parent_sock, stop_flag, None)
+}
+
+#[cfg(any(feature = "vaahana-engine", test))]
+fn relay_bidirectional_inner(
+    guest_conn: &mut UnixStream,
+    parent_sock: &mut UnixStream,
+    stop_flag: &AtomicBool,
+    poll_iters: Option<&AtomicU64>,
 ) -> Result<(), String> {
     guest_conn
         .set_nonblocking(true)
@@ -804,17 +912,23 @@ fn relay_bidirectional(
     let mut to_guest = Vec::new();
     let mut to_guest_off = 0usize;
     let mut guest_eof = false;
+    let mut guest_write_closed = false;
     let mut parent_eof = false;
+    let mut guest_hup_backpressured = false;
+    let mut parent_hup_backpressured = false;
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
             // Drain any already-buffered bytes from guest -> parent before shutting down.
             for _ in 0..16 {
-                if guest_eof {
-                    break;
-                }
-                if pump_read(guest_conn, &mut to_parent, &mut guest_eof).is_err() {
-                    break;
+                if !guest_eof {
+                    match pump_read(guest_conn, &mut to_parent, &mut guest_eof) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                            guest_eof = true;
+                        }
+                        Err(_) => break,
+                    }
                 }
                 if to_parent_off >= to_parent.len() {
                     break;
@@ -829,34 +943,59 @@ fn relay_bidirectional(
             break;
         }
 
+        if to_parent.len() < RELAY_BUF_CAP {
+            guest_hup_backpressured = false;
+        }
+        if to_guest.len() < RELAY_BUF_CAP || guest_write_closed {
+            parent_hup_backpressured = false;
+        }
+
         let mut guest_ev = 0i16;
         if !guest_eof && to_parent.len() < RELAY_BUF_CAP {
             guest_ev |= libc::POLLIN;
         }
-        if to_guest_off < to_guest.len() {
+        if !guest_write_closed && to_guest_off < to_guest.len() {
             guest_ev |= libc::POLLOUT;
         }
 
         let mut parent_ev = 0i16;
-        if !parent_eof && to_guest.len() < RELAY_BUF_CAP {
+        if !parent_eof && (guest_write_closed || to_guest.len() < RELAY_BUF_CAP) {
             parent_ev |= libc::POLLIN;
         }
         if to_parent_off < to_parent.len() {
             parent_ev |= libc::POLLOUT;
         }
 
+        // POSIX `poll(2)` always wakes immediately on `POLLHUP`/`POLLERR` for any fd >= 0
+        // even when `events == 0`; set `fd = -1` once an fd has no requested events after
+        // EOF or backpressured hangup so `poll(2)` sleeps for `RELAY_POLL_MS`.
+        let guest_fd = if guest_ev == 0 && (guest_eof || guest_hup_backpressured) {
+            -1
+        } else {
+            guest_conn.as_raw_fd()
+        };
+        let parent_fd = if parent_ev == 0 && (parent_eof || parent_hup_backpressured) {
+            -1
+        } else {
+            parent_sock.as_raw_fd()
+        };
+
         let mut pfds = [
             libc::pollfd {
-                fd: guest_conn.as_raw_fd(),
+                fd: guest_fd,
                 events: guest_ev,
                 revents: 0,
             },
             libc::pollfd {
-                fd: parent_sock.as_raw_fd(),
+                fd: parent_fd,
                 events: parent_ev,
                 revents: 0,
             },
         ];
+
+        if let Some(counter) = poll_iters {
+            counter.fetch_add(1, Ordering::Release);
+        }
 
         // SAFETY: `pfds` is a valid stack array of 2 `libc::pollfd` structs.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, RELAY_POLL_MS) };
@@ -870,18 +1009,69 @@ fn relay_bidirectional(
             return Err(format!("poll worker relay: {err}"));
         }
 
-        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 && !guest_eof {
-            if let Err(e) = pump_read(guest_conn, &mut to_parent, &mut guest_eof) {
-                let _ = guest_conn.shutdown(Shutdown::Both);
-                let _ = parent_sock.shutdown(Shutdown::Both);
-                return Err(format!("read guest relay socket: {e}"));
+        if (pfds[0].revents & libc::POLLNVAL) != 0 {
+            let _ = guest_conn.shutdown(Shutdown::Both);
+            let _ = parent_sock.shutdown(Shutdown::Both);
+            return Err("guest relay socket error (POLLNVAL)".to_string());
+        }
+        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 && !guest_eof {
+            if to_parent.len() < RELAY_BUF_CAP {
+                match pump_read(guest_conn, &mut to_parent, &mut guest_eof) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        // Guest closed with unread host->guest bytes (e.g. TAG_APPEARANCE/ACK).
+                        // Flush any buffered `to_parent` bytes cleanly before shutting down write.
+                        guest_eof = true;
+                    }
+                    Err(e) => {
+                        let _ = guest_conn.shutdown(Shutdown::Both);
+                        let _ = parent_sock.shutdown(Shutdown::Both);
+                        return Err(format!("read guest relay socket: {e}"));
+                    }
+                }
+            } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                // `to_parent` is full and `POLLIN` was not requested; park `guest_conn`
+                // until `to_parent` drains so queued guest bytes are neither truncated
+                // nor polled in a busy-spin.
+                guest_hup_backpressured = true;
             }
         }
+
+        // Parent bridge socket errors are always fail-closed, even when `guest_write_closed`
+        // is set or `to_guest` is at `RELAY_BUF_CAP`.
+        if (pfds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            let msg = parent_socket_error(parent_sock);
+            let _ = guest_conn.shutdown(Shutdown::Both);
+            let _ = parent_sock.shutdown(Shutdown::Both);
+            return Err(msg);
+        }
         if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 && !parent_eof {
-            if let Err(e) = pump_read(parent_sock, &mut to_guest, &mut parent_eof) {
-                let _ = guest_conn.shutdown(Shutdown::Both);
-                let _ = parent_sock.shutdown(Shutdown::Both);
-                return Err(format!("read parent relay socket: {e}"));
+            if guest_write_closed {
+                if let Err(e) = pump_discard(parent_sock, &mut parent_eof) {
+                    let _ = guest_conn.shutdown(Shutdown::Both);
+                    let _ = parent_sock.shutdown(Shutdown::Both);
+                    return Err(format!("read parent relay socket: {e}"));
+                }
+            } else if to_guest.len() < RELAY_BUF_CAP {
+                if let Err(e) = pump_read(parent_sock, &mut to_guest, &mut parent_eof) {
+                    let _ = guest_conn.shutdown(Shutdown::Both);
+                    let _ = parent_sock.shutdown(Shutdown::Both);
+                    return Err(format!("read parent relay socket: {e}"));
+                }
+            } else if (pfds[1].revents & libc::POLLHUP) != 0 {
+                // `to_guest` is full and `POLLIN` was not requested; query `SO_ERROR` first
+                // so a queued `ECONNRESET` fails closed immediately rather than being masked
+                // behind backpressure, and otherwise park `parent_sock` until `to_guest` drains.
+                match parent_sock.take_error() {
+                    Ok(Some(e)) | Err(e) => {
+                        let _ = guest_conn.shutdown(Shutdown::Both);
+                        let _ = parent_sock.shutdown(Shutdown::Both);
+                        return Err(format!("read parent relay socket: {e}"));
+                    }
+                    Ok(None) => {
+                        parent_hup_backpressured = true;
+                    }
+                }
             }
         }
 
@@ -892,11 +1082,26 @@ fn relay_bidirectional(
                 return Err(format!("write parent relay socket: {e}"));
             }
         }
-        if to_guest_off < to_guest.len() {
-            if let Err(e) = pump_write(guest_conn, &mut to_guest, &mut to_guest_off) {
-                let _ = guest_conn.shutdown(Shutdown::Both);
-                let _ = parent_sock.shutdown(Shutdown::Both);
-                return Err(format!("write guest relay socket: {e}"));
+        if !guest_write_closed && to_guest_off < to_guest.len() {
+            match pump_write(guest_conn, &mut to_guest, &mut to_guest_off) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    // Guest stopped reading; drop remaining host->guest bytes while still
+                    // draining `parent_sock` (to detect EOF/reset) and flushing `to_parent`.
+                    guest_write_closed = true;
+                    to_guest.clear();
+                    to_guest_off = 0;
+                }
+                Err(e) => {
+                    let _ = guest_conn.shutdown(Shutdown::Both);
+                    let _ = parent_sock.shutdown(Shutdown::Both);
+                    return Err(format!("write guest relay socket: {e}"));
+                }
             }
         }
 
@@ -904,11 +1109,8 @@ fn relay_bidirectional(
             let _ = parent_sock.shutdown(Shutdown::Write);
             break;
         }
-        if parent_eof && to_guest_off >= to_guest.len() {
+        if parent_eof && (guest_write_closed || to_guest_off >= to_guest.len()) {
             let _ = guest_conn.shutdown(Shutdown::Write);
-            break;
-        }
-        if (pfds[0].revents & libc::POLLERR) != 0 || (pfds[1].revents & libc::POLLERR) != 0 {
             break;
         }
     }
@@ -917,3 +1119,454 @@ fn relay_bidirectional(
     let _ = parent_sock.shutdown(Shutdown::Both);
     Ok(())
 }
+
+#[cfg(test)]
+mod relay_tests {
+    use super::{relay_bidirectional, relay_bidirectional_inner, RELAY_BUF_CAP};
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn wait_until_iters_at_least(iters: &AtomicU64, target: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while iters.load(Ordering::Acquire) < target {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for relay poll_iters >= {target} (stuck at {})",
+                iters.load(Ordering::Acquire)
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn saturate_parent_to_guest_buffer(parent_peer: &mut UnixStream, iters: &AtomicU64) -> usize {
+        parent_peer.set_nonblocking(true).unwrap();
+        let chunk = [0x7Au8; 16 * 1024];
+        let mut total_written = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stalled_from_iter: Option<u64> = None;
+
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out saturating parent->guest relay buffer (wrote {total_written} bytes)"
+            );
+            match parent_peer.write(&chunk) {
+                Ok(0) => panic!("unexpected zero write while saturating parent_peer"),
+                Ok(n) => {
+                    total_written += n;
+                    stalled_from_iter = None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let cur = iters.load(Ordering::Acquire);
+                    let start_iter = *stalled_from_iter.get_or_insert(cur);
+                    if total_written > RELAY_BUF_CAP && cur.saturating_sub(start_iter) >= 3 {
+                        return total_written;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("write parent_peer while saturating buffer: {e}"),
+            }
+        }
+    }
+
+    fn wait_until_unread_bytes_queued(sock: &UnixStream, expected_len: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut peek = vec![0u8; expected_len];
+        loop {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "timed out waiting for {expected_len} unread bytes in socket recv buffer"
+            );
+            let remain_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(50) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack-allocated `libc::pollfd` of length 1.
+            let rc = unsafe { libc::poll(&mut pfd, 1, remain_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll socket: {err}");
+            }
+            if rc == 0 {
+                continue;
+            }
+            // SAFETY: `peek` is a valid writable buffer of `expected_len` bytes;
+            // `MSG_PEEK | MSG_DONTWAIT` inspects queued bytes without consuming them.
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    peek.as_mut_ptr().cast::<libc::c_void>(),
+                    peek.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                panic!("recv(MSG_PEEK) on socket: {err}");
+            }
+            if (n as usize) >= expected_len {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn relay_handles_guest_connreset_with_unread_host_bytes_and_flushes_guest_frame() {
+        let (mut guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+        parent_peer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        parent_peer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let stop = AtomicBool::new(false);
+        let relay = thread::spawn(move || {
+            relay_bidirectional(&mut relay_guest, &mut relay_parent, &stop)
+        });
+
+        // Parent sends a 22-byte host->guest TAG_APPEARANCE-sized record; wait until
+        // it sits unread in `guest_peer`'s kernel receive buffer.
+        let host_record = [0x84u8; 22];
+        parent_peer.write_all(&host_record).unwrap();
+        parent_peer.flush().unwrap();
+        wait_until_unread_bytes_queued(&guest_peer, host_record.len());
+
+        // Guest writes a frame and drops WITHOUT reading `host_record`, triggering ECONNRESET
+        // on `relay_guest` once its written payload is drained.
+        let guest_payload = b"FEN1_GUEST_FINAL_FRAME_PAYLOAD";
+        guest_peer.write_all(guest_payload).unwrap();
+        guest_peer.flush().unwrap();
+        drop(guest_peer);
+
+        let mut received = Vec::new();
+        parent_peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, guest_payload);
+        assert_eq!(relay.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn relay_handles_guest_write_broken_pipe_and_still_flushes_guest_to_parent() {
+        let (mut guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+        parent_peer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        parent_peer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        // Guest shuts down its read half first, then parent queues 4 KiB host->guest bytes
+        // into `relay_parent`'s kernel buffer before guest writes its payload. When the relay
+        // pumps both sockets, `pump_write(guest_conn)` hits `BrokenPipe` while the buffered
+        // guest->parent payload must still be flushed intact.
+        let guest_payload = b"FEN1_BUFFERED_BEFORE_EPIPE";
+        guest_peer.shutdown(Shutdown::Read).unwrap();
+        parent_peer.write_all(&[0x55u8; 4096]).unwrap();
+        parent_peer.flush().unwrap();
+        guest_peer.write_all(guest_payload).unwrap();
+        guest_peer.flush().unwrap();
+
+        let stop = AtomicBool::new(false);
+        let relay = thread::spawn(move || {
+            relay_bidirectional(&mut relay_guest, &mut relay_parent, &stop)
+        });
+
+        let mut got = vec![0u8; guest_payload.len()];
+        parent_peer.read_exact(&mut got).unwrap();
+        assert_eq!(got, guest_payload);
+
+        // Close guest write half; relay sees guest EOF and exits cleanly with Ok(()).
+        drop(guest_peer);
+        let mut tail = Vec::new();
+        parent_peer.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(relay.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn relay_fails_closed_on_parent_write_error() {
+        let (mut guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+
+        // Drop parent before guest sends data -> relay's write to `parent_sock` must fail closed.
+        drop(parent_peer);
+        guest_peer.write_all(b"GUEST_TO_DEAD_PARENT").unwrap();
+        guest_peer.flush().unwrap();
+
+        let stop = AtomicBool::new(false);
+        let res = relay_bidirectional(&mut relay_guest, &mut relay_parent, &stop);
+        let err = res.expect_err("parent socket write error must fail closed");
+        assert!(
+            err.contains("write parent relay socket") || err.contains("read parent relay socket"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn relay_fails_closed_on_parent_connreset_after_guest_write_closed() {
+        let (mut guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+        guest_peer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        parent_peer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        // Force `guest_write_closed = true` on tick 1: guest closes its read half and
+        // parent queues bytes before spawning the relay.
+        guest_peer.shutdown(Shutdown::Read).unwrap();
+        parent_peer.write_all(&[0x42u8; 64]).unwrap();
+        parent_peer.flush().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_relay = Arc::clone(&stop);
+        let iters = Arc::new(AtomicU64::new(0));
+        let iters_relay = Arc::clone(&iters);
+        let relay = thread::spawn(move || {
+            relay_bidirectional_inner(
+                &mut relay_guest,
+                &mut relay_parent,
+                &stop_relay,
+                Some(&iters_relay),
+            )
+        });
+
+        // Tick 2 starts only after tick 1 has read parent's 64 bytes and hit BrokenPipe
+        // writing to `guest_conn` (`guest_write_closed = true`).
+        wait_until_iters_at_least(&iters, 2, Duration::from_secs(2));
+
+        // Queue unread guest->parent bytes in `parent_peer`, then drop `parent_peer`
+        // without reading so the kernel delivers `ECONNRESET` / `POLLERR` on `relay_parent`.
+        let unread_payload = b"UNREAD_IN_PARENT18";
+        guest_peer.write_all(unread_payload).unwrap();
+        guest_peer.flush().unwrap();
+        wait_until_unread_bytes_queued(&parent_peer, unread_payload.len());
+        drop(parent_peer);
+
+        let res = relay.join().unwrap();
+        let err = res.expect_err("parent ECONNRESET after guest_write_closed must fail closed");
+        assert!(
+            err.contains("parent relay socket"),
+            "expected parent relay socket error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn relay_fails_closed_on_parent_connreset_when_to_guest_buffer_full() {
+        let (mut guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+        guest_peer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_relay = Arc::clone(&stop);
+        let iters = Arc::new(AtomicU64::new(0));
+        let iters_relay = Arc::clone(&iters);
+        let relay = thread::spawn(move || {
+            relay_bidirectional_inner(
+                &mut relay_guest,
+                &mut relay_parent,
+                &stop_relay,
+                Some(&iters_relay),
+            )
+        });
+
+        // Saturate `guest_conn` and `to_guest` (`RELAY_BUF_CAP`) while `guest_peer` does not read.
+        let written = saturate_parent_to_guest_buffer(&mut parent_peer, &iters);
+        assert!(written > RELAY_BUF_CAP);
+
+        // Queue unread bytes in `parent_peer` and drop it so `relay_parent` sees `ECONNRESET`
+        // while `to_guest` is completely full.
+        let unread_payload = b"UNREAD_FULL_BUF!";
+        guest_peer.write_all(unread_payload).unwrap();
+        guest_peer.flush().unwrap();
+        wait_until_unread_bytes_queued(&parent_peer, unread_payload.len());
+        drop(parent_peer);
+
+        let res = relay.join().unwrap();
+        let err = res.expect_err("parent ECONNRESET while to_guest is full must fail closed");
+        assert!(
+            err.contains("parent relay socket"),
+            "expected parent relay socket error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn relay_exits_cleanly_without_spinning_on_parent_hup_after_guest_write_closed() {
+        let (guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+        parent_peer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        guest_peer.shutdown(Shutdown::Read).unwrap();
+        parent_peer.write_all(&[0x42u8; 64]).unwrap();
+        parent_peer.flush().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_relay = Arc::clone(&stop);
+        let iters = Arc::new(AtomicU64::new(0));
+        let iters_relay = Arc::clone(&iters);
+        let (tx, rx) = mpsc::channel();
+        let relay = thread::spawn(move || {
+            let res = relay_bidirectional_inner(
+                &mut relay_guest,
+                &mut relay_parent,
+                &stop_relay,
+                Some(&iters_relay),
+            );
+            let _ = tx.send(res);
+        });
+
+        // Wait until tick 1 sets `guest_write_closed = true`.
+        wait_until_iters_at_least(&iters, 2, Duration::from_secs(2));
+
+        // Cleanly close `parent_peer` (POLLHUP without POLLERR) while keeping `guest_peer`
+        // open and idle and WITHOUT setting `stop`.
+        let start = Instant::now();
+        drop(parent_peer);
+
+        let res = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res,
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                let _ = relay.join();
+                panic!(
+                    "relay hung/busy-spun on parent POLLHUP after guest_write_closed (iters={})",
+                    iters.load(Ordering::Acquire)
+                );
+            }
+        };
+        let elapsed = start.elapsed();
+        relay.join().unwrap();
+        drop(guest_peer);
+
+        assert_eq!(res, Ok(()));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt clean exit, took {elapsed:?}"
+        );
+        let total_iters = iters.load(Ordering::Acquire);
+        assert!(
+            total_iters < 50,
+            "unexpectedly high poll iteration count ({total_iters}) on clean parent HUP"
+        );
+    }
+
+    #[test]
+    fn relay_does_not_busy_spin_on_parent_hup_when_to_guest_buffer_full() {
+        let (guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_relay = Arc::clone(&stop);
+        let iters = Arc::new(AtomicU64::new(0));
+        let iters_relay = Arc::clone(&iters);
+        let relay = thread::spawn(move || {
+            relay_bidirectional_inner(
+                &mut relay_guest,
+                &mut relay_parent,
+                &stop_relay,
+                Some(&iters_relay),
+            )
+        });
+
+        let written = saturate_parent_to_guest_buffer(&mut parent_peer, &iters);
+        assert!(written > RELAY_BUF_CAP);
+
+        // Cleanly close `parent_peer` (POLLHUP without POLLERR) while `to_guest` is full
+        // and `guest_peer` remains open and paused.
+        let before_drop = iters.load(Ordering::Acquire);
+        drop(parent_peer);
+
+        // Wait for the POLLHUP tick to park `parent_sock`.
+        wait_until_iters_at_least(&iters, before_drop + 2, Duration::from_secs(1));
+
+        let sample_start = iters.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(150));
+        let sample_end = iters.load(Ordering::Acquire);
+        let delta = sample_end.saturating_sub(sample_start);
+
+        stop.store(true, Ordering::Release);
+        let res = relay.join().unwrap();
+        drop(guest_peer);
+
+        assert_eq!(res, Ok(()));
+        assert!(
+            delta <= 25,
+            "relay busy-spun on parent POLLHUP while to_guest was full: {delta} polls in 150 ms"
+        );
+    }
+
+    #[test]
+    fn relay_delivers_remaining_parent_bytes_after_parent_hup_backpressure_drains() {
+        let (mut guest_peer, mut relay_guest) = UnixStream::pair().unwrap();
+        let (mut parent_peer, mut relay_parent) = UnixStream::pair().unwrap();
+        guest_peer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_relay = Arc::clone(&stop);
+        let iters = Arc::new(AtomicU64::new(0));
+        let iters_relay = Arc::clone(&iters);
+        let relay = thread::spawn(move || {
+            relay_bidirectional_inner(
+                &mut relay_guest,
+                &mut relay_parent,
+                &stop_relay,
+                Some(&iters_relay),
+            )
+        });
+
+        let written = saturate_parent_to_guest_buffer(&mut parent_peer, &iters);
+        assert!(written > RELAY_BUF_CAP);
+
+        let before_drop = iters.load(Ordering::Acquire);
+        drop(parent_peer);
+        wait_until_iters_at_least(&iters, before_drop + 2, Duration::from_secs(1));
+
+        // Verify zero busy-spin while parked, then resume reading on `guest_peer` and
+        // assert every single queued byte is delivered intact without truncation.
+        let parked_start = iters.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(40));
+        let parked_delta = iters.load(Ordering::Acquire).saturating_sub(parked_start);
+        assert!(
+            parked_delta <= 10,
+            "busy-spun while parked on parent POLLHUP: {parked_delta} polls in 40 ms"
+        );
+
+        let mut received = Vec::with_capacity(written);
+        guest_peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received.len(), written);
+        assert!(received.iter().all(|&b| b == 0x7A));
+        assert_eq!(relay.join().unwrap(), Ok(()));
+    }
+}
+

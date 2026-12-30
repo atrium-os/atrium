@@ -90,6 +90,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-inspect"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "postcard",
+ "serde",
+]
+
+[[package]]
 name = "atrium-links"
 version = "0.1.0"
 dependencies = [
@@ -1107,14 +1116,18 @@ version = "0.1.0"
 dependencies = [
  "aqueduct",
  "atrium-fdpass",
+ "atrium-inspect",
  "bevy_app",
  "bevy_ecs",
  "bevy_math",
  "bevy_time",
  "bevy_transform",
+ "fresco-client",
+ "fresco-protocol",
  "limen",
  "ludus-scene",
  "lyra-protocol",
+ "pergola-gamepad",
  "rapier3d",
 ]
 
@@ -1125,6 +1138,7 @@ dependencies = [
  "aqueduct",
  "fresco-3d",
  "fresco-protocol",
+ "libc",
  "serde",
 ]
 
@@ -1133,8 +1147,6 @@ name = "ludus-yard"
 version = "0.1.0"
 dependencies = [
  "atrium-fdpass",
- "fresco-client",
- "fresco-protocol",
  "limen",
  "ludus",
 ]
@@ -1366,6 +1378,10 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pergola-gamepad"
+version = "0.1.0"
 
 [[package]]
 name = "pin-project-lite"

@@ -18,6 +18,18 @@ path = "src/stand_in.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "columen-trial"
+path = "src/trial.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "columen-free"
+path = "src/free.rs"
+test = false
+bench = false
+
 # As the runtime's.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -40,5 +52,11 @@ as_conversions = "deny"
 # It is an empty program anywhere else.
 [target.'cfg(target_os = "none")'.dependencies]
 columen-abi = { path = "../../abi" }
+columen-devices = { path = "../devices" }
+columen-disk = { path = "../disk" }
+columen-files = { path = "../files" }
+columen-log = { path = "../log" }
 columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }
+columen-scheduler = { path = "../scheduler" }
+columen-supervisor = { path = "../supervisor" }

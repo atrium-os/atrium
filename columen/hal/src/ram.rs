@@ -17,7 +17,7 @@
 use crate::acpi;
 use crate::memory::Free;
 use columen_core::{Fault, Mem, Phys};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 /// Memory by physical address, as the architecture crate gives it:
 /// one aligned word at a time through the direct map. The caller of
@@ -35,6 +35,11 @@ pub trait Words {
 pub struct Ram<W> {
     words: W,
     free: Free,
+    /// The range of `free` the last access was in, which is looked
+    /// at first: one entry of the kernel stays in one or two. Empty
+    /// to begin with, and never anything but a range of `free`,
+    /// which does not change.
+    last: Cell<(u64, u64)>,
     /// A range that is read and never written again.
     sealed: Option<(u64, u64)>,
     /// How many words were zeroed so far, for a test image to tell
@@ -42,6 +47,11 @@ pub struct Ram<W> {
     /// that was not (review finding C-T-11).
     #[cfg(feature = "measure")]
     zeroed: u64,
+    /// How many times it was read or written so far, a zeroing
+    /// counted once: what the kernel did, whatever time that took
+    /// (review finding C-B-15).
+    #[cfg(feature = "measure")]
+    touched: Cell<u64>,
 }
 
 impl<W: Words> Ram<W> {
@@ -52,9 +62,12 @@ impl<W: Words> Ram<W> {
         Ram {
             words,
             free,
+            last: Cell::new((0, 0)),
             sealed: None,
             #[cfg(feature = "measure")]
             zeroed: 0,
+            #[cfg(feature = "measure")]
+            touched: Cell::new(0),
         }
     }
 
@@ -62,6 +75,12 @@ impl<W: Words> Ram<W> {
     #[cfg(feature = "measure")]
     pub const fn zeroed(&self) -> u64 {
         self.zeroed
+    }
+
+    /// How many times this memory was read or written since boot.
+    #[cfg(feature = "measure")]
+    pub const fn touched(&self) -> u64 {
+        self.touched.get()
     }
 
     /// From now on, refuse every store and zeroing that touches
@@ -82,9 +101,31 @@ impl<W: Words> Ram<W> {
         }
     }
 
+    /// [`Free::holds`], which is asked only where the bytes are not
+    /// in the range the last ones were in.
+    #[inline]
+    fn holds(&self, at: u64, bytes: u64) -> bool {
+        let (from, to) = self.last.get();
+        // What is left of the range behind `at`: no sum that could
+        // go past the end of a word.
+        if from <= at && at < to && bytes != 0 && bytes <= to.wrapping_sub(at) {
+            return true;
+        }
+        match self.free.range_of(at, bytes) {
+            Some(range) => {
+                self.last.set(range);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[inline]
     fn check(&self, at: Phys, words: u64) -> Result<(), Fault> {
+        #[cfg(feature = "measure")]
+        self.touched.set(self.touched.get().wrapping_add(1));
         let bytes = words.checked_mul(8).ok_or(Fault::NoMemory(at))?;
-        if at.raw().is_multiple_of(8) && self.free.holds(at.raw(), bytes) {
+        if at.raw().is_multiple_of(8) && self.holds(at.raw(), bytes) {
             Ok(())
         } else {
             Err(Fault::NoMemory(at))
@@ -93,11 +134,13 @@ impl<W: Words> Ram<W> {
 }
 
 impl<W: Words> Mem for Ram<W> {
+    #[inline]
     fn load(&self, at: Phys) -> Result<u64, Fault> {
         self.check(at, 1)?;
         Ok(self.words.load(at.raw()))
     }
 
+    #[inline]
     fn store(&mut self, at: Phys, word: u64) -> Result<(), Fault> {
         self.writable(at, 1)?;
         self.words.store(at.raw(), word);
@@ -400,6 +443,30 @@ mod tests {
             under.touched.borrow().is_empty(),
             "a refused access touched memory"
         );
+    }
+
+    /// The range the last access was in is looked at first. That
+    /// lets in what the range holds and nothing beside it, and hides
+    /// no other range, whichever of the two was used last.
+    #[test]
+    fn the_range_used_last_lets_nothing_else_in() {
+        let mut ram = Ram::new(Anywhere::default(), free());
+        let ranges = [(0x10_0000u64, 0x4000u64), (0x20_0000, 0x1000)];
+        for (from, bytes) in ranges {
+            for inside in ranges.map(|(s, _)| s) {
+                assert_eq!(ram.store(at(inside), 1), Ok(()));
+                ram.load(at(from)).unwrap();
+                assert!(ram.load(at(from - 8)).is_err());
+                ram.load(at(from)).unwrap();
+                assert!(ram.load(at(from + bytes)).is_err());
+                ram.load(at(from)).unwrap();
+                assert!(ram.zero(at(from), bytes / 8 + 1).is_err());
+                assert!(ram.zero(at(from + 8), bytes / 8).is_err());
+                assert!(ram.zero(at(from), u64::MAX / 8).is_err());
+                assert_eq!(ram.zero(at(from), bytes / 8), Ok(()));
+                assert_eq!(ram.load(at(from + bytes - 8)), Ok(0));
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,36 @@
+[package]
+name = "columen-log"
+description = "The log cell: keeps the last lines of every entry of the supervisor's plan, and gives them to whoever may read."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-log"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }
+columen-rt = { path = "../rt" }
+
+# It is an empty program anywhere else.
+[target.'cfg(target_os = "none")'.dependencies]
+columen-supervisor = { path = "../supervisor" }

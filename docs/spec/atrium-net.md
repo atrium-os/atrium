@@ -265,7 +265,7 @@ As built (N2):
   `network-configure`) takes the own servers and the host name their certificate must
   show (`dns.quad9.net`). unbound then asks them only on port 853 over TLS
   (`forward_add +t . A@853#NAME`), checking the chain against
-  `/var/unbound/atrium-ca.pem` (a copy of `/etc/ssl/cert.pem` inside unbound's chroot,
+  `/var/unbound/conf.d/atrium-ca.pem` (a copy of `/etc/ssl/cert.pem` inside unbound's chroot,
   made by `atrium-net-service.sh` with `conf.d/atrium-tls.conf`) and the name. Strict:
   a wrong certificate or a blocked port 853 gives SERVFAIL, never plain DNS (a captive
   portal must be signed into with it off). Without a bundle unbound would take any

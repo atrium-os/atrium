@@ -1,0 +1,11 @@
+[package]
+name        = "atrium-shader-cache"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Bounded, SHA-256-keyed, symlink-safe on-disk shader byte cache with pre-opened Capsicum dirfd adoption and atomic renameat stores."
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"

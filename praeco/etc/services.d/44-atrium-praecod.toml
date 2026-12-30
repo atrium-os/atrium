@@ -1,0 +1,99 @@
+# /etc/atrium/services.d/44-atrium-praecod.toml
+#
+# The jailed launch of praecod, the notifications and alarms service
+# (docs/spec/tabula.md §5, clock.md §5). atrium-portcullisd-bootstrap reads
+# this, binds the two sockets, asks jaild to create the jail and supervises
+# praecod inside it.
+#
+# praecod runs NON-ROOT (_praeco) with no devices (ruleset 4), no network and
+# none of anyone's files. Apps post to it and it names them from the launch
+# registry; only a signed-in person's shelf (the session component
+# org.atrium.forum-shelf) hears them, and only that person's. It asks frescod
+# about each press on an action (frescod takes that from _praeco only), and
+# reads who sits at the machine from Ostiarius, and the `alarms` grants from
+# people's policies and the installed manifests.
+#
+# REQUIRES (platform/etc on an installed system):
+#   1. The _praeco (65019) system user, in jaild.policy's allowed_system_uids.
+#   2. /atrium/sockets/notify and /atrium/sockets/praeco-alarm, owned _praeco, 0755.
+#   3. An empty file <path>/var/run/atrium/app-registry for the single-file mount.
+
+enabled       = true
+name          = "atrium-praecod"
+class         = "idle"                          # boot class (fast-boot.md §6.3): there is no shelf before someone is logged in
+path          = "/var/lib/atrium/jails/praecod"
+children_max  = 0
+devfs_ruleset = 4                                # devfsrules_jail: no devices
+
+[[mounts]]
+source = "/libexec"
+dest   = "libexec"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/lib"
+dest   = "lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/lib"
+dest   = "usr/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/bin"
+dest   = "usr/local/bin"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/notify"                   # rw: apps' and the shelf's socket is bound here
+dest   = "atrium/sockets/notify"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/atrium/sockets/praeco-alarm"             # rw: and the alarm socket here
+dest   = "atrium/sockets/praeco-alarm"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/atrium/sockets/fresco-activation"        # rw: asks frescod about each press
+dest   = "atrium/sockets/fresco-activation"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/atrium/sockets/ostiarius"                # ro: who is at the machine, and whether it is locked
+dest   = "atrium/sockets/ostiarius"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/app-registry"             # ro: who each app uid is (one file)
+dest   = "var/run/atrium/app-registry"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/db/atrium"                           # ro: people's policies (0644): the alarms grant
+dest   = "var/db/atrium"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/lib/atrium/apps"                     # ro: the manifest that grant is for
+dest   = "var/lib/atrium/apps"
+kind   = "ro_nullfs"
+
+[[sockets]]
+path  = "/atrium/sockets/notify/notify.sock"
+owner = 65019   # _praeco
+group = 65019
+mode  = "0666"
+[[sockets]]
+path  = "/atrium/sockets/praeco-alarm/praeco-alarm.sock"
+owner = 65019   # _praeco
+group = 65019
+mode  = "0666"
+
+[exec]
+path = "/usr/local/bin/atrium-praecod"
+argv = ["atrium-praecod"]
+uid  = 65019   # _praeco
+gid  = 65019
+
+[[exec.env]]
+key   = "PRAECO_SOCKET"
+value = "/atrium/sockets/notify/notify.sock"
+[[exec.env]]
+key   = "PRAECO_FRESCOD_ACTIVATION"
+value = "/atrium/sockets/fresco-activation/fresco-activation.sock"
+# opifexd, which runs as root: updates that wait for a person.
+[[exec.env]]
+key   = "PRAECO_SYSTEM_POSTERS"
+value = "0:Updates"

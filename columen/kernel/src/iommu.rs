@@ -26,6 +26,7 @@ use columen_hal::iommu::{self, Io, Unit};
 use columen_hal::paging::PAGE;
 use columen_hal::pci;
 use columen_hal::ram::Words;
+use columen_hal::x86_64::UNITS_VECTOR;
 
 /// The memory one unit is given: its device table, a page of
 /// commands, and a page for the word it answers in.
@@ -58,6 +59,11 @@ const _: () = assert!(WATCH_MEMORY.is_multiple_of(PAGE));
 /// that can be given out, one after the other.
 pub const INTERRUPT_MEMORY: u64 = 256 * amdvi::INTERRUPT_TABLE_BYTES;
 const _: () = assert!(INTERRUPT_MEMORY == 16 * PAGE && pci::MOST_FUNCTIONS == 256);
+
+/// The memory for what the logs say of the groups, after their
+/// interrupt tables ([`iommu::Noted`]).
+pub const NOTED_MEMORY: u64 = iommu::Noted::BYTES;
+const _: () = assert!(NOTED_MEMORY.is_multiple_of(PAGE) && INTERRUPT_MEMORY == iommu::NOTED);
 
 /// Where something is kept for the machine that runs, and how many
 /// of it.
@@ -102,6 +108,12 @@ pub struct Started {
     pub unread: Option<(u64, u64, u64)>,
     /// How many events the units logged while they were started.
     pub events: u32,
+    /// How many of the units cannot interrupt for their logs: their
+    /// own function is in no configuration space there is a way to, or
+    /// does not take its message. What such a unit refuses is found
+    /// when something else is asked of it, or by the question of the
+    /// group's holder; nobody is signalled for it before.
+    pub silent: u32,
     /// The most looks any unit's first answer took.
     pub looks: u32,
     /// Functions that are there, the units' own not counted.
@@ -181,8 +193,11 @@ impl<W: Words, R: Raw> Io for Both<'_, W, R> {
 
 /// Start every unit of `iommus`. `memory` is [`UNIT_MEMORY`] bytes
 /// for each of them and then [`FUNCTION_MEMORY`], [`WATCH_MEMORY`]
-/// and [`INTERRUPT_MEMORY`], in whole pages nobody else has or will
-/// have, reached through `words`.
+/// [`INTERRUPT_MEMORY`] and [`NOTED_MEMORY`], in whole pages nobody
+/// else has or will have, reached through `words`. `boot` is the
+/// number of the boot core's interrupt controller, where the units
+/// send their own interrupts, and `every` how often one may for long
+/// ([`Unit::every`]).
 ///
 /// # Errors
 /// [`Why`]. Whatever was switched on by then stays on, with every
@@ -193,6 +208,8 @@ pub fn start<W: Words, R: Raw>(
     spaces: Option<&ConfigSpaces>,
     iommus: &Iommus,
     memory: u64,
+    boot: u32,
+    every: u64,
 ) -> Result<Started, Why> {
     let spaces = spaces.ok_or(Why::NoConfigSpace)?;
     // 1. Looked at before any unit is touched: from the moment a
@@ -219,21 +236,32 @@ pub fn start<W: Words, R: Raw>(
         answer: 0,
         events: 0,
         seen: 0,
+        silent: false,
+        every: 0,
     }; MAX_IOMMUS];
     let mut count = 0usize;
     let mut looks = 0u32;
+    let mut silent = 0u32;
     let mut at = memory;
     for (found, place) in iommus.units().iter().zip(units.iter_mut()) {
         let refused = |e| Why::Unit(found.base, e);
         let commands = at.wrapping_add(amdvi::TABLE_BYTES);
-        let unit = Unit {
+        let mut unit = Unit {
             registers: found.base,
             table: at,
             commands,
             answer: commands.wrapping_add(PAGE),
             events: commands.wrapping_add(2 * PAGE),
             seen: commands.wrapping_add(PAGE).wrapping_add(SEEN),
+            silent: false,
+            every,
         };
+        // Where it says that it wrote to its log: before it can.
+        let to = u8::try_from(boot).ok().filter(|to| *to != u8::MAX);
+        if !to.is_some_and(|to| io.1.set_message(unit.registers, to, UNITS_VECTOR)) {
+            unit.silent = true;
+            silent = silent.saturating_add(1);
+        }
         iommu::start(&mut io, &unit).map_err(refused)?;
         // Nothing it read of the firmware's tables is to be used.
         iommu::forget_all(&mut io, &unit).map_err(refused)?;
@@ -255,7 +283,7 @@ pub fn start<W: Words, R: Raw>(
     let mut events = 0u32;
     for unit in units.iter().take(count) {
         for _ in 0..BOOT_LOOKS {
-            match iommu::events(&mut io, unit, |_| {}) {
+            match iommu::events(&mut io, unit, iommu::MOST_EVENTS, None, |_| {}) {
                 Ok(0) => break,
                 Ok(read) => events = events.saturating_add(read),
                 Err(e) => return Err(Why::Unit(unit.registers, e)),
@@ -276,6 +304,10 @@ pub fn start<W: Words, R: Raw>(
     let words = u64::from(places).wrapping_mul(amdvi::INTERRUPT_TABLE_BYTES) / 8;
     for n in 0..words {
         io.store(interrupts.wrapping_add(n.wrapping_mul(8)), 0);
+    }
+    let noted = interrupts.wrapping_add(iommu::NOTED);
+    for n in 0..NOTED_MEMORY / 8 {
+        io.store(noted.wrapping_add(n.wrapping_mul(8)), 0);
     }
     for n in 0..u64::from(kept.1) {
         let word = io.load(kept.0.wrapping_add(n.wrapping_mul(8)));
@@ -300,6 +332,7 @@ pub fn start<W: Words, R: Raw>(
             were_on,
             unread,
             events,
+            silent,
             looks,
             functions,
             groups,

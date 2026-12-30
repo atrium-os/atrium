@@ -23,7 +23,8 @@ Commands:
   run [--release] [cargo build args]
       In a workspace: build, put the core and each worker where
       atrium.toml's entries say, and ask (in the Terminal, with your press) to Run the project as an
-      app, with the capabilities its manifest asks for.
+      app, with the capabilities its manifest asks for. A game's
+      level.toml is cooked into assets/level/ first (bundle does it too).
   worker add <name> [--input fd|bytes|message] [--from <path::fn>]
              [--lifetime call|session] [--dry-run] [--json]
       Move a part of the app into a [[workers]] entry: the manifest entry,
@@ -58,6 +59,8 @@ Commands:
       tables named worker:x or core:x in Cargo.toml, with function =
       mylib::f). Stops at the first crash; the
       input is saved in fuzz/crashes/<target>/. --json: one event a line.
+  level [--json]
+      Cook a game's level.toml into assets/level/, as run and bundle do.
   registry verify <folder or https URL> [--keys <dir or .pem>]
       Check the SDK registry's index against the platform keys
       (default /etc/atrium/platform-keys): index.sig over index.files,
@@ -84,6 +87,7 @@ fn main() -> ExitCode {
         Some("worker") => cmd_worker(&args[1..]),
         Some("bundle") => cmd_bundle(&args[1..]),
         Some("icon") => cmd_icon(&args[1..]),
+        Some("level") => cmd_level(&args[1..]),
         None | Some("help") | Some("-h") | Some("--help") => {
             println!("{HELP}");
             ExitCode::SUCCESS
@@ -93,6 +97,28 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Cook the project's level and nothing else: what an editor shows is what
+/// `run` and `bundle` would carry.
+fn cmd_level(args: &[String]) -> ExitCode {
+    let json = match args {
+        [] => false,
+        [only] if only == "--json" => true,
+        _ => {
+            eprintln!("cargo atrium level [--json]: run it in the project folder");
+            return ExitCode::from(2);
+        }
+    };
+    let cooked = cargo_atrium::level::cook(Path::new("."))
+        .and_then(|said| said.ok_or_else(|| format!("no {} here", cargo_atrium::level::SOURCE)));
+    match &cooked {
+        Ok(said) if json => println!("{}", serde_json::json!({"ok": true, "said": said})),
+        Err(e) if json => println!("{}", serde_json::json!({"ok": false, "error": e})),
+        Ok(said) => println!("{said}"),
+        Err(e) => eprintln!("cargo atrium level: {e}"),
+    }
+    if cooked.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn cmd_icon(args: &[String]) -> ExitCode {
@@ -472,6 +498,11 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
             return fail(format!("{f} is a link: the icon must be a file in the project"));
         }
         steps.push((PathBuf::from(&f), f.clone()));
+    }
+    // A game's level, cooked into assets/.
+    match cargo_atrium::level::cook(Path::new(".")) {
+        Ok(said) => said.iter().for_each(|said| eprintln!("{said}")),
+        Err(e) => return fail(e),
     }
     // The pictures and icons atrium-assets opens, at the same paths.
     match cargo_atrium::icon::asset_files(Path::new(".")) {
@@ -1173,6 +1204,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
+    match cargo_atrium::level::cook(&proj) {
+        Ok(said) => said.iter().for_each(|said| eprintln!("{said}")),
+        Err(e) => return fail(e),
+    }
     let release = args.iter().any(|a| a == "--release");
     let prev = std::env::current_dir().unwrap_or_default();
     let _ = std::env::set_current_dir(&proj);

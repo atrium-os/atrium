@@ -1,7 +1,7 @@
 use peregrinus_manifest::{
-    Display, IsolationMode, Limits, ManifestError, Mode, PeregrinusManifest, Target, MAX_ARGS,
-    MAX_ARG_BYTES, MAX_GUEST_MEM_MIB, MAX_JIT_CACHE_MIB, MAX_LOGICAL_DIM, MAX_MANIFEST_BYTES,
-    MAX_PATH_BYTES, MAX_PROCESSES, MAX_THREADS,
+    AppearancePolicy, Display, IsolationMode, Limits, ManifestError, Mode, PeregrinusManifest,
+    Target, MAX_ARGS, MAX_ARG_BYTES, MAX_GUEST_MEM_MIB, MAX_JIT_CACHE_MIB, MAX_LOGICAL_DIM,
+    MAX_MANIFEST_BYTES, MAX_PATH_BYTES, MAX_PROCESSES, MAX_THREADS,
 };
 
 #[test]
@@ -17,6 +17,7 @@ entrypoint = "guest/app.exe"
     assert_eq!(m.target, Target::WindowsX86_64);
     assert_eq!(m.mode, Mode::Cli);
     assert_eq!(m.isolation, IsolationMode::InProcess);
+    assert_eq!(m.appearance, AppearancePolicy::FollowSystem);
     assert_eq!(m.entrypoint, "guest/app.exe");
     assert_eq!(m.guest_image, None);
     assert!(m.args.is_empty());
@@ -46,6 +47,7 @@ hidpi_aware = false
     let m = PeregrinusManifest::parse(full).unwrap();
     assert_eq!(m.target, Target::LinuxX86_64);
     assert_eq!(m.mode, Mode::Gui);
+    assert_eq!(m.appearance, AppearancePolicy::FollowSystem);
     assert_eq!(m.guest_image.as_deref(), Some("guest/rootfs.tar"));
     assert_eq!(m.args, vec!["--no-sandbox", "--file"]);
     assert_eq!(m.limits.guest_mem_mib, 1024);
@@ -356,4 +358,103 @@ entrypoint = "guest/app.exe"
         PeregrinusManifest::parse(bad_toml),
         Err(ManifestError::Toml(_))
     ));
+}
+
+#[test]
+fn appearance_policy_parses_default_override_and_rejects_invalid() {
+    let default_toml = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+entrypoint = "guest/app.exe"
+"#;
+    let m_default = PeregrinusManifest::parse(default_toml).unwrap();
+    assert_eq!(m_default.appearance, AppearancePolicy::FollowSystem);
+
+    let follow_toml = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+appearance = "follow-system"
+entrypoint = "guest/app.exe"
+"#;
+    let m_follow = PeregrinusManifest::parse(follow_toml).unwrap();
+    assert_eq!(m_follow.appearance, AppearancePolicy::FollowSystem);
+
+    let light_toml = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+appearance = "light-only"
+entrypoint = "guest/app.exe"
+"#;
+    let m_light = PeregrinusManifest::parse(light_toml).unwrap();
+    assert_eq!(m_light.appearance, AppearancePolicy::LightOnly);
+
+    // Invalid string values, wrong casing, and wrong types fail closed.
+    for bad_line in [
+        r#"appearance = "dark-only""#,
+        r#"appearance = "LightOnly""#,
+        r#"appearance = "FollowSystem""#,
+        r#"appearance = "follow_system""#,
+        r#"appearance = "light_only""#,
+        r#"appearance = """#,
+        r#"appearance = 0"#,
+        r#"appearance = true"#,
+    ] {
+        let bad_toml = format!(
+            "schema = 1\ntarget = \"windows-x86_64\"\nmode = \"gui\"\n{bad_line}\nentrypoint = \"guest/app.exe\"\n"
+        );
+        assert!(
+            matches!(
+                PeregrinusManifest::parse(&bad_toml),
+                Err(ManifestError::Toml(_))
+            ),
+            "expected TOML rejection for {bad_line}"
+        );
+    }
+
+    // Misplaced under [display] must be rejected by deny_unknown_fields.
+    let misplaced = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+entrypoint = "guest/app.exe"
+
+[display]
+appearance = "light-only"
+"#;
+    assert!(matches!(
+        PeregrinusManifest::parse(misplaced),
+        Err(ManifestError::Toml(_))
+    ));
+
+    // Unknown top-level sibling alongside valid appearance must still be rejected.
+    let unknown_sibling = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+appearance = "light-only"
+theme = "dark"
+entrypoint = "guest/app.exe"
+"#;
+    assert!(matches!(
+        PeregrinusManifest::parse(unknown_sibling),
+        Err(ManifestError::Toml(_))
+    ));
+
+    // Serialize -> parse round-trip preserves both AppearancePolicy variants.
+    let follow_encoded = toml::to_string(&m_follow).unwrap();
+    assert!(
+        follow_encoded.contains("appearance = \"follow-system\""),
+        "unexpected encoded TOML:\n{follow_encoded}"
+    );
+    assert_eq!(PeregrinusManifest::parse(&follow_encoded).unwrap(), m_follow);
+
+    let light_encoded = toml::to_string(&m_light).unwrap();
+    assert!(
+        light_encoded.contains("appearance = \"light-only\""),
+        "unexpected encoded TOML:\n{light_encoded}"
+    );
+    assert_eq!(PeregrinusManifest::parse(&light_encoded).unwrap(), m_light);
 }
