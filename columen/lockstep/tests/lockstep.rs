@@ -4922,6 +4922,22 @@ impl columen_kernel::call::Enters for Heard {
     fn answered(&self) -> u64 {
         0
     }
+    // A call or an answer asks for none of these.
+    fn port_read(&mut self, _: u16, _: Width) -> Option<u32> {
+        unreachable!("a port is read")
+    }
+    fn port_write(&mut self, _: u16, _: Width, _: u32) -> bool {
+        unreachable!("a port is written")
+    }
+    fn units_spoke(&mut self) -> columen_core::GroupSet {
+        unreachable!("the IOMMU speaks")
+    }
+    fn refusals(&mut self, _: u16) -> u64 {
+        unreachable!("a refused access is asked about")
+    }
+    fn refused_address(&mut self, _: u16) -> u64 {
+        unreachable!("a refused access is asked about")
+    }
     fn steps(&self) -> u32 {
         4
     }

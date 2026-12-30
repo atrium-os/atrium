@@ -22,11 +22,8 @@ use columen_abi::{
     Transfer, Trap, FAULT_REPORT, REGISTER_WORDS,
 };
 use columen_core::{
-    Accept, Answered, Fault, Give, Hardware, Header, Kernel, Mem, NotShort, Progress, Ran, Reach,
-    Short, SlotName, Stop, Trapped,
-    }
-    Accept, Answered, Fault, Give, GroupSet, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran,
-    Reach, SlotName, Stop, Trapped,
+    Accept, Answered, Fault, Give, GroupSet, Hardware, Header, Kernel, Mem, NotShort, Progress,
+    Ran, Reach, Short, SlotName, Stop, Trapped,
 };
 use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
