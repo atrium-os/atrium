@@ -1055,8 +1055,8 @@ nobody has been able to measure here.
 the iGPU gets no full power cycle between guests, so an earlier guest or the
 firmware could leave it on. `rdna2_pg_off` clears `GFX_PG_ENABLE` in RLC safe
 mode and reads it back at attach (once the RLC runs), after every GPU reset and
-at detach. If it still reads as on, attach fails and a recovery gives the device
-up. Root reads it with sysctl `pg_cntl`. This matters because gfx1036 is reported
+at detach. If it still reads as on, or the RLC does not answer safe mode, attach
+fails and a recovery gives the device up. Root reads it with sysctl `pg_cntl`. This matters because gfx1036 is reported
 on Linux to lose GPU writes after some 0.2 ms of idle, which the reporters put
 down to this gating rather than to GFXOFF (ROCm/rocm-systems issue 13469, not
 checked by us). `si_leftover idlejob` looks for that with `gfxoff=0`: kernel jobs

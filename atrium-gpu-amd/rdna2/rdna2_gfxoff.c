@@ -264,6 +264,7 @@ rdna2_pg_cntl(struct rdna2_softc *sc)
 /*
  * RLC power gating off, whatever an earlier driver or the firmware left, and
  * read back. The RLC runs and GFX is held on. EIO: it does not read as off.
+ * ETIMEDOUT: it does, but the RLC did not answer safe mode, so it is not well.
  */
 int
 rdna2_pg_off(struct rdna2_softc *sc, const char *when)
@@ -282,9 +283,11 @@ rdna2_pg_off(struct rdna2_softc *sc, const char *when)
 	device_printf(sc->dev, "power gating: %s: RLC_PG_CNTL %#x -> %#x, "
 	    "RLC_CGCG_CGLS_CTRL %#x%s%s\n", when, was, now,
 	    gc1_r(sc, RLC_CGCG_CGLS_CTRL),
-	    safe != 0 ? "; RLC safe mode did not answer" : "",
+	    safe != 0 ? "; RLC SAFE MODE DID NOT ANSWER" : "",
 	    (now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0 ? "; NOT OFF" : "");
-	return ((now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0 ? EIO : 0);
+	if ((now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0)
+		return (EIO);
+	return (safe != 0 ? ETIMEDOUT : 0);
 }
 
 /* 100 ms after the last hold went: let the SMU power GFX down. */

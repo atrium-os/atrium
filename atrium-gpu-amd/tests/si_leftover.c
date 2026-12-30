@@ -6088,7 +6088,8 @@ idle_job(void)
 	r1 = dev_sysctl("gpu_resets");
 	off = pg0 >= 0 && pg1 >= 0 && ((pg0 | pg1) & 1) == 0 && al0 == 0 &&
 	    al1 == 0;
-	printf("RESULT: idlejob: setup %d; %d of %d gaps, %d lost, %d wrong, "
+	printf("RESULT: idlejob: (a queue is made after each gap, so the real "
+	    "idle is a little longer) setup %d; %d of %d gaps, %d lost, %d wrong, "
 	    "%d gaps ran long; RLC_PG_CNTL %#lx -> %#lx; gfxoff_allows %ld -> "
 	    "%ld; gpu_resets +%ld\n", err, done, n * ng, lost, wrong, late, pg0,
 	    pg1, al0, al1, r1 - r0);
