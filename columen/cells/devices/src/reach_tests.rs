@@ -70,7 +70,7 @@ type Ours = Buffer<SlotAddr>;
 
 fn buffer(b: &Bench, reach: &mut Reach, of: (u8, Access)) -> Result<Ours, Error> {
     let k = Kernel::new(&b.small);
-    reach.shared(&k, &b.memory, of, |frame| Ok(frame.slot()))
+    reach.made(&k, &b.memory, of, |frame| Ok(frame.slot()))
 }
 
 #[test]
@@ -141,8 +141,53 @@ fn what_fails_half_way_the_device_does_not_reach() {
     let mut reach = b.reach().unwrap();
     let k = Kernel::new(&b.small);
     let of = (12, Access::Write);
-    let none = reach.shared(&k, &b.memory, of, |_| Err::<(), _>(Error::NoSlot));
+    let none = reach.made(&k, &b.memory, of, |_| Err::<(), _>(Error::NoSlot));
     assert!(none.is_err() && b.pages().is_empty());
+}
+
+#[test]
+fn what_is_shared_with_a_client_is_there_beside_the_buffers() {
+    let run = |fails: Option<u32>| {
+        let b = Bench::new();
+        let mut reach = b.reach().unwrap();
+        let k = Kernel::new(&b.small);
+        let first = buffer(&b, &mut reach, (12, Access::Read)).unwrap();
+        // Somebody else's: a copy, which has no owner's right.
+        let id = b.small.fresh(object(ObjectType::Frame, 16, 1 << 41, None));
+        b.small.hang(place(CLIENTS, 9), id, 0, false, None);
+        let with = Shared {
+            frame: Cap::at(SlotAddr::root(9)),
+            bits: 16,
+        };
+        let mut known = BTreeMap::from([(first.at, b.frame(first.mapped).0)]);
+        b.small.traps.set(0);
+        b.small.fails.set(fails.map(|n| (n, Status::NoRights)));
+        let shared = reach.shared(&k, &b.memory, with);
+        assert_eq!(shared.is_err(), fails.is_some());
+        if let Ok(at) = shared {
+            assert!(at.is_multiple_of(1 << 16) && at > first.at);
+            known.insert(at, id);
+            let (_, how) = b.frame(with.frame.slot());
+            assert_eq!(how, [Access::Write]);
+        }
+        assert_eq!(b.pages(), known);
+        let traps = b.small.traps.get();
+        b.small.fails.set(None);
+        // And nothing else is ever at its place.
+        let next = buffer(&b, &mut reach, (12, Access::Write)).unwrap();
+        let end = shared.map_or(first.at + 4096, |at| at + (1 << 16));
+        assert!(next.at >= end);
+        for bits in [0, 11, 64, 255] {
+            let bad = Err(Error::Kernel(Status::BadArgument));
+            assert_eq!(reach.shared(&k, &b.memory, Shared { bits, ..with }), bad);
+        }
+        traps
+    };
+    let all = run(None);
+    assert!(all > 1);
+    for n in 0..all {
+        run(Some(n));
+    }
 }
 
 #[test]

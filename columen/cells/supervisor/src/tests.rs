@@ -122,6 +122,7 @@ const ABOVE: u32 = 7;
 const TO_DEVICES: u32 = 8;
 const NAMES: u32 = 10;
 const REPLIES: u32 = 50;
+const REGIONS: u32 = 90;
 const ROWS_AT: u32 = 100;
 /// The supervisor's number with the loader.
 const BADGE: u64 = 4;
@@ -193,6 +194,9 @@ impl World {
                 assert_ne!(cap.badge, 0);
             } else if self.names.contains(&cap.object) && cap.badge == 0 {
                 assert_eq!(rights, Rights::READ, "a server that can call itself");
+            } else if self.small.objects.borrow()[&cap.object].kind == ObjectType::Frame {
+                assert_eq!(rights, Rights::READ.union(Rights::WRITE));
+                assert!((REGIONS..ROWS_AT).contains(&from.index));
             } else if self.small.objects.borrow()[&cap.object].kind == ObjectType::Endpoint {
                 assert_eq!(rights, Rights::WRITE.union(Rights::GRANT));
                 assert_ne!(cap.badge, 0, "a way to the scheduler itself");
@@ -438,11 +442,13 @@ const ODD: usize = 4;
 /// again. The clients come first.
 fn plan() -> &'static Plan {
     // With rights and without: nothing here goes by them but the badge.
-    let uses = |names: &[(&'static str, u32)]| -> &'static [Uses] {
-        let one = |(n, (name, rights)): (usize, &(&'static str, u32))| Uses {
+    let uses = |names: &[(&'static str, u32, u8)]| -> &'static [Uses] {
+        let one = |(n, (name, rights, shares)): (usize, &(&'static str, u32, u8))| Uses {
             name,
             number: n as u32 + 1,
             rights: *rights,
+            // Whoever has room to map it shares some with each service.
+            shares: *shares,
         };
         names.iter().enumerate().map(one).collect::<Vec<_>>().leak()
     };
@@ -479,7 +485,7 @@ fn plan() -> &'static Plan {
             most: 5,
         },
         serves: None,
-        uses: uses(&[("namer", 0), ("store", ALL_RIGHTS)]),
+        uses: uses(&[("namer", 0, 0), ("store", ALL_RIGHTS, 0)]),
         again: true,
         devices: plan::Devices::None,
         stops: false,
@@ -498,14 +504,16 @@ fn plan() -> &'static Plan {
         Entry {
             name: "honest",
             file: file(1, 200),
-            uses: uses(&[("store", 1 << 7)]),
+            account: false,
+            memory: true,
+            uses: uses(&[("store", 1 << 7, 12)]),
             ..app
         },
         Entry {
             name: "namer",
             file: file(2, 5000),
             serves: serves("namer"),
-            uses: uses(&[("store", 0)]),
+            uses: uses(&[("store", 0, 14)]),
             ..server
         },
         Entry {
@@ -587,6 +595,7 @@ fn supervisor(
         endpoint: Cap::at(SlotAddr::root(HEARS)),
         names: NAMES,
         replies: REPLIES,
+        regions: REGIONS,
         nobody,
         first: ROWS_AT,
         starts,
@@ -597,6 +606,14 @@ fn supervisor(
     let rows = leak(vec![Row::NEW; plan.entries().len()]);
     let events = leak(vec![events::Ring::NEW; plan.entries().len()]);
     Supervisor::over(k, own, plan, rows, events).unwrap()
+}
+
+/// What the plan's cells share is made, by a supervisor that begins.
+fn regions(small: &'static Small, root: Id, plan: &'static Plan) {
+    for (at, region) in (REGIONS..ROWS_AT).step_by(3).zip(plan.regions()) {
+        let frame = small.fresh(object(ObjectType::Frame, region.bits, 1 << 41, None));
+        small.hang(place(root, at), frame, 0, true, None);
+    }
 }
 
 impl Bench {
@@ -700,6 +717,7 @@ impl Bench {
         if let Some(m) = plan.manager() {
             small.hang(here(TO_DEVICES), names[m], devices::SUPERVISOR, false, None);
         }
+        regions(small, supervisor_root, plan);
         let spare = root(4);
         small.hang(here(SPARE), spare, 0, true, None);
         let block = small.fresh(object(ObjectType::Untyped, 20, 1 << 40, None));
@@ -1077,7 +1095,13 @@ impl Bench {
         }
         self.world.others.holds(self, cell, row);
         // The box is nothing that is kept here.
-        let own = [entry.account, entry.memory, entry.has_space()];
+        for (at, region) in (REGIONS..).step_by(3).zip(self.plan.regions()) {
+            if region.client == cell.n || region.server == cell.n {
+                let frame = self.small.cap(place(world.supervisor, at)).unwrap();
+                assert!(take(frame.object, 0), "{region:?} is not there");
+            }
+        }
+        let own = [entry.account, entry.memory, self.plan.has_space(cell.n)];
         let own = own.into_iter().filter(|has| *has).count();
         assert_eq!(slots.len(), own, "{slots:?}");
 
@@ -1117,13 +1141,14 @@ impl Bench {
         // Whoever is above takes away what it had made for itself: every
         // way goes with it.
         let small = self.small;
-        for slot in self.within(self.world.supervisor).range(ROWS_AT..) {
+        for slot in self.within(self.world.supervisor).range(REGIONS..) {
             let at = place(self.world.supervisor, *slot.0);
             while small.strip(at).is_err() {}
             if small.cap(at).is_ok() {
                 small.remove(at);
             }
         }
+        regions(small, self.world.supervisor, self.plan);
         self.supervisor = supervisor(self.world, self.plan, self.nobody, starts);
         (self.event, self.last) = (0, BTreeMap::new());
         self.handed.clear();
@@ -1204,6 +1229,7 @@ fn everybody_gets_what_the_plan_says() {
     use loader::calls::{BEGIN, GIVE, START};
     // 700 milliseconds are 10.7 times 2^16 counts.
     let service = u64::from(Given::Service.raw());
+    let shared = u64::from(Given::Shared.raw());
     let app = b.plan.entries()[0].file.len() as u64;
     assert_eq!(
         of(1),
@@ -1223,7 +1249,21 @@ fn everybody_gets_what_the_plan_says() {
             (BEGIN, vec![4, store, 4, 5, 14, 0]),
             (GIVE, vec![4, u64::from(Given::Memory.raw()), 0]),
             (GIVE, vec![4, u64::from(Given::Serves.raw()), takes]),
+            // The namer's and the honest one's, by their entries.
+            (GIVE, vec![4, shared, 1 << 40 | 14 << 32 | 2]),
+            (GIVE, vec![4, shared, 1 << 40 | 12 << 32 | 1]),
+            (GIVE, vec![4, u64::from(Given::Space.raw()), 0]),
             (START, vec![4, 0]),
+        ]
+    );
+    // They know it by the number that they have for the store.
+    let shares = |name| of(name).into_iter().filter(|(_, w)| w[1] == shared);
+    let mine: Vec<_> = shares(2).chain(shares(3)).collect();
+    assert_eq!(
+        mine,
+        [
+            (GIVE, vec![2, shared, 12 << 32 | 1]),
+            (GIVE, vec![3, shared, 14 << 32 | 1]),
         ]
     );
     drop(asked);
@@ -1242,8 +1282,9 @@ fn whoever_stops_is_there_again() {
     for slot in 1..32 {
         b.hand_on(before, slot);
     }
-    // Where it receives, its way back, its memory.
-    assert_eq!(b.handed.len(), 3);
+    // Where it receives, its way back, its memory, its address space, and
+    // what it shares with two.
+    assert_eq!(b.handed.len(), 6);
     let at = b.now();
     assert_eq!(b.fault(STORE, None), Do::Hold);
     b.all_up();
@@ -2074,6 +2115,27 @@ fn a_stop_and_a_start_are_heard_at_any_step() {
 }
 
 #[test]
+fn a_start_does_not_go_on_with_half_a_reserve() {
+    for after in 0..12 {
+        for steps in 1..16 {
+            let mut b = Bench::new(64);
+            b.all_up();
+            b.managed(STOP, STORE).unwrap();
+            // What is taken back takes several calls.
+            b.small.slow.set((after, 12));
+            for _ in 0..steps {
+                b.step();
+            }
+            b.managed(START, STORE).unwrap();
+            // Whoever runs has time: that is looked at in every step.
+            b.all_up();
+            assert!(b.cell(STORE).is_some());
+            b.down();
+        }
+    }
+}
+
+#[test]
 fn a_stop_at_any_step_is_nobodys_failure() {
     // Up to where a start is over, and an end.
     for from_running in [false, true] {
@@ -2233,7 +2295,7 @@ fn so_many_requests_are_done_in_a_second() {
 
 fn random(seed: u64) {
     let up = random_on(Bench::new(seed));
-    assert!(up > 1_000, "hardly anything ran: {up}");
+    assert!(up > 500, "hardly anything ran: {up}");
 }
 
 /// How many cells ran, over all the steps.

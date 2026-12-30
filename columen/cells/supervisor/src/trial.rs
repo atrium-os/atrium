@@ -40,8 +40,12 @@ pub const BLOCKS: u32 = 11;
 /// One that the driver answers by itself, a read of one sector and of
 /// three, and a write of three, each as [`cost`].
 pub const COSTS: u32 = 12;
+/// Likewise, for what it shares with the disk's driver: what it found in
+/// the last word there, and what reads of so many sectors into it cost
+/// ([`WIDE_READS`]).
+pub const WIDE: u32 = 13;
 /// How many there are.
-pub const ROLES: usize = 13;
+pub const ROLES: usize = 14;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -107,6 +111,14 @@ pub const SECTORS: u64 = 2048;
 pub const WRITTEN: u64 = 100;
 /// See [`SECTORS`].
 pub const EPOCHS: u64 = 200;
+
+/// How much it shares with the driver: bytes as a power of two.
+pub const SHARES: u8 = 16;
+/// How many sectors those reads are of. The most that there is room for is
+/// the last.
+pub const WIDE_READS: [u64; 3] = [3, 8, 128];
+/// From here on so many are as the script made them.
+pub const MADE: u64 = 300;
 
 /// The `n`th eight bytes of a sector, the first byte lowest, as the script
 /// makes them; and with every bit the other way once it is written.

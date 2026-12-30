@@ -24,15 +24,17 @@ The queue (`queue`) lies between the last two and is for every virtio device. Al
 | `Read` | first sector, count (1 to 3) | epoch, the bytes |
 | `Write` | first sector, count, the bytes | epoch |
 | `Flush` | | epoch |
+| `ReadTo` | first sector, count, from which byte of the shared memory | epoch |
+| `WriteFrom` | the same | epoch |
 
 A sector has 512 bytes, as in virtio. The right to read and the right to write are two bits in the badge; `Flush` needs the right to write.
 
-**The bytes are in the message.** A message has 240 words, so three sectors fit. That copies each block twice and costs a call for each 1.5 KiB, which is slow for a store that wants 4 KiB at a time. I looked at two ways to do without, and neither is safe today:
+**In `Read` and `Write` the bytes are in the message.** A message has 240 words, so three sectors fit. That copies each block twice and costs a call for each 1.5 KiB, which is slow for a store that wants 4 KiB at a time. I looked at two ways to do without, and neither is safe:
 
 - *The client sends a frame of its own.* It can take that back at any time. The driver would fault where it copies, or the device would be refused in the middle of a request, after which some devices do nothing more for anybody.
 - *The driver lends a frame of its own to the client.* Then the client faults when the driver ends, and a client must survive its server.
 
-Both go away with memory that belongs to neither and outlives both, which is the note on shared memory that step 4 names. The calls here stay as they are then; what is added is a call that names a place in such memory. A disk whose blocks are larger than a sector (4096) can't be written in pieces of three sectors without reading first, so such a disk is refused, with a line in the log, until then.
+Both go away with memory that belongs to neither and outlives both ([columen-shared-memory.md](columen-shared-memory.md)). If the plan has a client share some with the driver, `ReadTo` and `WriteFrom` name a place there, for as many sectors as it has room for, and nothing is copied. The driver never looks into it. The other calls stay as they are. A disk whose blocks are larger than a sector (4096) can't be written in pieces of three sectors without reading first, so such a disk is refused, with a line in the log, until then.
 
 **What a client can rely on.** `Write` is answered when the device has it, and it is on the disk for certain when a `Flush` after it was answered. If the device says that it has no such cache, `Flush` has nothing to do. **The epoch is in every answer:** it is another one after the driver was started again, and what was written and not flushed before that may be gone, since the device was reset. Whoever writes keeps what it wrote until its `Flush` was answered with the same epoch.
 
@@ -94,7 +96,7 @@ Where these registers are, a device says in its configuration space, which the d
 2. The driver with the service, and the boot. *Done.*
 3. What a call costs, and what four in a row cost, on a real processor when we may run there. That number decides about more requests at a time and about shared memory.
 
-   The boot tells it in counts of the time counter (`COLUMEN-TEST root trial c`, four words, each the middle one of 101 and above bit 32 the least): a call that the driver answers by itself, a read of one sector and of three, a write of three.
+   The boot tells it in counts of the time counter (`COLUMEN-TEST root trial c`, four words, each the middle one of 101 and above bit 32 the least): a call that the driver answers by itself, a read of one sector and of three, a write of three. `trial d` has the same for what is shared: how many instances of the client were there before, and reads of 3, 8 and 128 sectors.
 
 ## 9. What the review said
 

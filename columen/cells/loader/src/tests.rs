@@ -21,6 +21,7 @@ use columen_place::making::{STACK, TRAP_PAGE};
 use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
 use columen_rt::record::Record;
 use columen_rt::start::WINDOW_AT;
+use columen_rt::start::{shared_number, Shared as Region, With};
 use columen_small::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::boxed::Box;
@@ -1669,4 +1670,37 @@ fn a_full_cell_has_no_way_in() {
     }
     let words = open(1, 1, b.row(1, 1).account, &file);
     assert_eq!(b.ask(ABOVE, OPEN, &words, &[]).0, REFUSED);
+}
+
+/// What a cell shares with another it is given as a frame, which outlives it.
+#[test]
+fn what_is_shared_is_a_frame_that_stays() {
+    let file = small_file();
+    let mut b = Bench::new(83, 1, core::slice::from_ref(&file));
+    let frame = b.thing(ObjectType::Frame);
+    assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+    assert_eq!(b.send(1, 1, &file), DONE);
+    let number = shared_number(With::Client(3), 16);
+    let give = [1, Given::Shared.raw().into(), number];
+    assert_eq!(b.ask(1, GIVE, &give, &[]).0, REFUSED);
+    assert_eq!(b.ask(1, GIVE, &give, &[frame]).0, DONE);
+    let (time, parent) = (
+        b.thing(ObjectType::SchedContext),
+        b.thing(ObjectType::Endpoint),
+    );
+    assert_eq!(b.run(1, 1, 0, time, parent), DONE);
+    let (words, slots, _) = b.record(1, 1);
+    let record = Record::read(&words).unwrap();
+    let shared = Region::of_record(&record, With::Client(3)).unwrap();
+    assert_eq!(shared.bits, 16);
+    let has = &slots[&shared.frame.slot().index()];
+    assert_eq!((has.object, has.owner), (frame, false));
+    // By nobody else's number, nor the same one of a service.
+    for with in [With::Client(2), With::Service(3)] {
+        assert_eq!(Region::of_record(&record, with), None);
+    }
+    let all: Vec<_> = Region::with_clients(&record).collect();
+    assert_eq!(all, [(3, shared)]);
+    b.end(1, 1);
+    assert!(b.gate.objects.borrow().contains_key(&frame));
 }

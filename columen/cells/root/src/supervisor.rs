@@ -19,6 +19,7 @@ use columen_scheduler::client::No;
 use columen_scheduler::client::Way;
 use columen_scheduler::Class;
 use columen_supervisor::calls::{MOST_NAMES, NAMES_FROM, SERVES, TO_LOADER, TO_SCHEDULER};
+use columen_supervisor::plan::REGIONS_BITS;
 #[cfg(feature = "test-kernel")]
 use columen_supervisor::FIRST_NUMBER;
 use columen_supervisor::{Failures, STARTS_BITS};
@@ -43,7 +44,8 @@ const OWN: u32 = 3;
 const HEARS: u32 = 4;
 const LOADER: u32 = 5;
 const SCHEDULER: u32 = 6;
-const NAMES: u32 = 7;
+const SHARED: u32 = 7;
+const NAMES: u32 = 8;
 const FIRST: u32 = NAMES + 16;
 const _: () = assert!(MOST_NAMES == 16);
 /// How many slots there are.
@@ -66,6 +68,9 @@ pub struct Supervisor {
     /// The endpoints for the names that its plan has, without a badge
     /// and with the owner's right.
     pub names: [Cap<Endpoint>; MOST_NAMES],
+    /// The memory for what its cells share with each other: each
+    /// supervisor makes that anew.
+    shared: Cap<Untyped>,
     /// The loader's.
     loader: Cap<Endpoint>,
     /// The scheduler's endpoint.
@@ -109,6 +114,7 @@ impl<G: Gate> Root<'_, G> {
         for name in &mut names {
             *name = self.memory.make(&k, &mut self.slots, 0)?;
         }
+        let shared = self.memory.make(&k, &mut self.slots, REGIONS_BITS)?;
         let (_, time) = self.slots.take().ok_or(Error::NoSlot)?;
         let words = self.counts(DEADLINE);
         let until = self.within(READY_WITHIN);
@@ -118,6 +124,7 @@ impl<G: Gate> Root<'_, G> {
         let mut it = Supervisor {
             endpoint,
             names,
+            shared,
             loader: loader.endpoint,
             scheduler: scheduler.endpoint,
             time: Cap::at(time),
@@ -154,6 +161,7 @@ impl<G: Gate> Root<'_, G> {
         let mut given: [Entry; MOST_GIVEN] = [(Given::Root, ROOT, 0); MOST_GIVEN];
         let named = [
             (Given::Memory, OWN, u64::from(OWN_BITS)),
+            (Given::Block, SHARED, u64::from(REGIONS_BITS)),
             (Given::Serves, HEARS, 0),
             (Given::Service, LOADER, TO_LOADER),
             (Given::Service, SCHEDULER, TO_SCHEDULER),
@@ -183,6 +191,8 @@ impl<G: Gate> Root<'_, G> {
             let grants = &mut root.grants;
             let loader = grants.give(&k, SUPERVISOR, it.loader, ask)?;
             cnode.mint(&k, loader.slot(), LOADER, ask, ASKER)?;
+            let shared = grants.give(&k, SUPERVISOR, it.shared, Rights::ALL)?;
+            cnode.copy_owner(&k, shared.slot(), SHARED, Rights::ALL)?;
             let owned = [(HEARS, it.endpoint), (SCHEDULER, it.scheduler)];
             for (to, from) in owned.into_iter().chain((NAMES..).zip(it.names)) {
                 let mine = grants.give(&k, SUPERVISOR, from, Rights::ALL)?;
@@ -282,9 +292,10 @@ impl Supervisor {
         asks.end(&k, TIME, || soon).map_err(no)?;
         // The time's slot went empty with it.
         root.slots.give_back(self.time.slot().index());
-        for cap in mine {
-            root.own.root.delete(&k, cap.slot().index())?;
-            root.slots.give_back(cap.slot().index());
+        let mine = mine.map(|cap| cap.slot());
+        for slot in mine.chain([self.shared.slot()]) {
+            root.own.root.delete(&k, slot.index())?;
+            root.slots.give_back(slot.index());
         }
         Ok(())
     }

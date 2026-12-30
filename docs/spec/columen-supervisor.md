@@ -42,7 +42,7 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 | account's limit, sizes of its CNode and stack | as `Begin` wants them |
 | time | a reserve (a passive server; it starts on a shared time all the same, §4) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
 | serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread. With each: which kinds of capability it takes with a message, and how many (none has to be written too), and the deadline its clients call it with |
-| uses | the names it may call, each with the number it knows it by |
+| uses | the names it may call, each with the number it knows it by, and how much memory it shares with that service, if any ([columen-shared-memory.md](columen-shared-memory.md)) |
 | when it stops | start again, or leave it |
 
 - **Names are looked up when the plan is built, not while the machine runs.** A cell is handed the endpoints its entry names, at its start, and there is nobody to ask for more. So there is no name
@@ -180,7 +180,7 @@ Added for step 2: `LEAVE` with two words ends the times of all askers with a num
 - **An instance's number** is a count of all starts with the entry in its last five bits (32 entries at most), so whose a badge is needs no table, also when the instance is gone. A supervisor is told how many starts there were before it.
 - **At the loader** a cell is named by its entry, not by its instance: there is one at a time, and the next supervisor finds what the last one had by it. Every entry begins with an end.
 - **For each way** (where it receives, to the supervisor, to the scheduler, each name) there are two slots: a copy with the owner's right that stays, and under it the way with the badge, of which the cell's is a copy. A revoke of the first takes the way and all that was handed on. 24 slots for each entry.
-- **A reserve belongs to the entry**, not to the instance: asked for once, given to the next instance as it is, ended when the entry is down. So a restart never waits for room, and what the last instance used up of it is not given again. Any other time is asked for by the instance's own badge and goes with it.
+- **A reserve belongs to the entry**, not to the instance: asked for once, given to the next instance as it is, ended when the entry is down. So a restart never waits for room, and what the last instance used up of it is not given again. Any other time is asked for by the instance's own badge and goes with it. An end that began to give the reserve back has none to go on with: if a start is asked for in the middle of that, the rest is given back first and a new one asked for. (Until 2026-12-30 the next instance could run with half of one, which gave it no time.)
 - **No room for a time** is nobody's failure: it is asked for again every 100 ms.
 - **Whoever is heard and not answered is held** by the Reply object it came with, one for each entry and one more to receive with: a thread that faulted would run on if it were let go. If the way to the supervisor was handed on, it is another cell's thread that is held; it is let go at the end, or nothing could be received with that object again.
 - **An entry that is down** for whatever reason has its name taken from all that use it, and one that starts meanwhile has the slot and nothing in it: the error is the same for both.

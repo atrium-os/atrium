@@ -48,13 +48,13 @@ use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
 use columen_rt::ipc::{self, Heard, Message, Nobody};
 use columen_rt::record::Given;
-use columen_rt::start::service_number;
+use columen_rt::start::{service_number, shared_number, With};
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
 use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
-use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
+use plan::{bit, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
 /// How many failures there can be within a minute, of which each is
 /// followed by another start.
@@ -119,6 +119,9 @@ const FIRST_TIME: u64 = 1;
 /// How many slots there are for each entry.
 pub const SLOTS_EACH: u32 = 24;
 const _: () = assert!(EARLY < SLOTS_EACH);
+/// How many there are for each piece of what cells share: the frame, and
+/// for each of the two the copy that all it has is made from.
+pub const SLOTS_EACH_REGION: u32 = 3;
 
 /// What the supervisor works with.
 #[derive(Clone, Copy)]
@@ -143,6 +146,11 @@ pub struct Own<'a> {
     pub replies: u32,
     /// Its way to whoever manages the devices, if the plan has one.
     pub devices: Option<Devices>,
+    /// The first of [`SLOTS_EACH_REGION`] for each of [`Plan::regions`], of
+    /// which the first has its frame, with the owner's right, and the others
+    /// are empty. The frames were made before any cell and are never taken
+    /// back while one runs.
+    pub regions: u32,
     /// Where nobody is heard, to answer without a wait.
     pub nobody: &'a Nobody,
     /// The first of [`SLOTS_EACH`] empty slots for each entry.
@@ -179,7 +187,9 @@ enum Part {
     Scheduler,
     /// The names it uses, from this one on.
     Uses(usize),
-    /// Its own address space, for whoever has to do with devices.
+    /// What it shares with others, from this piece of the plan's on.
+    Shares(usize),
+    /// Its own address space, for whoever maps something itself.
     Space,
     /// The device box, likewise.
     Box,
@@ -199,6 +209,9 @@ enum Left {
     Cell,
     /// What it was handed, from this way on.
     Way(u32),
+    /// What it shares with others, this piece of the plan's: the memory
+    /// stays, and nobody has it any more because this one had it.
+    Shares(usize),
     /// Its times, which it asked for by its badge.
     Times,
     /// Its reserve, if it is not started again, and the slot of its
@@ -642,9 +655,49 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         Ok(again(TRIES, call, || ipc::yield_now(&self.k))?)
     }
 
+    /// The frame of this piece of what the plan's cells share.
+    fn region(&self, at: usize) -> u32 {
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let each = at.saturating_mul(SLOTS_EACH_REGION);
+        self.own.regions.saturating_add(each)
+    }
+
+    /// The copy of it that entry `n`'s is made from, which is one of the
+    /// two that share it.
+    fn share(&self, n: usize, at: usize) -> Option<u32> {
+        let region = self.plan.regions().nth(at)?;
+        let side = if region.client == n { 1 } else { 2 };
+        Some(self.region(at).saturating_add(side))
+    }
+
+    /// The first piece from this one on that entry `n` shares.
+    fn region_from(&self, n: usize, from: usize) -> Option<(usize, &'a Region)> {
+        let mut regions = self.plan.regions().enumerate().skip(from);
+        regions.find(|(_, r)| r.client == n || r.server == n)
+    }
+
+    /// What of an end comes from there on.
+    fn shares_from(&self, n: usize, from: usize) -> Left {
+        let next = self.region_from(n, from);
+        next.map_or(Left::Times, |(at, _)| Left::Shares(at))
+    }
+
+    /// With whom entry `n` shares that, which is one of the two.
+    fn shared_with(&self, n: usize, region: &Region) -> Option<With> {
+        if region.client == n {
+            let uses = self.plan.entries().get(n)?.uses.get(region.uses)?;
+            return Some(With::Service(uses.number));
+        }
+        u32::try_from(region.client).ok().map(With::Client)
+    }
+
     /// Take back all that was made of this way.
     fn take_back(&self, n: usize, way: u32) -> Result<(), No> {
-        let above = self.slot(n, way);
+        self.take_all_of(self.slot(n, way))
+    }
+
+    /// Take back all that was made of what is in this slot.
+    fn take_all_of(&self, above: u32) -> Result<(), No> {
         match again(
             TRIES,
             || self.own.root.revoke(&self.k, above),
@@ -815,9 +868,31 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     loader.give(&k, name, (Given::Service, number), give, self.soon())?;
                     Part::Uses(i.saturating_add(1))
                 }
-                _ if entry.has_space() => Part::Space,
-                _ => Part::Start,
+                _ => Part::Shares(0),
             },
+            Part::Shares(from) => {
+                match self.region_from(n, from) {
+                    Some((at, region)) => {
+                        let whole = SlotAddr::root(self.region(at));
+                        let own = self.share(n, at).ok_or(No::Failed)?;
+                        let copy = || root.copy_owner(&k, whole, own, Rights::ALL);
+                        match again(TRIES, copy, || ipc::yield_now(&k)) {
+                            // From an instance before, as above.
+                            Err(Error::Kernel(Status::OccupiedSlot)) => {}
+                            other => other?,
+                        }
+                        let with = self.shared_with(n, region).ok_or(No::Failed)?;
+                        let number = shared_number(with, region.bits);
+                        // As a copy, without the owner's right: whoever has
+                        // it can neither take it back nor seal it.
+                        let give = (SlotAddr::root(own), Rights::READ.union(Rights::WRITE));
+                        loader.give(&k, name, (Given::Shared, number), give, self.soon())?;
+                        Part::Shares(at.saturating_add(1))
+                    }
+                    None if self.plan.has_space(n) => Part::Space,
+                    None => Part::Start,
+                }
+            }
             Part::Space => {
                 loader.space(&k, name, self.soon())?;
                 match entry.devices {
@@ -1073,7 +1148,11 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             Left::Way(way) => {
                 self.take_back(n, way)?;
                 let next = self.way_after(n, entry, way);
-                next.map_or(Left::Times, Left::Way)
+                next.map_or_else(|| self.shares_from(n, 0), Left::Way)
+            }
+            Left::Shares(at) => {
+                self.take_all_of(self.share(n, at).ok_or(No::Failed)?)?;
+                self.shares_from(n, at.saturating_add(1))
             }
             Left::Times => {
                 self.let_go(n, row);
@@ -1101,6 +1180,9 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 let keeps = row.reserve == Reserve::Yes && matches!(then, Then::Again(_));
                 if !keeps {
                     if entry.time.class == Class::Reserve {
+                        // Whatever is asked for meanwhile: from the first
+                        // call on it is none to start another with.
+                        self.set_reserve(n, Reserve::Unsure);
                         let way = self.own.scheduler;
                         match way.end_step(&k, Self::name(n), self.soon()) {
                             // There is none.

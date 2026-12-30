@@ -1,7 +1,7 @@
 //! What a virtio block device wants (virtio 1.x, "Block Device").
 
 use crate::queue::{Broken, Part, Queue, Shared, TAKES};
-use crate::{halves, long, of_device, Do, Wrong};
+use crate::{halves, long, of_device, Data, Do, Wrong};
 
 /// The kinds of request.
 const READS: u32 = 0;
@@ -45,17 +45,22 @@ pub struct Buffers<S> {
 pub struct Requests<S> {
     queue: Queue,
     buffers: Buffers<S>,
+    /// Where the device has the memory that is shared with the client, if
+    /// any is.
+    shared: Option<u64>,
     /// How many bytes the device is to have written at the end of the one
     /// that is under way.
     writes: u32,
 }
 
 impl<S: Shared> Requests<S> {
-    /// Through this queue.
-    pub const fn new(queue: Queue, buffers: Buffers<S>) -> Requests<S> {
+    /// Through this queue. `shared` is where the memory begins for the
+    /// device that is shared with the client.
+    pub const fn new(queue: Queue, buffers: Buffers<S>, shared: Option<u64>) -> Requests<S> {
         Requests {
             queue,
             buffers,
+            shared,
             writes: 0,
         }
     }
@@ -69,22 +74,35 @@ impl<S: Shared> Requests<S> {
         &mut self,
         order: &impl Fn(),
         (what, sector): (Do, u64),
-        words: &[u64],
+        data: &Data<'_>,
     ) -> Result<(), Wrong> {
-        self.begin(order, (what, sector), words)
-            .ok_or(Wrong::Broken)
+        self.begin(order, (what, sector), data).ok_or(Wrong::Broken)
     }
 
-    fn begin(&mut self, order: &impl Fn(), (what, sector): (Do, u64), words: &[u64]) -> Option<()> {
+    fn begin(
+        &mut self,
+        order: &impl Fn(),
+        (what, sector): (Do, u64),
+        data: &Data<'_>,
+    ) -> Option<()> {
         // The device may still read what an earlier one has here.
         if !self.queue.is_free() {
             return None;
         }
         let all = &self.buffers;
-        let bytes = u32::try_from(words.len()).ok()?.checked_mul(8)?;
+        let bytes = match data {
+            Data::Here(words) => u32::try_from(words.len()).ok()?.checked_mul(8)?,
+            Data::Shared { bytes, .. } => *bytes,
+        };
         let place = |n: usize| n.checked_mul(8);
-        let (kind, data) = match what {
-            Do::Read => {
+        let (kind, data) = match (what, data) {
+            (Do::Read, Data::Shared { at, .. }) => {
+                (READS, Some((self.shared?.checked_add(*at)?, true)))
+            }
+            (Do::Write, Data::Shared { at, .. }) => {
+                (WRITES, Some((self.shared?.checked_add(*at)?, false)))
+            }
+            (Do::Read, Data::Here(words)) => {
                 // So that nobody gets what another one read, whatever the
                 // device says that it did.
                 for n in 0..words.len() {
@@ -94,7 +112,7 @@ impl<S: Shared> Requests<S> {
                 }
                 (READS, Some((all.into.there, true)))
             }
-            Do::Write => {
+            (Do::Write, Data::Here(words)) => {
                 for (n, word) in words.iter().enumerate() {
                     let at = place(n)?;
                     let [low, high] = halves(*word);
@@ -103,7 +121,7 @@ impl<S: Shared> Requests<S> {
                 }
                 (WRITES, Some((all.out.there, false)))
             }
-            Do::Flush => (FLUSHES, None),
+            (Do::Flush, _) => (FLUSHES, None),
         };
         let [low, high] = halves(sector);
         for (at, word) in (HEADER..).step_by(4).zip([kind, 0, low, high]) {
@@ -137,7 +155,7 @@ impl<S: Shared> Requests<S> {
     }
 
     /// Whether the request is done: then what was read, if that was asked,
-    /// is in `words`.
+    /// is in `data`.
     ///
     /// # Errors
     /// See [`Wrong`].
@@ -145,7 +163,7 @@ impl<S: Shared> Requests<S> {
         &mut self,
         order: &impl Fn(),
         what: Do,
-        words: &mut [u64],
+        data: &mut Data<'_>,
     ) -> Result<bool, Wrong> {
         let answers = &self.buffers.answers.here;
         let done = self.queue.done(answers, order);
@@ -159,13 +177,14 @@ impl<S: Shared> Requests<S> {
             FAILED | UNKNOWN if wrote <= self.writes => return Err(Wrong::Failed),
             _ => return Err(Wrong::Broken),
         }
-        // Some say fewer than they wrote. What it did not write is nought.
+        // Some say fewer than they wrote. What it did not write is nought,
+        // and in what is shared it is the client's own from before.
         if wrote > self.writes {
             return Err(Wrong::Broken);
         }
-        if what == Do::Read {
+        if let (Do::Read, Data::Here(words)) = (what, data) {
             let read = |at| self.buffers.into.here.read(at).map(of_device);
-            for (at, word) in (0usize..).step_by(8).zip(words) {
+            for (at, word) in (0usize..).step_by(8).zip(words.iter_mut()) {
                 let halves = read(at).zip(read(at.saturating_add(4)));
                 let (low, high) = halves.ok_or(Wrong::Broken)?;
                 *word = long([low, high]);

@@ -1,13 +1,14 @@
 //! A client's side of the calls.
 
 use crate::calls::{
-    DONE, FAILED, FLUSH, MOST_SECTORS, MOST_WORDS, READ, READ_ONLY, REFUSED, SIZE, WRITE,
+    DONE, FAILED, FLUSH, MOST_SECTORS, MOST_WORDS, READ, READ_ONLY, READ_TO, REFUSED, SIZE, WRITE,
+    WRITE_FROM,
 };
 use crate::SECTOR_WORDS;
 use columen_abi::Taking;
 use columen_rt::cap::Kernel;
 use columen_rt::ipc::{self, Incoming, Message};
-use columen_rt::start::Service;
+use columen_rt::start::{Mapped, Service};
 use columen_rt::{Error, Gate};
 
 /// Why it is not done.
@@ -136,6 +137,72 @@ impl Sectors {
     /// [`No`].
     pub fn flush<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<u64, No> {
         self.ask(k, (FLUSH, &[]), now).map(|(epoch, _)| epoch)
+    }
+}
+
+/// The disk, with memory that is shared with its driver: for more sectors
+/// at a time, and without a copy.
+#[derive(Clone, Copy, Debug)]
+pub struct Wide {
+    disk: Sectors,
+    memory: Mapped,
+}
+
+impl Wide {
+    /// With this memory, which is shared with that service. What disk it is
+    /// is asked first: until something was answered, the driver may still be
+    /// at work there for the instance before this one.
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn over<G: Gate>(
+        k: &Kernel<'_, G>,
+        disk: Sectors,
+        memory: Mapped,
+        now: u64,
+    ) -> Result<(Size, Wide), No> {
+        let size = disk.size(k, now)?;
+        Ok((size, Wide { disk, memory }))
+    }
+
+    /// What is shared. The driver's device may write there at any time.
+    #[must_use]
+    pub const fn memory(&self) -> &Mapped {
+        &self.memory
+    }
+
+    /// Read `count` sectors from `first` on to the byte `at` of the memory
+    /// and what follows it. The answer: the epoch.
+    ///
+    /// # Errors
+    /// [`No`]. If it is not [`No::Refused`] nobody knows what is there; and
+    /// after [`No::Call`] the driver may be at work still, until it answers
+    /// something else.
+    pub fn read<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        (first, count): (u64, u64),
+        at: u64,
+        now: u64,
+    ) -> Result<u64, No> {
+        let answer = self.disk.ask(k, (READ_TO, &[first, count, at]), now);
+        answer.map(|(epoch, _)| epoch)
+    }
+
+    /// Write `count` sectors from `first` on, from there. As
+    /// [`Sectors::write`].
+    ///
+    /// # Errors
+    /// [`No`], as for [`Sectors::write`].
+    pub fn write<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        (first, count): (u64, u64),
+        at: u64,
+        now: u64,
+    ) -> Result<u64, No> {
+        let answer = self.disk.ask(k, (WRITE_FROM, &[first, count, at]), now);
+        answer.map(|(epoch, _)| epoch)
     }
 }
 

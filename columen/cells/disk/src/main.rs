@@ -16,7 +16,7 @@ mod program {
     use columen_disk::driver::{Disk, Machine};
     use columen_disk::pci::{Device, Lacks, Places, Registers};
     use columen_disk::queue::Queue;
-    use columen_disk::service::{handle, Request, ROOM};
+    use columen_disk::service::{handle, Request, With, ROOM};
     use columen_disk::Wrong;
     use columen_log::calls::Severity;
     use columen_log::client::Says;
@@ -27,7 +27,7 @@ mod program {
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
     use columen_rt::slots::Slots;
-    use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Started};
+    use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Shared, Started};
     use columen_supervisor::calls::{DONE, HEARD, READY};
 
     cell_entry!(main);
@@ -197,8 +197,9 @@ mod program {
             })
         }
 
-        /// Begin the device, which is at rest.
-        fn disk(&mut self, devices: Devices) -> Result<Whole<'a>, Without> {
+        /// Begin the device, which is at rest. It reaches what is shared
+        /// with the client from here on, and this program never does.
+        fn disk(&mut self, devices: Devices, shared: Option<Shared>) -> Result<Whole<'a>, Without> {
             let k = self.k;
             let fails = Without::Fails;
             devices.claim(&k, counter()).map_err(|_| Without::Fails)?;
@@ -228,12 +229,19 @@ mod program {
                 answers: buffer(Access::Write)?,
                 into: buffer(Access::Write)?,
             };
+            let shared = match shared {
+                Some(shared) => {
+                    let at = reach.shared(&k, &self.memory, shared);
+                    Some(at.map_err(|_| Without::Fails)?)
+                }
+                None => None,
+            };
             let reaches = Queue::places(buffers.orders.there, buffers.answers.there);
             let reaches = reaches.ok_or(Without::Fails)?;
             let (device, queue, is) = Device::begin(registers, places, reaches)?;
             Ok(Disk {
                 device,
-                requests: Requests::new(queue, buffers),
+                requests: Requests::new(queue, buffers, shared),
                 is,
                 machine: Waits {
                     k,
@@ -289,7 +297,16 @@ mod program {
             slots,
             space: started.own_space()?,
         };
-        let mut disk = match has.disk(devices) {
+        // The plan lets it have one client.
+        let client = Shared::with_clients(record).next();
+        let with = match client {
+            Some((entry, shared)) => Some(With {
+                entry: usize::try_from(entry).ok()?,
+                bytes: 1u64.checked_shl(shared.bits.into())?,
+            }),
+            None => None,
+        };
+        let mut disk = match has.disk(devices, client.map(|(_, shared)| shared)) {
             Ok(disk) => disk,
             Err(Without::Lacks(lacks)) => {
                 // To begin again would change nothing.
@@ -330,7 +347,7 @@ mod program {
                 label: m.label,
                 count: m.words.into(),
             };
-            let answer = handle(&mut disk, epoch, request, &mut room);
+            let answer = handle(&mut disk, (epoch, with), request, &mut room);
             if let Some(wrong) = answer.ends {
                 // Whoever asked waits still, and the supervisor sees who.
                 let what = (Severity::Error, epoch);

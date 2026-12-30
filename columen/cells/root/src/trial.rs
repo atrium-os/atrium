@@ -25,7 +25,7 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BLOCKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK,
-    LOOKS, LOUD, NEVER, PRODUCT_OF, ROLES, STRAYS_TO, WRITES,
+    LOOKS, LOUD, NEVER, PRODUCT_OF, ROLES, STRAYS_TO, WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -207,7 +207,10 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 7], new: b
     // it wrote itself when it was there before; and was refused the rest.
     let [_, told, epoch, _, wrong, was_new] = seen.of(BLOCKS);
     let is = (epoch, wrong, was_new) == (1, 0, u64::from(new));
-    said.check(disk, told != 0 && is);
+    // What it shares with the driver was nought: each supervisor makes that
+    // anew.
+    let [_, shares, before, ..] = seen.of(WIDE);
+    said.check(disk, told != 0 && is && shares != 0 && before == 0);
 }
 
 /// Whether what the driver told is of its device: what it was told that
@@ -471,6 +474,25 @@ fn devices<G: Gate>(
     let disk = by.state(&k, entry(b"disk"), until);
     let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
     said.check("a-disk-goes-on-in-another-epoch", goes_on && disk);
+    // Whoever uses it is another now, and the driver the same: what they
+    // share is there as the last one left it, and is written and read again.
+    let ended = (
+        by.stop(&k, entry(b"blocks"), until),
+        by.start(&k, entry(b"blocks"), until),
+    );
+    let finds = (0..100u32).any(|_| {
+        let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
+        let [other, _, before, ..] = look(&k, witness, WIDE, until);
+        let is = who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1);
+        if !is {
+            let _ = root.pause(root.within(100_000_000));
+        }
+        is
+    });
+    let other = by.state(&k, entry(b"disk"), until);
+    let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
+    let ended = ended.0 == Ok(()) && ended.1.is_ok();
+    said.check("what-two-share-outlives-both", ended && finds && stays);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
         let line = Line::new().text("root device state").hex(n);
