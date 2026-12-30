@@ -238,7 +238,7 @@ On a boot (§14's cells): one makes the store stop with each call, and has no wa
 
 ## 17. Devices in the plan (2026-12-30)
 
-An entry may drive one device, or manage them all (`Devices`). The plan is refused when it is built if two entries drive the same one, if drivers have nobody who manages or no way there, if two manage, or if the one that does has an account of its own. What the supervisor says to the device manager and to the root task about the box is in columen-devices.md §11.
+An entry may drive one device, or manage them all (`Devices`). The plan is refused when it is built if two entries drive the same one, if drivers have nobody who manages or no way there, if two manage, or if the one that does has an account of its own. What the supervisor says to the device manager and to the root task about the box is in columen-devices.md §11. A service can say that it serves one entry `alone` (the disk, [columen-disk.md](columen-disk.md) §3): then a plan in which two entries call it is refused too.
 
 **Each answer is given before the next step.** Until now the answer to what the supervisor had heard went out with its next receive, and it did a step of its work in between. With the device manager that step may be a call to the very cell that waits for the answer. `serve` now takes turns: one step, one receive, the answer (`ipc::hand_over`).
 

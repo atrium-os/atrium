@@ -13,11 +13,15 @@ pub const CONTENTS: u32 = 1;
 pub const IOMMU: u32 = 2;
 /// The right to give interrupts.
 pub const IRQ: u32 = 3;
+/// As long as nobody has had the box these pages are in this slot too:
+/// whoever has it can use what is in it, and look at nothing else of a
+/// slot.
+pub const FRESH: u32 = 4;
 /// The first of the ranges.
-pub const RANGES: u32 = 4;
+pub const RANGES: u32 = 5;
 /// The most ranges, of configuration space and registers together.
 pub const MOST_RANGES: usize = 96;
-const _: () = assert!(4 + MOST_RANGES <= 1 << SLOT_BITS);
+const _: () = assert!(5 + MOST_RANGES <= 1 << SLOT_BITS);
 
 /// The most functions of a machine. Of one with more, nothing is handed
 /// out.
@@ -28,7 +32,7 @@ pub const PAGES_BITS: u8 = 13;
 /// The words of them that are used.
 pub const WORDS: usize = HEAD + MOST_FUNCTIONS + 3 * MOST_RANGES;
 const _: () = assert!(WORDS * 8 <= 1 << PAGES_BITS);
-const HEAD: usize = 4;
+const HEAD: usize = 5;
 /// `columdev`, least byte first.
 const MAGIC: u64 = u64::from_le_bytes(*b"columdev");
 /// In place of how many functions there are: too many of something.
@@ -37,14 +41,17 @@ const TOO_MANY: u64 = u64::MAX;
 /// Write them. The slot of each range is the one it has in the box, in
 /// the order they come: the configuration space first. If something is
 /// more than there is room for, that is said and nothing else.
+///
+/// `hz`: how many ticks the time counter makes in a second.
 #[must_use]
 pub fn write(
+    hz: u64,
     functions: impl Iterator<Item = Function>,
     configs: impl Iterator<Item = Config>,
     devices: impl Iterator<Item = Device>,
 ) -> [u64; WORDS] {
     let mut words = [0u64; WORDS];
-    if fill(&mut words, functions, configs, devices).is_none() {
+    if fill(&mut words, hz, functions, configs, devices).is_none() {
         words = [0u64; WORDS];
         let [magic, count, ..] = &mut words;
         (*magic, *count) = (MAGIC, TOO_MANY);
@@ -61,6 +68,7 @@ pub const fn is_all(words: &[u64; WORDS]) -> bool {
 
 fn fill(
     words: &mut [u64; WORDS],
+    hz: u64,
     functions: impl Iterator<Item = Function>,
     configs: impl Iterator<Item = Config>,
     devices: impl Iterator<Item = Device>,
@@ -93,7 +101,7 @@ fn fill(
         *ranges = ranges.saturating_add(1);
     }
     let [found, pieces, ranges] = counts;
-    head.copy_from_slice(&[MAGIC, found, pieces, ranges]);
+    head.copy_from_slice(&[MAGIC, found, pieces, ranges, hz]);
     Some(())
 }
 
@@ -104,16 +112,19 @@ pub struct Contents<F: Fn(usize) -> u64> {
     functions: usize,
     pieces: usize,
     ranges: usize,
+    hz: u64,
 }
 
 impl<F: Fn(usize) -> u64> Contents<F> {
     /// Nothing if these are not such pages, one entry is none, or the
-    /// machine has more of something than there is room for.
+    /// machine has more of something than there is room for; or without a
+    /// clock, since nobody could say when a reset is over.
     pub fn read(word: F) -> Option<Self> {
         let count = |n| usize::try_from(word(n)).ok();
         let (functions, pieces, ranges) = (count(1)?, count(2)?, count(3)?);
         let fits = functions <= MOST_FUNCTIONS && pieces.checked_add(ranges)? <= MOST_RANGES;
-        if word(0) != MAGIC || !fits {
+        let hz = word(4);
+        if word(0) != MAGIC || !fits || hz == 0 {
             return None;
         }
         let it = Contents {
@@ -121,6 +132,7 @@ impl<F: Fn(usize) -> u64> Contents<F> {
             functions,
             pieces,
             ranges,
+            hz,
         };
         let whole = (functions, pieces, ranges)
             == (
@@ -129,6 +141,11 @@ impl<F: Fn(usize) -> u64> Contents<F> {
                 it.devices().count(),
             );
         whole.then_some(it)
+    }
+
+    /// How many ticks the time counter makes in a second.
+    pub const fn hz(&self) -> u64 {
+        self.hz
     }
 
     /// The functions that can be handed out, in the kernel's order.

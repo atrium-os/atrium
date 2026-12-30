@@ -81,7 +81,7 @@ impl DeviceBox {
     pub fn pack<G: Gate, const N: usize>(
         k: &Kernel<'_, G>,
         (root, iommu, irq): (Cap<CNode>, Cap<IommuControl>, Cap<IrqControl>),
-        info: &Info<'_>,
+        (info, hz): (&Info<'_>, u64),
         (index, hand): (u32, u32),
         (memory, fill): (&Untypeds<N>, &mut impl Fill),
     ) -> Result<DeviceBox, Error> {
@@ -90,7 +90,7 @@ impl DeviceBox {
         let is = |d: &Device| matches!(d.of, Identity::Pci { .. });
         let devices = || info.entries::<Device>().filter(is);
 
-        let words = contents::write(functions(), configs(), devices());
+        let words = contents::write(hz, functions(), configs(), devices());
         let mut bytes = [0u8; contents::WORDS * 8];
         for (to, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *to = word.to_le_bytes();
@@ -123,6 +123,7 @@ impl DeviceBox {
         }
         cnode.copy_owner(k, iommu.slot(), contents::IOMMU, Rights::ALL)?;
         cnode.copy_owner(k, irq.slot(), contents::IRQ, Rights::ALL)?;
+        cnode.copy_owner(k, pages.slot(), contents::FRESH, Rights::ALL)?;
         // In the order that the pages have them in.
         let all = configs()
             .map(|c| c.slot)
@@ -187,7 +188,12 @@ impl DeviceBox {
         remove(k, || self.root.revoke(k, self.index))?;
         let cnode: Cap<CNode> = Cap::at(SlotAddr::root(self.index));
         for slot in contents::CONTENTS..self.used {
-            remove(k, || cnode.revoke(k, slot))?;
+            match remove(k, || cnode.revoke(k, slot)) {
+                // It went with the pages it is a copy of: from now on a
+                // device may have had a driver.
+                Err(Error::Kernel(Status::EmptySlot)) if slot == contents::FRESH => {}
+                other => other?,
+            }
         }
         // It was mapped by the box's own capability.
         let pages = SlotAddr::within(self.index, contents::CONTENTS).ok_or(Error::NoSlot)?;

@@ -81,6 +81,26 @@ pub struct Object {
     pub thread: Thread,
     /// Of a `SchedContext`.
     pub time: Time,
+    /// Of a device, or of a handler of one's interrupts.
+    pub device: Device,
+}
+
+/// What there is of a device's group.
+#[derive(Clone, Default, Debug)]
+pub struct Device {
+    /// Which group, of a device; which entry, of a handler.
+    pub number: u64,
+    /// Of a device: the domain it is behind.
+    pub domain: Option<Id>,
+    /// Of a device: how many accesses were refused, and where the last
+    /// was.
+    pub refused: (u32, u64),
+    /// Of a handler: whose device it is for, and what it rings.
+    pub of: Option<Id>,
+    /// See `of`.
+    pub rings: Option<Id>,
+    /// Of a handler: how often it rang and nobody answered.
+    pub rang: u32,
 }
 
 /// What a `SchedContext` was told.
@@ -177,6 +197,8 @@ pub struct Small {
     /// Every time a context was told, in the order of the calls, and
     /// how many calls there had been.
     pub told: RefCell<Vec<(Id, Time, u32)>>,
+    /// The word that a method answers with.
+    pub word: Cell<Option<u64>>,
 }
 
 /// Whoever answers a `Call` through an endpoint, of which the badge is
@@ -205,6 +227,7 @@ pub fn object(kind: ObjectType, bits: u8, base: u64, from: Option<Id>) -> Object
         mappings: Vec::new(),
         thread: Thread::default(),
         time: Time::default(),
+        device: Device::default(),
     }
 }
 
@@ -237,6 +260,7 @@ impl Small {
             words: [const { AtomicU64::new(0) }; WORDS],
             reader: Cell::new(None),
             told: RefCell::default(),
+            word: Cell::new(None),
         };
         for id in [ROOT, CLIENTS] {
             let cnode = object(ObjectType::CNode, 14, 0, None);
@@ -355,6 +379,12 @@ impl Small {
         }
         // The last to its object.
         let gone = self.objects.borrow_mut().remove(&cap.object).unwrap();
+        for other in self.objects.borrow_mut().values_mut() {
+            let device = &mut other.device;
+            for has in [&mut device.domain, &mut device.of, &mut device.rings] {
+                has.take_if(|id| *id == cap.object);
+            }
+        }
         let within: Vec<Place> = self
             .caps
             .borrow()
@@ -491,6 +521,7 @@ impl Small {
             return Err(Status::OccupiedSlot);
         }
         let size = match kind {
+            ObjectType::Notification => 1 << 6,
             ObjectType::Untyped | ObjectType::Frame => 1u64 << bits,
             ObjectType::CNode => 128u64 << bits,
             ObjectType::Thread | ObjectType::PageTable => 1 << 13,
@@ -500,13 +531,28 @@ impl Small {
             ObjectType::Reply => 1 << 6,
             other => panic!("{other:?} of what size?"),
         };
-        let held = self.held.borrow().iter().any(|(id, _)| *id == cap.object);
         let mut objects = self.objects.borrow_mut();
         let memory = objects.get_mut(&cap.object).unwrap();
         let refuse = bits < 21 && self.refuse_half.get() && self.root.get() == ROOT;
         if kind == ObjectType::Untyped && (bits >= memory.bits || refuse) {
             return Err(Status::BadArgument);
         }
+        drop(objects);
+        self.make(at, (kind, bits, size), to)?;
+        Ok(())
+    }
+
+    /// Something new of that size, from the memory at `at`.
+    fn make(
+        &self,
+        at: Place,
+        (kind, bits, size): (ObjectType, u8, u64),
+        to: Place,
+    ) -> Result<Id, Status> {
+        let cap = self.of_kind(at, ObjectType::Untyped)?;
+        let held = self.held.borrow().iter().any(|(id, _)| *id == cap.object);
+        let mut objects = self.objects.borrow_mut();
+        let memory = objects.get_mut(&cap.object).unwrap();
         if memory.children == 0 {
             memory.mark = 0;
             memory.headers = 0;
@@ -519,19 +565,140 @@ impl Small {
         memory.headers += 64;
         memory.children += 1;
         let mut made = object(kind, bits, memory.base + from, Some(cap.object));
-        if kind == ObjectType::AddressSpace {
+        if [ObjectType::AddressSpace, ObjectType::DmaDomain].contains(&kind) {
             // Its top table is there.
             made.tables.insert((1, 0), 0);
         }
         drop(objects);
         let id = self.fresh(made);
         self.hang(to, id, 0, true, Some(at));
+        Ok(id)
+    }
+
+    /// An address space, or a domain.
+    fn space(&self, at: Place) -> Result<(Capability, bool), Status> {
+        let domain = self.of_kind(at, ObjectType::DmaDomain).map(|d| (d, true));
+        domain.or_else(|_| Ok((self.of_kind(at, ObjectType::AddressSpace)?, false)))
+    }
+
+    /// The empty slot that a word names.
+    fn empty(&self, word: u64) -> Result<Place, Status> {
+        let to = self.resolve(word)?;
+        if self.caps.borrow().contains_key(&to) {
+            return Err(Status::OccupiedSlot);
+        }
+        Ok(to)
+    }
+
+    /// What has to do with devices.
+    fn device(&self, method: Method, at: Place, r: &Registers) -> Result<(), Status> {
+        let named = |n: usize, kind| self.of_kind(self.resolve(r.words[n])?, kind);
+        match method {
+            Method::IommuControlIssueDevice => {
+                self.of_kind(at, ObjectType::IommuControl)?;
+                let to = self.empty(r.words[1])?;
+                let is = |o: &Object| o.kind == ObjectType::Device && o.device.number == r.words[0];
+                if self.objects.borrow().values().any(is) {
+                    return Err(Status::AlreadyBound);
+                }
+                let mut made = object(ObjectType::Device, 0, 0, None);
+                made.device.number = r.words[0];
+                let id = self.fresh(made);
+                self.hang(to, id, 0, true, Some(at));
+            }
+            Method::IommuControlMakeDomain => {
+                self.of_kind(at, ObjectType::IommuControl)?;
+                let to = self.empty(r.words[1])?;
+                let memory = self.resolve(r.words[0])?;
+                self.make(memory, (ObjectType::DmaDomain, 0, 1 << 13), to)?;
+            }
+            Method::IrqControlIssueHandler => {
+                self.of_kind(at, ObjectType::IrqControl)?;
+                let device = named(1, ObjectType::Device)?.object;
+                // As many words as there are registers: the last is `to`.
+                let [memory, _, first, count, core, to] = r.words;
+                assert_eq!((count, core), (1, 0));
+                assert!(first <= 64);
+                let to = self.empty(to)?;
+                let is = |o: &Object| o.device.of == Some(device) && o.device.number == first;
+                if self.objects.borrow().values().any(is) {
+                    return Err(Status::AlreadyBound);
+                }
+                let memory = self.resolve(memory)?;
+                let id = self.make(memory, (ObjectType::IrqHandler, 0, 512), to)?;
+                let mut objects = self.objects.borrow_mut();
+                let handler = &mut objects.get_mut(&id).unwrap().device;
+                (handler.number, handler.of) = (first, Some(device));
+            }
+            Method::IrqHandlerSetNotification => {
+                let handler = self.of_kind(at, ObjectType::IrqHandler)?.object;
+                let bell = named(0, ObjectType::Notification)?.object;
+                let mut objects = self.objects.borrow_mut();
+                let handler = &mut objects.get_mut(&handler).unwrap().device;
+                handler.of.ok_or(Status::NotMapped)?;
+                if handler.rings.is_some() {
+                    return Err(Status::AlreadyBound);
+                }
+                handler.rings = Some(bell);
+            }
+            Method::IrqHandlerAck => {
+                let handler = self.of_kind(at, ObjectType::IrqHandler)?.object;
+                let mut objects = self.objects.borrow_mut();
+                let handler = &mut objects.get_mut(&handler).unwrap().device;
+                handler.of.ok_or(Status::NotMapped)?;
+                self.word.set(Some(handler.rang.into()));
+                handler.rang = 0;
+            }
+            Method::DmaDomainAttach => {
+                let domain = self.of_kind(at, ObjectType::DmaDomain)?.object;
+                let device = named(0, ObjectType::Device)?.object;
+                let mut objects = self.objects.borrow_mut();
+                let device = &mut objects.get_mut(&device).unwrap().device;
+                if device.domain.is_some() {
+                    return Err(Status::AlreadyMapped);
+                }
+                device.domain = Some(domain);
+            }
+            Method::DeviceRefused => {
+                let device = self.of_kind(at, ObjectType::Device)?.object;
+                let mut objects = self.objects.borrow_mut();
+                let refused = &mut objects.get_mut(&device).unwrap().device.refused;
+                self.word.set(Some(refused.0.into()));
+                refused.0 = 0;
+            }
+            Method::DeviceRefusedAddress => {
+                let device = self.of_kind(at, ObjectType::Device)?.object;
+                let address = self.objects.borrow()[&device].device.refused.1;
+                self.word.set(Some(address));
+            }
+            other => panic!("{}", other.name()),
+        }
         Ok(())
+    }
+
+    /// The device of this group wanted to reach what it may not: noted
+    /// only while there is somebody to tell, and three times at most.
+    pub fn stray(&self, group: u64, address: u64) {
+        let mut objects = self.objects.borrow_mut();
+        let is = |o: &&Object| o.kind == ObjectType::Device && o.device.number == group;
+        let device = objects.iter().find(|(_, o)| is(o)).map(|(id, _)| *id);
+        let hears = |o: &&mut Object| {
+            let d = &o.device;
+            d.of.is_some() && d.of == device && d.number == 64 && d.rings.is_some()
+        };
+        let Some(handler) = objects.values_mut().find(hears) else {
+            return;
+        };
+        if handler.device.rang < 3 {
+            handler.device.rang += 1;
+            let refused = &mut objects.get_mut(&device.unwrap()).unwrap().device.refused;
+            *refused = (refused.0 + 1, address);
+        }
     }
 
     pub fn map(&self, at: Place, r: &Registers) -> Result<(), Status> {
         let frame = self.of_kind(at, ObjectType::Frame)?;
-        let space = self.of_kind(self.resolve(r.words[0])?, ObjectType::AddressSpace)?;
+        let (space, device) = self.space(self.resolve(r.words[0])?)?;
         let address = r.words[1] & !0xfff;
         let access = Access::from_raw((r.words[1] & 0xfff) as u8).unwrap();
         if let Some((left, status)) = self.refuse_map.get() {
@@ -545,6 +712,8 @@ impl Small {
             (objects[&frame.object].bits, objects[&frame.object].sealed)
         };
         assert_eq!(address % (1 << bits), 0);
+        assert!(!device || access != Access::Exec && !sealed);
+        assert!(!device || address >= 1 << 16);
         let ticket = match access {
             Access::Write => {
                 assert!(!sealed, "a sealed frame is to be written");
@@ -581,7 +750,7 @@ impl Small {
     }
 
     pub fn map_table(&self, at: Place, r: &Registers) -> Result<(), Status> {
-        let space = self.of_kind(at, ObjectType::AddressSpace)?;
+        let (space, _) = self.space(at)?;
         let table = self.of_kind(self.resolve(r.words[0])?, ObjectType::PageTable)?;
         let (from, level) = (r.words[1], r.words[2]);
         let mut objects = self.objects.borrow_mut();
@@ -777,7 +946,7 @@ impl Small {
             | Method::ThreadSetReserve
             | Method::ThreadWriteRegisters
             | Method::ThreadResume => self.thread(method, at, r),
-            Method::AddressSpaceMapTable => self.map_table(at, r),
+            Method::AddressSpaceMapTable | Method::DmaDomainMapTable => self.map_table(at, r),
             Method::CNodeRevoke => {
                 assert!(r.capability >> 32 == SlotAddr::root(0).raw() >> 32 || at.cnode == ROOT);
                 self.revoke(slot(r.words[0])?)
@@ -824,7 +993,7 @@ impl Small {
                 let from = self.resolve(r.words[0])?;
                 self.moved(from, to)
             }
-            other => panic!("{}", other.name()),
+            other => self.device(other, at, r),
         }
     }
 
@@ -955,6 +1124,10 @@ impl Gate for Small {
             Method::UntypedRetype
                 | Method::FrameMap
                 | Method::AddressSpaceMapTable
+                | Method::DmaDomainMapTable
+                | Method::DmaDomainAttach
+                | Method::IommuControlMakeDomain
+                | Method::IrqControlIssueHandler
                 | Method::CNodeRevoke
                 | Method::CNodeDelete
         ) && self.random(64) < self.trouble.get();
@@ -978,7 +1151,11 @@ impl Gate for Small {
                 .and_then(|at| self.method(method, at, r))
         };
         r.trap = done.err().map_or(0, |e| u64::from(e.raw()));
-        r.info = MessageInfo::new(0, 0, 0).unwrap().raw();
+        let word = self.word.take().filter(|_| done.is_ok());
+        r.info = MessageInfo::new(0, word.is_some().into(), 0).unwrap().raw();
+        if let Some(word) = word {
+            r.words[0] = word;
+        }
     }
 }
 

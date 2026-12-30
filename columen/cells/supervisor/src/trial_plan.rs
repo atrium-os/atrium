@@ -11,7 +11,7 @@ use columen_supervisor::devices::{self, MAY_CLAIM};
 use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
 use columen_supervisor::trial as cell;
 
-use crate::files::{DEVICES, LOG, TRIAL};
+use crate::files::{DEVICES, DISK, LOG, TRIAL};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -57,6 +57,14 @@ const TO_DEVICES: Uses = Uses {
     rights: MAY_CLAIM,
 };
 
+const fn to_disk(number: u32, rights: u32) -> Uses {
+    Uses {
+        name: "disk",
+        number,
+        rights,
+    }
+}
+
 const APP: Entry = Entry {
     name: "asks",
     file: TRIAL,
@@ -75,6 +83,9 @@ const APP: Entry = Entry {
     uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
     again: true,
     devices: Devices::None,
+    stops: false,
+    interrupts: 0,
+    transfers: false,
 };
 
 const fn serves(name: &'static str) -> Option<Serves> {
@@ -82,6 +93,7 @@ const fn serves(name: &'static str) -> Option<Serves> {
         name,
         takes: NOTHING,
         patience: cell::PATIENCE,
+        alone: false,
     })
 }
 
@@ -99,6 +111,7 @@ const ENTRIES: &[Entry] = &[
             name: "log",
             takes: NOTHING,
             patience: cell::TO_LOG_PATIENCE,
+            alone: false,
         }),
         uses: &[],
         ..APP
@@ -159,6 +172,9 @@ const ENTRIES: &[Entry] = &[
         limit: 3,
         uses: &[TO_DEVICES, witness(cell::DRIVES)],
         devices: Devices::Drives(cell::DEVICE),
+        interrupts: cell::INTERRUPTS,
+        transfers: true,
+        slot_bits: 6,
         ..APP
     },
     Entry {
@@ -171,6 +187,30 @@ const ENTRIES: &[Entry] = &[
         name: "lacks",
         uses: &[TO_DEVICES, witness(cell::LACKS)],
         devices: Devices::Drives(cell::NO_DEVICE),
+        ..APP
+    },
+    Entry {
+        name: "place-a",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::PLACES[0]),
+        ..APP
+    },
+    Entry {
+        name: "place-b",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::PLACES[1]),
+        ..APP
+    },
+    Entry {
+        name: "blocks",
+        memory: true,
+        limit: 3,
+        uses: &[
+            to_disk(cell::TO_DISK, cell::DISK_READS | cell::DISK_WRITES),
+            to_disk(cell::TO_DISK_TO_READ, cell::DISK_READS),
+            to_disk(cell::TO_DISK_FOR_NOTHING, 0),
+            witness(cell::BLOCKS),
+        ],
         ..APP
     },
     Entry {
@@ -201,6 +241,36 @@ const ENTRIES: &[Entry] = &[
         limit: 3,
         serves: serves("witness"),
         uses: &[],
+        ..APP
+    },
+    Entry {
+        name: "disk",
+        file: DISK,
+        slot_bits: 6,
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        // Longer than it waits itself for its device.
+        serves: Some(Serves {
+            name: "disk",
+            takes: NOTHING,
+            patience: 2 * cell::PATIENCE,
+            alone: true,
+        }),
+        uses: &[
+            Uses {
+                number: cell::DISKS_DEVICES,
+                ..TO_DEVICES
+            },
+            Uses {
+                number: cell::DISKS_LOG,
+                ..TO_LOG
+            },
+        ],
+        devices: Devices::Drives(cell::DISK),
+        interrupts: 1,
+        transfers: true,
         ..APP
     },
     // Whoever manages the devices comes after whoever drives them: they
