@@ -3,7 +3,7 @@ Needs: capture.sh on (sudo, Shankar), Shankar at the machine, the coordinator's 
   /data/booking/box submit --who atrium-igpu -q alone --gpu --mem 14 --time 30m -- bash ~/atrium-vm-amd64/igpu-tools/next47/run.sh
 Six fresh guests: 1-3 trail 1 (SMU/PSP messages, doorbells), 4 the same module with trail 0, 5-6 the module that froze, unchanged. trail 2 (every
 register) only once the step is known. It stops at the first odd run; a job that is lost (MISS) is not odd, it is the known second fault.
-mod-vgq.ko 9fbf7f0c4 (next46's own)  mod-trail.ko f5b033997 (the same code + the trail; branch rdna2-hang-trail)
+mod-vgq.ko 9fbf7f0c4 (next46's own)  mod-trail.ko 47f905557 (the same code + the trail; branch rdna2-hang-trail)
 vaahana-1228: vaahana 5158a42, what ~/vaahana had checked out on the 28th. mod-guard.ko b147396ff is not used here.
 Read after a freeze: ~/atrium-vm-amd64/hang-*/steps.log, host.log (which CPU stopped first), kernel.log, N/trail.log (last line, COM2: the driver only), N/serial.log (console, "@k" markers), /var/crash.
 "@r off" without a "." after it: that read never returned. "@w off val": posted, so the culprit may be it or the next read.
