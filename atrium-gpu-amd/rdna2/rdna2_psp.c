@@ -523,9 +523,9 @@ rdna2_psp_reload(struct rdna2_softc *sc)
 }
 
 /*
- * Was the PSP's last ring command a destroy? Only rdna2_psp_stop sends it, at a
- * detach that held GFX on and went on to reset it. A cold start and a guest
- * that was powered off without a detach read otherwise. No GC access.
+ * Was the PSP's last ring command a destroy? The driver sends one only with GFX
+ * held on: at a detach, and for a moment in a bring-up or recovery. A cold start
+ * and a guest powered off without a detach read otherwise. No GC access.
  */
 bool
 rdna2_psp_ring_gone(struct rdna2_softc *sc)
