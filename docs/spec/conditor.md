@@ -444,7 +444,12 @@ login name. Now `atrium-platform` puts `ttyv8` in front before the desktop draws
 writes on it. `atrium-tactus-console` holds it while Tactus is up, drops what is typed there, and has the console
 give bare key codes, which also turns its shortcuts off (Alt-F1, Ctrl-Alt-Del). When Tactus is down the shortcuts
 work again, and Alt-F1 leads to a text login. A kernel panic still shows, because the kernel puts its own window
-in front. `moused` is not started for USB mice: the console would draw a second pointer.
+in front. `daemon -r` starts `atrium-tactus-console` again when it dies; were it to stay away, keys typed on `ttyv8`
+would be lost and Alt-F1 dead until a restart, after which Alt-F1 works from the start. An image from before this step
+may hold a passcode in `/var/log/auth.log`: `login` writes the name there after repeated failures. A stronger way, not
+built: take USB keyboards off `kbdmux` while Tactus is up, as is done for `atkbd0`. `kbdcontrol -A hkbd0` does it and
+the event device Tactus reads still delivers (tried 2026-12-30); a keyboard plugged in later joins `kbdmux` by itself and would have to
+be taken off again. `moused` is not started for USB mice: the console would draw a second pointer.
 
 A service whose manifest mounts a folder of `/var/run/atrium` does not start unless
 `platform/etc/atrium-platform.mtree` makes that folder, even if the service that uses it is not in the image:
