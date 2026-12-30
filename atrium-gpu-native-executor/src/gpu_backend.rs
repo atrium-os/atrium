@@ -268,6 +268,20 @@ struct GpuPipeline {
     made: [bool; 3],
 }
 
+struct CachedSubpassPipeline {
+    vs_abi: atrium_gpu_native_proto::ShaderAbi,
+    fs_abi: Option<atrium_gpu_native_proto::ShaderAbi>,
+    template: atrium_rdna4_cmd::graphics::GraphicsPipelineState,
+}
+
+/// Per-subpass encode cache avoiding repeated shader-binary clones, static
+/// pipeline-state rebuilds, and duplicate descriptor-table ring uploads.
+#[derive(Default)]
+struct SubpassEncodeCache {
+    desc_vas: HashMap<(u32, bool, Option<u32>, Option<u32>, Option<u32>), u64>,
+    pipelines: HashMap<u32, CachedSubpassPipeline>,
+}
+
 /// Hardware `'A'` ABI backend for FreeBSD.
 pub struct GpuBackend {
     // Dropped first (explicitly cleared in Drop before sync/vm/gpu):
@@ -928,18 +942,35 @@ impl GpuBackend {
         pid: u32,
         subpass: SubpassKind,
         kept: Kept,
+        cache: &mut SubpassEncodeCache,
     ) -> BackendResult<EncodedDraw> {
-        self.realize_pipeline(pid, kept)?;
-
-        let pipe = self
-            .pipelines
-            .get(&pid)
-            .ok_or_else(|| BackendError::invalid("unknown draw pipeline id"))?;
-        let desc = pipe.resolved.desc.clone();
-        let vs = pipe.resolved.vertex.clone();
-        let fs = pipe.resolved.fragment.clone();
-        let vs_va = pipe.vs_va;
-        let ps_va = pipe.ps_va;
+        if !cache.pipelines.contains_key(&pid) {
+            self.realize_pipeline(pid, kept)?;
+            let pipe = self
+                .pipelines
+                .get(&pid)
+                .ok_or_else(|| BackendError::invalid("unknown draw pipeline id"))?;
+            let template = build_graphics_pipeline_state(
+                self.target,
+                subpass,
+                &pipe.resolved.desc,
+                &pipe.resolved.vertex,
+                pipe.resolved.fragment.as_ref(),
+                pipe.vs_va,
+                pipe.ps_va,
+                Vec::new(),
+                Vec::new(),
+            )
+            .map_err(BackendError::runtime)?;
+            cache.pipelines.insert(
+                pid,
+                CachedSubpassPipeline {
+                    vs_abi: pipe.resolved.vertex.manifest.abi.clone(),
+                    fs_abi: pipe.resolved.fragment.as_ref().map(|f| f.manifest.abi.clone()),
+                    template,
+                },
+            );
+        }
 
         let vb = self
             .buffers
@@ -965,8 +996,15 @@ impl GpuBackend {
             (1u32, 0u32, None)
         };
 
+        let cached = cache
+            .pipelines
+            .get(&pid)
+            .ok_or_else(|| BackendError::runtime("cached subpass pipeline missing"))?;
+        let need_push =
+            !draw.constants.is_empty() && (cached.vs_abi.push || cached.fs_abi.as_ref().is_some_and(|a| a.push));
+
         // Upload push constants if needed.
-        let push_va = if !draw.constants.is_empty() && (vs.manifest.abi.push || fs.as_ref().is_some_and(|f| f.manifest.abi.push)) {
+        let push_va = if need_push {
             let ring = self
                 .push_ring
                 .as_mut()
@@ -977,13 +1015,13 @@ impl GpuBackend {
         };
 
         // Resolve vertex buffer pointer / vertex buffer table.
-        let vbindings = vs.manifest.abi.vertex_bindings();
+        let vbindings = cached.vs_abi.vertex_bindings();
         let vertex_ptr_va = if vbindings.is_empty() {
             0
-        } else if vbindings.len() == 1 && !vs.manifest.abi.vertex_buffer_sizes {
+        } else if vbindings.len() == 1 && !cached.vs_abi.vertex_buffer_sizes {
             vb0_va
         } else {
-            let mut tbl = Vec::new();
+            let mut tbl = Vec::with_capacity(vbindings.len() * 16);
             for &b in &vbindings {
                 let (va, sz) = match b {
                     0 => (vb0_va, vb0_size),
@@ -991,7 +1029,7 @@ impl GpuBackend {
                     _ => return Err(BackendError::invalid("unsupported vertex buffer binding index")),
                 };
                 tbl.extend_from_slice(&va.to_le_bytes());
-                if vs.manifest.abi.vertex_buffer_sizes {
+                if cached.vs_abi.vertex_buffer_sizes {
                     tbl.extend_from_slice(&u64::from(sz).to_le_bytes());
                 }
             }
@@ -1002,15 +1040,26 @@ impl GpuBackend {
             ring.write_aligned(&tbl, 16)?
         };
 
-        // Build VS and PS descriptor tables or direct buffer VA lists.
-        let vs_desc_va = self.upload_stage_desc_table(pass, draw, &vs.manifest.abi, subpass)?;
-        let vs_direct_bufs = if vs.manifest.abi.descriptor_table {
+        // Build or reuse cached VS and PS descriptor tables (keyed by stage + per-draw bindings).
+        let vs_desc_va = if cached.vs_abi.descriptor_table {
+            let dkey = (pid, false, draw.texture, draw.own, draw.joints);
+            if let Some(&va) = cache.desc_vas.get(&dkey) {
+                va
+            } else {
+                let va = self.upload_stage_desc_table(pass, draw, &cached.vs_abi, subpass)?;
+                cache.desc_vas.insert(dkey, va);
+                va
+            }
+        } else {
+            0
+        };
+        let vs_direct_bufs = if cached.vs_abi.descriptor_table {
             Vec::new()
         } else {
-            self.resolve_direct_buffer_vas(pass, draw, &vs.manifest.abi)?
+            self.resolve_direct_buffer_vas(pass, draw, &cached.vs_abi)?
         };
         let vs_sgprs = pack_vs_user_sgprs(&VsUserSgprInputs {
-            abi: &vs.manifest.abi,
+            abi: &cached.vs_abi,
             rings_va: self.rings_va,
             base_vertex: 0,
             base_instance: first_instance,
@@ -1022,15 +1071,26 @@ impl GpuBackend {
         })
         .map_err(BackendError::runtime)?;
 
-        let ps_sgprs = if let Some(ref f) = fs {
-            let ps_desc_va = self.upload_stage_desc_table(pass, draw, &f.manifest.abi, subpass)?;
-            let ps_direct_bufs = if f.manifest.abi.descriptor_table {
+        let ps_sgprs = if let Some(ref fs_abi) = cached.fs_abi {
+            let ps_desc_va = if fs_abi.descriptor_table {
+                let dkey = (pid, true, draw.texture, draw.own, draw.joints);
+                if let Some(&va) = cache.desc_vas.get(&dkey) {
+                    va
+                } else {
+                    let va = self.upload_stage_desc_table(pass, draw, fs_abi, subpass)?;
+                    cache.desc_vas.insert(dkey, va);
+                    va
+                }
+            } else {
+                0
+            };
+            let ps_direct_bufs = if fs_abi.descriptor_table {
                 Vec::new()
             } else {
-                self.resolve_direct_buffer_vas(pass, draw, &f.manifest.abi)?
+                self.resolve_direct_buffer_vas(pass, draw, fs_abi)?
             };
             pack_ps_user_sgprs(&PsUserSgprInputs {
-                abi: &f.manifest.abi,
+                abi: fs_abi,
                 desc_table_va: ps_desc_va,
                 direct_buffer_vas: &ps_direct_bufs,
                 push_va,
@@ -1041,18 +1101,9 @@ impl GpuBackend {
             Vec::new()
         };
 
-        let pipeline = build_graphics_pipeline_state(
-            self.target,
-            subpass,
-            &desc,
-            &vs,
-            fs.as_ref(),
-            vs_va,
-            ps_va,
-            vs_sgprs,
-            ps_sgprs,
-        )
-        .map_err(BackendError::runtime)?;
+        let mut pipeline = cached.template.clone();
+        pipeline.vs_user_sgprs = vs_sgprs;
+        pipeline.ps_user_sgprs = ps_sgprs;
 
         Ok(EncodedDraw {
             pipeline,
@@ -2052,6 +2103,7 @@ impl GpuBackend {
             let lean_shown_remapped =
                 resolve_lean_shown_remapped(kept, trail_check).map_err(BackendError::invalid)?;
             let mut trail_encoded = Vec::with_capacity(trailing_draws.len());
+            let mut trail_cache = SubpassEncodeCache::default();
             for &(di, pid) in &trailing_draws {
                 trail_encoded.push(self.encode_draw(
                     pass,
@@ -2062,6 +2114,7 @@ impl GpuBackend {
                         lean_shown_remapped,
                     },
                     kept,
+                    &mut trail_cache,
                 )?);
             }
             let trail_dw = emit_subpass_pm4(&SubpassPm4Spec {
@@ -2524,9 +2577,17 @@ impl Backend for GpuBackend {
             };
 
             let mut encoded = Vec::with_capacity(pass.draws.len());
+            let mut shadow_cache = SubpassEncodeCache::default();
             for draw in &pass.draws {
                 let pid = draw.pipeline.unwrap_or(pass.pipeline);
-                encoded.push(self.encode_draw(pass, draw, pid, SubpassKind::Shadow, Kept::All)?);
+                encoded.push(self.encode_draw(
+                    pass,
+                    draw,
+                    pid,
+                    SubpassKind::Shadow,
+                    Kept::All,
+                    &mut shadow_cache,
+                )?);
             }
 
             let timestamps = if self.timing_enabled {
@@ -2640,11 +2701,19 @@ impl Backend for GpuBackend {
             let ran_prepass = !pass.depth_prepass.is_empty();
             if ran_prepass {
                 let mut pre_draws = Vec::with_capacity(pass.depth_prepass.len());
+                let mut pre_cache = SubpassEncodeCache::default();
                 for draw in &pass.depth_prepass {
                     let pid = draw
                         .pipeline
                         .ok_or_else(|| BackendError::invalid("depth_prepass draw missing pipeline"))?;
-                    pre_draws.push(self.encode_draw(pass, draw, pid, SubpassKind::DepthPrepass, kept)?);
+                    pre_draws.push(self.encode_draw(
+                        pass,
+                        draw,
+                        pid,
+                        SubpassKind::DepthPrepass,
+                        kept,
+                        &mut pre_cache,
+                    )?);
                 }
                 let timestamps = if self.timing_enabled {
                     Some((self.ts_slot_va(2)?, self.ts_slot_va(3)?))
@@ -2674,7 +2743,8 @@ impl Backend for GpuBackend {
             }
 
             // 2. Scene colour pass.
-            // Pre-fill non-zero RGBA32F COLOUR clear via CPU mmap before building/submitting IB.
+            // Pre-clear RGBA32F COLOUR on the GPU: DmaFill for all-zero, or write at
+            // most a 4 KiB CPU pixel seed and expand across the surface via CP DMA doubling.
             let mut pre_clears = Vec::new();
             if kept != Kept::Shown {
                 if pass.clear == [0.0; 4] {
@@ -2684,21 +2754,30 @@ impl Backend for GpuBackend {
                         value: 0,
                     });
                 } else if let Some(s) = self.surface.as_mut() {
-                    let px: [u8; 16] = [
-                        pass.clear[0].to_le_bytes(),
-                        pass.clear[1].to_le_bytes(),
-                        pass.clear[2].to_le_bytes(),
-                        pass.clear[3].to_le_bytes(),
-                    ]
-                    .concat()
-                    .try_into()
-                    .unwrap_or([0u8; 16]);
+                    let mut px = [0u8; 16];
+                    for (i, &c) in pass.clear.iter().enumerate() {
+                        px[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+                    }
                     let dst = s.colour.mapped.as_mut_slice();
                     let pitch = s.colour_pitch as usize;
-                    for y in 0..(h as usize) {
-                        let row = &mut dst[y * pitch..y * pitch + (w as usize) * 16];
-                        for chunk in row.as_chunks_mut::<16>().0 {
+                    let total_bytes = pitch.saturating_mul(h as usize);
+                    if pitch.is_multiple_of(16) && total_bytes >= 16 && total_bytes <= dst.len() {
+                        let seed_bytes = (total_bytes.min(4096) / 16) * 16;
+                        for chunk in dst[..seed_bytes].as_chunks_mut::<16>().0 {
                             *chunk = px;
+                        }
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                        pre_clears.push(PreClearOp::DmaRepeatSeed {
+                            va: colour_va,
+                            seed_bytes: seed_bytes as u64,
+                            total_bytes: total_bytes as u64,
+                        });
+                    } else {
+                        for y in 0..(h as usize) {
+                            let row = &mut dst[y * pitch..y * pitch + (w as usize) * 16];
+                            for chunk in row.as_chunks_mut::<16>().0 {
+                                *chunk = px;
+                            }
                         }
                     }
                 }
@@ -2734,6 +2813,7 @@ impl Backend for GpuBackend {
                 resolve_lean_shown_remapped(kept, shown_check).map_err(BackendError::invalid)?;
 
             let mut scene_draws = Vec::with_capacity(pass.draws.len());
+            let mut scene_cache = SubpassEncodeCache::default();
             for draw in &pass.draws {
                 let pid = draw.pipeline.unwrap_or(pass.pipeline);
                 scene_draws.push(self.encode_draw(
@@ -2745,6 +2825,7 @@ impl Backend for GpuBackend {
                         lean_shown_remapped,
                     },
                     kept,
+                    &mut scene_cache,
                 )?);
             }
 
@@ -2792,7 +2873,15 @@ impl Backend for GpuBackend {
             let pid = show_draw
                 .pipeline
                 .ok_or_else(|| BackendError::invalid("show draw missing pipeline"))?;
-            let encoded = self.encode_draw(pass, show_draw, pid, SubpassKind::Show, kept)?;
+            let mut show_cache = SubpassEncodeCache::default();
+            let encoded = self.encode_draw(
+                pass,
+                show_draw,
+                pid,
+                SubpassKind::Show,
+                kept,
+                &mut show_cache,
+            )?;
             let timestamps = if self.timing_enabled {
                 Some((self.ts_slot_va(6)?, self.ts_slot_va(7)?))
             } else {

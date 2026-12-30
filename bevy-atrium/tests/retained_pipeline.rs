@@ -1064,3 +1064,217 @@ fn visbuf_matches_forward_on_bevy_pbr_cutout_translucent_and_lights() {
         "Bevy VisBuf vs Forward max sRGB channel diff {max_diff} exceeds 1 LSB"
     );
 }
+
+#[test]
+fn auto_batching_reduces_draws_uploads_zero_on_steady_frames_and_matches_unbatched() {
+    let tc = build_toolchain();
+
+    let render_arm = |auto_batch: bool| -> (Vec<u8>, AtriumFrameStats, u64) {
+        let mut cfg = AtriumNativeConfig::new(64, 48, &tc.shaders_dir);
+        cfg.shadow_side = 128;
+        cfg.depth_prepass = true;
+        cfg.auto_batch = auto_batch;
+        cfg.transport = AtriumTransport::SpawnCpu {
+            executor_bin: Some(tc.executor_bin.clone()),
+            compiler_bin: Some(tc.compiler_bin.clone()),
+            aot_path: Some(tc.aot_path.clone()),
+            target: Some(ShaderTarget::Gfx1036),
+            cache_dir: None,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
+            bevy::image::ImagePlugin::default(),
+            AtriumNativePlugin::new(cfg),
+        ));
+
+        let (plane_h, cube_h) = {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            (
+                meshes.add(Mesh::from(Plane3d::default().mesh().size(12.0, 12.0))),
+                meshes.add(Mesh::from(Cuboid::new(0.55, 0.55, 0.55))),
+            )
+        };
+        let checker_img = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            let mut data = Vec::with_capacity(4 * 4 * 4);
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let keep = (x + y) % 2 == 0;
+                    data.extend_from_slice(if keep {
+                        &[220, 200, 90, 255]
+                    } else {
+                        &[0, 0, 0, 0]
+                    });
+                }
+            }
+            images.add(Image::new(
+                Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                data,
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::MAIN_WORLD,
+            ))
+        };
+
+        // Singleton ground plane (stays unbatched).
+        app.world_mut().spawn((
+            Mesh3d(plane_h),
+            Transform::from_xyz(0.0, -1.0, 0.0),
+            AtriumMaterial::pbr([0.22, 0.26, 0.30, 1.0], 0.0, 0.8),
+        ));
+        // 6 opaque cubes sharing one material -> collapses into 1 InBatch.
+        let red_mat = AtriumMaterial::pbr([0.85, 0.25, 0.2, 1.0], 0.3, 0.4);
+        for i in 0..6 {
+            let x = -1.75 + (i as f32) * 0.7;
+            app.world_mut().spawn((
+                Mesh3d(cube_h.clone()),
+                Transform::from_xyz(x, -0.4, -0.4),
+                red_mat.clone(),
+            ));
+        }
+        // 4 textured cutout cubes sharing one material -> collapses into 1 InBatch.
+        let mut cut_mat = AtriumMaterial::pbr([1.0, 1.0, 1.0, 1.0], 0.1, 0.5);
+        cut_mat.base_color_texture = Some(checker_img);
+        cut_mat.alpha = AtriumAlpha::Cutout(0.5);
+        for i in 0..4 {
+            let x = -1.2 + (i as f32) * 0.8;
+            app.world_mut().spawn((
+                Mesh3d(cube_h.clone()),
+                Transform::from_xyz(x, 0.45, 0.2),
+                cut_mat.clone(),
+            ));
+        }
+        // 2 translucent cubes sharing one material -> must stay unbatched for back-to-front sorting.
+        let mut sheer_mat = AtriumMaterial::pbr([0.2, 0.85, 0.9, 0.45], 0.0, 0.2);
+        sheer_mat.alpha = AtriumAlpha::Blended;
+        for i in 0..2 {
+            app.world_mut().spawn((
+                Mesh3d(cube_h.clone()),
+                Transform::from_xyz(-0.5 + (i as f32) * 1.0, 0.1, 1.1)
+                    .with_scale(Vec3::splat(0.6)),
+                sheer_mat.clone(),
+            ));
+        }
+
+        app.world_mut().spawn((
+            DirectionalLight {
+                illuminance: 18_000.0,
+                ..default()
+            },
+            Transform::from_xyz(4.0, 6.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 1.2, 4.4).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+
+        app.update();
+        let after_f1 = app.world().resource::<AtriumFrameStats>().total_uploaded_bytes;
+        app.update();
+        let stats = app.world().resource::<AtriumFrameStats>().clone();
+        assert_eq!(stats.last_error, None, "auto_batch={auto_batch} render error");
+        assert_eq!(stats.frames_rendered, 2);
+        let f2_uploaded = stats.total_uploaded_bytes - after_f1;
+        let rgba = stats.last_shown_rgba.clone().expect("last_shown_rgba");
+        (rgba, stats, f2_uploaded)
+    };
+
+    let (unbatched_rgba, unbatched_stats, unbatched_f2_up) = render_arm(false);
+    let (batched_rgba, batched_stats, batched_f2_up) = render_arm(true);
+
+    // 1 ground + 6 opaque + 4 cutout + 2 blended = 13 placements.
+    assert_eq!(unbatched_stats.last_extract.placements, 13);
+    assert_eq!(unbatched_stats.last_extract.batches, 0);
+    assert_eq!(unbatched_stats.last_extract.draw_units, 13);
+
+    // Batched: 2 batches (6 opaque + 4 cutout = 10 instances) + 1 ground + 2 blended = 5 draw units.
+    assert_eq!(batched_stats.last_extract.placements, 13);
+    assert_eq!(batched_stats.last_extract.batches, 2);
+    assert_eq!(batched_stats.last_extract.batched_instances, 10);
+    assert_eq!(batched_stats.last_extract.draw_units, 5);
+    assert_eq!(
+        unbatched_f2_up, 0,
+        "steady unbatched frame must upload 0 bytes"
+    );
+    assert_eq!(
+        batched_f2_up, 0,
+        "steady batched frame must retain persistent batch node IDs and upload 0 bytes"
+    );
+
+    // Pixel parity: auto-instanced frame must match unbatched output within <= 1 LSB
+    // (f32 vs f64 clip*world vertex transform rounding at triangle edges).
+    assert_eq!(unbatched_rgba.len(), batched_rgba.len());
+    let mut max_diff = 0u8;
+    let mut differing_pixels = 0usize;
+    for (a, b) in unbatched_rgba.chunks_exact(4).zip(batched_rgba.chunks_exact(4)) {
+        let px_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| x.abs_diff(y))
+            .max()
+            .unwrap_or(0);
+        max_diff = max_diff.max(px_diff);
+        if px_diff > 0 {
+            differing_pixels += 1;
+        }
+    }
+    let total_pixels = unbatched_rgba.len() / 4;
+    assert!(
+        max_diff <= 1,
+        "auto-batched vs unbatched max channel diff {max_diff} (differing {differing_pixels}/{total_pixels})"
+    );
+}
+
+#[test]
+fn animated_material_batch_nodes_do_not_leak_or_exhaust() {
+    let mut world = World::new();
+    let mut meshes = Assets::<Mesh>::default();
+    let cube_h = meshes.add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+    world.insert_resource(meshes);
+    world.insert_resource(Assets::<Image>::default());
+    world.insert_resource(RetainedAssetCache::default());
+
+    world.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 1.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    let e1 = world
+        .spawn((
+            Mesh3d(cube_h.clone()),
+            Transform::from_xyz(-1.0, 0.0, 0.0),
+            AtriumMaterial::pbr([0.5, 0.5, 0.5, 1.0], 0.0, 0.5),
+        ))
+        .id();
+    let e2 = world
+        .spawn((
+            Mesh3d(cube_h),
+            Transform::from_xyz(1.0, 0.0, 0.0),
+            AtriumMaterial::pbr([0.5, 0.5, 0.5, 1.0], 0.0, 0.5),
+        ))
+        .id();
+
+    // Animate material scalar across > MAX_AUTO_BATCHES * 4 (2048) distinct keys;
+    // inactive keys must be pruned every frame so batching never exhausts.
+    for frame in 0..2200u32 {
+        let r = (frame as f32) / 2200.0;
+        let mat = AtriumMaterial::pbr([r, 0.4, 0.6, 1.0], 0.1, 0.5);
+        *world.entity_mut(e1).get_mut::<AtriumMaterial>().unwrap() = mat.clone();
+        *world.entity_mut(e2).get_mut::<AtriumMaterial>().unwrap() = mat;
+
+        let (_snap, stats) = extract_snapshot(&mut world, 128, 128).expect("extract");
+        assert_eq!(
+            stats.batches, 1,
+            "frame {frame}: auto-batching must never exhaust on animated materials"
+        );
+        assert_eq!(stats.batched_instances, 2);
+        assert_eq!(stats.draw_units, 1);
+    }
+}

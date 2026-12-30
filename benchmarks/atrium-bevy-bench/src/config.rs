@@ -151,6 +151,7 @@ pub struct BenchConfig {
     pub depth_prepass: bool,
     pub visbuf: bool,
     pub visbuf_explicit: bool,
+    pub auto_batch: bool,
     pub present: bool,
     pub fresco_socket: Option<PathBuf>,
 }
@@ -177,6 +178,7 @@ impl Default for BenchConfig {
             depth_prepass: true,
             visbuf: false,
             visbuf_explicit: false,
+            auto_batch: true,
             present: false,
             fresco_socket: None,
         }
@@ -199,6 +201,7 @@ pub fn usage() -> &'static str {
        --quality auto|fixed            Enable/disable §5 DRS in atrium-native (default: fixed)\n\
        --depth-prepass on|off          Enable/disable depth pre-pass in atrium-native (default: on)\n\
        --visbuf on|off                 Enable/disable Step 1.4 Visibility Buffer in atrium-native (default: off)\n\
+       --auto-batch on|off             Enable/disable auto-instancing in atrium-native (default: on)\n\
        --present                       Present live frames to an Atrium frescod SHM window (atrium-native)\n\
        --fresco-socket <PATH>          Explicit frescod Unix socket path (implies --present)\n\
        --gltf <PATH>                   Optional external glTF/GLB stress scene\n\
@@ -339,6 +342,17 @@ where
                 };
                 cfg.visbuf_explicit = true;
             }
+            "--auto-batch" => {
+                cfg.auto_batch = match next_val("--auto-batch")?.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --auto-batch {other:?}; expected on | off"
+                        ))
+                    }
+                };
+            }
             "--present" => {
                 cfg.present = true;
             }
@@ -451,6 +465,7 @@ mod tests {
         assert!(cfg.quality_auto);
         assert!(!cfg.depth_prepass);
         assert!(!cfg.visbuf);
+        assert!(cfg.auto_batch);
         assert!(!cfg.present);
         assert_eq!(cfg.dump_ppm, Some(PathBuf::from("/tmp/out.ppm")));
         assert!(cfg.headless);
@@ -465,6 +480,17 @@ mod tests {
             panic!("expected Config");
         };
         assert!(!vb_off.visbuf);
+
+        let ParseOutcome::Config(ab_off) = parse_args(["--auto-batch", "off"]).unwrap() else {
+            panic!("expected Config");
+        };
+        assert!(!ab_off.auto_batch);
+        let ParseOutcome::Config(ab_on) =
+            parse_args(["--auto-batch", "off", "--auto-batch", "on"]).unwrap()
+        else {
+            panic!("expected Config");
+        };
+        assert!(ab_on.auto_batch);
 
         let ParseOutcome::Config(pres) = parse_args([
             "--fresco-socket",
@@ -490,6 +516,7 @@ mod tests {
         assert!(parse_args(["--quality", "bogus"]).is_err());
         assert!(parse_args(["--depth-prepass", "maybe"]).is_err());
         assert!(parse_args(["--visbuf", "maybe"]).is_err());
+        assert!(parse_args(["--auto-batch", "maybe"]).is_err());
         assert!(parse_args(["--headless", "--present"]).is_err());
         assert!(parse_args(["--fresco-socket", ""]).is_err());
         assert!(parse_args(["--headless", "--frames", "0"]).is_err());

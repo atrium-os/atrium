@@ -1,9 +1,9 @@
 # Native Graphics Stack — Linux Box (`girivs-ubuntu`) Execution Runbook
 
 **Target machine:** Linux hardware host with AMD RDNA2 iGPU (`gfx1036`, VFIO-capable) + FreeBSD `amd64` kernel build tree (`~/freebsd-src`, `~/obj-amd64`) and base VM image (`~/atrium-vm-amd64-ludus`).  
-**Baseline commit on `main`:** `ec7b6755` (2026-12-30).  
+**Baseline commit on `main`:** `f199f3f3` (2026-12-30).  
 **Owner specs:**
-- [Native graphics & compute stack](native-graphics-compute-stack.md) (§6.1–§6.4 as-built, §8 D1–D8)
+- [Native graphics & compute stack](native-graphics-compute-stack.md) (§6.1–§6.5 as-built, §8 D1–D8)
 - [`gpu-brokerd` spec](../spec/gpu-brokerd.md) (§9 Gates B1–B5, §12 as-built)
 - [`atrium-gpu-abi-v3` spec](../spec/atrium-gpu-abi-v3.md) (§8 Steps 2b.1–2b.5, §9 Gates V1–V5, §12 as-built)
 
@@ -11,18 +11,19 @@
 
 ## 0. What Is Already Done on `main` vs. What Needs the Linux Box
 
-Everything verifiable without physical AMD silicon or a booted FreeBSD guest is **already implemented, adversarially approved (`0` open findings), and green on `main`**, and Tracks 1–3 already passed on RDNA2 (`atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6`):
+Everything verifiable without physical AMD silicon or a booted FreeBSD guest is **already implemented, adversarially approved (`0` open findings), and green on `main`**, and Tracks 1–3 + §4.5 already passed on RDNA2 (`atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6`):
 
 | Workstream | Host / Silicon Gate on `main` | Status |
 |---|---|---|
 | Stage 1 (RDNA2 silicon + default flipped to `native`) | Gates 1.1–1.3 (`0.2785×` vs. Vulkan, `-53.5%` RSS) | **CLOSED** (`2f8c9a0`) |
 | Stage 2a (`gpu-brokerd` + cutover daemons + kernel leases) | Gates B1–B5 ALL PASS (`0.2680×` Native vs. Vulkan, `-53.6%` RSS) | **CLOSED** (RDNA2 silicon verified 2026-12-30) |
 | Stage 3A + 3B (System Quality Control + zero-alloc DRS) | `scripts/native-quality-host-check.sh` (**7/7 PASS**) + RDNA2 DRS verified | **CLOSED** (live ABI v3 thermal waits on Track 4) |
-| Track A (`bevy-atrium` + `Readback::None` + pass timings + `--present`) | `scripts/bevy-atrium-host-check.sh` (**6/6 PASS**, `read.count == 0`) | Host-verified (`d2e82d10`); **ready for combined RDNA2 re-measure (§4.5)** |
-| Stage 1 Step 1.4 (Visibility Buffer + Tile Compute Shading, OFF by default) | `scripts/ludus-visbuf-host-check.sh` (**8/8 PASS**, `0` spills `gfx1036`/`gfx12`, `0/14400` `>1 LSB`) | Host-verified (`ec7b6755`); **ready for combined RDNA2 silicon A/B (§4.5, D8 bar `>= 25%`)** |
+| Track A (`bevy-atrium` + `Readback::None` + pass timings + `--present`) | `scripts/bevy-atrium-host-check.sh` (**6/6 PASS**, `read.count == 0`) + §4.5 RDNA2 `3×300` | **CLOSED** (`3e9472b4`) |
+| Stage 1 Step 1.4 (Visibility Buffer + Tile Compute Shading, OFF by default) | `scripts/ludus-visbuf-host-check.sh` (**8/8 PASS**) + §4.5 RDNA2 A/B (`0.0003%–0.0007%` `>2`, `+45–50%` slower → D8 OFF) | **CLOSED** (`3e9472b4`, D8 forward default) |
+| **§6.5 CPU/IPC/PM4 Optimization Pass** (GPU `RGBA32F` DMA clear, auto-instancing, PM4 dedup, `SubpassEncodeCache`, `ludus-render` hot loops) | All 5 crate suites + 3 host gates PASS, `extreme` **6.0×** draw collapse (`1,739 → 290`, `max_diff=1`, `0/9,216 >1`), `APPROVE` (`0` open) | Host-verified (`f199f3f3`); **ready for RDNA2 silicon re-measure (§4.6)** |
 | Stage 2b Steps 2b.1–2b.2 (ABI v3 headers + `#![no_std]` `atrium-gpu-fe`) | `scripts/gpu-abi-v3-host-check.sh` (**Gate V1: 9/9 PASS**) | Host-verified (`09cc9f3`); **needs Track 4 / Gate V2 after `rdna2-vgq` merges** |
 
-**Active next run on `girivs-ubuntu`:** Run **§4.5 (Combined Single-Boot RDNA2 Re-Measure + `--present` + Step 1.4 VisBuf A/B)** — no kernel module rebuild is required (reuse `atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6`). Tracks 4 and 5 follow once `rdna2-vgq` merges and a dedicated non-display R9700 is available.
+**Active next run on `girivs-ubuntu`:** Run **§4.6 (Single-Boot RDNA2 Re-Measure for §6.5 CPU/IPC/PM4 Optimization Pass)** — no kernel module or AOT archive rebuild is required (reuse `atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6` and the 58-entry `ludus-gfx1036.aota`). Tracks 4 and 5 follow once `rdna2-vgq` merges and a dedicated non-display R9700 is available.
 
 ---
 
@@ -409,6 +410,183 @@ Evaluate against **Decision D8** (`docs/design/native-graphics-compute-stack.md`
 3. **Record evidence:** Save exact `atrium_gpu_amd_rdna2.ko` MD5, `stage-md5.txt`, `compiles = 0`, `gpu_parts_us`, `cpu_parts_us`, `frame_us`, PPM parity stats, and `dmesg` / clean counters under `$EVID/`.
 
 **Shutdown & cleanup:** Stop the disposable VM cleanly with `scripts/vshutdown` and remove its temporary `.raw` disk with `scripts/disposable-vm-cleanup.py` once evidence is copied off.
+
+### 4.6 Single-Boot RDNA2 Re-Measure for CPU/IPC/PM4 Optimization Pass (§6.5)
+
+**Goal:** Measure on real RDNA2 silicon (`gfx1036`, `1920×1080`, `Readback::None`) how much of the §4.5 non-GPU overhead (`low 7.5 ms`, `med 15.3 ms`, `high 23.3 ms`, `extreme 40.1 ms` between total frame median and GPU pass sum) is eliminated by commit `f199f3f3` (GPU `RGBA32F` `DmaRepeatSeed` clear, `bevy-atrium` auto-instancing + material dedup, PM4 static pipeline dedup + `SubpassEncodeCache`, and `ludus-render` hot-loop opts), and verify 1080p silicon pixel parity + zero VM faults/resets.
+
+**Prerequisites:**
+- Same pinned RDNA2 kernel module from Track 3 / §4.5 (`atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6`) — **no kernel rebuild needed**.
+- Same 58-entry `ludus-gfx1036.aota` & `ludus-render/shaders/*.spv` from §4.5 — **no shader or AOT format change** (re-generate only if `$STAGE/aot/ludus-gfx1036.aota` is not cached from §4.5).
+- Quiet host (`1m loadavg <= 1.0`), disposable `.raw` clone of `~/atrium-vm-amd64-ludus` (never boot the base image directly).
+
+#### 4.6.1 Host Cross-Build (Only 2 Crates Needed)
+
+```sh
+git pull --rebase origin main
+EVID="$HOME/atrium-vm/evidence/native-graphics-opt65-$(date -u +%Y%m%d)"
+STAGE="$EVID/stage-amd64"
+mkdir -p "$STAGE/bin" "$STAGE/shaders" "$STAGE/aot" "$EVID/sweep" "$EVID/autobatch-ab"
+
+# 1. Reuse existing shaders + 58-entry AOT archive (or rebuild if absent)
+if [ ! -f ludus-render/shaders/vis.vert.spv ]; then
+  sh ludus-render/shaders/build.sh
+fi
+cp ludus-render/shaders/*.spv "$STAGE/shaders/"
+
+if [ -f "$HOME/atrium-vm/evidence/native-graphics-20261230/stage-amd64/aot/ludus-gfx1036.aota" ]; then
+  cp "$HOME/atrium-vm/evidence/native-graphics-20261230/stage-amd64/aot/ludus-gfx1036.aota" \
+     "$STAGE/aot/ludus-gfx1036.aota"
+else
+  (cd atrium-shader-compile && cargo build --locked --release)
+  ./atrium-shader-compile/target/release/atrium-shader-compile \
+    --aot-ludus --shaders ludus-render/shaders \
+    --out "$STAGE/aot/ludus-gfx1036.aota" --target gfx1036
+fi
+
+# 2. Cross-compile ONLY the 2 changed binaries for FreeBSD amd64 (RUSTFLAGS per-command!)
+. scripts/cloud-vm.sh env
+(cd atrium-gpu-native-executor && \
+  RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --locked --release --target x86_64-unknown-freebsd)
+(cd benchmarks/atrium-bevy-bench && \
+  RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --locked --release \
+    --no-default-features --features atrium-native \
+    --target x86_64-unknown-freebsd)
+
+cp atrium-gpu-native-executor/target/x86_64-unknown-freebsd/release/atrium-gpu-native-executor "$STAGE/bin/"
+cp benchmarks/atrium-bevy-bench/target/x86_64-unknown-freebsd/release/atrium-bevy-bench "$STAGE/bin/"
+# Also copy atrium-shader-compile if needed by aqueduct-gpu-bundle.sh
+if [ -f atrium-shader-compile/target/x86_64-unknown-freebsd/release/atrium-shader-compile ]; then
+  cp atrium-shader-compile/target/x86_64-unknown-freebsd/release/atrium-shader-compile "$STAGE/bin/"
+fi
+md5sum "$STAGE/bin"/* "$STAGE/aot/ludus-gfx1036.aota" | tee "$EVID/stage-md5.txt"
+```
+
+#### 4.6.2 Stage Onto Disposable RDNA2 Guest & Re-Bundle `org.atrium.aqueduct.gpu-native`
+
+> **Important:** Because `atrium-bevy-bench` connects through `atrium-gpu-brokerd`, **you MUST re-install/re-sign the `org.atrium.aqueduct.gpu-native` worker bundle** with `scripts/aqueduct-gpu-bundle.sh` pointing at the newly built `/root/stage/bin/atrium-gpu-native-executor` so the brokered executor runs the new GPU `DmaRepeatSeed` clear, PM4 pipeline dedup, and `SubpassEncodeCache`!
+
+1. Clone a fresh disposable `.raw` copy of `~/atrium-vm-amd64-ludus` and boot it with the RDNA2 iGPU via VFIO (`LUDUS_IGPU_KMOD_MD5=9d0b5dd02b45c2634734a1460a6fb3a6`).
+2. Copy `$STAGE/{bin,shaders,aot}` onto guest local disk (`/root/stage/`).
+3. Re-bundle `org.atrium.aqueduct.gpu-native` using `/root/stage/bin/atrium-gpu-native-executor` and `/root/stage/aot` (keeping `compiles = 0`).
+4. Verify provenance before starting timed runs:
+   - `md5 /boot/modules/atrium_gpu_amd_rdna2.ko` equals `9d0b5dd02b45c2634734a1460a6fb3a6`
+   - `md5 /root/stage/bin/atrium-gpu-native-executor /root/stage/bin/atrium-bevy-bench` match `$EVID/stage-md5.txt`
+   - Host `uptime` shows `1m loadavg <= 1.0`; capture initial clean counters (`sysctl dev.atrium_gpu` / `dmesg` baseline) to `$EVID/cleans-before.txt`.
+
+#### 4.6.3 Part A — Full 1080p Readback-Free Preset Sweep (`--auto-batch on` Default)
+
+Directly comparable to §4.5's baseline (`low 37.01 ms`, `med 63.48 ms`, `high 78.11 ms`, `extreme 93.66 ms`):
+
+```sh
+# Inside the FreeBSD RDNA2 guest (or via VSSH_CONNECT_TIMEOUT=30 scripts/vssh):
+for preset in low med high extreme; do
+  for run in 1 2 3; do
+    LUDUS_SHADERS_DIR=/root/stage/shaders \
+    LUDUS_NATIVE_GPU_AOT=/root/stage/aot/ludus-gfx1036.aota \
+    /root/stage/bin/atrium-bevy-bench \
+      --preset "$preset" --extent 1920x1080 \
+      --frames 300 --warmup 30 --quality fixed --visbuf off --auto-batch on \
+      --json "/root/stage/opt65-${preset}-run${run}.json" \
+      --dump-ppm "/root/stage/opt65-${preset}-run${run}.ppm"
+  done
+done
+```
+
+#### 4.6.4 Part B — Alternating Auto-Batch A/B (`--auto-batch off` vs. `on`) + 1080p Silicon Parity
+
+Alternates `--auto-batch off` (isolates GPU `DmaRepeatSeed` clear + PM4 dedup + `SubpassEncodeCache` + `ludus-render` opts alone) vs. `--auto-batch on` (adds 6.0× draw collapse via opaque/cutout `InBatch` instancing) in the same boot:
+
+```sh
+# Inside the FreeBSD RDNA2 guest:
+for preset in high extreme; do
+  for run in 1 2 3; do
+    for arm in off on; do
+      LUDUS_SHADERS_DIR=/root/stage/shaders \
+      LUDUS_NATIVE_GPU_AOT=/root/stage/aot/ludus-gfx1036.aota \
+      /root/stage/bin/atrium-bevy-bench \
+        --preset "$preset" --extent 1920x1080 \
+        --frames 300 --warmup 30 --quality fixed --visbuf off --auto-batch "$arm" \
+        --json "/root/stage/ab-${preset}-${arm}-run${run}.json" \
+        --dump-ppm "/root/stage/ab-${preset}-${arm}-run${run}.ppm"
+    done
+  done
+done
+```
+
+#### 4.6.5 Evidence Collection, Verification Script & Cleanup
+
+1. Capture post-run `dmesg` (verify `0` GPU VM faults and `0` GPU resets) and clean counters to `$EVID/cleans-after.txt` and `$EVID/dmesg.txt`.
+2. Copy `/root/stage/opt65-*.{json,ppm}` to `$EVID/sweep/` and `/root/stage/ab-*.{json,ppm}` to `$EVID/autobatch-ab/`.
+3. Stop the disposable VM cleanly with `scripts/vshutdown` and remove its temporary `.raw` disk with `scripts/disposable-vm-cleanup.py`.
+4. Run the host-side summary & 1080p PPM parity verifier:
+
+```sh
+python3 - "$EVID" <<'PYEOF'
+import json, os, statistics, sys
+
+evid = sys.argv[1]
+
+def gpu_sum_us(d):
+    g = d["gpu_parts_us"]
+    return (
+        g["shadow"]["median"]
+        + g["depth_prepass"]["median"]
+        + g["scene_colour"]["median"]
+        + g["show"]["median"]
+    )
+
+print("=== Part A: 1080p Sweep (auto-batch=on, Readback::None) ===")
+for preset in ("low", "med", "high", "extreme"):
+    reps = [json.load(open(os.path.join(evid, "sweep", f"opt65-{preset}-run{r}.json"))) for r in (1, 2, 3)]
+    assert all(not r["per_frame_readback"] for r in reps), f"{preset}: readback must be false"
+    assert all(r["cpu_parts_us"]["read"]["count"] == 0 for r in reps), f"{preset}: read count must be 0"
+    f_med = statistics.median(r["frame_us"]["median"] for r in reps) / 1000.0
+    p95 = statistics.median(r["frame_us"]["p95"] for r in reps) / 1000.0
+    p99 = statistics.median(r["frame_us"]["p99"] for r in reps) / 1000.0
+    g_med = statistics.median(gpu_sum_us(r) for r in reps) / 1000.0
+    ovh = f_med - g_med
+    b = reps[0].get("batching", {})
+    print(
+        f"{preset:7s}: frame_med={f_med:6.2f}ms (p95={p95:6.2f} p99={p99:6.2f}) "
+        f"gpu_sum={g_med:6.2f}ms cpu_ipc_ovh={ovh:5.2f}ms "
+        f"batches={b.get('batches')} inst={b.get('batched_instances')} units={b.get('draw_units')}"
+    )
+
+print("\n=== Part B: Alternating Auto-Batch A/B + 1080p PPM Parity ===")
+hdr = b"P6\n1920 1080\n255\n"
+for preset in ("high", "extreme"):
+    for arm in ("off", "on"):
+        reps = [json.load(open(os.path.join(evid, "autobatch-ab", f"ab-{preset}-{arm}-run{r}.json"))) for r in (1, 2, 3)]
+        f_med = statistics.median(r["frame_us"]["median"] for r in reps) / 1000.0
+        g_med = statistics.median(gpu_sum_us(r) for r in reps) / 1000.0
+        b = reps[0].get("batching", {})
+        print(
+            f"{preset:7s} auto_batch={arm:3s}: frame_med={f_med:6.2f}ms "
+            f"gpu_sum={g_med:6.2f}ms ovh={f_med - g_med:5.2f}ms units={b.get('draw_units')}"
+        )
+    p_off = open(os.path.join(evid, "autobatch-ab", f"ab-{preset}-off-run1.ppm"), "rb").read()
+    p_on  = open(os.path.join(evid, "autobatch-ab", f"ab-{preset}-on-run1.ppm"), "rb").read()
+    assert p_off.startswith(hdr) and p_on.startswith(hdr), f"{preset}: bad PPM header"
+    a, b = p_off[len(hdr):], p_on[len(hdr):]
+    assert len(a) == len(b) == 1920 * 1080 * 3
+    max_d, gt1, gt2 = 0, 0, 0
+    sum_d = 0
+    for i in range(0, len(a), 3):
+        diff = max(abs(a[i] - b[i]), abs(a[i+1] - b[i+1]), abs(a[i+2] - b[i+2]))
+        sum_d += diff
+        if diff > max_d: max_d = diff
+        if diff > 1: gt1 += 1
+        if diff > 2: gt2 += 1
+    tot = 1920 * 1080
+    print(
+        f"{preset:7s} PPM parity (off vs on): mean_max_ch={sum_d/tot:.4f}, "
+        f"max_diff={max_d}, gt1={gt1}/{tot} ({100.0*gt1/tot:.4f}%), gt2={gt2}/{tot} ({100.0*gt2/tot:.4f}%)"
+    )
+PYEOF
+```
+
+5. **Record results back to `main`:** Update `docs/design/native-graphics-compute-stack.md` (§6.5 with the before/after RDNA2 silicon table & PPM parity) and `docs/HANDOFF.md` (row 51), then `git pull --rebase origin main && git push origin main`.
 
 ---
 

@@ -18,7 +18,7 @@ use ludus_render::display::Display as FrescoDisplay;
 use ludus_render::native::{ExecutorSpawnConfig, NativeDevice};
 use ludus_render::{QualityDecision, Renderer, ShaderFiles, TargetBudget};
 
-use crate::extract::{extract_snapshot, ExtractStats, RetainedAssetCache};
+use crate::extract::{extract_snapshot_with_options, ExtractStats, RetainedAssetCache};
 
 /// Maximum render surface side accepted by [`AtriumNativeConfig`].
 pub const MAX_SURFACE_EXTENT: u32 = 4096;
@@ -83,6 +83,10 @@ pub struct AtriumNativeConfig {
     pub depth_prepass: bool,
     /// Enable Step 1.4 Visibility Buffer + tile-classified compute shading (default `false`, Decision D8).
     pub visbuf: bool,
+    /// Automatically group opaque and alpha-cutout entities sharing identical
+    /// `(Mesh, AtriumMaterial)` into retained [`fresco_3d::InBatch`] instanced draws
+    /// (default `true`).
+    pub auto_batch: bool,
     /// Enable live §5 System Quality Control (`Renderer::set_live_quality_sync`).
     pub quality_auto: bool,
     /// Optional explicit §5 [`TargetBudget`] applied directly (useful for host DRS tests).
@@ -110,6 +114,7 @@ impl AtriumNativeConfig {
             shaders_dir: shaders_dir.into(),
             depth_prepass: true,
             visbuf: false,
+            auto_batch: true,
             quality_auto: false,
             target_budget_override: None,
             keep_last_frame: true,
@@ -158,6 +163,7 @@ struct NativeRendererState {
     width: u32,
     height: u32,
     keep_last_frame: bool,
+    auto_batch: bool,
 }
 
 /// System set in `PostUpdate` in which [`AtriumNativePlugin`] extracts the
@@ -305,6 +311,7 @@ fn init_native_renderer(cfg: &AtriumNativeConfig) -> Result<NativeRendererState,
         width: cfg.width,
         height: cfg.height,
         keep_last_frame: cfg.keep_last_frame,
+        auto_batch: cfg.auto_batch,
     })
 }
 
@@ -381,14 +388,16 @@ pub fn capture_last_frame(world: &mut World) -> Result<Vec<u8>, String> {
 }
 
 fn render_atrium_frame_system(world: &mut World) {
-    let Some((width, height)) = world
+    let Some((width, height, auto_batch)) = world
         .get_non_send::<NativeRendererState>()
-        .map(|s| (s.width, s.height))
+        .map(|s| (s.width, s.height, s.auto_batch))
     else {
         return;
     };
 
-    let Some((snapshot, extract_stats)) = extract_snapshot(world, width, height) else {
+    let Some((snapshot, extract_stats)) =
+        extract_snapshot_with_options(world, width, height, auto_batch)
+    else {
         return;
     };
 
