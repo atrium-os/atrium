@@ -1663,6 +1663,12 @@ POLICY
                 click 1120 548
                 says 'note=Some\("(Running|Can.t Run)' 60 || true
                 says 'running=None' 60 || true
+                # Artifex's word may still be of the Run before.
+                waited=0
+                while ! pgrep -x new-game >/dev/null && [ "$waited" -lt 30 ]; do
+                    sleep 1
+                    waited=$((waited + 1))
+                done
             done
             says 'lgame=Some\(false\)' 180 || true
         }
