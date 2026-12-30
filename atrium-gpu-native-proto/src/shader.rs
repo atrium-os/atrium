@@ -1614,6 +1614,12 @@ impl CompileRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileResponse {
     Ok(Box<CompiledShader>),
+    /// Generation-tagged compiled shader (`key_gen >= 1`) attested with the
+    /// broker's per-boot HMAC key generation (`key[32] || key_gen_le[8]`).
+    OkGen {
+        key_gen: u64,
+        shader: Box<CompiledShader>,
+    },
     Err(String),
 }
 
@@ -1810,6 +1816,16 @@ pub fn encode_compile_response(resp: &CompileResponse) -> Result<Vec<u8>> {
             w.write_u8(1)?;
             cs.encode(&mut w)?;
         }
+        CompileResponse::OkGen { key_gen, shader } => {
+            if *key_gen == 0 {
+                return Err(ProtoError::InvalidShader(
+                    "CompileResponse::OkGen key_gen must be non-zero (>= 1)",
+                ));
+            }
+            w.write_u8(2)?;
+            w.write_u64(*key_gen)?;
+            shader.encode(&mut w)?;
+        }
         CompileResponse::Err(msg) => {
             w.write_u8(0)?;
             w.write_string_capped(msg, MAX_STRING_BYTES, "compile_response.err")?;
@@ -1847,6 +1863,18 @@ fn decode_compile_response_payload(payload: &[u8]) -> Result<CompileResponse> {
     let resp = match r.read_u8()? {
         0 => CompileResponse::Err(r.read_string_capped(MAX_STRING_BYTES, "compile_response.err")?),
         1 => CompileResponse::Ok(Box::new(CompiledShader::decode(&mut r)?)),
+        2 => {
+            let key_gen = r.read_u64()?;
+            if key_gen == 0 {
+                return Err(ProtoError::InvalidShader(
+                    "CompileResponse::OkGen key_gen must be non-zero (>= 1)",
+                ));
+            }
+            CompileResponse::OkGen {
+                key_gen,
+                shader: Box::new(CompiledShader::decode(&mut r)?),
+            }
+        }
         other => {
             return Err(ProtoError::InvalidTag {
                 what: "CompileResponse",

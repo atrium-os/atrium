@@ -84,12 +84,23 @@ fn main() {
 
     // 2. Discover /dev/atrium-gpu*ctl and reconcile live usage & reset bans.
     let gpu_mgr = Arc::new(GpuManager::discover());
-    let summary = format!(
-        "proven_gpus={} total_gpus={} key_gen={}\n",
+    let mut summary = format!(
+        "gpu: proven_gpus={} total_gpus={} key_gen={}\n",
         gpu_mgr.proven_gpu_count(),
         gpu_mgr.compositor_caps().len(),
         attestation.key_gen()
     );
+    for cap in gpu_mgr.compositor_caps() {
+        use std::fmt::Write;
+        let _ = writeln!(
+            summary,
+            "gpu: unit={} isa={} proven={} vram_mib={}",
+            cap.gpu_index,
+            cap.isa_name,
+            cap.proven_isolation,
+            cap.vram_bytes >> 20
+        );
+    }
     if let Err(e) = write_drawing_status(&status_dir, &summary) {
         warn!("gpu-brokerd: could not publish drawing status: {e}");
     }

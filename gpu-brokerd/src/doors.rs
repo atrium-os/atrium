@@ -675,17 +675,24 @@ fn handle_launch_job(
                     }
                 }
                 (ClientProtocol::Aqueduct, Some(gpu_idx)) => {
-                    match gpu_mgr.mint_app_client(gpu_idx, job.door.jid, job.door.owner_uid, false) {
-                        Ok(dev_fd) => {
-                            let fds: [RawFd; 4] = [
+                    let target = gpu_mgr.isa_name(gpu_idx).unwrap_or("gfx1036");
+                    match (
+                        gpu_mgr.mint_app_client(gpu_idx, job.door.jid, job.door.owner_uid, false),
+                        open_persona_cache_dir(cache_root, job.door.owner_uid, &job.door.jail_name, target),
+                    ) {
+                        (Ok(dev_fd), Ok(cache_fd)) => {
+                            // Direct Vulkan executor fd layout: 0=client, 1=stderr, 2=stderr,
+                            // 3=device_fd, 4=cache_dir_fd (descriptors = 2).
+                            let fds: [RawFd; 5] = [
                                 job.stream.as_raw_fd(),
                                 2,
                                 2,
                                 dev_fd.as_raw_fd(),
+                                cache_fd.as_raw_fd(),
                             ];
                             exec_worker_jail(portcullis_sock, WORKER_APP_DIRECT, &fds)
                         }
-                        Err(e) => Err(e),
+                        (Err(e), _) | (_, Err(e)) => Err(e),
                     }
                 }
                 (ClientProtocol::Aqueduct, None) => {

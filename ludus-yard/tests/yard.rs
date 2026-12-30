@@ -70,7 +70,8 @@ fn play_with(dir: &Path, bundle: &Path, tag: &str, input: &str, more: &[&str]) -
         .arg("--bundle").arg(bundle)
         .arg("--worker").arg(env("LUDUS_WORKER"))
         .arg("--shaders").arg(env("LUDUS_SHADERS"))
-        .args(["--frames", "300", "--extent", "640x360"])
+        .args(["--extent", "640x360"])
+        .args(if more.contains(&"--frames") { &[][..] } else { &["--frames", "300"] })
         .arg("--input").arg(&script)
         .arg("--dump-last").arg(&dump)
         .args(more)
@@ -623,6 +624,70 @@ fn the_waver_sways_by_its_cooked_clip_and_costs_its_joints() {
         .count();
     assert!(differ > 150, "the waver changed {differ} pixels of the last frame");
     println!("the waver: {} joints sent, {joints} bytes to the device, {differ} pixels of the last frame", count("joints"));
+}
+
+#[test]
+fn the_walker_stands_with_both_feet_on_the_ramp_and_falls_when_the_ball_comes() {
+    let dir = Dir::new("walker");
+    let plain_bundle = bundle(&dir.0);
+    let bundle = bundle_of(&dir.0, "walker", &["--walker"]);
+    let plain = play(&dir.0, &plain_bundle, "plain", "");
+    let stood = play(&dir.0, &bundle, "stood", "");
+    let near = |a: [f32; 3], b: [f32; 3], far: f32| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < far);
+    // The ramp's top goes through (0.1 + 0.1 / cos 0.2) at z = 2.5 and up
+    // by tan 0.2 a metre; it faces (0, cos 0.2, -sin 0.2). The feet are
+    // 0.2 m either way of its middle, each ankle 0.08 m off it.
+    let (sin, cos) = 0.2f32.sin_cos();
+    let top = |z: f32| 0.1 + 0.1 / cos + (z - 2.5) * sin / cos;
+    let ankle = |z: f32| [-5.25, top(z) + 0.08 * cos, z - 0.08 * sin];
+    let (left, right) = (stood.at["walker-ankle.l"], stood.at["walker-ankle.r"]);
+    assert!(near(left, ankle(2.3), 1e-3), "{left:?} is not {:?}", ankle(2.3));
+    assert!(near(right, ankle(2.7), 1e-3), "{right:?} is not {:?}", ankle(2.7));
+    // The left leg, on the lower side, is straight as drawn; the right one
+    // bends forward, and the hips are over the middle still.
+    let (straight, bent) = (stood.at["walker-knee.l"], stood.at["walker-knee.r"]);
+    assert!((straight[0] + 5.25).abs() < 2e-2 && bent[0] > -5.25 + 0.1, "{straight:?} {bent:?}");
+    let hips = stood.at["walker-hips"];
+    let over = (0.84f32 * 0.84 - (0.08 * sin) * (0.08 * sin)).sqrt();
+    assert!(near(hips, [-5.25, ankle(2.3)[1] + over, 2.5], 1e-3), "{hips:?}");
+    // Standing costs nothing: every joint was sent once, for the first
+    // step, and none after.
+    assert_eq!(stood.counts["joints"], 13);
+    assert_eq!(stood.counts["placements"], plain.counts["placements"]);
+    assert!(!stood.counts.contains_key("fallen"));
+    let changed = |a: &Played, b: &Played| {
+        a.frame.2.iter().zip(&b.frame.2).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02)).count()
+    };
+    let shown = changed(&stood, &plain);
+    assert!(shown > 300, "the walker changed {shown} pixels");
+
+    // The ball rolled over the ramp on the course's own route fells it.
+    let route = "60 press left\n128 release left\n128 press right\n196 release right\n196 press down\n";
+    let fell = play_with(&dir.0, &bundle, "felled", route, &["--frames", "900"]);
+    let step = fell.counts["fallen"];
+    assert!(step > 196 && step < 400, "{step}");
+    let joints: Vec<_> = fell.at.iter().filter(|(name, _)| name.starts_with("walker-")).collect();
+    assert_eq!(joints.len(), 13);
+    for (name, at) in &joints {
+        assert!(at[1] > 0.0 && at[1] < 0.6, "{name} ends at {at:?}");
+    }
+    // Bones keep their lengths.
+    let long = |a: &str, b: &str| {
+        let (a, b) = (fell.at[a], fell.at[b]);
+        a.iter().zip(&b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+    };
+    for (a, b, want) in [("walker-hip.l", "walker-knee.l", 0.42), ("walker-knee.r", "walker-ankle.r", 0.42), ("walker-arm.l", "walker-elbow.l", 0.28)] {
+        assert!((long(a, b) - want).abs() < 1e-3, "{a} to {b} is {}", long(a, b));
+    }
+
+    // The course started again finds it standing where it stood.
+    let again = play_with(&dir.0, &bundle, "again", &format!("{route}500 release down\n500 press action\n520 release action\n"), &["--frames", "560"]);
+    assert_eq!(again.counts["restarts"], 1);
+    assert!(near(again.at["walker-ankle.l"], left, 1e-3) && near(again.at["walker-hips"], hips, 1e-3), "{:?}", again.at);
+    println!(
+        "the walker: feet at {left:?} and {right:?}, {shown} pixels; felled at step {step}, {} joints sent",
+        fell.counts["joints"]
+    );
 }
 
 #[test]

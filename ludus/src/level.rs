@@ -7,7 +7,7 @@ use ludus_scene::index::{self, Index};
 use ludus_scene::{Environment, Scene, Sun};
 
 use crate::physics::Physics;
-use crate::{joint_rows, placement, Drawn, Look, Rig, View};
+use crate::{joint_rows, placement, Drawn, Look, Morph, Rig, View};
 
 pub struct Level;
 
@@ -52,7 +52,8 @@ impl Level {
     /// one, and its body if it has one. A model under a skin gets a pose
     /// of its own, at rest, and a [`Rig`]. A model whose material has a
     /// look is drawn by that stage, and gets a [`Look`] with the level's
-    /// numbers. Nothing is committed here.
+    /// numbers. A model whose mesh has targets gets a [`Morph`] at the
+    /// level's weights. Nothing is committed here.
     pub(crate) fn build(
         index: &Index,
         scene: &mut Scene,
@@ -133,7 +134,15 @@ impl Level {
             scene.set_camera(&first.camera())?;
         }
         let skins: Vec<std::sync::Arc<index::Skin>> = index.skins.iter().cloned().map(std::sync::Arc::new).collect();
-        for model in &index.models {
+        // Each morph's targets, their names, and its place, by the geometry.
+        let mut morphs = std::collections::HashMap::new();
+        for (at, morph) in (0u32..).zip(&index.morphs.morphs) {
+            let names: std::sync::Arc<[String]> = morph.names.clone().into();
+            morphs.insert(morph.geometry, (at, scene.targets_asset(morph.targets)?, names));
+        }
+        let standing: std::collections::HashMap<u32, &[f32]> =
+            index.morphs.standing.iter().map(|(model, weights)| (*model, weights.as_slice())).collect();
+        for (at, model) in (0u32..).zip(&index.models) {
             let (Some(geometry), Some(material)) =
                 (at_index(&geometries, model.geometry), at_index(&materials, model.material))
             else {
@@ -144,6 +153,16 @@ impl Level {
                 rotation: Quat::from_array(model.rotation),
                 scale: Vec3::from(model.scale),
             };
+            // A mesh with targets is drawn by a morph of the model's own.
+            let morph = match morphs.get(&model.geometry) {
+                Some((index, targets, names)) => {
+                    let rest = standing.get(&at).map_or_else(|| vec![0.0; names.len()], |weights| weights.to_vec());
+                    let morph = scene.morph(*geometry, *targets, &rest)?;
+                    Some(Morph::new(morph, names.clone(), *index, rest))
+                }
+                None => None,
+            };
+            let geometry = &morph.as_ref().map_or(*geometry, |morph| morph.morph.geometry());
             let mut entity = match model.skin {
                 None => {
                     let drawn = scene.model(*geometry, material.0, placement(&transform))?;
@@ -160,6 +179,9 @@ impl Level {
                     world.spawn((transform, Rig::new(drawn, pose, skin.clone(), skin_index, &transform)))
                 }
             };
+            if let Some(morph) = morph {
+                entity.insert(morph);
+            }
             if !model.name.is_empty() {
                 entity.insert(Name::new(model.name.clone()));
             }

@@ -77,6 +77,32 @@ struct Deferred {
 
 pub const MAX_SCHED_JAIL_LEASES: usize = 128;
 
+/// Allocate `[Option<T>; N]` directly on the kernel heap without staging an
+/// N-element array on FreeBSD's 16 KiB kernel stack.
+fn box_none_array<T, const N: usize>() -> Box<[Option<T>; N]> {
+    use core::mem::{align_of, size_of};
+    use kpi::malloc::Malloc;
+
+    let raw = malloc_aligned(
+        size_of::<[Option<T>; N]>(),
+        align_of::<[Option<T>; N]>(),
+        M_DEVBUF::malloc_type(),
+        M_WAITOK,
+    )
+    .cast::<[Option<T>; N]>();
+    assert!(!raw.is_null(), "M_WAITOK allocation returned NULL");
+    // SAFETY: `raw` is a properly aligned, exclusive heap allocation for
+    // `[Option<T>; N]`. Each element is initialized to `None` in place before
+    // transferring ownership to `Box::from_raw`.
+    unsafe {
+        let elem_ptr = raw.cast::<Option<T>>();
+        for i in 0..N {
+            elem_ptr.add(i).write(None);
+        }
+        Box::from_raw(raw)
+    }
+}
+
 /// The front-end's per-device state (sc->rs_state).
 pub struct DevState {
     deferred: Mutex<Option<Box<Deferred>>>,
@@ -91,7 +117,7 @@ pub struct DevState {
     /// Active `(jail_id, owner_lease_id, expires_monotonic_ns)` overrides
     /// installed via `ATRIUM_GPU_IOC_SCHED_JAIL`, swept both on `BrokerPriv`
     /// drop (`SIGKILL`) and from `amd_rs_watchdog` (`SIGSTOP`).
-    pub sched_leases: kpi::sync::sx::SxLock<[Option<(i32, u64, u64)>; MAX_SCHED_JAIL_LEASES]>,
+    pub sched_leases: kpi::sync::sx::SxLock<Box<[Option<(i32, u64, u64)>; MAX_SCHED_JAIL_LEASES]>>,
 }
 
 // SAFETY: everything is behind the mutex; a Bo is Send.
@@ -164,7 +190,7 @@ pub extern "C" fn amd_rs_dev_init() -> *mut c_void {
             quotas: Quotas::new(),
             pending: Pending::new(),
             vram_bos: VramBos::new(),
-            sched_leases: kpi::sync::sx::SxLock::new([None; MAX_SCHED_JAIL_LEASES]),
+            sched_leases: kpi::sync::sx::SxLock::new(box_none_array()),
         },
         M_WAITOK,
     );
