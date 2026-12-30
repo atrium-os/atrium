@@ -4309,12 +4309,22 @@ scenes", and to a layer a game may put over its own scene and nothing else: "yes
 for by `REQUEST_SCENE_UNDER` with the slot kind `UNDER` (limen.md §5.1): placed, sized and clipped as any
 slot, and right below the game's window where every other slot is right above. The window is transparent
 where the game draws nothing, so there the scene shows and takes the pointer, as frescod does for any
-window; where a menu or a word is, the window does. The keys pass as they did.
+window; where a menu or a word is, the window does. A press gives the keys to what it lands on, so after
+one in the open part of the scene they go to the scene, and the game hears them over the scene's channel
+like every other input. That is meant: giving them back to the window would cut the game off from them.
 
 **Who may.** Only the role `scene` has the op, so only a game whose manifest embeds one. What such a game
 covers is a picture it describes in full itself; a sign-in, a payment, a picker or a web page is still
 right above whatever embeds it, and no window can be bound under a slot. Artifex's Level view and the yard
 ask as before and have the scene above.
+
+**What it can not be used for.** A press in the scene counts for nothing that asks whether a person saw
+what they pressed: frescod never takes a window under its parent for seen. The game's own window is not
+covered by the scene below it, so a press on the game's menu is as good as in any app.
+
+**Pictures.** A screenshot of the window or the screen has the scene with the menu over it, wherever the
+game's window itself may be shown. A slot above its parent stays grey in a picture, as before, since it is
+another program's; so does the scene of a view that has it above, the yard's and Artifex's.
 
 **In the engine.** `play` asks so for every game. The scene fills the window; the game's line is bright
 over dark letters at its top; the menu's page is a dark veil over the left of the scene and a lighter one

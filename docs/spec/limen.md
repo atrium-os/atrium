@@ -630,8 +630,12 @@ The slot op takes a **kind**:
   it. The child shows, and takes the pointer, where the parent's own pixels are transparent, so
   the parent draws over it. limend binds it only for the role `scene` asked for by
   `REQUEST_SCENE_UNDER` (ludus.md §9.50): the game describes that whole picture itself, so there
-  is nobody it could mislead about it. No role in the catalogue has this kind, and a slot can't
-  have one under it.
+  is nobody it could mislead about it. No role in the catalogue has this kind, limend refuses it
+  for every other role (`Role::slot_for`), and a slot can't have one under it. Nothing a person
+  must be able to trust may ever get this kind, since the parent draws over it. So a press in it
+  counts for no purpose that asks whether the window was seen (`FILL`, `IDENTITY`, `APPROVE`,
+  `PROMPT`), nor for `LINK`, and pictures of the screen or of the window treat it as a part of its
+  parent (screenshot.md): it shows, below the parent, where and only where the parent may be shown.
 
 Only limend may bind slots. The op has its own allowlist (`_limen`) instead of the whole
 window-management socket. `OP_WM_CREDENTIAL_SLOT` stays as the test stand-in until the general

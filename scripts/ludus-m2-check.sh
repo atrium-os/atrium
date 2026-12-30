@@ -188,6 +188,8 @@ ran "a game with a menu begins, is paused and ended from it, keeps the volume an
     a_game_that_stands_still_draws_on_and_makes_up_for_none_of_it"
 ran "a scene asked for so lies right below its game's window, is seen and pressed where that is clear, and no other slot does" "
     a_slot_under_its_parent_shows_and_is_pressed_only_through_it
+    a_scene_under_a_window_is_in_its_picture_and_a_slot_over_it_is_not
+    nothing_but_a_games_scene_goes_under_its_parent
     a_scene_goes_under_its_window_only_when_asked_for_so"
 ran "Lamplighter opens in the editor, is played from its first lantern to its gate, its water and its restart lead back, and its best time is kept" "
     it_is_played_from_the_first_lantern_to_the_gate

@@ -114,7 +114,7 @@ launch=0
 # with its level cooked, and the tree's portcullisd and its tests, that
 # project is then put in a workspace and Run (ludus.md §9.37).
 newgame=0
-[ "$launch" = 1 ] && [ -d new-game ] && [ -x bin/portcullisd ] && [ -x bin/portcullisd-tests ] && newgame=1
+[ "$launch" = 1 ] && [ -d new-game ] && [ -x bin/portcullisd ] && [ -x bin/portcullisd-tests ] && [ -x bin/frescod-tests ] && newgame=1
 # With LUDUS_GATE_SOUND=1 too, bin/lyrad and bin/choragusd in the kit and a
 # sound device in the guest, the audio service runs for that game, and what
 # reached the device is kept (LYRA_DUMP) for the host to judge.
@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 11 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 12 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1236,6 +1236,12 @@ POLICY
         check "portcullisd takes a project's assets for a Run, and no link, pipe or excess" "0 3" \
             "$tests_rc $(grep -c '^test dev::tests::.* ok$' "$output/portcullisd-tests.txt" || true)"
         grep '^test dev::tests::' "$output/portcullisd-tests.txt" | sed 's/^/    /' || true
+        # And frescod's of what counts as seen: a press in a scene under its
+        # window counts for nothing that asks.
+        tests_rc=0
+        timeout 120 bin/frescod-tests credential::tests --test-threads=1 >"$output/frescod-tests.txt" 2>&1 3>&- || tests_rc=$?
+        check "frescod takes no press on a covered slot, sheet, guard or scene for one on something seen" "0 4 1" \
+            "$tests_rc $(grep -c '^test credential::tests::.* ok$' "$output/frescod-tests.txt" || true) $(grep -c '^test credential::tests::a_press_under_a_window_is_never_on_something_seen .* ok$' "$output/frescod-tests.txt" || true)"
         # As the person, from their own command line: no press is asked.
         person() {
             /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
@@ -1355,7 +1361,7 @@ POLICY
         done
         check "with Lamplighter gone, its worker went too" 0 "$(pgrep -x 'ludus-worker|lamplighter' 2>/dev/null | wc -l | tr -d ' ')"
         [ "$GATE_FAILS" = 0 ] || {
-            tail -25 "$output/portcullisd-tests.txt"
+            tail -25 "$output/portcullisd-tests.txt" "$output/frescod-tests.txt"
             cat "$output/newgame-workspace.txt" "$output/newgame-run.txt" "$output/newgame-diff.txt" "$output/keep-newgame.txt" "$output/lamplighter-run.txt" "$output/keep-lamplighter.txt"
             tail -15 "$display/limend.log"
             tail -25 /var/log/atrium/portcullisd-ludus.log

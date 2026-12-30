@@ -2967,6 +2967,11 @@ pub mod slot {
         /// stand over (limen.md §5.1). The child shows, and takes the
         /// pointer, where the parent left its pixels transparent. The
         /// parent's other slots stay above the parent.
+        ///
+        /// Never for anything a person must be able to trust (a credential,
+        /// a sheet, a picker): the parent draws over it as it likes. So a
+        /// press in it is never one on something seen whole, and pictures
+        /// take it for a part of its parent.
         pub const UNDER: u8 = 6;
     }
 

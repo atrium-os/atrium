@@ -304,6 +304,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         built=$(sed -n -E 's/.*"name":"portcullisd".*"executable":"([^"]+)".*/\1/p' "$evidence/build-portcullisd-tests.json" | tail -1)
         [ -n "$built" ] && [ -x "$built" ] || gate_abort "portcullisd's tests were not built"
         cp "$built" "$stage/jail/bin/portcullisd-tests"
+        # frescod's tests of what a person saw when they pressed: it runs on
+        # FreeBSD alone.
+        (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo test --release -j "$jobs" --target "$target" --bin frescod --no-run --message-format=json \
+            >"$evidence/build-frescod-tests.json") \
+            >"$evidence/build-frescod-tests.log" 2>&1 || { tail -20 "$evidence/build-frescod-tests.log"; gate_abort "frescod's tests did not cross-build"; }
+        built=$(sed -n -E 's/.*"name":"frescod".*"executable":"([^"]+)".*/\1/p' "$evidence/build-frescod-tests.json" | tail -1)
+        [ -n "$built" ] && [ -x "$built" ] || gate_abort "frescod's tests were not built"
+        cp "$built" "$stage/jail/bin/frescod-tests"
         # Artifex, for that project's level in its Level view, and what the
         # workspace cooks it with.
         # Its grammars are C, built by a clang that knows the guest.
