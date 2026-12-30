@@ -1710,8 +1710,15 @@ POLICY
             "$(said | grep -c 'lgame=None' || true) $(said | grep -c 'level=Some((5, false, Shown,' || true)"
         # A new level (§9.52): its name as it is offered, and Enter. Then all
         # of the art's one file, which no level has, and a cube out of it.
-        click 318 70
-        says 'ladd=Some\(\("", [0-9]+, Some\(false\)' 60 || true
+        # The game's window may still go: a press on it is not Artifex's.
+        still
+        tries=0
+        while [ "$tries" -lt 3 ] && ! said | grep -q -E 'ladd=Some\(\("", [0-9]+, Some\(false\)'; do
+            tries=$((tries + 1))
+            click 318 70
+            says 'ladd=Some\(\("", [0-9]+, Some\(false\)' 30 || true
+        done
+        grep inject "$display/frescod.log" | tail -4
         key 0x28
         says 'ladd=Some\(\("2-new".* level=Some\(\(0, false, Shown, None, None, None\)\)$' 240 || true
         made=$ws/work/levels/2-new.toml

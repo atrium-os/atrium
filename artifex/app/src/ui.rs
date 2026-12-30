@@ -2403,6 +2403,11 @@ mod tests {
     const MAKE_LEVEL: (f32, f32) = (298.0, 112.0);
     const ADD_PIECE: (f32, f32) = (200.0, 112.0);
     const SECOND_ART: (f32, f32) = (150.0, 177.0);
+    /// The same with other levels: the one before, a new one, and the
+    /// form's Copy of this one.
+    const LEVEL_BEFORE: (f32, f32) = (286.0, 70.0);
+    const ONE_MORE_LEVEL: (f32, f32) = (254.0, 70.0);
+    const COPY_LEVEL: (f32, f32) = (267.0, 152.0);
 
     #[test]
     fn a_new_level_is_named_and_a_piece_is_picked_from_the_art_in_the_level_view() {
@@ -2452,6 +2457,14 @@ mod tests {
         assert!(!handle_window_key(&key(Key::Delete), &state, &Mutable::with_dirty(0, Default::default()), &queue));
         assert!(matches!(&press(&mut app, MAKE_LEVEL)[..], [Act::LevelMake(_)]));
         assert!(shows(&app, "Copy of this one").is_some() && shows(&app, "crate").is_some());
+
+        assert_eq!(press(&mut app, COPY_LEVEL), [Act::LevelNewCopy(true)]);
+        let v = s.level.as_mut().unwrap();
+        (v.further, v.at, v.naming) = (vec!["2-new".into()], "2-new".into(), None);
+        state.set(s.clone());
+        app.tick();
+        assert_eq!(press(&mut app, LEVEL_BEFORE), [Act::LevelOpen(String::new())]);
+        assert_eq!(press(&mut app, ONE_MORE_LEVEL), [Act::LevelNew]);
 
         // The art in the list's place, a file and what is in it.
         let v = s.level.as_mut().unwrap();
