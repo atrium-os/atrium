@@ -93,6 +93,16 @@ atrium_platform_sound()
 	return $_rc
 }
 
+# The text console paints on the same memory as a desktop without a graphics
+# driver (atrium-bootfb0). Before the desktop draws, a text screen that nothing
+# writes on goes in front; atrium-tactus-console keeps it there. Kernel panics
+# still show: the kernel switches back to its own.
+atrium_platform_screen()
+{
+	[ -c /dev/ttyv8 ] && [ -c /dev/atrium-bootfb0 ] || return 0
+	vidcontrol -s 9 < /dev/ttyv8 || { warn "the text console stays in front"; return 1; }
+}
+
 # A bundle is installed again when the image brings another one. opifex checks
 # its signature and its files, and completes it with this system's libraries.
 atrium_platform_bundles()
@@ -127,6 +137,7 @@ atrium_platform_start()
 	atrium_platform_resolver || _rc=1
 	atrium_platform_sound || _rc=1
 	atrium_platform_bundles || _rc=1
+	atrium_platform_screen || _rc=1
 	return $_rc
 }
 
