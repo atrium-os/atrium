@@ -5005,8 +5005,8 @@ nothing is set: a second would come just after the kernel has asked for a later 
 nothing, but it would count as one that came early, by which the kernel knows a timer at a wrong rate.
 The cells' boot test had 12 to 37 of those in a boot before this was so, and has none. A processor
 keeps an interrupt that waits when the timer is written nought. Should a host take it back, at once or
-later, the timer is set again before the core leaves, and the sweeping kernel stops with a line that
-says so. Whoever comes to mask the timer or to change its vector (live update) has to set it again first.
+later, the timer is set again before the core leaves and it is counted (`Machine::taken_back`; a test boot prints
+the most of one core), and the sweeping kernel stops with a line that says so. Whoever comes to mask the timer or to change its vector (live update) has to set it again first.
 
 `Kernel::expire` always says that nothing is set, since a timer may be on still for the later count.
 That a count has passed does not mean that the timer is off: the first build took it so and saved

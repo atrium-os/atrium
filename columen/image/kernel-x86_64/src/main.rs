@@ -230,6 +230,9 @@ struct Shared {
     /// way out.
     #[cfg(feature = "test")]
     kinds: [[u64; 5]; 8],
+    /// The most interrupts of one core's timer that a host took back.
+    #[cfg(feature = "test")]
+    taken_back: u64,
     /// By the trap's number: how many went on to another thread, the
     /// sum of the kernel proper for them, and the least of one.
     #[cfg(feature = "test")]
@@ -1748,6 +1751,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 kinds: [[0; 5]; 8],
                 #[cfg(feature = "test")]
+                taken_back: 0,
+                #[cfg(feature = "test")]
                 traps: [[0, 0, u64::MAX]; 7],
                 #[cfg(feature = "sweep")]
                 sweeps: sweep::Sweeps::NONE,
@@ -2199,6 +2204,10 @@ fn user(
     };
     local.hw.arrive(taken);
     #[cfg(feature = "test")]
+    {
+        shared.taken_back = shared.taken_back.max(local.hw.taken_back());
+    }
+    #[cfg(feature = "test")]
     let ran_before = shared
         .booted
         .kernel
@@ -2636,6 +2645,9 @@ fn finish(local: &mut Local) -> ! {
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.met_below());
+    // How many interrupts of a timer a host took back.
+    #[cfg(feature = "test")]
+    let taken_back = local.lock().ok().map(|shared| shared.taken_back);
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
@@ -2830,6 +2842,11 @@ fn finish(local: &mut Local) -> ! {
                 serial.decimal(back);
                 serial.text(" counts\n");
             }
+        }
+        if let Some(taken_back) = taken_back {
+            serial.text("columen: TEST ");
+            serial.decimal(taken_back);
+            serial.text(" interrupts of a timer waited and were taken back by a host, on one core at most\n");
         }
         if let Some((early, by, far, late)) = early {
             // How late the kernel ended a wait or a budget at most:
