@@ -99,21 +99,22 @@ const FASTEST: f32 = 50.0;
 
 impl Walker {
     /// A walker for an entity at `at` that is drawn under `rig`, or whose
-    /// own origin is at its feet if it has none, and that faces `front` as
-    /// it stands. Put it on that entity. `None` for a build or a place that
+    /// own origin is at its feet if it has none. `front` is the way it faces
+    /// as it rests, as its first joint has it, or the entity itself without
+    /// a rig: however the level turns the figure, that stays the same. Put it on that entity. `None` for a build or a place that
     /// is none.
     #[must_use = "the body stays in the world until the component is taken off its entity"]
     pub fn new(physics: &mut Physics, build: Build, at: &Transform, rig: Option<&Rig>, front: Vec3) -> Option<Self> {
         let first = match rig {
-            Some(rig) => place_of(rig.skin(), &[], 0)?.w_axis.truncate(),
-            None => Vec3::ZERO,
+            Some(rig) => place_of(rig.skin(), &[], 0)?,
+            None => Mat4::IDENTITY,
         };
         Self::at(physics, build, at, first, front)
     }
 
-    fn at(physics: &mut Physics, build: Build, at: &Transform, first: Vec3, front: Vec3) -> Option<Self> {
+    fn at(physics: &mut Physics, build: Build, at: &Transform, first: Mat4, front: Vec3) -> Option<Self> {
         let sound = |x: f32| x.is_finite() && x > 0.0;
-        let feet = at.to_matrix().transform_point3(first);
+        let feet = at.to_matrix().transform_point3(first.w_axis.truncate());
         let all = [build.height, build.radius, build.quick, build.quick_in_air, build.turns, build.weight, build.gravity];
         if !all.into_iter().all(sound)
             || !(0.0..build.height - 2.0 * build.radius).contains(&build.step)
@@ -123,7 +124,8 @@ impl Walker {
         {
             return None;
         }
-        let front = front.with_y(0.0).try_normalize()?;
+        // The level's turn of a figure is in its skin or in its entity.
+        let front = (at.to_matrix() * first).transform_vector3(front).with_y(0.0).try_normalize()?;
         let home = Mat4::from_translation(-feet) * at.to_matrix();
         let body = RigidBodyBuilder::kinematic_position_based().pose(centre(&build, feet));
         let shape = ColliderBuilder::new(shape(&build)).friction(0.0);
@@ -371,7 +373,7 @@ mod tests {
     fn world() -> (Physics, Walker) {
         let mut physics = Physics::default();
         boxed(&mut physics, index::Body::Fixed, Vec3::new(0., -0.5, 0.), Quat::IDENTITY, [40., 0.5, 40.]);
-        let walker = Walker::at(&mut physics, Build::default(), &Transform::IDENTITY, Vec3::ZERO, Vec3::X).unwrap();
+        let walker = Walker::at(&mut physics, Build::default(), &Transform::IDENTITY, Mat4::IDENTITY, Vec3::X).unwrap();
         physics.world.step();
         (physics, walker)
     }
@@ -559,6 +561,22 @@ mod tests {
         }
     }
 
+    /// A level's turn of a figure is in its skin or in its entity, and in
+    /// either it faces the way it is drawn.
+    #[test]
+    fn a_figure_the_level_turned_faces_where_it_is_drawn() {
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        for (entity, skin) in [(turned, Quat::IDENTITY), (Quat::IDENTITY, turned)] {
+            let mut physics = Physics::default();
+            let at = Transform::from_rotation(entity);
+            let mut walker = Walker::at(&mut physics, Build::default(), &at, Mat4::from_quat(skin), Vec3::Z).unwrap();
+            assert!(walker.front().distance(Vec3::X) < 1e-5, "{}", walker.front());
+            walker.heading = 1.0;
+            let drawn = walker.transform().rotation * skin * Vec3::Z;
+            assert!(walker.front().distance(drawn) < 1e-5, "{} {drawn}", walker.front());
+        }
+    }
+
     /// A figure drawn away from its entity's origin turns about its own
     /// feet, and one that is no figure is refused with nothing left behind.
     #[test]
@@ -566,7 +584,7 @@ mod tests {
         let mut physics = Physics::default();
         let first = Vec3::new(5., 1., -3.);
         let at = Transform::from_xyz(1., 0., 0.).with_scale(Vec3::splat(2.0));
-        let mut walker = Walker::at(&mut physics, Build::default(), &at, first, Vec3::Z).unwrap();
+        let mut walker = Walker::at(&mut physics, Build::default(), &at, Mat4::from_translation(first), Vec3::Z).unwrap();
         assert!(walker.feet().distance(Vec3::new(11., 2., -6.)) < 1e-5);
         assert!(walker.transform().translation.distance(at.translation) < 1e-5 && walker.transform().scale == at.scale);
         walker.heading = std::f32::consts::FRAC_PI_2;
@@ -581,9 +599,9 @@ mod tests {
             Build { slope: 1.6, ..Build::default() },
             Build { weight: f32::NAN, ..Build::default() },
         ] {
-            assert!(Walker::at(&mut physics, bad, &at, first, Vec3::Z).is_none(), "{bad:?}");
+            assert!(Walker::at(&mut physics, bad, &at, Mat4::from_translation(first), Vec3::Z).is_none(), "{bad:?}");
         }
-        assert!(Walker::at(&mut physics, Build::default(), &at, first, Vec3::Y).is_none());
+        assert!(Walker::at(&mut physics, Build::default(), &at, Mat4::from_translation(first), Vec3::Y).is_none());
         assert_eq!(physics.world.bodies.len(), 1);
         let mut world = World::new();
         world.insert_resource(physics);
@@ -613,7 +631,7 @@ mod tests {
         assert!(world.resource::<Physics>().world.bodies.get(later).is_some());
         // Another walker in place of the first: the first's body goes.
         let (mut world, figure, own) = walking();
-        let next = Walker::at(&mut world.resource_mut::<Physics>(), Build::default(), &Transform::IDENTITY, Vec3::ZERO, Vec3::X);
+        let next = Walker::at(&mut world.resource_mut::<Physics>(), Build::default(), &Transform::IDENTITY, Mat4::IDENTITY, Vec3::X);
         world.entity_mut(figure).insert(next.unwrap());
         assert_eq!(left(&world), 2);
         assert!(world.resource::<Physics>().world.bodies.get(own.0).is_none());

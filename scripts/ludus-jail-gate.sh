@@ -1313,7 +1313,7 @@ POLICY
             # What the device was handed since the game was started that is not
             # silence.
             sleep 2
-            heard=$(tail -c "+$((quiet + 1))" "$mix" | tr -d '\000' | wc -c | tr -d ' ')
+            heard=$(tail -c "+$((quiet + 1))" "$mix" | LC_ALL=C tr -d '\000' | wc -c | tr -d ' ')
             check "its steps reach the sound device" heard "$([ "$heard" -gt 1000 ] && echo heard || echo "$heard bytes")"
         fi
         check "it and its worker are in jails of their own" ok "$(awk '

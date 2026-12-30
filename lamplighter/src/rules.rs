@@ -101,7 +101,7 @@ pub fn rules(game: &mut Game, saves: Option<Saves>) -> Result<(), String> {
     let (stance, ragdoll) = figure::body(&rig).ok_or("the lamplighter has not the joints they stand and fall by")?;
     let walker = {
         let mut physics = world.resource_mut::<Physics>();
-        Walker::new(&mut physics, Build { quick_in_air: 6.0, ..Build::default() }, &at, Some(&rig), at.rotation * Vec3::Z)
+        Walker::new(&mut physics, Build { quick_in_air: 6.0, ..Build::default() }, &at, Some(&rig), Vec3::Z)
     };
     let walker = walker.ok_or("the lamplighter cannot walk")?;
     let start = walker.feet();

@@ -162,6 +162,7 @@ ran "a figure walks where it is asked, climbs what it may, jumps as high as its 
     a_ball_rolled_at_it_strikes_it_at_the_balls_speed_and_a_still_crate_does_not
     it_is_placed_by_its_feet_and_leaves_with_its_component
     a_walker_may_go_in_any_order
+    a_figure_the_level_turned_faces_where_it_is_drawn
     a_body_put_back_stands_and_is_turned_as_it_was_and_is_at_rest"
 ran "a pad's cross and stick go the way the keys do" "
     a_pads_cross_and_stick_go_the_way_the_keys_do_and_are_let_go_with_it"
@@ -169,6 +170,7 @@ ran "Lamplighter opens in the editor, is played from its first lantern to its ga
     it_is_played_from_the_first_lantern_to_the_gate
     a_whole_games_level_opens_and_a_lantern_moved_in_it_is_where_it_cooks
     the_water_costs_time_and_leads_back_to_the_last_lantern
+    their_steps_are_heard
     a_best_time_that_is_none_is_not_believed"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
     a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers

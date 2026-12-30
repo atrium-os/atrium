@@ -4229,6 +4229,14 @@ bytes in the game's saves; one that is no time from a step to a day is not belie
 
 **What it showed was missing.** The Level view could not open a level with morph targets: it did not
 take their files along. Fixed (`ludus-edit/src/take.rs`).
+The first film of a play showed the figure running backwards. The level turns the figure half round, that
+turn is in its skin, and the game had given `Walker::new` the way it faces from its entity, which knows
+nothing of it. `Walker::new` and `Stance::new` now take the facing and the way the knees point as the
+figure's first joint has them and turn them as the figure is drawn, so a level's `turn` changes neither.
+The play test follows the drawn head and knees on every straight run.
+An app that asks for `audio` does not start at all on a system where no audio service ever made
+`/atrium/sockets/audio`: its jail has nothing to mount there. An installed system runs the service, so
+this is left as it is; the guest check makes the directory where it runs without the service.
 
 **Checks** (`ludus-m2-check.sh`). A pilot with a stick and two buttons plays the cooked level to the gate
 in 40 seconds of game time; every lantern lights exactly its own light, the gate stays shut before the

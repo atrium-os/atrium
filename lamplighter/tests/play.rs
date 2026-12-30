@@ -14,7 +14,7 @@ use fresco_3d::Assets;
 use lamplighter::{rules, Course, State};
 use ludus::prelude::*;
 use ludus::save::Saves;
-use ludus::Index;
+use ludus::{bevy_math::Mat4, Index};
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
 use ludus_render::Renderer;
@@ -98,6 +98,23 @@ impl Play {
     fn feet(&self) -> Vec3 {
         self.walker().feet()
     }
+    /// Where joint `name` is drawn.
+    fn joint(&mut self, name: &str) -> Mat4 {
+        let rig = self.game.app.world().get::<Rig>(self.figure).unwrap();
+        let place = rig.place(rig.joint(name).unwrap()).unwrap();
+        self.game.transform(self.figure).unwrap().to_matrix() * place
+    }
+    /// They run nose first, and their knees bend forward.
+    fn runs_forward(&mut self) {
+        let way = self.walker().velocity().with_y(0.0).normalize();
+        let nose = self.joint("head").transform_vector3(Vec3::Z).with_y(0.0).normalize();
+        assert!(nose.dot(way) > 0.8, "they look along {nose} and run along {way}");
+        for side in ["l", "r"] {
+            let [hip, knee, ankle] = ["hip", "knee", "ankle"].map(|j| self.joint(&format!("{j}.{side}")).w_axis.truncate());
+            let bend = (knee - (hip + ankle) / 2.0).dot(way);
+            assert!(bend > -0.02, "a knee bends {bend} against the way they run");
+        }
+    }
     fn line(&self) -> &str {
         &self.game.app.world().resource::<Headline>().0
     }
@@ -130,7 +147,13 @@ impl Play {
     fn go(&mut self, x: f32, z: f32, run: f32) -> bool {
         let from = self.feet();
         let mut jumps = run > 0.0;
+        let mut ran = 0;
         for frame in 0..900 {
+            // A third of a second is enough to turn round in.
+            ran = if self.walker().grounded() && self.walker().velocity().length() > 2.0 { ran + 1 } else { 0 };
+            if ran > 20 {
+                self.runs_forward();
+            }
             let off = Vec2::new(x, z) - Vec2::new(self.feet().x, self.feet().z);
             if self.walker().grounded() && off.length() < 0.3 && frame > 2 {
                 self.game.input().set_stick(Vec2::ZERO);
@@ -318,4 +341,29 @@ fn a_best_time_that_is_none_is_not_believed() {
         assert_eq!(play.course().best, None, "{name}");
         play.game.quit().unwrap();
     }
+}
+
+/// What the player hears of a run over the first field: a step for every
+/// step, and each of them loud enough to be one.
+#[test]
+fn their_steps_are_heard() {
+    let mut play = open("steps", None);
+    play.frames(60);
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let output = ludus::sound::Capture { rate: 48_000, per_pump: 800, frames: kept.clone() };
+    let mut mixer = ludus::sound::Mixer::new(Box::new(output));
+    let mut steps = 0;
+    play.game.input().set_stick(Vec2::new(0.6, -0.8));
+    for _ in 0..90 {
+        play.frames(1);
+        for (clip, gain) in play.game.app.world_mut().resource_mut::<ludus::prelude::Sounds>().take() {
+            mixer.play(&clip, gain);
+            steps += 1;
+        }
+        mixer.pump();
+    }
+    let ran = play.feet().distance(Vec3::new(0.0, play.feet().y, 3.0));
+    let peak = kept.lock().unwrap().iter().fold(0.0f32, |most, s| most.max(s.abs()));
+    eprintln!("ran {ran} m, {steps} sounds, peak {peak}");
+    assert!((3..12).contains(&steps) && peak > 0.03);
 }

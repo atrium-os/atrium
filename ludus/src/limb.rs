@@ -174,6 +174,8 @@ impl Stance {
     /// A stance for a rig whose skin, at rest, stands with its soles
     /// `sole` under its ankles on level ground. Joints go by their names:
     /// `None` if the skin has no one joint of a name, or a leg is no limb.
+    /// `knees` is the way they point as the first joint has it, however the
+    /// level turns the figure.
     pub fn new(rig: &Rig, hips: &str, legs: &[[&str; 3]], sole: f32, knees: Vec3) -> Option<Self> {
         let skin = rig.skin();
         let legs = legs
@@ -183,6 +185,7 @@ impl Stance {
         if legs.is_empty() || legs.iter().any(|[hip, knee, ankle]| !above(skin, *hip, *knee) || !above(skin, *knee, *ankle)) {
             return None;
         }
+        let knees = place_of(skin, &[], 0)?.transform_vector3(knees).try_normalize()?;
         let ankles = legs.iter().map(|leg| Some(place_of(skin, &[], leg[2])?.w_axis.y)).collect::<Option<Vec<_>>>()?;
         Some(Self {
             hips: rig.joint(hips)?,
