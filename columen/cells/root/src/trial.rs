@@ -82,6 +82,11 @@ impl Seen {
     }
 }
 
+/// How often it is looked, a tenth of a second apart, whether something
+/// has come again. In the software machine the devices' manager and a
+/// driver after it take 5 to 9 seconds, and more than 10 were seen once.
+const LOOKS_AGAIN: u32 = 400;
+
 fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -> Told {
     let ask = Message {
         label: LOOK,
@@ -238,7 +243,7 @@ fn comes_to<G: Gate>(
     so: impl Fn(&State) -> bool,
 ) -> Option<State> {
     let k = root.k;
-    for _ in 0..100u32 {
+    for _ in 0..LOOKS_AGAIN {
         let state = by.state(&k, entry, root.within(3_000_000_000));
         if let Some(state) = state.ok().filter(&so) {
             return Some(state);
@@ -401,7 +406,7 @@ fn devices<G: Gate>(
     let own = root.own.root;
     own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(60_000_000_000);
+    let until = root.within(120_000_000_000);
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     let (drives, manages) = (entry(b"drives"), entry(b"devices"));
     let lacks = by.state(&k, entry(b"lacks"), until);
@@ -415,7 +420,7 @@ fn devices<G: Gate>(
     let blocks = look(&k, witness, BLOCKS, until);
     // An instance of the driver later than that number has its device.
     let later = |root: &mut Root<'_, Noted<G>>, than: u64| {
-        (0..100u32).any(|_| {
+        (0..LOOKS_AGAIN).any(|_| {
             let _ = root.pause(root.within(100_000_000));
             let told = look(&k, witness, DRIVES, until);
             let [who, ..] = told;
@@ -466,7 +471,7 @@ fn devices<G: Gate>(
     // Who uses the disk ran on, saw that it is another epoch, and found
     // what it had written.
     let [user, ..] = blocks;
-    let goes_on = (0..100u32).any(|_| {
+    let goes_on = (0..LOOKS_AGAIN).any(|_| {
         let [who, _, epoch, _, wrong, _] = look(&k, witness, BLOCKS, until);
         let goes_on = (who, epoch, wrong) == (user, 3, 0);
         if !goes_on {
@@ -483,7 +488,7 @@ fn devices<G: Gate>(
         by.stop(&k, entry(b"blocks"), until),
         by.start(&k, entry(b"blocks"), until),
     );
-    let finds = (0..100u32).any(|_| {
+    let finds = (0..LOOKS_AGAIN).any(|_| {
         let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
         let [other, _, before, ..] = look(&k, witness, WIDE, until);
         let is = who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1);

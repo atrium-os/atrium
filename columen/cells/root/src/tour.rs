@@ -2708,7 +2708,7 @@ fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
         .hex(part)
         .text(" of 64 for");
     line.hex(spent).text(" beside").hex(least.0).say(k.gate);
-    spent > least.0 / 4 && (85..220).contains(&part)
+    spent > least.0 / 4 && (65..170).contains(&part)
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run
