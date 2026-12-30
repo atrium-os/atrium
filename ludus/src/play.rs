@@ -804,6 +804,7 @@ mod tests {
         assert_eq!(seat.down(10, space), Told::default());
         assert!(!seat.around.front.is_open() && !seat.input.held(Button::ACTION));
         seat.look(20, &window(&[(false, Button::ACTION)], None), None);
+        assert!(!seat.input.held(Button::ACTION) && seat.player.held.is_empty());
         seat.look(30, &window(&[(true, Button::ACTION), (true, Button::UP)], None), None);
         assert!(seat.input.held(Button::ACTION) && seat.input.held(Button::UP));
         // The pause lets go of all that was held, and a stick pushed

@@ -4275,7 +4275,8 @@ names `Button::AGAIN`), Settings and Quit in the pause, with the game's own line
 Settings has the volume in ten steps and off, and the controls: one is chosen, then a key or a pad's button
 is pressed for it. What that key did before is done by the one it replaced, so nothing is left without a
 key. Arrows, Enter, space and Escape, a pad's cross, stick, A, B and Start, or the mouse. Those are always
-the menu's own, whatever the game's keys are; Escape and Start cannot be chosen. In a game with a menu a
+the menu's own, whatever the game's keys are; Escape and Start cannot be chosen. A key held
+while the menu closes does nothing in the game until it is pressed again. In a game with a menu a
 pad's Start is the menu's and View starts again.
 
 **What stands still.** The game's time (`Game::stand_still`): frames are drawn and no step runs, and the
@@ -4291,6 +4292,9 @@ checked against what a player can choose; anything else is said once and the gam
 **Checks.** `ludus/src/menu.rs` and `play.rs` test it without a window. In the guest gate Lamplighter's
 title page and pause must be on the screen beside a scene with the figure in it, two pictures of the pause
 five seconds apart must be the same, and Quit in the menu must end the game.
+
+Checked 2026-12-30: the host gate 40 of 40, and a guest in the cloud (software-emulated, no real GPU) 58
+and 18 of 18, at 02844731c.
 
 **Left out.** Full screen and the window's size are the window manager's. No choice of picture quality, no
 page of the game's own, no second key for one action, and the names of keys are those of a US keyboard.
