@@ -22,9 +22,7 @@ use tessera_decode::manifest::{
 const MARKS: usize = 1 << 20;
 /// How many files and drafts clients may have together.
 const MOST_HELD: usize = 512;
-/// The number of the inode that names contents to be kept, and of which
-/// kind its content is.
-const ANCHOR: u32 = 1;
+/// The kind of a content that names others to be kept, as inode 1 may have.
 const PINNED: u8 = 7;
 /// How many blobs' names one step takes out of their table at most.
 const NAMES_A_STEP: u32 = 64;
@@ -132,7 +130,7 @@ impl Collector {
     }
 
     /// Whether the state that it began with is needed.
-    const fn is_at_it(&self) -> bool {
+    pub(crate) const fn is_at_it(&self) -> bool {
         !matches!(self.stage, Stage::Rests | Stage::Names(..))
     }
 
@@ -530,10 +528,6 @@ impl<D: Disk> Tessera<'_, D> {
         let (content, more): (Hash, Hash) = (hash(inode_at::CONTENT)?, hash(inode_at::MORE)?);
         if more != [0; 32] {
             self.keeps_pack_of(&more)?;
-        }
-        if number == ANCHOR && content != [0; 32] {
-            // It keeps what is known to a kernel alone.
-            self.names_at(&content, 0)?;
         }
         self.collector()?.enters(content)
     }

@@ -537,6 +537,24 @@ raw(int is_inode)
 	free(b);
 }
 
+/* A file that is there already gets attributes. */
+static void
+attributes(void)
+{
+	unsigned ino;
+	char path[1024];
+	size_t len;
+	tessera_inode_record_t r;
+	NEED(scanf("%u %1023s", &ino, path) == 2);
+	uint8_t key[4] = { (uint8_t)(ino >> 24), (uint8_t)(ino >> 16),
+	    (uint8_t)(ino >> 8), (uint8_t)ino };
+	uint8_t *b = load(path, &len);
+	NEED(tessera_btree_get(inodes, key, &r) == 0);
+	blob(b, len, TESSERA_BLOB_FLAG_MANIFEST, r.xattr_hash);
+	NEED(tessera_btree_put(inodes, key, &r, &inode_root) == 0);
+	free(b);
+}
+
 static int
 make(const char *mib, const char *name)
 {
@@ -578,6 +596,8 @@ make(const char *mib, const char *name)
 			raw(0);
 		else if (strcmp(word, "dir") == 0)
 			directory();
+		else if (strcmp(word, "attributes") == 0)
+			attributes();
 		else if (strcmp(word, "snapshot") == 0)
 			snapshot = 1;
 		else if (strcmp(word, "pack") == 0) {

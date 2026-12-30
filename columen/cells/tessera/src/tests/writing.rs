@@ -129,6 +129,8 @@ struct Platter {
     fault: Option<(u64, Fault)>,
     /// The same, counted from the next superblock that is written.
     later: Option<(u64, Fault)>,
+    /// The same, counted from the first of them.
+    second: Option<(u64, Fault)>,
     faults: u32,
 }
 
@@ -168,6 +170,7 @@ impl Platter {
             good: BTreeSet::new(),
             fault: None,
             later: None,
+            second: None,
             faults: 0,
         }
     }
@@ -180,7 +183,7 @@ impl Platter {
             self.fault = Some((left - 1, fault));
             return None;
         }
-        self.fault = None;
+        self.fault = self.second.take();
         self.faults += 1;
         match fault {
             Fault::Reset => {
@@ -658,6 +661,10 @@ fn tends(
         let cost = disk.now() - before;
         // The last of a commit is done whatever it costs.
         assert!(cost <= u64::from(reads) + 4, "{cost} of {reads}: {done:?}");
+        if matches!(done, Err(Wrong::Unsure(_))) {
+            // Nothing is known, and so nothing is kept either.
+            assert!(!store.desk.as_ref().unwrap().collector.is_at_it());
+        }
         if done != Err(Wrong::Later) {
             return done;
         }
@@ -1177,9 +1184,13 @@ fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
         } else {
             disk.0.borrow_mut().fault = Some((after, fault));
         }
+        if random.below(3) == 0 {
+            disk.0.borrow_mut().second = Some((random.below(4), Fault::Refused));
+        }
         let result = does(&mut store, &disk, &act, time);
         disk.0.borrow_mut().fault = None;
         disk.0.borrow_mut().later = None;
+        disk.0.borrow_mut().second = None;
         disk.takes();
         let now = found(&mut reader, disk.0.borrow().now.clone());
         let certain = found(&mut reader, disk.0.borrow().certain.clone());
@@ -1201,7 +1212,17 @@ fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
                 let after = wanted.expect(&what);
                 assert!(now == tree || now == after, "{what}");
                 assert!(certain == tree || certain == after, "{what}");
-                tree = now;
+                // Then the one or the other comes to be so for certain.
+                let all = &mut *disk.0.borrow_mut();
+                if random.below(2) == 0 {
+                    all.certain = all.now.clone();
+                    all.needed = needs(&all.now);
+                    tree = now;
+                } else {
+                    all.now = all.certain.clone();
+                    all.epoch += 1;
+                    tree = certain;
+                }
                 "unsure"
             }
             Err(Wrong::ReadOnly(_)) => {

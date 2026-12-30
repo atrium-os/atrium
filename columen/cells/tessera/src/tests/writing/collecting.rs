@@ -7,13 +7,16 @@ use tessera_decode::manifest::{
 };
 use tessera_decode::pack;
 
+/// The superblock that counts.
+fn newest(picture: &Picture) -> [u8; BLOCK] {
+    let both = (0..2).map(|at| picture.block(at));
+    both.max_by_key(|block| long(block, 24)).unwrap()
+}
+
 /// The names of the packs of a disk, and which of them have nothing that
 /// anything on the disk leads to: found without anything of what is tested.
 pub(super) fn packs_of(picture: &Picture) -> (usize, usize) {
-    let superblock = (0..2)
-        .map(|at| picture.block(at))
-        .max_by_key(|block| long(block, 24))
-        .unwrap();
+    let superblock = newest(picture);
     let unused = &mut Blocks::of(picture);
     let mut blobs = HashMap::<[u8; 32], (Vec<u8>, Vec<usize>)>::new();
     let packs = values(picture, long(&superblock, 96), unused);
@@ -77,9 +80,12 @@ pub(super) fn packs_of(picture: &Picture) -> (usize, usize) {
 /// How many packs the last state of a disk has.
 fn packs(disk: &Paper) -> usize {
     let picture = &disk.0.borrow().certain;
-    let blocks = (0..2).map(|at| picture.block(at));
-    let superblock = blocks.max_by_key(|block| long(block, 24)).unwrap();
-    values(picture, long(&superblock, 96), &mut Blocks::of(picture)).len()
+    values(
+        picture,
+        long(&newest(picture), 96),
+        &mut Blocks::of(picture),
+    )
+    .len()
 }
 
 /// Rounds until one is over that began when nothing was changed any more.
@@ -132,6 +138,12 @@ fn nobody_loses_what_they_have(seed: u64, hash: &str, acts: u32) {
             if let Some((path, is)) = files.get(random.below(files.len() as u64 + 1) as usize) {
                 let node = at_path(store, &disk, path).unwrap();
                 open.push((node, is.bytes.clone()));
+                // Often nobody else has it from then on.
+                if random.below(2) == 0 {
+                    let act = Act::Remove(path.to_vec());
+                    assert_eq!(does(store, &disk, &act, time), Ok(()), "{act:?}");
+                    tree = model(&tree, &act, time).unwrap();
+                }
             }
         }
         if open.len() > 8 {
@@ -249,12 +261,17 @@ fn a_draft_that_is_lost_is_no_damage() {
     let node = at_path(&mut store, &disk, b"inline").unwrap();
     let held = Held::Node(&node);
     let mut draft = asks(&mut store, &disk, |store| store.drafts(None)).unwrap();
-    let (mut lost, mut kept) = (0, 0);
+    let (mut lost, mut kept, mut unsure) = (0, 0, 0);
     for n in 0..600 {
         let fault = [Fault::Refused, Fault::Unheard, Fault::Reset, Fault::Lost];
         if random.below(3) == 0 {
             let fault = fault[random.below(4) as usize];
             disk.0.borrow_mut().fault = Some((random.below(60), fault));
+        }
+        // Or a superblock doesn't arrive, and nobody can say so.
+        if random.below(2) == 0 {
+            disk.0.borrow_mut().later = Some((0, Fault::Unheard));
+            disk.0.borrow_mut().second = Some((random.below(3), Fault::Refused));
         }
         let bytes = random.bytes(100_000);
         let at = random.below(1_000_000);
@@ -262,8 +279,11 @@ fn a_draft_that_is_lost_is_no_damage() {
             store.writes(1, &mut draft, at, &bytes)
         });
         for _ in 0..random.below(5) {
-            match tends(&mut store, &disk, 256, &[held, Held::Draft(&draft)]) {
-                Ok(_) | Err(Wrong::Failed | Wrong::Unsure(_)) => {}
+            // With little a round takes many steps.
+            let reads = [256, 24][random.below(2) as usize];
+            match tends(&mut store, &disk, reads, &[held, Held::Draft(&draft)]) {
+                Ok(_) | Err(Wrong::Failed | Wrong::Later) => {}
+                Err(Wrong::Unsure(_)) => unsure += 1,
                 Err(Wrong::ReadOnly(_)) => {
                     drop(store);
                     store = table.open(&disk);
@@ -273,12 +293,22 @@ fn a_draft_that_is_lost_is_no_damage() {
                 Err(wrong) => panic!("{n}: {wrong:?}"),
             }
         }
-        disk.0.borrow_mut().fault = None;
+        {
+            let mut disk = disk.0.borrow_mut();
+            (disk.fault, disk.later, disk.second) = (None, None, None);
+        }
         disk.takes();
         if let Err(wrong) = done {
             assert!(!matches!(wrong, Wrong::Damaged(_)), "{n}: {wrong:?}");
             store.drops(1);
-            draft = asks(&mut store, &disk, |store| store.drafts(None)).unwrap();
+            let next = asks(&mut store, &disk, |store| store.drafts(None));
+            draft = if let Err(Wrong::ReadOnly(_)) = next {
+                drop(store);
+                store = table.open(&disk);
+                asks(&mut store, &disk, |store| store.drafts(None)).unwrap()
+            } else {
+                next.unwrap()
+            };
             lost += 1;
         } else {
             kept += 1;
@@ -287,12 +317,66 @@ fn a_draft_that_is_lost_is_no_damage() {
         assert!(is.as_ref() == Ok(&tree[&b"inline"[..]].bytes), "{n}");
     }
     assert!(lost > 20 && kept > 100, "{lost} {kept}");
+    assert!(unsure > 3, "{unsure}");
     drop(store);
     let store = &mut table.open(&disk);
     quiet(store, &disk, &[]);
     let certain = disk.0.borrow().certain.clone();
     assert_eq!(packs_of(&certain).1, 0);
     others_agree(&certain, &tree);
+}
+
+/// A round has begun with a piece of a draft that nothing names yet, and the
+/// piece is lost with the disk's driver before the round comes to it.
+#[test]
+fn a_piece_that_is_lost_in_a_round_is_no_damage() {
+    let random = &mut Random(0x97);
+    let (picture, _) = beginning(random, "blake3");
+    let mut gave_up = 0;
+    for reads in 1..25 {
+        let disk = Paper::new(picture.clone());
+        let mut table = Table::new();
+        let store = &mut table.open(&disk);
+        let act = Act::Directory(b"new".to_vec());
+        assert_eq!(does(store, &disk, &act, 1), Ok(()));
+        let mut draft = asks(store, &disk, |store| store.drafts(None)).unwrap();
+        // The first two pieces are in the pack that is open.
+        let edit = Edit::Write(0, random.bytes(150_000));
+        write_with(store, &disk, &mut draft, &edit);
+        if reads % 4 == 0 {
+            // And what names them too.
+            write_with(store, &disk, &mut draft, &Edit::Rest);
+        }
+        let first = tends(store, &disk, reads, &[Held::Draft(&draft)]);
+        assert!(matches!(first, Ok(true) | Err(Wrong::TooMuch)), "{first:?}");
+        disk.0.borrow_mut().fault = Some((0, Fault::Reset));
+        let bytes = random.bytes(100_000);
+        let lost = (0..9u64).find_map(|n| {
+            let at = 150_000 + n * 100_000;
+            asks(store, &disk, |store| {
+                store.writes(1, &mut draft, at, &bytes)
+            })
+            .err()
+        });
+        // If it only read what it had, the next change finds out.
+        let lost = lost.or_else(|| {
+            let act = Act::Directory(b"other".to_vec());
+            does(store, &disk, &act, 1).err()
+        });
+        assert_eq!(lost, Some(Wrong::Failed));
+        let mut steps = 0;
+        loop {
+            match tends(store, &disk, 256, &[Held::Draft(&draft)]) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(Wrong::Failed) => gave_up += 1,
+                Err(wrong) => panic!("{reads}: {wrong:?}"),
+            }
+            steps += 1;
+            assert!(steps < 1000);
+        }
+    }
+    assert!(gave_up != 0);
 }
 
 /// What only a kernel can say of what is needed is left to it.
@@ -373,10 +457,7 @@ fn many_packs_without_an_index() {
     let store = &mut table.open(&disk);
     let index = |disk: &Paper| {
         let picture = &disk.0.borrow().certain;
-        let superblock = (0..2)
-            .map(|at| picture.block(at))
-            .max_by_key(|block| long(block, 24));
-        let root = long(&superblock.unwrap(), 2336);
+        let root = long(&newest(picture), 2336);
         values(picture, root, &mut Blocks::of(picture)).len()
     };
     let mut most = 0;
@@ -397,4 +478,69 @@ fn many_packs_without_an_index() {
     assert_eq!(wrong, BTreeMap::new());
     same(&all, &tree);
     others_agree(&certain, &tree);
+}
+
+/// What an inode has besides its content is needed as well.
+#[test]
+fn attributes_are_kept() {
+    let (mut plan, mut tree) = (Plan::new(), Tree::new());
+    let file = Make::File(0o644, "inline 0 0".into(), b"content".to_vec());
+    let make = Make::Directory("flat", vec![(b"file".to_vec(), file)]);
+    plan.put(&make, &[], &mut tree);
+    plan.pack(1);
+    plan.attributes(plan.inode, &manifest(6, 0, &[]));
+    plan.pack(1);
+    plan.blob(b"nobody needs this");
+    let base = Rc::new(plan.make("blake3"));
+    let disk = Paper::new(Picture { base, over: None });
+    // The empty root of a new volume is in one of its own.
+    assert_eq!(packs_of(&disk.0.borrow().certain), (4, 2));
+    let mut table = Table::new();
+    let store = &mut table.open(&disk);
+    quiet(store, &disk, &[]);
+    assert_eq!(packs_of(&disk.0.borrow().certain), (2, 0));
+    let (all, _) = look(store, &disk, 100);
+    same(&all, &tree);
+}
+
+/// A pack of a group with a key of its own stays: whether anybody needs
+/// what is in it can't be known here.
+#[test]
+fn packs_of_groups_are_left_alone() {
+    let (mut plan, mut tree) = (Plan::new(), Tree::new());
+    plan.put(&Make::Directory("flat", vec![]), &[], &mut tree);
+    for blob in [b"nobody needs this", b"nor knows of this"] {
+        plan.pack(1);
+        plan.blob(blob);
+    }
+    let base = Rc::new(plan.make("blake3"));
+    let picture = Picture { base, over: None };
+    let root = long(&picture.block(0), 96);
+    let (leaf, entries) = node_of(&picture.block(root));
+    assert!(leaf && entries.len() == 4);
+    let has = |picture: &Picture, n: usize| {
+        let (_, all) = node_of(&picture.block(long(&newest(picture), 96)));
+        all.iter().any(|(name, _)| *name == entries[n].0)
+    };
+    let after = |picture: Picture| {
+        let disk = Paper(Rc::new(RefCell::new(Platter::of(picture, true))));
+        let mut table = Table::new();
+        quiet(&mut table.open(&disk), &disk, &[]);
+        let certain = &disk.0.borrow().certain;
+        [0, 1, 2, 3].map(|n| has(certain, n))
+    };
+    let kept = after(picture.clone());
+    assert_eq!(kept.iter().filter(|kept| **kept).count(), 1);
+    // Each of them in turn is said to be one: it stays then, whatever is
+    // in it, and the others go as before.
+    for n in 0..4 {
+        let picture = changed(&picture, root, |block| {
+            block[64 + 80 * n + 16 + 60] |= 1 << 3
+        });
+        let left = after(picture);
+        assert!(left[n], "{n}");
+        // What the root has is in two of them, and one can be read.
+        assert_eq!(left.iter().filter(|left| **left).count(), 2);
+        assert!(kept[n] || left.iter().zip(kept).all(|(left, kept)| *left || !kept));
+    }
 }

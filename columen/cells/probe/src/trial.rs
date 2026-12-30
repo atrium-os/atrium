@@ -8,10 +8,13 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+mod changes;
+#[cfg(target_os = "none")]
 mod reads;
 
 #[cfg(target_os = "none")]
 mod program {
+    use crate::changes::{tidies, Changes};
     use crate::reads::Reads as ReadsFiles;
     use columen_abi::{Access, Error as Status, FOREVER};
     use columen_devices::calls::WROTE;
@@ -333,6 +336,55 @@ mod program {
                         tell([fine, lost, wrong, 0])?;
                     }
                     let pause = witness.patience.checked_div(100)?;
+                    let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
+                }
+            }
+            CHANGES => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                let shared = Shared::of_record(record, With::Service(TO_FILES))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let mut changes = Changes::new(k, to(TO_FILES)?, mapped.ok()?);
+                let (mut rounds, mut lost, mut wrong) = (0u64, 0u64, 0);
+                loop {
+                    if wrong == 0 {
+                        match changes.round() {
+                            Ok(round) => rounds = round,
+                            // As for whoever reads.
+                            Err(0) => lost = lost.saturating_add(1),
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    if rounds != 0 || wrong != 0 {
+                        tell([rounds, lost, wrong, 0])?;
+                    }
+                    let pause = witness.patience.checked_div(100)?;
+                    let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
+                }
+            }
+            TIDIES => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                let (mut rounds, mut lost, mut wrong) = (0u64, 0u64, 0);
+                loop {
+                    let mut more = false;
+                    if wrong == 0 {
+                        match tidies(&k, to(TO_FILES)?) {
+                            Ok(true) => more = true,
+                            Ok(false) => rounds = rounds.saturating_add(1),
+                            Err(0) => lost = lost.saturating_add(1),
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    if more {
+                        continue;
+                    }
+                    tell([rounds, lost, wrong, 0])?;
+                    let pause = witness.patience.checked_div(50)?;
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
                 }
             }

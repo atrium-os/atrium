@@ -311,6 +311,16 @@ fn who_tidies_up_does_nothing_else() {
     }
     assert_eq!(store.call(tender, TEND, &[]).0.label, TOO_MUCH);
     assert_eq!(store.call(one, FIND, &[]).0.label, REFUSED);
+    // Nor is a step begun for which less is left than it may cost.
+    store.now += SECOND;
+    store.tree.cost = 1;
+    assert_eq!(store.call(tender, TEND, &[]).0.label, DONE);
+    store.tree.cost = READS_A_STEP;
+    for _ in 1..READS_A_SECOND / READS_A_STEP {
+        assert_eq!(store.call(tender, TEND, &[]).0.label, DONE);
+    }
+    assert_eq!(store.call(tender, TEND, &[]).0.label, TOO_MUCH);
+    store.now += SECOND;
     store.tree.cost = READS_A_STEP + 1;
     assert_eq!(store.asks(tender, TEND, &[], 2), Err(TOO_MUCH));
     store.tree.cost = 1;

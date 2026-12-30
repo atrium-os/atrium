@@ -153,6 +153,12 @@ impl Plan {
         }
     }
 
+    /// A file that is there gets something more.
+    fn attributes(&mut self, inode: u32, bytes: &[u8]) {
+        let data = self.data(bytes);
+        writeln!(self.text, "attributes {inode} {data}").unwrap();
+    }
+
     fn raw(&mut self, inode: u32, mode: u32, size: u64, manifest: &[u8]) {
         let data = self.data(manifest);
         let changed = time(inode);

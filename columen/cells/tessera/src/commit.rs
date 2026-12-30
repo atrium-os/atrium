@@ -525,8 +525,11 @@ impl<D: Disk> Tessera<'_, D> {
         match done {
             Ok(done) => self.lands().map(|()| done),
             Err(wrong) => {
+                // The next state's own nodes are no damage of the volume if
+                // they are gone with the disk's driver.
+                let lost = self.blocks.lost();
                 self.undoes();
-                Err(wrong)
+                Err(if lost { Wrong::Failed } else { wrong })
             }
         }
     }
