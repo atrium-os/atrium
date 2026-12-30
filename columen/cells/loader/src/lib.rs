@@ -640,6 +640,7 @@ const TAKEN: Option<Taking> = Taking::new(
     false,
     1 << ObjectType::Endpoint.raw()
         | 1 << ObjectType::Notification.raw()
+        | 1 << ObjectType::Frame.raw()
         | 1 << ObjectType::SchedContext.raw(),
 );
 const _: () = assert!(TAKEN.is_some() && LANDINGS == 2);
@@ -870,7 +871,7 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         }
         let own: Cap<CNode> = Cap::at(SlotAddr::root(at.saturating_add(OWN)));
         let number = match (what, caps) {
-            (Given::Serves | Given::Service, 1) => {
+            (Given::Serves | Given::Service | Given::Shared, 1) => {
                 let landing = SlotAddr::root(self.own.landing);
                 own.move_in(&self.k, landing, row.next)?;
                 number

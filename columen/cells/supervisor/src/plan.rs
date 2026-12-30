@@ -24,6 +24,16 @@ pub const MOST_INTERRUPTS: u16 = 128;
 /// The most that one may have: so many handlers the device manager has room
 /// for. The kernel has 64 entries for a group.
 pub const MOST_OF_ONE: u8 = 16;
+/// The most pieces of memory that a client and a server share, in the whole
+/// plan.
+pub const MOST_REGIONS: usize = 16;
+/// How large one can be, as a power of two.
+pub const REGION_BITS: core::ops::RangeInclusive<u8> = 12..=20;
+/// The memory that all of them are made from, likewise. The supervisor has
+/// it from the root task for nothing else.
+pub const REGIONS_BITS: u8 = 21;
+/// What the kernel keeps for each at the end of that memory, in bytes.
+const HEADER: u64 = 64;
 /// The number by which a cell knows its way to the scheduler. No name
 /// has it.
 pub const TO_SCHEDULER: u32 = 0;
@@ -70,6 +80,26 @@ pub struct Uses {
     /// What it may do there, in its badge: what the bits mean is that
     /// service's to say.
     pub rights: u32,
+    /// How much memory it shares with that service, for calls that say
+    /// where in it something is: bytes as a power of two, within
+    /// [`REGION_BITS`], or nought for none
+    /// (docs/spec/columen-shared-memory.md). Every instance of either finds
+    /// there what the ones before left: so nobody else is ever to be served
+    /// by the same entry.
+    pub shares: u8,
+}
+
+/// Memory that a client and a server share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Region {
+    /// The entry that uses the service.
+    pub client: usize,
+    /// Which of its uses that is.
+    pub uses: usize,
+    /// The entry that serves it.
+    pub server: usize,
+    /// How many bytes, as a power of two.
+    pub bits: u8,
 }
 
 /// What a cell has to do with the machine's devices
@@ -191,6 +221,10 @@ pub enum Wrong {
     /// It may have its device reach memory, and has no device or no
     /// memory.
     Transfers(usize),
+    /// It shares memory of a size that is none, or twice with one server;
+    /// or one of the two maps nothing itself, or has no memory to; or it is
+    /// too much, all up to it.
+    Shares(usize),
     /// It may have interrupts and drives nothing, or it is too many of
     /// them, its own or all up to it.
     Interrupts(usize),
@@ -206,6 +240,8 @@ pub struct Plan {
     leads: [u32; MOST_ENTRIES],
     /// Who manages the devices.
     manager: Option<usize>,
+    /// What is shared, the largest first: so nothing is lost between two.
+    regions: [Option<Region>; MOST_REGIONS],
 }
 
 /// The check, which runs when a plan is built.
@@ -229,6 +265,7 @@ impl Plan {
             servers: [[0; MOST_USES]; MOST_ENTRIES],
             leads: [0; MOST_ENTRIES],
             manager: None,
+            regions: [None; MOST_REGIONS],
         };
         let mut n = 0;
         while n < entries.len() {
@@ -246,6 +283,9 @@ impl Plan {
                 return Err(wrong);
             }
             n += 1;
+        }
+        if let Err(wrong) = plan.shares() {
+            return Err(wrong);
         }
         if let Err(wrong) = plan.devices() {
             return Err(wrong);
@@ -278,6 +318,82 @@ impl Plan {
             Ok(()) => Ok(plan),
             Err(wrong) => Err(wrong),
         }
+    }
+
+    /// Look up what is shared.
+    const fn shares(&mut self) -> Result<(), Wrong> {
+        let entries = self.entries;
+        let (mut n, mut count, mut bytes) = (0, 0, 0u64);
+        while n < entries.len() {
+            let mut i = 0;
+            while i < entries[n].uses.len() {
+                let bits = entries[n].uses[i].shares;
+                if bits == 0 {
+                    i += 1;
+                    continue;
+                }
+                let region = Region {
+                    client: n,
+                    uses: i,
+                    server: self.servers[n][i] as usize,
+                    bits,
+                };
+                let sized = *REGION_BITS.start() <= bits && bits <= *REGION_BITS.end();
+                if !sized || count == MOST_REGIONS {
+                    return Err(Wrong::Shares(n));
+                }
+                // The size of each is a multiple of every later one's.
+                bytes += (1 << bits) + HEADER;
+                if bytes > 1 << REGIONS_BITS {
+                    return Err(Wrong::Shares(n));
+                }
+                let mut at = count;
+                let mut before = 0;
+                while before < count {
+                    if let Some(other) = self.regions[before] {
+                        // The server knows the client by its entry.
+                        if other.client == n && other.server == region.server {
+                            return Err(Wrong::Shares(n));
+                        }
+                    }
+                    before += 1;
+                }
+                while at > 0 && matches!(self.regions[at - 1], Some(r) if r.bits < bits) {
+                    self.regions[at] = self.regions[at - 1];
+                    at -= 1;
+                }
+                self.regions[at] = Some(region);
+                count += 1;
+                i += 1;
+            }
+            n += 1;
+        }
+        let mut n = 0;
+        while n < entries.len() {
+            let entry = &entries[n];
+            let of = self.regions_of(n);
+            if of != 0 && (entry.account || !entry.memory) {
+                return Err(Wrong::Shares(n));
+            }
+            let gives = entry.gives() + entry.account as usize + of + (of != 0) as usize;
+            if gives > MOST_GIVEN - 2 || gives > (1usize << entry.slot_bits) - 2 {
+                return Err(Wrong::TooMuch(n));
+            }
+            n += 1;
+        }
+        Ok(())
+    }
+
+    /// How many pieces of memory entry `n` shares, as either of the two.
+    const fn regions_of(&self, n: usize) -> usize {
+        let (mut r, mut of) = (0, 0);
+        while r < MOST_REGIONS {
+            if let Some(region) = self.regions[r] {
+                of += (region.client == n || region.server == n) as usize;
+            }
+            r += 1;
+        }
+        of
     }
 
     /// Look up who manages the devices, and who has which.
@@ -360,6 +476,7 @@ impl Plan {
                 name,
                 number,
                 rights,
+                shares: _,
             } = entry.uses[i];
             if rights > ALL_RIGHTS {
                 return Err(Wrong::Rights(n));
@@ -486,6 +603,20 @@ impl Plan {
         self.entries
     }
 
+    /// The memory that is shared, in the order that it is made in.
+    pub fn regions(&self) -> impl Iterator<Item = &Region> {
+        self.regions.iter().flatten()
+    }
+
+    /// Whether entry `n` gets its own address space, to map registers in or
+    /// what it shares: whoever has to do with either, but for one whose
+    /// space is the memory manager's to map in.
+    #[must_use]
+    pub fn has_space(&self, n: usize) -> bool {
+        let shares = self.regions().any(|r| r.client == n || r.server == n);
+        shares || self.entries.get(n).is_some_and(Entry::has_space)
+    }
+
     /// Which entry manages the devices.
     #[must_use]
     pub const fn manager(&self) -> Option<usize> {
@@ -569,11 +700,8 @@ impl Entry {
             + matches!(self.devices, Devices::Manages) as usize
     }
 
-    /// Whether it gets its own address space, to map registers in: whoever
-    /// has to do with devices, but for a driver whose space is the memory
-    /// manager's to map in.
-    #[must_use]
-    pub const fn has_space(&self) -> bool {
+    /// Whether it gets its own address space because of a device.
+    const fn has_space(&self) -> bool {
         !matches!(self.devices, Devices::None) && !self.account
     }
 

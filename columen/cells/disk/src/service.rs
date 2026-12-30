@@ -1,10 +1,10 @@
 //! The calls, over any disk.
 
 use crate::calls::{
-    DONE, FAILED, FLUSH, MAY_READ, MAY_WRITE, MOST_SECTORS, MOST_WORDS, READ, READ_ONLY, REFUSED,
-    SIZE, WRITE,
+    DONE, FAILED, FLUSH, MAY_READ, MAY_WRITE, MOST_SECTORS, MOST_WORDS, READ, READ_ONLY, READ_TO,
+    REFUSED, SIZE, WRITE, WRITE_FROM,
 };
-use crate::{Do, Drive, Wrong, SECTOR_WORDS};
+use crate::{Data, Do, Drive, Wrong, SECTOR, SECTOR_WORDS};
 use columen_rt::badge::InstanceBadge;
 
 /// The most words of a request, and of an answer.
@@ -19,6 +19,27 @@ pub struct Request {
     pub label: u16,
     /// How many words it came with.
     pub count: usize,
+}
+
+/// The memory that the driver shares with a client. It never looks there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct With {
+    /// Whose, by its entry in the plan.
+    pub entry: usize,
+    /// How many bytes.
+    pub bytes: u64,
+}
+
+impl With {
+    /// Where so many sectors from this byte on are, if they all lie in it.
+    fn place(self, count: u64, at: u64) -> Option<Data<'static>> {
+        let sector = u64::try_from(SECTOR).ok()?;
+        let bytes = count.checked_mul(sector).filter(|bytes| *bytes != 0)?;
+        let end = at.checked_add(bytes)?;
+        let fits = at.is_multiple_of(sector) && end <= self.bytes;
+        let bytes = u32::try_from(bytes).ok()?;
+        fits.then_some(Data::Shared { at, bytes })
+    }
 }
 
 /// The answer.
@@ -40,11 +61,11 @@ const NO: Answer = Answer {
     ends: None,
 };
 
-/// Do what is asked. The words of the request are the first `count` of
+/// Do what is asked, for whoever shares that, if anybody does. The words of the request are the first `count` of
 /// `room`, and those of the answer the first of its count.
 pub fn handle(
     disk: &mut impl Drive,
-    epoch: u64,
+    (epoch, with): (u64, Option<With>),
     request: Request,
     room: &mut [u64; ROOM],
 ) -> Answer {
@@ -60,6 +81,21 @@ pub fn handle(
         let fits = (1..=MOST_SECTORS).contains(&count) && end <= disk.sectors();
         fits.then_some((first, count.checked_mul(SECTOR_WORDS)?))
     };
+    if let (READ_TO | WRITE_FROM, [first, count, at]) = (request.label, words) {
+        let what = match request.label {
+            READ_TO if reads => Do::Read,
+            WRITE_FROM if writes && !disk.is_read_only() => Do::Write,
+            _ => return NO,
+        };
+        let end = first.checked_add(*count);
+        let all_there = end.is_some_and(|end| end <= disk.sectors());
+        let mine = with.filter(|with| all_there && with.entry == badge.entry());
+        let Some(data) = mine.and_then(|with| with.place(*count, *at)) else {
+            return NO;
+        };
+        let done = disk.does(what, *first, data);
+        return answer(epoch, room, done, 0);
+    }
     let asked = match (request.label, words) {
         (SIZE, []) if reads || writes => {
             let only = if disk.is_read_only() { READ_ONLY } else { 0 };
@@ -91,18 +127,23 @@ pub fn handle(
     let Some(bytes) = bytes else {
         return NO;
     };
-    let done = disk.does(what, first, bytes);
-    if let Some(word) = room.first_mut() {
-        *word = epoch;
-    }
-    let (label, count) = match (done, what) {
-        (Ok(()), Do::Read) => (DONE, count.saturating_add(1)),
-        (Ok(()), _) => (DONE, 1),
-        (Err(_), _) => (FAILED, 1),
+    let done = disk.does(what, first, Data::Here(bytes));
+    let read = if what == Do::Read { count } else { 0 };
+    answer(epoch, room, done, read)
+}
+
+/// The answer to what went like this, with so many words after the epoch
+/// if it went well.
+fn answer(epoch: u64, room: &mut [u64; ROOM], done: Result<(), Wrong>, words: usize) -> Answer {
+    let [first, ..] = room;
+    *first = epoch;
+    let (label, words) = match done {
+        Ok(()) => (DONE, words),
+        Err(_) => (FAILED, 0),
     };
     Answer {
         label,
-        count,
+        count: words.saturating_add(1),
         ends: done.err().filter(|wrong| wrong.is_the_end()),
     }
 }

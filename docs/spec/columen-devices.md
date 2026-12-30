@@ -228,7 +228,7 @@ So what a domain in the hands of the driver allows is to let its own device reac
 **`Reach`** (`columen_devices::reach`) is what the driver does with it:
 
 - It makes a CNode of its own from its chunk, since a mapping is recorded in the capability it was made with, so that a frame that is mapped twice needs two, and copying one takes a CNode capability.
-- `buffer(bits, access)` makes a frame, maps it for the driver and in the domain, and says both places. It maps only frames that it made itself. Letting a device reach a frame that came from another cell would be a call of its own, on purpose; there is none yet.
+- `buffer(bits, access)` makes a frame, maps it for the driver and in the domain, and says both places. It maps only frames that it made itself. Letting a device reach what the driver shares with a client is a call of its own, on purpose: `Reach::shared` ([columen-shared-memory.md](columen-shared-memory.md) §5).
 - What the device calls it starts at 1 MiB and counts up to 3 GiB, for devices that can say no more. A place is never used twice: at the end the answer is `NoMemory`, not the beginning again.
 - A frame can be mapped for the device to read only, and `hide` takes one out of the domain; it is answered when the IOMMU has forgotten it.
 
@@ -244,4 +244,4 @@ So what a domain in the hands of the driver allows is to let its own device reac
 
 **The review** (2026-12-30, e78eff7ba): nothing High. C-DM-8 (Low): a failed `Attach` left a group without a domain until its driver's end, since the notification can be named to a handler only once. What was done before counts as done now. What a group has is a module of its own (`groups.rs`), so that the host tests run it, and `Reach` too, over the small kernel: they make each single call of the kernel fail once, and see that the next try has all of it, that nothing is left at the end, and that a device never reaches what its driver was not given. An acknowledgement that fails shows in the answer as *may have lost some*.
 
-**Not there yet:** memory that two cells share. A disk driver could then map the page of whoever reads into its domain, and nothing is copied. That note has to say what becomes of a page that is mapped in a domain when its owner takes it back, and of the memory manager, which does not know which pages a device holds.
+**Since then:** memory that two cells share, which outlives both of them, so that no device loses a page in the middle of a request: [columen-shared-memory.md](columen-shared-memory.md).

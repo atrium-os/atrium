@@ -13,8 +13,8 @@ mod program {
     use columen_devices::calls::WROTE;
     use columen_devices::client::{Devices, No as NoDevice, Piece};
     use columen_devices::reach::{Buffer, Reach};
-    use columen_disk::client::{No as NoDisk, Sectors, Size};
-    use columen_disk::SECTOR_WORDS;
+    use columen_disk::client::{No as NoDisk, Sectors, Size, Wide};
+    use columen_disk::{SECTOR, SECTOR_WORDS};
     use columen_log::calls::{Severity, MOST_TEXT};
     use columen_log::client::{No, Reads, Says};
     use columen_rt::arch::own::{counter, order, stop};
@@ -24,7 +24,7 @@ mod program {
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
     use columen_rt::slots::Slots;
-    use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Started};
+    use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Shared, Started, With};
     use columen_rt::{Error, Gate};
     use columen_scheduler::client::Way;
     use columen_scheduler::Class;
@@ -257,16 +257,36 @@ mod program {
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
-                let blocks = Blocks {
-                    k,
-                    disk: Sectors(to(TO_DISK)?),
-                };
+                let disk = Sectors(to(TO_DISK)?);
+                let shared = Shared::of_record(record, With::Service(TO_DISK))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let mapped = mapped.ok()?;
+                // It is asked again for as long as the driver begins.
+                let over = |_: u32| Wide::over(&k, disk, mapped, counter()).ok();
+                let (_, wide) = (0..3).find_map(over)?;
+                let blocks = Blocks { k, disk, wide };
                 let to_read = Sectors(to(TO_DISK_TO_READ)?);
                 let for_nothing = Sectors(to(TO_DISK_FOR_NOTHING)?);
                 let (new, mut wrong) = match blocks.first(to_read, for_nothing) {
                     Ok(new) => (new, 0),
                     Err(wrong) => (false, wrong),
                 };
+                if wrong == 0 {
+                    match blocks.wide() {
+                        Ok([found, a, b, c]) => {
+                            let words = [WIDE.into(), found, a, b, c];
+                            call(&k, witness, TELL, &words).ok()?;
+                        }
+                        Err(is) => wrong = is,
+                    }
+                }
+                if wrong == 0 {
+                    let costs = blocks.costs().unwrap_or([0; 4]);
+                    let [a, b, c, d] = costs;
+                    call(&k, witness, TELL, &[COSTS.into(), a, b, c, d]).ok()?;
+                }
                 // Nothing is written to a disk that is not the one.
                 let (mut at, mut lost) = (0, 0u64);
                 loop {
@@ -305,7 +325,12 @@ mod program {
     struct Blocks<'a, G: Gate> {
         k: Kernel<'a, G>,
         disk: Sectors,
+        wide: Wide,
     }
+
+    /// The last word of what is shared: how many instances of this cell
+    /// were there before.
+    const BEFORE: usize = (1 << SHARES) - 4;
 
     /// Which of the two these sectors are, all of them: as the script made
     /// them, or written.
@@ -387,6 +412,122 @@ mod program {
             Ok(are == Some(Are::Made))
         }
 
+        /// Whether these sectors are at the byte `at` of what is shared, as
+        /// the script made them or, of the three, as they were written.
+        fn shows(&self, (first, count): (u64, u64), at: usize) -> bool {
+            let halves = |sector: u64, n: usize| {
+                let made = sector_word(sector, u64::try_from(n).unwrap_or(0));
+                let written = (WRITTEN..WRITTEN.saturating_add(3)).contains(&sector);
+                let [a, b, c, d, e, f, g, h] = if written { !made } else { made }.to_le_bytes();
+                [[a, b, c, d], [e, f, g, h]].map(u32::from_ne_bytes)
+            };
+            let mut offset = at;
+            for sector in (first..).take(usize::try_from(count).unwrap_or(0)) {
+                for n in 0..SECTOR_WORDS {
+                    for half in halves(sector, n) {
+                        if self.wide.memory().read32(offset) != Some(half) {
+                            return false;
+                        }
+                        offset = offset.saturating_add(4);
+                    }
+                }
+            }
+            true
+        }
+
+        /// Read and write in what is shared, once; what is refused there;
+        /// and what it costs. How many were here before, and the costs; or
+        /// what was not so.
+        fn wide(&self) -> Result<[u64; 4], u64> {
+            const WHOLE: u64 = 1 << SHARES;
+            const FROM: usize = 7 * SECTOR;
+            let (k, wide) = (&self.k, &self.wide);
+            let is = |good: bool, n: u64| if good { Ok(()) } else { Err(n) };
+            let before = wide.memory().read32(BEFORE).ok_or(20u64)?;
+            let [three, _, most] = WIDE_READS;
+            let read = wide.read(k, (MADE, most), 0, counter());
+            is(read.is_ok() && self.shows((MADE, most), 0), 21)?;
+            for (sectors, at) in [
+                ((MADE, most.saturating_add(1)), 0),
+                ((MADE, 1), WHOLE),
+                ((MADE, 1), 8),
+                ((MADE, 0), 0),
+                ((SECTORS - 1, 2), 0),
+                ((u64::MAX, 1), 0),
+                ((MADE, 1), u64::MAX - 511),
+            ] {
+                let read = wide.read(k, sectors, at, counter());
+                let write = wide.write(k, sectors, at, counter());
+                is(
+                    (read, write) == (Err(NoDisk::Refused), Err(NoDisk::Refused)),
+                    22,
+                )?;
+            }
+            is(self.shows((MADE, most), 0), 23)?;
+            // What is there already, from another place.
+            let written: [u64; 3 * SECTOR_WORDS] = sectors(WRITTEN, Are::Written);
+            for (at, word) in (FROM..).step_by(8).zip(written) {
+                let [a, b, c, d, e, f, g, h] = word.to_le_bytes();
+                for (at, half) in (at..).step_by(4).zip([[a, b, c, d], [e, f, g, h]]) {
+                    let half = u32::from_ne_bytes(half);
+                    wide.memory().write32(at, half).ok_or(24u64)?;
+                }
+            }
+            let from = u64::try_from(FROM).map_err(|_| 24u64)?;
+            let wrote = wide.write(k, (WRITTEN, three), from, counter());
+            let epoch = wrote.map_err(|_| 25u64)?;
+            is(self.disk.flush(k, counter()) == Ok(epoch), 26)?;
+            is(self.around(0) == Ok((epoch, true)), 27)?;
+            let mut costs = [before.into(), 0, 0, 0];
+            for (to, count) in costs.iter_mut().skip(1).zip(WIDE_READS) {
+                let mut counts = [0u64; COSTED];
+                for to in &mut counts {
+                    let before = counter();
+                    let read = wide.read(k, (MADE, count), 0, counter());
+                    *to = counter().saturating_sub(before);
+                    is(read.is_ok(), 28)?;
+                }
+                *to = cost(&mut counts);
+            }
+            let mark = wide.memory().write32(BEFORE, before.saturating_add(1));
+            mark.ok_or(29u64)?;
+            Ok(costs)
+        }
+
+        /// Read the three and those around them to this place in what is
+        /// shared: the epoch, and whether they are as they should be.
+        fn around(&self, at: usize) -> Result<(u64, bool), NoDisk> {
+            let sectors = (WRITTEN - 2, 8);
+            let to = u64::try_from(at).map_err(|_| NoDisk::Refused)?;
+            let epoch = self.wide.read(&self.k, sectors, to, counter())?;
+            Ok((epoch, self.shows(sectors, at)))
+        }
+
+        /// What calls cost, in counts of the time counter.
+        fn costs(&self) -> Option<[u64; 4]> {
+            const THREE: usize = 3 * SECTOR_WORDS;
+            let (k, disk) = (&self.k, self.disk);
+            let mut three: [u64; THREE] = sectors(WRITTEN, Are::Written);
+            let mut one = [0; SECTOR_WORDS];
+            let each = |does: &mut dyn FnMut() -> bool| {
+                let mut counts = [0u64; COSTED];
+                for count in &mut counts {
+                    let before = counter();
+                    if !does() {
+                        return None;
+                    }
+                    *count = counter().saturating_sub(before);
+                }
+                Some(cost(&mut counts))
+            };
+            Some([
+                each(&mut || disk.size(k, counter()).is_ok())?,
+                each(&mut || disk.read(k, 0, &mut one, counter()).is_ok())?,
+                each(&mut || disk.read(k, WRITTEN, &mut three, counter()).is_ok())?,
+                each(&mut || disk.write(k, WRITTEN, &three, counter()).is_ok())?,
+            ])
+        }
+
         /// Write the sector of this epoch, and read that and what was
         /// written before. The epoch; or nought if the driver was another
         /// one in between, or else what was not so.
@@ -410,8 +551,12 @@ mod program {
             let flushed = self.disk.flush(k, counter()).map_err(gone)?;
             let (at, is) = self.read::<SECTOR_WORDS>(mine).map_err(gone)?;
             let (then, all) = self.read::<THREE>(WRITTEN).map_err(gone)?;
-            if [wrote, flushed, at, then] != [epoch; 4] {
+            let (shared, there) = self.around(3 * SECTOR).map_err(gone)?;
+            if [wrote, flushed, at, then, shared] != [epoch; 5] {
                 return Err(0);
+            }
+            if !there {
+                return Err(19);
             }
             let good = (is, all) == (Some(Are::Written), Some(Are::Written));
             good.then_some(epoch).ok_or(18)

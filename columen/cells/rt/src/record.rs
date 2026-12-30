@@ -78,6 +78,10 @@ pub enum Given {
     /// The device box, to use what is in it
     /// (docs/spec/columen-devices.md §2): a CNode.
     DeviceBox = 16,
+    /// A frame that the cell shares with one other, to read and to write
+    /// (docs/spec/columen-shared-memory.md). The number says with whom:
+    /// [`crate::start::Shared`].
+    Shared = 17,
 }
 
 impl Given {
@@ -101,6 +105,7 @@ impl Given {
             14 => Given::Cores,
             15 => Given::Spoken,
             16 => Given::DeviceBox,
+            17 => Given::Shared,
             _ => return None,
         })
     }
@@ -125,6 +130,7 @@ impl Given {
             Given::Cores => 14,
             Given::Spoken => 15,
             Given::DeviceBox => 16,
+            Given::Shared => 17,
         }
     }
 }

@@ -42,6 +42,20 @@ pub enum Do {
     Flush,
 }
 
+/// Where the bytes of some sectors are.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Data<'a> {
+    /// In these words, as many as they are.
+    Here(&'a mut [u64]),
+    /// In the memory that is shared with the client.
+    Shared {
+        /// How many bytes after its beginning.
+        at: u64,
+        /// How many they are. All of them lie in that memory.
+        bytes: u32,
+    },
+}
+
 /// Why it is not done.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wrong {
@@ -70,13 +84,13 @@ pub trait Drive {
     fn sectors(&self) -> u64;
     /// Whether it can't be written.
     fn is_read_only(&self) -> bool;
-    /// Do this with the sectors from this one on: as many as `words` has,
-    /// which are read into it or written from it, and which the disk has.
-    /// None for a flush.
+    /// Do this with the sectors from this one on: as many as `data` has
+    /// room for, which are read into it or written from it, and which the
+    /// disk has. No words for a flush.
     ///
     /// # Errors
     /// See [`Wrong`]; of what was to be read nothing is good then.
-    fn does(&mut self, what: Do, sector: u64, words: &mut [u64]) -> Result<(), Wrong>;
+    fn does(&mut self, what: Do, sector: u64, data: Data<'_>) -> Result<(), Wrong>;
 }
 
 /// A number of four bytes as a device has it, whatever the processor's
