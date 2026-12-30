@@ -132,6 +132,7 @@ ran "animations cook to clips, two clips blend to values worked by hand, and a c
     a_track_holds_steps_goes_straight_between_keys_and_turns_the_shorter_way
     animations_cook_to_clips_keyed_for_the_cooked_joints
     two_clips_blend_to_values_worked_by_hand
+    a_levels_clips_are_bounded_together
     clips_move_on_loop_or_hold_and_cross_fade_by_the_clock
     a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time
     the_waver_sways_by_its_cooked_clip_and_costs_its_joints"
@@ -160,6 +161,7 @@ ran "a figure walks where it is asked, climbs what it may, jumps as high as its 
     it_shoves_what_is_loose_and_stops_at_what_is_not_and_falls_off_edges
     a_ball_rolled_at_it_strikes_it_at_the_balls_speed_and_a_still_crate_does_not
     it_is_placed_by_its_feet_and_leaves_with_its_component
+    a_walker_may_go_in_any_order
     a_body_put_back_stands_and_is_turned_as_it_was_and_is_at_rest"
 ran "a pad's cross and stick go the way the keys do" "
     a_pads_cross_and_stick_go_the_way_the_keys_do_and_are_let_go_with_it"

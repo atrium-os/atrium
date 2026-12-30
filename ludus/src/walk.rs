@@ -591,4 +591,39 @@ mod tests {
         world.despawn(figure);
         assert_eq!(world.resource::<Physics>().world.bodies.len(), 0);
     }
+
+    #[test]
+    fn a_walker_may_go_in_any_order() {
+        let walking = || {
+            let (physics, walker) = world();
+            let own = walker.body();
+            let mut world = World::new();
+            world.insert_resource(physics);
+            let figure = world.spawn(walker).id();
+            (world, figure, own)
+        };
+        let left = |world: &World| world.resource::<Physics>().world.bodies.len();
+        // Its body taken out before it, and another put there: that stays.
+        let (mut world, figure, own) = walking();
+        let mut physics = world.resource_mut::<Physics>();
+        assert!(physics.world.remove_body(own.0).is_some());
+        let later = physics.world.insert_body(RigidBodyBuilder::dynamic());
+        world.despawn(figure);
+        assert_eq!(left(&world), 2);
+        assert!(world.resource::<Physics>().world.bodies.get(later).is_some());
+        // Another walker in place of the first: the first's body goes.
+        let (mut world, figure, own) = walking();
+        let next = Walker::at(&mut world.resource_mut::<Physics>(), Build::default(), &Transform::IDENTITY, Vec3::ZERO, Vec3::X);
+        world.entity_mut(figure).insert(next.unwrap());
+        assert_eq!(left(&world), 2);
+        assert!(world.resource::<Physics>().world.bodies.get(own.0).is_none());
+        // The physics gone first, and everything at once.
+        let (mut world, figure, _) = walking();
+        world.remove_resource::<Physics>();
+        world.despawn(figure);
+        let (mut world, ..) = walking();
+        world.clear_all();
+        let (world, ..) = walking();
+        drop(world);
+    }
 }
