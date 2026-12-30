@@ -966,8 +966,8 @@ bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
 
 /*
  * kenv hw.atrium_rdna2.trail, to find what the driver was doing when the host
- * hung (amd64 guests): lines written straight to COM1 before the thing they
- * name is done, so the last line in the VM's console file is the one that
+ * hung (amd64 guests): lines written straight to COM2 before the thing they
+ * name is done, so the last line in the VM's file for it is the one that
  * never came back. The VM puts a line on disk at its newline and at a ".",
  * before the outb returns, so each line ends before the access. 1: steps (SMU and PSP messages, doorbells); 2: every
  * register access too ("r off", then "." once the read returned; "w off val").

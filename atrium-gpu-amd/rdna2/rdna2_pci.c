@@ -75,7 +75,7 @@ trail_out(const char *s)
 {
 #ifdef __amd64__
 	for (; *s != '\0'; s++)
-		outb(0x3f8, *s);
+		outb(0x2f8, *s);
 #endif
 }
 
