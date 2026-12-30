@@ -100,7 +100,7 @@ impl Ray {
 
 /// Where a view shows a point of the world, in a picture's pixels; nothing
 /// for one behind the eye.
-fn shown(view: &View, size: Vec2, at: Vec3) -> Option<Vec2> {
+pub fn shown(view: &View, size: Vec2, at: Vec3) -> Option<Vec2> {
     let p = view.rotation.inverse() * (at - view.origin);
     if p.z > -1e-3 {
         return None;
@@ -119,6 +119,56 @@ fn turned(turn: [f32; 3]) -> Quat {
 /// put under.
 pub fn matrix(placing: &Placing) -> Mat4 {
     Mat4::from_scale_rotation_translation(placing.scale.into(), turned(placing.turn), placing.at.into())
+}
+
+/// Where a thing that stood at `was` is once what it is part of went from
+/// `from` to `to`: moved, turned and sized with it, about the point `from`
+/// stands at. `from` has no turn and no size of its own. A `light` is a
+/// point, which only moves.
+pub fn carried(was: &Placing, from: &Placing, to: &Placing, light: bool) -> Placing {
+    let turn = turned(to.turn);
+    let [size, ..] = to.scale;
+    let pivot = Vec3::from(from.at);
+    let there = Vec3::from(to.at) + turn * (Vec3::from(was.at) - pivot) * size;
+    let mut now = *was;
+    for (at, there) in now.at.iter_mut().zip(there.to_array()) {
+        // What does not move keeps its number to the last bit.
+        if (there - *at).abs() >= 5e-5 {
+            *at = stepped(there, 1e-4);
+        }
+    }
+    if light {
+        return now;
+    }
+    if to.turn != [0.0; 3] {
+        now.turn = match (was.turn, to.turn) {
+            // Upright it stays upright.
+            ([x, y, z], [0.0, by, 0.0]) if x == 0.0 && z == 0.0 => [x, wrapped(stepped(y + by, 0.01)), z],
+            _ => {
+                let (y, x, z) = (turn * turned(was.turn)).to_euler(EulerRot::YXZ);
+                [x, y, z].map(|a| wrapped(stepped(a.to_degrees(), 0.01)))
+            }
+        };
+    }
+    if size != 1.0 {
+        now.scale = was.scale.map(|s| stepped(s.abs() * size, 1e-4).clamp(SMALLEST, LARGEST).copysign(s));
+    }
+    now
+}
+
+/// Four bars that frame a part of the picture between two of its points, as
+/// they stand right before the eye.
+pub fn band(view: &View, size: Vec2, from: Vec2, to: Vec2) -> [ludus_scene::Placement; 4] {
+    /// Before the eye by this much, and this thick there.
+    const BEFORE: f32 = 0.25;
+    const THIN: f32 = 0.0006;
+    let up = (view.field_of_view / 2.0).tan() * BEFORE;
+    let point = |at: Vec2| Vec2::new((at.x / size.x * 2.0 - 1.0) * up * view.aspect, (1.0 - at.y / size.y * 2.0) * up);
+    let (a, b) = (point(from), point(to));
+    let (middle, wide) = ((a + b) / 2.0, (a - b).abs() + THIN);
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| view.rotation * axis);
+    [(middle.x, a.y, wide.x, THIN), (middle.x, b.y, wide.x, THIN), (a.x, middle.y, THIN, wide.y), (b.x, middle.y, THIN, wide.y)]
+        .map(|(x, y, w, h)| rows([axes[0] * w, axes[1] * h, axes[2] * THIN], view.origin + view.rotation * Vec3::new(x, y, -BEFORE)))
 }
 
 /// Which handle.
@@ -274,6 +324,11 @@ pub struct Pull {
 }
 
 impl Pull {
+    /// The thing itself is held, and none of its handles.
+    pub fn itself(&self) -> bool {
+        self.grip == Grip::Itself
+    }
+
     /// Take `grip` of `hand` by `ray`. Nothing where the handle points at
     /// the eye, so that a drag could not say how far.
     pub fn take(hand: &Hand, grip: Grip, was: Placing, ray: &Ray) -> Option<Self> {
@@ -462,6 +517,27 @@ mod tests {
         let turned = Placing { turn: [0.0, 90.0, 0.0], ..REST };
         let (grip, to) = drag(Tool::Size, turned, at - Vec3::Z * 1.0, at - Vec3::Z * 2.0, false);
         assert_eq!((grip, to.scale), (Grip::Along(0), [2.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn what_is_carried_keeps_its_place_in_the_whole() {
+        let whole = |at, turn, size| Placing { at, turn, scale: [size; 3] };
+        let from = whole([3.0, 0.5, -1.0], [0.0; 3], 1.0);
+        let tipped = Placing { at: [4.0, 1.5, -1.0], turn: [30.0, 20.0, 10.0], scale: [2.0, 1.0, -0.5] };
+        for to in [whole([3.25, 0.5, -1.0], [0.0; 3], 1.0), whole(from.at, [0.0, 45.0, 0.0], 1.0), whole(from.at, [15.0, 0.0, 30.0], 1.0), whole(from.at, [0.0; 3], 1.35)] {
+            // As a part of one body goes, by the matrices the cooker uses.
+            let want = matrix(&to) * matrix(&from).inverse() * matrix(&tipped);
+            let now = carried(&tipped, &from, &to, false);
+            assert!(matrix(&now).abs_diff_eq(want, 1e-3), "{to:?}: {now:?}");
+            let lamp = Placing { turn: [0.0; 3], scale: [1.0; 3], ..tipped };
+            assert_eq!(carried(&lamp, &from, &to, true), Placing { at: now.at, ..lamp });
+        }
+        // The numbers that do not change stay as they were written.
+        let odd = Placing { at: [0.123456, 7.654321, 1.0], ..tipped };
+        assert_eq!(carried(&odd, &from, &whole([3.0, 0.5, 0.0], [0.0; 3], 1.0), false), Placing { at: [0.123456, 7.654321, 2.0], ..tipped });
+        // An upright one stays so.
+        let up = Placing { turn: [0.0, 170.0, 0.0], ..tipped };
+        assert_eq!(carried(&up, &from, &whole(from.at, [0.0, 45.0, 0.0], 1.0), false).turn, [0.0, -145.0, 0.0]);
     }
 
     #[test]

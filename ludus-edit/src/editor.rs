@@ -9,7 +9,7 @@ use ludus_level::{Change, Level, Light, Piece, Placing, Shape, Surface};
 use ludus_scene::index::Alpha;
 use ludus_scene::{Finish, Geometry, Input as Heard, Material, Placement};
 
-use crate::hand::{matrix, stepped, Form, Hand, Paint, Pull, Ray};
+use crate::hand::{band, carried, matrix, shown, stepped, Form, Hand, Paint, Pull, Ray};
 use crate::take::mesh_of;
 use crate::under::{gap, Triangle};
 use crate::{said, Bounds, Eye, Taken, Tool, SNAP_METRES};
@@ -21,7 +21,10 @@ const MIDDLE: u8 = 3;
 /// Either Shift, in the byte of modifiers.
 const SHIFT: u8 = 0x22;
 const CTRL: u8 = 0x11;
+/// The most things that are chosen at once.
+pub const MOST: usize = 128;
 /// Keys by their USB HID usage.
+const A: u16 = 0x04;
 const D: u16 = 0x07;
 const E: u16 = 0x08;
 const F: u16 = 0x09;
@@ -57,11 +60,11 @@ const GLOWS: [(Paint, [f32; 3]); 4] = [
 /// What the person did that the rest of the editor shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Did {
-    /// Chose a piece in the picture, or nothing.
-    Chose(Option<String>),
-    /// Let go of a handle with the thing at another place, where it is
+    /// Chose these in the picture, and no others; the last one leads.
+    Chose(Vec<String>),
+    /// Let go of a handle with things at other places, where they are
     /// drawn already.
-    Placed(String, Placing),
+    Placed(Vec<(String, Placing)>),
     /// Took another tool by its key.
     Took(Tool),
     /// Asked by its keys for the last change to be undone, or done again,
@@ -70,12 +73,14 @@ pub enum Did {
     Redo,
     Save,
     Run,
-    /// What was asked for, of the thing of that name, for the level's text:
-    /// a second of it there; that it go.
-    Copy(String, Placing),
-    Remove(String),
+    /// What was asked for, of the things of these names, for the level's
+    /// text: a second of each there; that they go.
+    Copy(Vec<(String, Placing)>),
+    Remove(Vec<String>),
     /// A new light there.
     Light([f32; 3]),
+    /// The new piece asked for by [`Editor::stand_new`], there.
+    Piece([f32; 3]),
     /// What is seen now as the game's first view; the angle in degrees.
     View { at: [f32; 3], look_at: [f32; 3], field_of_view: f32 },
     /// What was asked for cannot be, and why.
@@ -200,10 +205,28 @@ enum Drag {
     /// The eye, from the last place of the pointer.
     Turn(Vec2),
     Slide(Vec2),
-    /// The chosen thing by a handle, taken at a place of the picture; and
-    /// whether the pointer has gone far enough since to mean it.
-    Hand(Pull, Vec2, bool),
+    /// What is chosen, by a handle or itself.
+    Hand(Held),
+    /// A frame round what is to be chosen too, between two places of the
+    /// picture.
+    Band(Vec2, Vec2),
 }
+
+/// What is chosen, held by the pointer.
+struct Held {
+    pull: Pull,
+    /// Where in the picture it was taken.
+    from: Vec2,
+    /// The pointer has gone far enough since to mean it.
+    meant: bool,
+    /// Each thing that is held, and where it stood.
+    was: Vec<(usize, Placing)>,
+    /// The one that was pressed, if it was no handle.
+    on: Option<usize>,
+}
+
+/// The meshes that were read so far, by their hashes.
+type Meshes = std::collections::HashMap<[u8; 32], crate::take::Mesh>;
 
 /// What a mark or a handle is drawn as.
 type Shown = (Form, Paint, Placement);
@@ -224,7 +247,8 @@ pub struct Editor {
     sun: Option<ludus_scene::Sun>,
     /// Where it is seen from; none is the level's own view.
     eye: Option<Eye>,
-    chosen: Option<usize>,
+    /// What is chosen, each once; the last one leads.
+    chosen: Vec<usize>,
     tool: Tool,
     /// The bars of the chosen thing's box and its handles, as the worker
     /// has them.
@@ -386,7 +410,7 @@ impl Editor {
             sky: level.sky,
             sun: said::sun(level),
             eye: None,
-            chosen: None,
+            chosen: Vec::new(),
             tool: Tool::Move,
             marks: Vec::new(),
             forms,
@@ -400,9 +424,27 @@ impl Editor {
         Ok(editor)
     }
 
-    /// What is chosen, by its name in the level.
+    /// What is chosen, by its name in the level: of several, the last.
     pub fn chosen(&self) -> Option<&str> {
-        self.chosen.and_then(|at| self.things.get(at)).map(|thing| thing.name.as_str())
+        self.all_chosen().last()
+    }
+    /// All that is chosen, in the order it was.
+    pub fn all_chosen(&self) -> impl Iterator<Item = &str> {
+        self.chosen.iter().filter_map(|i| self.things.get(*i)).map(|thing| thing.name.as_str())
+    }
+    fn chose(&self) -> Did {
+        Did::Chose(self.all_chosen().map(str::to_owned).collect())
+    }
+    /// What is chosen, for a line that is said of it.
+    fn who(&self) -> String {
+        match (self.chosen.len(), self.chosen()) {
+            (0 | 1, name) => name.unwrap_or("nothing").to_owned(),
+            (n, _) => format!("{n} things"),
+        }
+    }
+    /// The box round all that is chosen.
+    fn round_chosen(&self) -> Option<Bounds> {
+        self.chosen.iter().filter_map(|i| self.things.get(*i)?.at).reduce(Bounds::with)
     }
 
     /// Which thing of the picture has that name.
@@ -420,10 +462,12 @@ impl Editor {
         self.things.get(self.named(name)?)?.at
     }
 
-    /// Choose by name, or nothing. A name the level lacks chooses nothing.
-    pub fn choose(&mut self, name: Option<&str>) -> Result<(), String> {
+    /// Choose these by name, and nothing else, the leading one last. A name
+    /// the level lacks chooses nothing, and neither does one past [`MOST`].
+    pub fn choose<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
         self.give_back()?;
-        self.chosen = name.and_then(|name| self.named(name));
+        let mut once = HashSet::new();
+        self.chosen = names.into_iter().filter_map(|name| self.named(name)).filter(|i| once.insert(*i)).take(MOST).collect();
         Ok(())
     }
 
@@ -454,9 +498,7 @@ impl Editor {
                 self.away(i, true)?;
             }
         }
-        if self.chosen.is_some_and(|i| self.things.get(i).is_none_or(|thing| thing.away)) {
-            self.chosen = None;
-        }
+        self.chosen.retain(|i| self.things.get(*i).is_some_and(|thing| !thing.away));
         for (piece, i) in level.pieces.iter().zip(pieces) {
             let i = match i {
                 Some(i) => i,
@@ -664,20 +706,32 @@ impl Editor {
         Ok(())
     }
 
-    /// Put a thing at `to`, if it can stand so.
-    fn put(&mut self, i: usize, to: Placing) -> Result<bool, String> {
-        let Some(thing) = self.things.get_mut(i) else { return Ok(false) };
-        if thing.now == to {
-            return Ok(true);
-        }
+    /// Where a thing's parts are with it at `to`, if it can stand so.
+    fn parts_at(&self, i: usize, to: &Placing) -> Option<Vec<Transform>> {
+        let thing = self.things.get(i)?;
         let [x, y, z] = to.scale;
         if thing.even && !(x.abs() == y.abs() && y.abs() == z.abs()) {
-            return Ok(false);
+            return None;
         }
-        let Some(places) = thing.drawn_at(&to) else { return Ok(false) };
-        if places.iter().any(|place| place.translation.abs().max_element() > ludus_level::MAX_NUMBER) {
-            return Ok(false);
+        thing.drawn_at(to).filter(|places| places.iter().all(|place| place.translation.abs().max_element() <= ludus_level::MAX_NUMBER))
+    }
+
+    /// Put each of these at its place, or none if one can't stand so.
+    fn put_all(&mut self, all: &[(usize, Placing)]) -> Result<bool, String> {
+        let can = all.iter().all(|(i, to)| self.parts_at(*i, to).is_some());
+        for (i, to) in all.iter().filter(|_| can) {
+            self.put(*i, *to)?;
         }
+        Ok(can)
+    }
+
+    /// Put a thing at `to`, if it can stand so.
+    fn put(&mut self, i: usize, to: Placing) -> Result<bool, String> {
+        if self.things.get(i).is_some_and(|thing| thing.now == to) {
+            return Ok(true);
+        }
+        let Some(places) = self.parts_at(i, &to) else { return Ok(false) };
+        let Some(thing) = self.things.get_mut(i) else { return Ok(false) };
         if let Some((lamp, light)) = &mut thing.lamp {
             light.position = to.at;
             self.game.link_mut().stage().set_light(*lamp, light).map_err(say)?;
@@ -727,37 +781,82 @@ impl Editor {
 
     /// End a drag of a handle as if it had not been.
     fn give_back(&mut self) -> Result<bool, String> {
-        match (self.drag.take(), self.chosen) {
-            (Some(Drag::Hand(pull, ..)), Some(i)) => self.put(i, pull.was),
-            (Some(Drag::Hand(..)), None) => Ok(false),
-            (other, _) => {
+        match self.drag.take() {
+            Some(Drag::Hand(held)) => self.put_all(&held.was),
+            other => {
                 self.drag = other;
                 Ok(false)
             }
         }
     }
 
-    /// The chosen thing's handles from where the level is seen now.
+    /// Where what is chosen stands, for its handles: one thing where it
+    /// does, several where the leading one does, as a thing of no turn and
+    /// no size of its own.
+    fn stands(&self) -> Option<Placing> {
+        let now = self.things.get(*self.chosen.last()?)?.now;
+        Some(if self.chosen.len() == 1 { now } else { Placing { at: now.at, turn: [0.0; 3], scale: [1.0; 3] } })
+    }
+
+    /// The handles of what is chosen from where the level is seen now.
     fn hand(&self) -> Option<Hand> {
         // The game says where things are, and nobody else.
         if self.game_has.is_some() {
             return None;
         }
-        let thing = self.things.get(self.chosen?)?;
         // A light is a point: it can only be somewhere else.
-        let tool = if thing.lamp.is_some() { Tool::Move } else { self.tool };
-        Some(Hand::new(tool, &thing.now, &thing.at?, self.view().origin, thing.even))
+        let points = self.chosen.iter().filter_map(|i| self.things.get(*i)).all(|thing| thing.lamp.is_some());
+        let several = self.chosen.len() > 1;
+        let tool = if points && !several { Tool::Move } else { self.tool };
+        // Several grow every way at once, or a turned one would be sheared.
+        let even = several || self.things.get(*self.chosen.last()?)?.even;
+        Some(Hand::new(tool, &self.stands()?, &self.round_chosen()?, self.view().origin, even))
     }
 
     /// Take the handle under a point of the picture, if there is one.
     fn take_hand(&mut self, at: Vec2) -> bool {
         let (Some(hand), view) = (self.hand(), self.view()) else { return false };
         let Some(grip) = hand.grip(&view, self.size, at) else { return false };
-        let was = self.chosen.and_then(|i| self.things.get(i)).map(|thing| thing.now);
-        let pull = was.and_then(|was| Pull::take(&hand, grip, was, &Ray::through(&view, self.size, at)));
+        let pull = self.stands().and_then(|was| Pull::take(&hand, grip, was, &Ray::through(&view, self.size, at)));
         // One that points at the eye is held and does not move.
-        self.drag = pull.map(|pull| Drag::Hand(pull, at, false));
+        self.drag = pull.map(|pull| self.held(pull, at, None));
         true
+    }
+
+    /// What is chosen, held from the place `from` of the picture on.
+    fn held(&self, pull: Pull, from: Vec2, on: Option<usize>) -> Drag {
+        let was = self.chosen.iter().filter_map(|i| Some((*i, self.things.get(*i)?.now))).collect();
+        Drag::Hand(Held { pull, from, meant: false, was, on })
+    }
+
+    /// Choose what is pressed at `at` too, or no more if it is chosen.
+    fn also(&mut self, at: Vec2) -> Result<Option<Did>, String> {
+        let Some(Some((i, _))) = self.find(at)? else { return Ok(None) };
+        match self.chosen.iter().position(|has| *has == i) {
+            Some(had) => drop(self.chosen.remove(had)),
+            None => return Ok(Some(self.add([i]))),
+        }
+        Ok(Some(self.chose()))
+    }
+
+    /// Choose these too.
+    fn add(&mut self, all: impl IntoIterator<Item = usize>) -> Did {
+        let had: HashSet<usize> = self.chosen.iter().copied().collect();
+        self.chosen.extend(all.into_iter().filter(|i| !had.contains(i)));
+        if self.chosen.len() > MOST {
+            self.chosen.truncate(MOST);
+        }
+        self.chose()
+    }
+
+    /// The things that are wholly within a frame of the picture. What
+    /// reaches out of it, as a floor does under what stands on it, is not
+    /// meant.
+    fn within(&self, from: Vec2, to: Vec2) -> Vec<usize> {
+        let (view, low, high) = (self.view(), from.min(to), from.max(to));
+        let inside = |corner: Vec3| shown(&view, self.size, corner).is_some_and(|at| at.cmpge(low).all() && at.cmple(high).all());
+        let all = self.things.iter().enumerate();
+        all.filter(|(_, thing)| thing.at.is_some_and(|at| at.corners().into_iter().all(inside))).map(|(i, _)| i).collect()
     }
 
     /// The place on screen has the shape `width` to `height`: the picture,
@@ -777,10 +876,7 @@ impl Editor {
 
     /// Look at the whole of what is chosen, or of the level.
     pub fn frame(&mut self) {
-        let at = match self.chosen.and_then(|at| self.things.get(at)) {
-            Some(thing) => thing.at,
-            None => self.about(),
-        };
+        let at = if self.chosen.is_empty() { self.about() } else { self.round_chosen() };
         if let Some(at) = at {
             let home = self.home;
             self.eye().frame(at, &home);
@@ -819,11 +915,13 @@ impl Editor {
     /// looks at, with Shift or by the middle button it slides, the wheel
     /// brings it nearer; the left button drags a handle of what is chosen,
     /// or with the tool that moves the chosen thing itself over the ground,
-    /// freely while Ctrl is held, and else chooses. W, E and R take the
+    /// freely while Ctrl is held, and else chooses; with Shift it chooses
+    /// what it presses too, or all within the frame it draws. W, E and R take the
     /// tool that moves, turns or sizes; F looks at the whole of what is
     /// chosen, Home goes back to the level's view, Escape gives back what
     /// is dragged or chooses nothing. End sets what is chosen down on what is
-    /// below it. Ctrl with D, Z, Y and S, and Delete, are told.
+    /// below it. Ctrl with A chooses everything; with D, Z, Y and S it is
+    /// told, and so is Delete.
     pub fn act(&mut self, events: &[Heard]) -> Result<Vec<Did>, String> {
         let mut did = Vec::new();
         for event in events {
@@ -833,30 +931,51 @@ impl Editor {
                     let at = Vec2::new(x, y);
                     // One whose end was not heard is none.
                     self.give_back()?;
+                    if modifiers & SHIFT != 0 {
+                        self.drag = Some(Drag::Band(at, at));
+                        continue;
+                    }
                     if self.take_hand(at) {
                         continue;
                     }
                     let Some(found) = self.find(at)? else { continue };
-                    if let Some((i, far)) = found.filter(|(i, _)| Some(*i) == self.chosen) {
-                        // What is chosen can be moved by itself too.
-                        if let Some(thing) = self.things.get(i).filter(|_| self.tool == Tool::Move && self.game_has.is_none()) {
+                    if let Some((i, far)) = found.filter(|(i, _)| self.chosen.contains(i)) {
+                        // What is chosen can be moved by itself too, and all
+                        // of it by any one.
+                        if let Some(stands) = self.stands().filter(|_| self.tool == Tool::Move && self.game_has.is_none()) {
                             let on = Ray::through(&self.view(), self.size, at).at(far);
-                            self.drag = Some(Drag::Hand(Pull::over(thing.now, on), at, false));
+                            self.drag = Some(self.held(Pull::over(stands, on), at, Some(i)));
                         }
-                    } else if found.is_some() || self.chosen.is_some() {
-                        self.chosen = found.map(|(i, _)| i);
-                        did.push(Did::Chose(self.chosen().map(str::to_owned)));
+                    } else if found.is_some() || !self.chosen.is_empty() {
+                        self.chosen = found.map(|(i, _)| i).into_iter().collect();
+                        did.push(self.chose());
                     }
                 }
-                Heard::Button { button: LEFT, pressed: false, .. } => {
-                    if let Some(Drag::Hand(pull, ..)) = &self.drag {
-                        let was = pull.was;
-                        self.drag = None;
-                        if let Some(thing) = self.chosen.and_then(|i| self.things.get(i)).filter(|thing| thing.now != was) {
-                            did.push(Did::Placed(thing.name.clone(), thing.now));
+                Heard::Button { button: LEFT, pressed: false, .. } => match self.drag.take() {
+                    Some(Drag::Hand(held)) => {
+                        let now = |(i, was): &(usize, Placing)| {
+                            let thing = self.things.get(*i).filter(|thing| thing.now != *was)?;
+                            Some((thing.name.clone(), thing.now))
+                        };
+                        let moved: Vec<_> = held.was.iter().filter_map(now).collect();
+                        if !moved.is_empty() {
+                            did.push(Did::Placed(moved));
+                        } else if let Some(on) = held.on.filter(|_| held.pull.itself() && !held.meant && held.was.len() > 1) {
+                            // Pressed and not dragged, it alone was meant.
+                            self.chosen = vec![on];
+                            did.push(self.chose());
                         }
                     }
-                }
+                    Some(Drag::Band(from, to)) if from.distance(to) < DRAG => did.extend(self.also(from)?),
+                    Some(Drag::Band(from, to)) => {
+                        let (had, all) = (self.chosen.len(), self.within(from, to));
+                        let chose = self.add(all);
+                        if self.chosen.len() != had {
+                            did.push(chose);
+                        }
+                    }
+                    other => self.drag = other,
+                },
                 Heard::Button { x, y, button: button @ (RIGHT | MIDDLE), pressed, modifiers } => {
                     // A handle that is held is let go of first.
                     if !matches!(self.drag, Some(Drag::Hand(..))) {
@@ -875,6 +994,15 @@ impl Editor {
                     Z => did.push(Did::Undo),
                     Y => did.push(Did::Redo),
                     S => did.push(Did::Save),
+                    A => {
+                        self.give_back()?;
+                        let all: Vec<usize> = self.things.iter().enumerate().filter(|(_, thing)| !thing.away).map(|(i, _)| i).collect();
+                        let many = all.len() > MOST;
+                        did.push(self.add(all));
+                        if many {
+                            did.push(Did::Not(format!("at most {MOST} things are chosen at once")));
+                        }
+                    }
                     D => did.extend(self.ask(Ask::Copy)?),
                     R => did.push(Did::Run),
                     _ => (),
@@ -883,7 +1011,7 @@ impl Editor {
                     F => self.frame(),
                     HOME => self.home(),
                     END => did.extend(self.ask(Ask::Down)?),
-                    DELETE => did.extend(self.chosen().map(|name| Did::Remove(name.to_owned()))),
+                    DELETE if !self.chosen.is_empty() => did.push(Did::Remove(self.all_chosen().map(str::to_owned).collect())),
                     W | E | R => {
                         let tool = match usage {
                             W => Tool::Move,
@@ -899,9 +1027,10 @@ impl Editor {
                     ESCAPE if matches!(self.drag, Some(Drag::Hand(..))) => {
                         self.give_back()?;
                     }
-                    ESCAPE if self.chosen.is_some() => {
-                        self.chosen = None;
-                        did.push(Did::Chose(None));
+                    ESCAPE if matches!(self.drag, Some(Drag::Band(..))) => self.drag = None,
+                    ESCAPE if !self.chosen.is_empty() => {
+                        self.chosen.clear();
+                        did.push(self.chose());
                     }
                     _ => (),
                 },
@@ -924,28 +1053,27 @@ impl Editor {
     pub fn ask(&mut self, ask: Ask) -> Result<Option<Did>, String> {
         self.give_back()?;
         let near = |x: f32| stepped(x, SNAP_METRES).clamp(-ludus_level::MAX_NUMBER, ludus_level::MAX_NUMBER);
-        let chosen = self.chosen.and_then(|i| Some((i, self.things.get(i)?)));
-        Ok(match (ask, chosen) {
-            (Ask::Copy, Some((_, thing))) => {
-                let wide = thing.at.filter(|_| thing.lamp.is_none()).map_or(BESIDE, |at| at.high.x - at.low.x);
+        Ok(match ask {
+            Ask::Copy => {
+                let all: Vec<(&str, Placing)> = self.chosen.iter().filter_map(|i| self.things.get(*i)).map(|thing| (thing.name.as_str(), thing.now)).collect();
+                let points = self.chosen.iter().filter_map(|i| self.things.get(*i)).all(|thing| thing.lamp.is_some());
+                let wide = self.round_chosen().filter(|_| !points).map_or(BESIDE, |at| at.high.x - at.low.x);
                 let wide = (wide / SNAP_METRES - 1e-3).ceil().max(1.0) * SNAP_METRES;
                 // Not where one stands already, such as the copy before.
-                let there = (1..=64u8).map(|k| {
-                    let [x, y, z] = thing.now.at;
-                    [stepped(x + wide * f32::from(k), 0.001), y, z]
-                });
-                let taken = |at: &[f32; 3]| self.things.iter().any(|other| !other.away && Vec3::from(other.now.at).distance(Vec3::from(*at)) < SNAP_METRES / 2.0);
-                let at = there.clone().find(|at| !taken(at)).or(there.clone().last());
-                at.map(|at| Did::Copy(thing.name.clone(), Placing { at, ..thing.now }))
+                let beside = |[x, y, z]: [f32; 3], k: u8| [stepped(x + wide * f32::from(k), 0.001), y, z];
+                let taken = |at: [f32; 3]| self.things.iter().any(|other| !other.away && Vec3::from(other.now.at).distance(Vec3::from(at)) < SNAP_METRES / 2.0);
+                let k = (1..=64).find(|k| !all.iter().any(|(_, now)| taken(beside(now.at, *k)))).unwrap_or(64);
+                let copies: Vec<_> = all.into_iter().map(|(name, now)| (name.to_owned(), Placing { at: beside(now.at, k), ..now })).collect();
+                (!copies.is_empty()).then_some(Did::Copy(copies))
             }
-            (Ask::Down, Some((i, _))) => Some(self.down(i)?),
-            (Ask::Copy | Ask::Down, None) => None,
-            (Ask::Light, _) => {
+            Ask::Down if self.chosen.is_empty() => None,
+            Ask::Down => Some(self.down()?),
+            Ask::Light => {
                 let (about, home) = (self.about(), self.home);
                 let target = self.eye.unwrap_or_else(|| Eye::of(&home, about)).target;
                 Some(Did::Light([near(target.x), near(target.y + OVER), near(target.z)]))
             }
-            (Ask::View, _) => {
+            Ask::View => {
                 let (view, about) = (self.view(), self.about());
                 let target = self.eye.unwrap_or_else(|| Eye::of(&view, about)).target;
                 let row = |at: Vec3| at.to_array().map(|x| stepped(x, 0.001));
@@ -955,53 +1083,99 @@ impl Editor {
         })
     }
 
-    /// Set a thing down on the highest of what is below it.
-    fn down(&mut self, i: usize) -> Result<Did, String> {
-        let Some(thing) = self.things.get(i) else { return Ok(Did::Not("it isn't there".into())) };
-        let name = thing.name.clone();
+    /// The triangles of a thing as it stands, in the world.
+    fn triangles(&self, thing: &Thing, meshes: &mut Meshes) -> Result<Vec<Triangle>, String> {
+        let mut all = Vec::new();
+        for part in &thing.parts {
+            let (Some(hash), Some(place)) = (part.mesh, self.game.transform(part.entity)) else { continue };
+            let (points, triangles) = match meshes.entry(hash) {
+                std::collections::hash_map::Entry::Occupied(had) => had.into_mut(),
+                std::collections::hash_map::Entry::Vacant(new) => new.insert(mesh_of(&self.own, &hash)?),
+            };
+            let points: Vec<Vec3> = points.iter().map(|p| place.transform_point(*p)).collect();
+            // A mirrored one goes round the other way.
+            let mirrored = place.scale.x * place.scale.y * place.scale.z < 0.0;
+            all.extend(triangles.iter().filter_map(|t| {
+                let [a, b, c] = t.map(|at| usize::try_from(at).ok().and_then(|at| points.get(at)).copied());
+                let (a, b, c) = (a?, b?, c?);
+                Some(if mirrored { [a, c, b] } else { [a, b, c] })
+            }));
+        }
+        Ok(all)
+    }
+
+    /// The triangles of all that is over or under `over` and not `but`. The
+    /// meshes of the rest are not read.
+    fn beneath(&self, over: &Bounds, but: &[usize], meshes: &mut Meshes) -> Result<Vec<Triangle>, String> {
+        let beside = |at: &Bounds| at.high.x < over.low.x || at.low.x > over.high.x || at.high.z < over.low.z || at.low.z > over.high.z;
+        let mut all = Vec::new();
+        for (k, other) in self.things.iter().enumerate() {
+            if !but.contains(&k) && other.at.is_some_and(|at| !beside(&at)) {
+                all.extend(self.triangles(other, meshes)?);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Set what is chosen down on the highest of what is below it: several
+    /// as they stand, until the first of them is stopped.
+    fn down(&mut self) -> Result<Did, String> {
+        let who = self.who();
         if self.game_has.is_some() {
             return Ok(Did::Not("the running game says where things are".into()));
         }
-        let Some(over) = thing.at.filter(|_| thing.lamp.is_none()) else {
-            return Ok(Did::Not(format!("{name} has nothing to stand on")));
-        };
-        // What is not over or under it is not read.
-        let beside = |at: &Bounds| at.high.x < over.low.x || at.low.x > over.high.x || at.high.z < over.low.z || at.low.z > over.high.z;
-        let mut meshes = std::collections::HashMap::new();
-        let mut read = |thing: &Thing| -> Result<Vec<Triangle>, String> {
-            let mut all = Vec::new();
-            for part in &thing.parts {
-                let (Some(hash), Some(place)) = (part.mesh, self.game.transform(part.entity)) else { continue };
-                let (points, triangles) = match meshes.entry(hash) {
-                    std::collections::hash_map::Entry::Occupied(had) => had.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(new) => new.insert(mesh_of(&self.own, &hash)?),
-                };
-                let points: Vec<Vec3> = points.iter().map(|p| place.transform_point(*p)).collect();
-                // A mirrored one goes round the other way.
-                let mirrored = place.scale.x * place.scale.y * place.scale.z < 0.0;
-                all.extend(triangles.iter().filter_map(|t| {
-                    let [a, b, c] = t.map(|at| usize::try_from(at).ok().and_then(|at| points.get(at)).copied());
-                    let (a, b, c) = (a?, b?, c?);
-                    Some(if mirrored { [a, c, b] } else { [a, b, c] })
-                }));
-            }
-            Ok(all)
-        };
-        let (mine, mut others) = (read(thing)?, Vec::new());
-        for (k, other) in self.things.iter().enumerate() {
-            if k != i && other.at.is_some_and(|at| !beside(&at)) {
-                others.extend(read(other)?);
+        let (mut meshes, mut least, mut solid) = (Meshes::new(), None::<f32>, false);
+        for thing in self.chosen.iter().filter_map(|i| self.things.get(*i)).filter(|thing| thing.lamp.is_none()) {
+            let Some(over) = thing.at else { continue };
+            solid = true;
+            let (mine, others) = (self.triangles(thing, &mut meshes)?, self.beneath(&over, &self.chosen, &mut meshes)?);
+            if let Some(gap) = gap(&over, mine.into_iter(), others.into_iter()) {
+                least = Some(least.map_or(gap, |least| least.min(gap)));
             }
         }
-        let Some(gap) = gap(&over, mine.into_iter(), others.into_iter()) else {
-            return Ok(Did::Not(format!("there is nothing below {name}")));
+        let Some(gap) = least else {
+            return Ok(Did::Not(if solid { format!("there is nothing below {who}") } else { format!("{who} has nothing to stand on") }));
         };
-        let mut to = thing.now;
-        to.at = [to.at[0], stepped(to.at[1] - gap, 0.001), to.at[2]];
-        if !self.put(i, to)? {
-            return Ok(Did::Not(format!("{name} can't stand there")));
+        let lower = |i: &usize| {
+            let now = self.things.get(*i)?.now;
+            Some((*i, Placing { at: [now.at[0], stepped(now.at[1] - gap, 0.001), now.at[2]], ..now }))
+        };
+        let to: Vec<_> = self.chosen.iter().filter_map(lower).collect();
+        if !self.put_all(&to)? {
+            return Ok(Did::Not(format!("{who} can't stand there")));
         }
-        Ok(Did::Placed(name, to))
+        Ok(Did::Placed(to.into_iter().filter_map(|(i, to)| Some((self.things.get(i)?.name.clone(), to))).collect()))
+    }
+
+    /// Where a new piece that is as large as `shape` about its own origin
+    /// goes: on what the middle of the picture shows, by the steps things
+    /// are moved in, standing on the highest of what is under it there.
+    pub fn stand_new(&mut self, shape: Bounds) -> Result<Did, String> {
+        self.give_back()?;
+        self.show()?;
+        let middle = self.size / 2.0;
+        let hit = self.game.pick(middle).map_err(say)?;
+        let on = match hit {
+            Some((_, far)) => Ray::through(&self.view(), self.size, middle).at(far),
+            None => {
+                let (about, home) = (self.about(), self.home);
+                self.eye.unwrap_or_else(|| Eye::of(&home, about)).target
+            }
+        };
+        let near = |x: f32| stepped(x, SNAP_METRES);
+        let at = Vec3::new(near(on.x), on.y - shape.low.y, near(on.z));
+        let over = Bounds { low: at + shape.low, high: at + shape.high };
+        let ([a, c], y) = ([over.low, over.high], over.low.y);
+        let corner = |x: f32, z: f32| Vec3::new(x, y, z);
+        let foot = [[corner(a.x, a.z), corner(a.x, c.z), corner(c.x, c.z)], [corner(a.x, a.z), corner(c.x, c.z), corner(c.x, a.z)]];
+        let others = self.beneath(&over, &[], &mut Meshes::new())?;
+        let gap = gap(&over, foot.into_iter(), others.into_iter()).unwrap_or(0.0);
+        let at = at.with_y(stepped(at.y - gap, 0.001));
+        Ok(if at.is_finite() && at.abs().max_element() <= ludus_level::MAX_NUMBER {
+            Did::Piece(at.to_array())
+        } else {
+            Did::Not("the picture looks at nothing a piece can stand on".into())
+        })
     }
 
     /// The pointer is at `to`: what is dragged follows it.
@@ -1019,15 +1193,19 @@ impl Editor {
                 self.eye().slide((to - from) * square, height, &home);
                 self.drag = Some(Drag::Slide(to));
             }
-            Some(Drag::Hand(pull, from, meant)) => {
-                let meant = meant || to.distance(from) >= DRAG;
-                if meant {
-                    let there = pull.to(&Ray::through(&self.view(), self.size, to), self.free);
-                    if let (Some(there), Some(i)) = (there, self.chosen) {
-                        self.put(i, there)?;
-                    }
+            Some(Drag::Band(from, _)) => self.drag = Some(Drag::Band(from, to)),
+            Some(Drag::Hand(mut held)) => {
+                held.meant |= to.distance(held.from) >= DRAG;
+                let there = held.pull.to(&Ray::through(&self.view(), self.size, to), self.free).filter(|_| held.meant);
+                if let Some(there) = there {
+                    let go = |(i, was): &(usize, Placing)| {
+                        let light = self.things.get(*i)?.lamp.is_some();
+                        Some((*i, if held.was.len() == 1 { there } else { carried(was, &held.pull.was, &there, light) }))
+                    };
+                    let all: Vec<_> = held.was.iter().filter_map(go).collect();
+                    self.put_all(&all)?;
                 }
-                self.drag = Some(Drag::Hand(pull, from, meant));
+                self.drag = Some(Drag::Hand(held));
             }
         }
         Ok(())
@@ -1057,11 +1235,14 @@ impl Editor {
     pub fn show(&mut self) -> Result<(), String> {
         let view = self.view();
         let mut want: Vec<Shown> = Vec::new();
-        if let Some(at) = self.chosen.and_then(|at| self.things.get(at)).and_then(|thing| thing.at) {
+        for at in self.chosen.iter().filter_map(|i| self.things.get(*i)?.at) {
             let away = (view.origin.distance(at.centre()) - at.radius()).max(at.radius() * 0.5).max(0.1);
             want.extend(bars(at, away * THICK).map(|place| (Form::Cube, Paint::All, place)));
         }
         want.extend(self.hand().iter().flat_map(Hand::parts));
+        if let Some(Drag::Band(from, to)) = self.drag {
+            want.extend(band(&view, self.size, from, to).map(|place| (Form::Cube, Paint::All, place)));
+        }
         let link = &mut *self.game.link_mut();
         let same = self.marks.len() == want.len() && self.marks.iter().zip(&want).all(|((_, a), b)| (a.0, a.1) == (b.0, b.1));
         if !same {

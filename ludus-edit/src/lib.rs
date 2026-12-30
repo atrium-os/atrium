@@ -18,7 +18,7 @@ mod said;
 mod take;
 mod under;
 
-pub use editor::{Ask, Did, Editor, Which};
+pub use editor::{Ask, Did, Editor, Which, MOST};
 pub use eye::Eye;
 pub use hand::{Tool, SNAP_DEGREES, SNAP_METRES, SNAP_SIZE};
 pub use take::{take, Folder, Bounds, Taken};

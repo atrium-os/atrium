@@ -53,7 +53,7 @@ mod surface;
 mod whole;
 pub use set::{set, Of};
 pub use surface::{Surface, Surfaces, SURFACES};
-pub use whole::{add, copy, free_name, remove, New};
+pub use whole::{add, copy, each, free_name, fresh, remove, New};
 
 /// The format this crate reads.
 pub const FORMAT: u32 = 1;
@@ -433,14 +433,11 @@ pub struct Edit {
 /// empty where the text says so already. The level that the edits make
 /// differs from the one before in that placing alone, or they are refused.
 pub fn place(text: &str, name: &str, to: &Placing) -> Result<Vec<Edit>, Error> {
-    type Number = toml::Spanned<toml::Value>;
-    #[derive(Deserialize)]
-    struct Stands {
-        name: toml::Spanned<String>,
-        at: Option<toml::Spanned<[Number; 3]>>,
-        turn: Option<toml::Spanned<[Number; 3]>>,
-        scale: Option<Number>,
-    }
+    place_all(text, &[(name, *to)])
+}
+
+/// [`place`] for each of `all`, in one: all of them, or none and why.
+pub fn place_all(text: &str, all: &[(&str, Placing)]) -> Result<Vec<Edit>, Error> {
     #[derive(Deserialize)]
     struct All {
         #[serde(default)]
@@ -449,12 +446,46 @@ pub fn place(text: &str, name: &str, to: &Placing) -> Result<Vec<Edit>, Error> {
         light: Vec<Stands>,
     }
     let mut level = Level::parse(text)?;
-    let Some(from) = level.placing(name) else { return refuse(format!("the level has no \"{name}\"")) };
-    let all: All = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
-    let Some(stands) = all.piece.iter().chain(&all.light).find(|one| one.name.get_ref() == name) else {
-        return refuse(format!("the level has no \"{name}\""));
-    };
+    let read: All = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
+    let mut stand: std::collections::HashMap<&str, &Stands> = read.piece.iter().chain(&read.light).map(|one| (one.name.get_ref().as_str(), one)).collect();
     let mut edits = Vec::new();
+    for (name, to) in all {
+        // Each once: it cannot stand in two places.
+        let (Some(from), Some(stands)) = (level.placing(name), stand.remove(name)) else { return refuse(format!("the level has no \"{name}\"")) };
+        changes(text, stands, from, to, &mut edits);
+        if let Some(piece) = level.pieces.iter_mut().find(|piece| piece.name == *name) {
+            (piece.at, piece.turn, piece.scale) = (to.at, to.turn, Scale::Each(to.scale));
+        } else if let Some(light) = level.lights.iter_mut().find(|light| light.name == *name) {
+            light.at = to.at;
+        }
+    }
+    edits.sort_by_key(|edit| edit.range.start);
+
+    // Whatever the text looks like, what comes of it is read again.
+    let after = Level::parse(&edited(text, &edits)?)?;
+    let plain = |mut level: Level| {
+        level.pieces.iter_mut().for_each(|piece| piece.scale = Scale::Each(piece.scale.each()));
+        level
+    };
+    if plain(after) != plain(level) {
+        let names: Vec<_> = all.iter().take(3).map(|(name, _)| format!("\"{name}\"")).collect();
+        return refuse(format!("{} cannot be placed in this text", names.join(", ")));
+    }
+    Ok(edits)
+}
+
+/// How a thing's place stands in the text.
+#[derive(Deserialize)]
+struct Stands {
+    name: toml::Spanned<String>,
+    at: Option<toml::Spanned<[Number; 3]>>,
+    turn: Option<toml::Spanned<[Number; 3]>>,
+    scale: Option<Number>,
+}
+type Number = toml::Spanned<toml::Value>;
+
+/// The edits that take one thing `from` where it `stands` to `to`.
+fn changes(text: &str, stands: &Stands, from: Placing, to: &Placing, edits: &mut Vec<Edit>) {
     // A key that is not there is written after the one before it.
     let mut after = stands.name.span();
     let mut written = String::new();
@@ -489,23 +520,6 @@ pub fn place(text: &str, name: &str, to: &Placing) -> Result<Vec<Edit>, Error> {
     if !written.is_empty() {
         edits.push(beside(text, after, &written));
     }
-    edits.sort_by_key(|edit| edit.range.start);
-
-    // Whatever the text looks like, what comes of it is read again.
-    let after = Level::parse(&edited(text, &edits)?)?;
-    if let Some(piece) = level.pieces.iter_mut().find(|piece| piece.name == name) {
-        (piece.at, piece.turn, piece.scale) = (to.at, to.turn, Scale::Each(to.scale));
-    } else if let Some(light) = level.lights.iter_mut().find(|light| light.name == name) {
-        light.at = to.at;
-    }
-    let plain = |mut level: Level| {
-        level.pieces.iter_mut().for_each(|piece| piece.scale = Scale::Each(piece.scale.each()));
-        level
-    };
-    if plain(after) != plain(level) {
-        return refuse(format!("\"{name}\" cannot be placed in this text"));
-    }
-    Ok(edits)
 }
 
 /// `text` with `edits` made, which are in its order.
