@@ -1077,6 +1077,9 @@ below about 0.4 %):
 Which of the two keeps the freeze away was not separated. **Leave GFXOFF off until
 this code itself has had its full run** (kit next58): here it is compiled, not run.
 
+The driver has no suspend method. One added later must first hold GFX on
+(`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
+
 Before `gfxoff=1` can be the default (review, 2026-12-30):
 - several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
   over several cold boots, with crash recording on;
