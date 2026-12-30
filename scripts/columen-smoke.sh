@@ -345,7 +345,7 @@ check "no interrupt of a timer came before the count it was set for by more than
 # How late the kernel ended a wait or a budget at most (review finding
 # C-T-6): said in every run, and a number only where a processor ran it.
 check "the kernel says how late the latest end of a wait or a budget came" 1 \
-    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count$')"
+    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count, on core [0-9][0-9]*$')"
 ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | sed 's/^columen: TEST //')"
 # What the kernel did in its longest hold of the lock (review finding
 # C-T-11), and the most it zeroed for any one entry: the largest frame
