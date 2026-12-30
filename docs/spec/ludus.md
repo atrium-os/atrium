@@ -4172,7 +4172,8 @@ be scaled evenly; a list that makes no sense is refused with nothing changed.
 
 **Checks.** A chain of three let go sideways hangs straight down from its hook, to 3 cm in 3 m; a
 hinge stops at an eighth of a turn; a fall ends on the floor, still, and leaves nothing in the world; crossed parts
-with no weight do not move; twelve lists refused. In the yard the ball rolled over the ramp fells the walker,
+with no weight do not move; twelve lists refused; a limp rig taken down in
+any order (its entity, a body, the physics or the world first) leaves no body and does not panic. In the yard the ball rolled over the ramp fells the walker,
 and the action button stands it up where it was.
 
 **Left out.** Getting up is a jump to the next pose: no fade from the pose on the floor. No muscles: a

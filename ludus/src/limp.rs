@@ -450,6 +450,56 @@ mod tests {
         assert!(physics.world.bodies.get(own.0).unwrap().is_enabled());
     }
 
+    /// However a limp rig is taken down, nothing panics and no body stays.
+    #[test]
+    fn a_limp_rig_may_go_in_any_order() {
+        let skin = chain();
+        let ball = Bend::Ball(1.0);
+        let doll = Ragdoll { parts: vec![part(1, ball), part(2, ball), part(4, ball)], density: 1000.0, damping: 1.0 };
+        let fallen = || {
+            let (mut world, mut physics) = (World::new(), Physics::default());
+            let shape = index::Shape::Ball { centre: [0.; 3], radius: 1.0 };
+            let own = physics.add(index::Body::Dynamic, shape, &Transform::IDENTITY).unwrap();
+            let limp = doll.drop(&mut physics, (&skin, &resting(&skin)), &Transform::IDENTITY, Vec3::ZERO, Some(own)).unwrap();
+            let (piece, handles) = (limp.body(2).unwrap(), limp.pieces.iter().map(|p| p.body).collect::<Vec<_>>());
+            world.insert_resource(physics);
+            let figure = world.spawn(limp).id();
+            assert_eq!(world.resource::<Physics>().world.bodies.len(), 4);
+            (world, figure, own, piece, handles)
+        };
+        let left = |world: &World| world.resource::<Physics>().world.bodies.len();
+        // The entity despawned.
+        let (mut world, figure, ..) = fallen();
+        world.despawn(figure);
+        assert_eq!(left(&world), 1);
+        // One part and the figure's own body taken out before it, and
+        // another body put where they were: that one stays.
+        let (mut world, figure, own, piece, _) = fallen();
+        let mut physics = world.resource_mut::<Physics>();
+        assert!(physics.world.remove_body(piece.0).is_some() && physics.world.remove_body(own.0).is_some());
+        let later = physics.world.insert_body(RigidBodyBuilder::dynamic());
+        physics.world.step();
+        world.despawn(figure);
+        assert_eq!(left(&world), 1);
+        assert!(world.resource::<Physics>().world.bodies.get(later).is_some());
+        // A second fall in place of the first: the first's bodies go.
+        let (mut world, figure, _, _, first) = fallen();
+        let limp = doll
+            .drop(&mut world.resource_mut::<Physics>(), (&skin, &resting(&skin)), &Transform::IDENTITY, Vec3::ZERO, None)
+            .unwrap();
+        world.entity_mut(figure).insert(limp);
+        assert_eq!(left(&world), 4);
+        assert!(first.iter().all(|body| world.resource::<Physics>().world.bodies.get(body.0).is_none()));
+        // The physics gone first, and everything at once.
+        let (mut world, figure, ..) = fallen();
+        world.remove_resource::<Physics>();
+        world.despawn(figure);
+        let (mut world, ..) = fallen();
+        world.clear_all();
+        let (world, ..) = fallen();
+        drop(world);
+    }
+
     /// Two thighs in one another at the hips and a trunk above: nothing is
     /// thrown apart, so with no weight nothing moves.
     #[test]

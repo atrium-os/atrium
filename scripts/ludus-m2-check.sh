@@ -150,6 +150,7 @@ ran "a rig let go falls, bends no farther than its joints, hangs or lies at rest
     a_knee_bends_as_far_as_its_limit_and_no_farther
     a_fall_ends_on_the_floor_at_rest_and_leaves_with_its_component
     parts_that_start_inside_one_another_are_not_thrown_apart
+    a_limp_rig_may_go_in_any_order
     a_ragdoll_that_is_none_changes_nothing"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
     a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
