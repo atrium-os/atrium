@@ -1,0 +1,67 @@
+17:00:00.559 guest 2: mod-trail3.ko trail 3, base x 20: start
+17:00:27.473 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:00:27.478 guest 2: up; copying
+17:00:28.603 guest 2: reboot into the atrium kernel
+17:00:58.872 guest 2: trail path ok: @s 16485376 cpu2 load 3 0
+17:00:58.925 guest 2: the run
+17:02:48.232 guest 2: rc 0; REPORT mod-trail3.ko trail 3: 20 runs, landed 2, lost 18, bad 0
+17:02:48.242 guest 2: trail lines: smu> 80 psp> 320 doorbell 120 reads 80 
+17:02:55.411 down; iGPU driver: vfio-pci
+17:02:55.435 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:02:55.449 host healthy after guest 2
+17:02:55.454 guest 3: mod-trail3.ko trail 3, try2 x 20: start
+17:03:25.549 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:03:25.602 guest 3: up; copying
+17:03:25.880 guest 3: reboot into the atrium kernel
+17:03:52.270 guest 3: trail path ok: @s 13695935 cpu0 load 3 0
+17:03:52.274 guest 3: the run
+17:05:42.448 guest 3: rc 0; REPORT mod-trail3.ko trail 3: 20 runs, landed 3, lost 17, bad 0
+17:05:42.458 guest 3: trail lines: smu> 80 psp> 320 doorbell 120 reads 80 
+17:05:49.627 down; iGPU driver: vfio-pci
+17:05:49.651 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:05:49.665 host healthy after guest 3
+17:05:49.670 guest 4: mod-trail3.ko trail 3, try2d x 20: start
+17:06:16.198 iGPU at the start of guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:06:16.202 guest 4: up; copying
+17:06:16.960 guest 4: reboot into the atrium kernel
+17:06:43.348 guest 4: trail path ok: @s 13773689 cpu2 load 3 0
+17:06:43.352 guest 4: the run
+17:08:31.728 guest 4: rc 0; REPORT mod-trail3.ko trail 3: 20 runs, landed 3, lost 17, bad 0
+17:08:31.739 guest 4: trail lines: smu> 80 psp> 320 doorbell 120 reads 80 
+17:08:38.905 down; iGPU driver: vfio-pci
+17:08:38.929 iGPU after guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:08:38.944 host healthy after guest 4
+17:08:38.950 guest 5: mod-trail3.ko trail 3, base x 20: start
+17:09:08.586 iGPU at the start of guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:09:08.592 guest 5: up; copying
+17:09:09.517 guest 5: reboot into the atrium kernel
+17:09:35.877 guest 5: trail path ok: @s 14279598 cpu0 load 3 0
+17:09:35.883 guest 5: the run
+17:11:26.809 guest 5: rc 0; REPORT mod-trail3.ko trail 3: 20 runs, landed 2, lost 18, bad 0
+17:11:26.908 guest 5: trail lines: smu> 80 psp> 320 doorbell 120 reads 80 
+17:11:33.263 down; iGPU driver: vfio-pci
+17:11:33.277 iGPU after guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:11:33.291 host healthy after guest 5
+17:11:33.297 guest 6: mod-trail3.ko trail 3, try2 x 20: start
+17:12:01.884 iGPU at the start of guest 6: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:12:01.889 guest 6: up; copying
+17:12:02.725 guest 6: reboot into the atrium kernel
+17:12:29.135 guest 6: trail path ok: @s 13582926 cpu0 load 3 0
+17:12:29.139 guest 6: the run
+17:14:17.224 guest 6: rc 0; REPORT mod-trail3.ko trail 3: 20 runs, landed 3, lost 17, bad 0
+17:14:17.235 guest 6: trail lines: smu> 80 psp> 320 doorbell 120 reads 80 
+17:14:24.401 down; iGPU driver: vfio-pci
+17:14:24.417 iGPU after guest 6: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:14:24.432 host healthy after guest 6
+17:14:24.438 guest 7: mod-trail3.ko trail 1, try2 x 20: start
+17:14:53.604 iGPU at the start of guest 7: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:14:53.666 guest 7: up; copying
+17:14:53.928 guest 7: reboot into the atrium kernel
+17:15:20.315 guest 7: trail path ok: @s 13746554 cpu2 load 1 0
+17:15:20.319 guest 7: the run
+17:16:36.168 guest 7: rc 0; REPORT mod-trail3.ko trail 1: 20 runs, landed 18, lost 2, bad 0
+17:16:36.177 guest 7: trail lines: smu> 100 psp> 320 doorbell 140 
+17:16:43.349 down; iGPU driver: vfio-pci
+17:16:43.373 iGPU after guest 7: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:16:43.385 host healthy after guest 7
+17:16:43.389 all guests ran and the host did not freeze

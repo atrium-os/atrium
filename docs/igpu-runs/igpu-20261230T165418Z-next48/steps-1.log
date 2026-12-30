@@ -1,0 +1,9 @@
+16:55:19.117 guest 1: mod-trail3.ko trail 3, try2d x 20: start
+16:55:48.800 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:55:48.804 guest 1: up; copying
+16:55:49.633 guest 1: reboot into the atrium kernel
+16:56:18.100 guest 1: trail path ok: @s 15515385 cpu0 load 3 0
+16:56:18.106 guest 1: the run
+16:58:00.197 guest 1: rc 0; REPORT mod-trail3.ko trail 3: 20 runs, landed 6, lost 14, bad 0
+16:58:00.208 guest 1: trail lines: smu> 80 psp> 320 doorbell 120 reads 80 
+16:58:00.214 guest 1: the wait never ran: stopped
