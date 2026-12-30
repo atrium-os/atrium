@@ -13,6 +13,7 @@
 use std::any::Any;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bevy_ecs::prelude::Resource;
 use ludus_scene::index::Setting;
@@ -30,6 +31,9 @@ pub const MOST: usize = 32;
 const TITLE: &str = "title";
 /// The longest title that is shown, in characters.
 const LONGEST: usize = 28;
+/// How long after a level that did not open none is asked for: a game that
+/// asks in every step would have the system start one after the other.
+const PAUSE: Duration = Duration::from_secs(5);
 /// The largest scene index a game reads.
 const MAX_INDEX: u64 = 16 << 20;
 
@@ -47,13 +51,15 @@ pub struct Levels {
     open: usize,
     asked: Option<usize>,
     carried: Option<Box<dyn Any + Send + Sync>>,
+    /// When one did not open.
+    refused: Option<Instant>,
 }
 
 impl Default for Levels {
     /// The one level of a game that was opened by itself.
     fn default() -> Self {
         let one = One { name: String::new(), title: "Level 1".into(), dir: PathBuf::new() };
-        Self { all: vec![one], open: 0, asked: None, carried: None }
+        Self { all: vec![one], open: 0, asked: None, carried: None, refused: None }
     }
 }
 
@@ -138,9 +144,11 @@ impl Levels {
 
     /// Ask for level `to`, which may be the open one again. The game goes
     /// on as it is until that is ready, a second or so. False, and nothing
-    /// is asked, if there is none or one is asked for already.
+    /// is asked, if there is none, one is asked for already, or one did not
+    /// open a moment ago: then the game goes on in the level it is in.
     pub fn go(&mut self, to: usize) -> bool {
-        let may = self.asked.is_none() && to < self.all.len();
+        let rests = self.refused.is_some_and(|at| at.elapsed() < PAUSE);
+        let may = !rests && self.asked.is_none() && to < self.all.len();
         if may {
             self.asked = Some(to);
         }
@@ -173,7 +181,15 @@ impl Levels {
     }
     /// These levels for a game with level `at` open, and what was carried.
     pub fn at(self, at: usize) -> Self {
-        Self { open: at.min(self.all.len().saturating_sub(1)), asked: None, ..self }
+        Self { open: at.min(self.all.len().saturating_sub(1)), asked: None, refused: None, ..self }
+    }
+    /// The same for the next level's game, while this one stays.
+    pub(crate) fn next(&mut self, at: usize) -> Self {
+        Self { all: self.all.clone(), carried: self.carried.take(), ..Self::default() }.at(at)
+    }
+    /// The one asked for did not open.
+    pub(crate) fn refuse(&mut self) {
+        (self.asked, self.refused) = (None, Some(Instant::now()));
     }
 }
 
@@ -205,11 +221,18 @@ mod tests {
         assert!(levels.go(2) && !levels.go(1));
         levels.carry(7u32);
         let to = levels.asked().unwrap();
-        let mut levels = levels.at(to);
+        let mut old = levels;
+        let mut levels = old.next(to);
         assert_eq!((levels.name(), levels.title(), levels.after(), levels.asked()), ("3-top", "Level 3", None, None));
         assert_eq!(levels.dir(2), Some(&*dir.join("more/3-top")));
         // What was carried is taken once, by who knows what it is.
         assert_eq!((levels.carried::<String>(), levels.carried::<u32>(), levels.carried::<u32>()), (None, Some(7), None));
+
+        // It did not open: the old one stays, and may ask again in a while.
+        old.refuse();
+        assert_eq!((old.open(), old.asked(), old.go(2)), (0, None, false));
+        old.refused = Instant::now().checked_sub(PAUSE);
+        assert!(old.go(2));
 
         std::fs::write(dir.join("more/3-top/scene.ludus"), b"not a scene").unwrap();
         assert!(Levels::read(&dir).err().unwrap().contains("3-top/scene.ludus"));

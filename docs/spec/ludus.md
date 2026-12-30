@@ -4355,7 +4355,8 @@ right below the last one's place in the order and is uncovered when its first pi
 last level is let go and its worker ends. No frame is black, and the window, the keys and the sound device
 stay. For that moment two workers hold a scene each, so a game's two largest neighbours must fit its memory
 together. Nothing held is taken along: a key counts in the next level once it is pressed anew. If the next
-level does not open, the game ends with the reason, as it does when its first one does not.
+level does not open, the player reads so for six seconds and goes on in the one they are in; the reason is
+on the game's output, and for five seconds `go` asks for none.
 
 **The editor.** Artifex's Level view shows one level of the project; the arrows beside its name go to the
 one before and after. Its text, its picture, undo and Save are that level's file. A running game tells which

@@ -625,21 +625,24 @@ struct Stage {
 
 impl Stage {
     /// Make the level a game by `rules`, and wait until it can be seen.
+    /// `link` becomes the game's end of it, `live`, on the way, and one of
+    /// the two still has it if the level does not open.
     fn open(
         ready: Ready,
         z: u8,
         levels: Levels,
-        link: Option<Link>,
+        link: &mut Option<Link>,
+        live: &mut Option<Live>,
         rules: &mut impl FnMut(&mut Game) -> Result<(), String>,
-    ) -> Result<(Self, Option<Live>), String> {
+    ) -> Result<Self, String> {
         let mut game = Game::open(ready.granted.scene, &ready.index, Clock::Wall).map_err(|e| e.to_string())?;
         game.listen().map_err(|e| e.to_string())?;
         game.app.insert_resource(ready.clips);
         game.app.insert_resource(levels);
-        let live = link.map(|link| Live::over(link, &mut game));
+        *live = link.take().map(|link| Live::over(link, &mut game));
         rules(&mut game)?;
         game.settle()?;
-        Ok((Self { game, limend: ready.limend, embed: ready.granted.embed, z }, live))
+        Ok(Self { game, limend: ready.limend, embed: ready.granted.embed, z })
     }
 
     fn place(&mut self, window: &Window) -> Result<(), String> {
@@ -647,11 +650,11 @@ impl Stage {
     }
 
     /// Let go of the level. The one behind it shows from then on.
-    fn leave(mut self) -> Result<(), String> {
-        self.limend.detach(self.embed).map_err(|e| format!("limend: detach: {e:?}"))?;
+    fn leave(mut self) {
+        // What this can't say, the end of the connection does.
+        let _ = self.limend.detach(self.embed);
         // The worker is told to go already, and may be gone.
         let _ = self.game.quit();
-        Ok(())
     }
 }
 
@@ -662,19 +665,35 @@ struct Coming {
     ready: JoinHandle<Result<Ready, String>>,
 }
 
+/// How long the player reads that a level did not open.
+const SAID: Duration = Duration::from_secs(6);
+
+/// The level the player or the game asked for did not open. The one being
+/// played goes on, and this is what the player is told.
+fn refused(levels: &mut Levels, around: Option<&mut Around>, why: &str) -> String {
+    let title = levels.asked().map_or("The next level", |at| levels.title_of(at)).to_owned();
+    eprintln!("ludus: {title} did not open: {why}");
+    levels.refuse();
+    if let Some(around) = around {
+        around.waits = false;
+    }
+    format!("{title} did not open. The game goes on here.")
+}
+
 /// Play the levels in this program's bundle ([`levels::FIRST`]): open its
 /// window, have the system start the scene, build the level, let `rules` add
 /// the game's systems, which find its movements in [`Clips`], and run by the
 /// wall clock until the player closes the window. A system that asks for
 /// another level ([`Levels::go`]) has it opened in the same way behind the
-/// one on show, `rules` called for it, and the old one let go.
+/// one on show, `rules` called for it, and the old one let go. If it does not
+/// open, the player is told and the play goes on in the old one.
 pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<(), String>) -> Result<(), String> {
     if let Some(Button(none)) = settings.menu.as_ref().and_then(menu::unknown) {
         return Err(format!("the menu offers keys for button {none}, which no key is"));
     }
     let levels = Levels::read(&bundle().join(levels::FIRST))?;
     // Only in a dev build that an editor's Run started.
-    let link = Live::link();
+    let mut link = Live::link();
     // The editor that started a game follows its play: no title is in the
     // way, looking at the editor is no reason to pause, and every level can
     // be gone to.
@@ -691,14 +710,18 @@ pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<
     let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, over: true, at: None })?;
     let dir = levels.dir(first).ok_or("there is no first level")?;
     let ready = fetch(dir, window.token(), window.scene(), window.scene_rect(), u8::MAX)?;
-    let (mut stage, mut live) = Stage::open(ready, u8::MAX, levels.at(first), link, &mut rules)?;
+    let mut live = None;
+    let mut stage = Stage::open(ready, u8::MAX, levels.at(first), &mut link, &mut live, &mut rules)?;
     if let Some(around) = &mut around {
         around.front.opened(first);
     }
     let mut coming: Option<Coming> = None;
+    let mut said: Option<(String, Instant)> = None;
     window.reveal()?;
     let ticks = Clip::struck(660.0, 0.12);
     let mut open = false;
+    // The line was the engine's own, in the last frame.
+    let mut lined = false;
 
     let mut mixer = None;
     if settings.sound {
@@ -768,16 +791,18 @@ pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<
         let levels = stage.game.app.world().resource::<Levels>();
         let waited = around.as_ref().is_some_and(|around| around.waits);
         let next = if waited { levels.asked().map(|to| levels.title_of(to)) } else { None };
-        let now = next.unwrap_or(now);
+        said.take_if(|(_, at)| at.elapsed() > SAID);
+        let told = next.is_some() || said.is_some();
+        let now = next.or(said.as_ref().map(|(line, _)| line.as_str())).unwrap_or(now);
         let page = around.as_ref().and_then(|around| around.front.page(now));
         let opened = page.is_some();
         match page {
             Some(page) => window.page(page)?,
-            None if settings.line || waited => window.line(now)?,
-            None if open => window.line("")?,
+            None if settings.line || told => window.line(now)?,
+            None if open || lined => window.line("")?,
             None => (),
         }
-        open = opened;
+        (open, lined) = (opened, told);
         if let Some(live) = &mut live {
             live.tell(&mut stage.game);
         }
@@ -794,18 +819,31 @@ pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<
             coming = Some(Coming { at, z, ready: ready.map_err(|e| format!("the next level: {e}"))? });
         }
         if let Some(next) = coming.take_if(|next| next.ready.is_finished()) {
-            let ready = next.ready.join().map_err(|_| "opening the next level broke down")??;
-            let levels = stage.game.app.world_mut().remove_resource::<Levels>().unwrap_or_default().at(next.at);
-            let (mut new, its) = Stage::open(ready, next.z, levels, live.take().map(Live::into_link), &mut rules)?;
-            live = its;
-            // The window may have another size by now.
-            new.place(&window)?;
-            std::mem::replace(&mut stage, new).leave()?;
-            window.reveal()?;
-            player.goes_on();
-            if let Some(around) = &mut around {
-                around.goes_on(next.at);
+            let mut link = live.take().map(Live::into_link);
+            let opened = next.ready.join().unwrap_or_else(|_| Err("opening it broke down".into())).and_then(|ready| {
+                let levels = stage.game.app.world_mut().resource_mut::<Levels>().next(next.at);
+                let mut new = Stage::open(ready, next.z, levels, &mut link, &mut live, &mut rules)?;
+                // The window may have another size by now.
+                new.place(&window)?;
+                Ok(new)
+            });
+            match opened {
+                Ok(new) => {
+                    std::mem::replace(&mut stage, new).leave();
+                    player.goes_on();
+                    if let Some(around) = &mut around {
+                        around.goes_on(next.at);
+                    }
+                    said = None;
+                }
+                Err(why) => {
+                    let line = refused(&mut stage.game.app.world_mut().resource_mut::<Levels>(), around.as_mut(), &why);
+                    said = Some((line, Instant::now()));
+                    // The editor was told of the one that is not to be.
+                    live = live.take().map(Live::into_link).or(link).map(|link| Live::over(link, &mut stage.game));
+                }
             }
+            window.reveal()?;
         }
         // A frame that came late does not make the next ones hurry.
         due = (due + pace).max(Instant::now());
@@ -969,6 +1007,23 @@ mod tests {
             seat.look(2510, &Happened::default(), None);
             assert_eq!(seat.around.front.is_open(), minds);
         }
+    }
+
+    #[test]
+    fn a_level_that_does_not_open_leaves_the_one_that_is_played() {
+        let none = std::env::temp_dir().join("ludus-no-such-level");
+        let why = fetch(&none, [0; 16], (8, 8), [0.0; 4], 0).err().unwrap();
+        assert!(why.contains("scene.ludus"), "{why}");
+        let mut seat = Seat::new(true);
+        seat.around.front.go();
+        seat.around.waits = true;
+        assert!(seat.around.still());
+        let mut levels = Levels::default();
+        assert!(levels.go(0));
+        assert_eq!(refused(&mut levels, Some(&mut seat.around), &why), "Level 1 did not open. The game goes on here.");
+        assert!(!seat.around.still(), "the game goes on");
+        assert_eq!((levels.open(), levels.asked()), (0, None));
+        assert!(!levels.go(0), "not at once again");
     }
 
     #[test]

@@ -164,9 +164,9 @@ pub fn further(dir: &Path) -> Vec<String> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".toml").filter(plain)?.to_owned()))
-        .take(MOST)
         .collect();
     names.sort();
+    names.truncate(MOST);
     names
 }
 

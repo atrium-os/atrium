@@ -214,6 +214,7 @@ ran "a game's levels cook all or none, come in the order of their names, are cho
     levels_are_in_the_order_of_their_names_and_a_broken_one_is_said_at_once
     levels_the_player_came_to_can_be_gone_back_to_in_the_next_play_too
     a_level_the_player_chose_is_waited_for_and_begins_with_nothing_held
+    a_level_that_does_not_open_leaves_the_one_that_is_played
     further_levels_are_found_by_their_names_and_gone_through_in_order
     a_further_level_is_opened_changed_in_its_own_file_and_followed_while_it_is_played"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
