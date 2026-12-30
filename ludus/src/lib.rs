@@ -18,6 +18,7 @@
 
 pub mod anim;
 pub mod host;
+pub mod levels;
 pub mod live;
 pub mod menu;
 pub mod play;
@@ -34,13 +35,14 @@ pub mod walk;
 
 use std::collections::{BTreeSet, HashMap};
 
-use bevy_app::{App, FixedUpdate, PostUpdate};
+use bevy_app::{App, FixedLast, FixedUpdate, PostUpdate};
 use bevy_ecs::prelude::*;
 use bevy_math::{Mat3, Mat4, Quat, Vec2, Vec3};
 use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
+pub use levels::Levels;
 pub use limb::Stance;
 pub use limp::{Bend, Limp, Part, Ragdoll};
 pub use level::{finish_of, Lamps, Level, Shine, Textures};
@@ -64,7 +66,7 @@ pub mod prelude {
     pub use crate::menu::Controls;
     pub use crate::play::Headline;
     pub use crate::sound::Sounds;
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Levels, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -300,6 +302,8 @@ impl Button {
 #[derive(Resource, Default, Debug)]
 pub struct Input {
     held: BTreeSet<Button>,
+    /// Pressed since the last simulation step, let go since or not.
+    fresh: BTreeSet<Button>,
     stick: Vec2,
     pointer: Option<Vec2>,
     /// The pointer's buttons, as Fresco numbers them.
@@ -348,12 +352,24 @@ impl Input {
 
     pub fn press(&mut self, button: Button) {
         self.held.insert(button);
+        self.fresh.insert(button);
     }
     pub fn release(&mut self, button: Button) {
         self.held.remove(&button);
     }
+    /// Whether `button` is down. One that was pressed and let go between two
+    /// simulation steps is down for the next, so that no press is too quick
+    /// for a slow frame.
     pub fn held(&self, button: Button) -> bool {
-        self.held.contains(&button)
+        self.held.contains(&button) || self.fresh.contains(&button)
+    }
+    /// A step has met all that was pressed.
+    fn met(&mut self) {
+        self.fresh.clear();
+    }
+    /// Nothing that was let go is still to be met by a step.
+    fn forget(&mut self) {
+        self.fresh.retain(|button| self.held.contains(button));
     }
     /// Where a pad's stick is: x to the right, y down, no longer than one.
     pub fn set_stick(&mut self, stick: Vec2) {
@@ -671,10 +687,12 @@ impl Game {
         }
         app.init_resource::<Input>();
         app.init_resource::<play::Headline>();
+        app.init_resource::<Levels>();
         app.init_resource::<menu::Controls>();
         app.init_resource::<sound::Sounds>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
         app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
+        app.add_systems(FixedLast, |mut input: ResMut<Input>| input.met());
         app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, (walk::walk, physics::step).chain().in_set(Simulate::Physics));
         app.add_systems(FixedUpdate, (physics::settle, limp::settle, limb::stand).chain().in_set(Simulate::Settle));

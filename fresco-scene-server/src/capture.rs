@@ -140,6 +140,17 @@ pub fn layers(comp: &crate::window::Compositor) -> Vec<Layer> {
     comp.shown.iter().flatten().map(|l| Layer { id: u32::from(l.id), rect: l.rect, excluded: excluded(u32::from(l.id), &of) }).collect()
 }
 
+/// The window that says whether `id` may be in a picture: itself, or for a
+/// scene under its parent the parent, whose own picture it is a part of
+/// (`slot::kind::UNDER`). Grey over its place would hide the parent too.
+pub fn judged_as(comp: &crate::window::Compositor, id: u32) -> u32 {
+    let slot = u16::try_from(id).ok().and_then(|id| comp.windows.get(&id)).and_then(|w| w.slot);
+    match slot {
+        Some(s) if s.kind == fresco_protocol::slot::kind::UNDER => u32::from(s.parent),
+        _ => id,
+    }
+}
+
 /// Whether surface `id` is `root` or hangs from it (a pop-up or slot of
 /// it, at any depth). The walk is bounded; past the bound the answer is no,
 /// so a cycle leaves the surface out of the picture.
@@ -203,7 +214,8 @@ pub fn family(comp: &crate::window::Compositor, root: u32) -> Family {
     let of = |id: u32| -> Option<Member> {
         let w = comp.windows.get(&u16::try_from(id).ok()?)?;
         let parent = w.popup.map(|p| p.parent).or(w.slot.map(|s| s.parent));
-        Some(Member { parent: parent.map(u32::from), owner: (w.owner as u32, w.owner_uid) })
+        let owner = comp.windows.get(&u16::try_from(judged_as(comp, id)).ok()?)?;
+        Some(Member { parent: parent.map(u32::from), owner: (owner.owner as u32, owner.owner_uid) })
     };
     family_of(root, comp.windows.keys().map(|&k| u32::from(k)), &of)
 }
@@ -508,6 +520,31 @@ mod tests {
             _ => None,
         };
         assert_eq!(family_of(2, [2, 3].into_iter(), &of0).foreign, [3].into());
+    }
+
+    #[test]
+    fn a_scene_under_a_window_is_in_its_picture_and_a_slot_over_it_is_not() {
+        use fresco_protocol::slot::kind;
+        let mut c = crate::window::Compositor::new();
+        let game = c.create(1, (800, 600));
+        let [scene, picker] = [2, 3].map(|owner| {
+            let w = c.create(owner, (10, 10));
+            c.hide(w);
+            w
+        });
+        for (w, uid) in [(game, 50010), (scene, 50011), (picker, 65022)] {
+            c.windows.get_mut(&w).unwrap().owner_uid = uid;
+        }
+        let r = Some([0.0, 0.0, 800.0, 600.0]);
+        c.bind_slot(scene, game, kind::UNDER, r, 0).unwrap();
+        c.bind_slot(picker, game, kind::PLAIN, r, 0).unwrap();
+        let [game, scene, picker] = [game, scene, picker].map(u32::from);
+        let f = family(&c, game);
+        assert_eq!((f.keep, f.foreign), ([game, scene].into(), [picker].into()));
+        assert_eq!([game, scene, picker, 999].map(|id| judged_as(&c, id)), [game, game, picker, 999]);
+        // As a plain slot it is another client's picture.
+        c.bind_slot(scene as u16, game as u16, kind::PLAIN, r, 0).unwrap();
+        assert_eq!(family(&c, game).foreign, [scene, picker].into());
     }
 
     #[test]

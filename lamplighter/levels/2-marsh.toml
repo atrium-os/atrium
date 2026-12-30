@@ -1,0 +1,688 @@
+# The second island: a marsh in green light, crossed on planks that have
+# rotted. One that is stood on gives way, and comes up again after a while.
+# The names, and what the rules read, are as in level.toml.
+format = 1
+sky = [0.15, 0.2, 0.19]
+
+[view]
+at = [0, 4.4, 10.5]
+look_at = [0, 0.8, 0]
+field_of_view = 45
+
+[sun]
+from = [0.8, 0.5, -0.2]
+irradiance = [1.7, 1.75, 1.05]
+
+[values]
+title = "The marsh"
+walk = 4.0
+jump = 5.0
+deep = -1.2
+hurts = 2.0
+lies = 1.6
+boulders = 2.6
+reach = 1.5
+# How long a rotten plank holds under the lamplighter, and how long it is
+# gone, in seconds.
+holds = 0.8
+gone = 2.5
+
+[[piece]]
+name = "lamplighter"
+file = "art/figure.gltf"
+node = "figure"
+at = [0, 0, 3]
+turn = [0, 180, 0]
+body = "none"
+
+[[piece]]
+name = "sea"
+file = "art/pieces.gltf"
+node = "sea"
+at = [0, -0.8, -32]
+body = "none"
+
+[[piece]]
+name = "seabed"
+file = "art/pieces.gltf"
+node = "isle"
+at = [0, -5, -32]
+scale = [18, 1, 18]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "isle-start"
+file = "art/pieces.gltf"
+node = "isle-wide"
+at = [0, 0, 0]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "lantern-1"
+file = "art/pieces.gltf"
+node = "lantern"
+at = [-3.2, 0, -2.6]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "flame-1"
+file = "art/pieces.gltf"
+node = "flame"
+at = [-3.2, 1.64, -2.6]
+body = "none"
+
+[[piece]]
+name = "rotten-1"
+file = "art/pieces.gltf"
+node = "rotten"
+at = [0, 0, -8.1]
+turn = [0, 90, 0]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "rotten-2"
+file = "art/pieces.gltf"
+node = "rotten"
+at = [0, 0, -12.3]
+turn = [0, 90, 0]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "isle-first"
+file = "art/pieces.gltf"
+node = "isle-small"
+at = [0, 0, -18.4]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "lantern-2"
+file = "art/pieces.gltf"
+node = "lantern"
+at = [2.6, 0, -19]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "flame-2"
+file = "art/pieces.gltf"
+node = "flame"
+at = [2.6, 1.64, -19]
+body = "none"
+
+[[piece]]
+name = "stone-1"
+file = "art/pieces.gltf"
+node = "stone"
+at = [-2, 0, -24.6]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "stone-2"
+file = "art/pieces.gltf"
+node = "stone"
+at = [0.6, 0.2, -27.4]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "stone-3"
+file = "art/pieces.gltf"
+node = "stone"
+at = [-1.4, 0.3, -30.4]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "isle-middle"
+file = "art/pieces.gltf"
+node = "isle-small"
+at = [0, 0.4, -36.2]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "lantern-3"
+file = "art/pieces.gltf"
+node = "lantern"
+at = [-2.6, 0.4, -36.4]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "flame-3"
+file = "art/pieces.gltf"
+node = "flame"
+at = [-2.6, 2.04, -36.4]
+body = "none"
+
+[[piece]]
+name = "rotten-3"
+file = "art/pieces.gltf"
+node = "rotten"
+at = [6.1, 0.4, -36.2]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "islet"
+file = "art/pieces.gltf"
+node = "stone"
+at = [9.6, 0.4, -36.2]
+scale = [1.3, 1.2, 1.3]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "lantern-4"
+file = "art/pieces.gltf"
+node = "lantern"
+at = [10.2, 0.4, -36.8]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "flame-4"
+file = "art/pieces.gltf"
+node = "flame"
+at = [10.2, 2.04, -36.8]
+body = "none"
+
+[[piece]]
+name = "rotten-4"
+file = "art/pieces.gltf"
+node = "rotten"
+at = [0, 0.4, -42.3]
+turn = [0, 90, 0]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "rotten-5"
+file = "art/pieces.gltf"
+node = "rotten"
+at = [0.4, 0.4, -47.6]
+turn = [0, 90, 0]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "rotten-6"
+file = "art/pieces.gltf"
+node = "rotten"
+at = [0, 0.4, -52.9]
+turn = [0, 90, 0]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "isle-end"
+file = "art/pieces.gltf"
+node = "isle"
+at = [0, 0.4, -60]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "lantern-5"
+file = "art/pieces.gltf"
+node = "lantern"
+at = [-3, 0.4, -57.6]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "flame-5"
+file = "art/pieces.gltf"
+node = "flame"
+at = [-3, 2.04, -57.6]
+body = "none"
+
+[[piece]]
+name = "lantern-6"
+file = "art/pieces.gltf"
+node = "lantern"
+at = [3, 0.4, -59.4]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "flame-6"
+file = "art/pieces.gltf"
+node = "flame"
+at = [3, 2.04, -59.4]
+body = "none"
+
+[[piece]]
+name = "pillar-left"
+file = "art/pieces.gltf"
+node = "pillar"
+at = [-1.4, 0.4, -62]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "pillar-right"
+file = "art/pieces.gltf"
+node = "pillar"
+at = [1.4, 0.4, -62]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "lintel"
+file = "art/pieces.gltf"
+node = "lintel"
+at = [0, 3.2, -62]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "bars"
+file = "art/pieces.gltf"
+node = "bars"
+at = [0, 0.4, -62]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "gate-wall-1"
+file = "art/pieces.gltf"
+node = "wall"
+at = [2.9, 0.4, -62]
+scale = [1, 1, 1]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "gate-wall-2"
+file = "art/pieces.gltf"
+node = "wall"
+at = [4.5, 0.4, -62]
+scale = [0.4, 1, 1]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "gate-wall-3"
+file = "art/pieces.gltf"
+node = "wall"
+at = [-2.9, 0.4, -62]
+scale = [1, 1, 1]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "gate-wall-4"
+file = "art/pieces.gltf"
+node = "wall"
+at = [-4.5, 0.4, -62]
+scale = [0.4, 1, 1]
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "trunk-1"
+file = "art/pieces.gltf"
+node = "trunk"
+at = [4.8, 0, 1.6]
+scale = 1.2
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "crown-1"
+file = "art/pieces.gltf"
+node = "crown"
+at = [4.8, 0, 1.6]
+turn = [0, 10, 0]
+scale = 1.2
+body = "none"
+
+[[piece]]
+name = "trunk-2"
+file = "art/pieces.gltf"
+node = "trunk"
+at = [-5.4, 0, 2.6]
+scale = 0.9
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "crown-2"
+file = "art/pieces.gltf"
+node = "crown"
+at = [-5.4, 0, 2.6]
+turn = [0, 80, 0]
+scale = 0.9
+body = "none"
+
+[[piece]]
+name = "trunk-3"
+file = "art/pieces.gltf"
+node = "trunk"
+at = [-2.8, 0, -20.8]
+scale = 1.1
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "crown-3"
+file = "art/pieces.gltf"
+node = "crown"
+at = [-2.8, 0, -20.8]
+turn = [0, 150, 0]
+scale = 1.1
+body = "none"
+
+[[piece]]
+name = "trunk-4"
+file = "art/pieces.gltf"
+node = "trunk"
+at = [2.8, 0.4, -38.8]
+scale = 1
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "crown-4"
+file = "art/pieces.gltf"
+node = "crown"
+at = [2.8, 0.4, -38.8]
+turn = [0, 220, 0]
+scale = 1
+body = "none"
+
+[[piece]]
+name = "trunk-5"
+file = "art/pieces.gltf"
+node = "trunk"
+at = [-3.8, 0.4, -63.6]
+scale = 1.1
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "crown-5"
+file = "art/pieces.gltf"
+node = "crown"
+at = [-3.8, 0.4, -63.6]
+turn = [0, 300, 0]
+scale = 1.1
+body = "none"
+
+[[piece]]
+name = "trunk-6"
+file = "art/pieces.gltf"
+node = "trunk"
+at = [3.6, 0.4, -63.8]
+scale = 0.9
+body = "fixed"
+shape = "box"
+
+[[piece]]
+name = "crown-6"
+file = "art/pieces.gltf"
+node = "crown"
+at = [3.6, 0.4, -63.8]
+turn = [0, 30, 0]
+scale = 0.9
+body = "none"
+
+[[piece]]
+name = "reeds-1"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-5.9, -0.5, -7.4]
+turn = [0, 0, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-2"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [3.4, -0.6, -8.2]
+turn = [0, 71, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-3"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-2.6, -0.7, -10.6]
+turn = [0, 142, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-4"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [2.4, -0.6, -13.2]
+turn = [0, 213, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-5"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-5.2, -0.6, -17]
+turn = [0, 284, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-6"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [5, -0.6, -20.4]
+turn = [0, 355, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-7"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [3.6, -0.6, -25.2]
+turn = [0, 66, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-8"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-4.6, -0.6, -27.6]
+turn = [0, 137, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-9"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [3.8, -0.6, -30.6]
+turn = [0, 208, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-10"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-5.4, -0.6, -34]
+turn = [0, 279, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-11"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [5.2, -0.6, -33]
+turn = [0, 350, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-12"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [7.4, -0.6, -39.4]
+turn = [0, 61, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-13"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-2.6, -0.6, -43.4]
+turn = [0, 132, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-14"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [3.4, -0.6, -45.6]
+turn = [0, 203, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-15"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-2.4, -0.6, -49.8]
+turn = [0, 274, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-16"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [3.2, -0.6, -53.6]
+turn = [0, 345, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-17"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [-6, -0.6, -58]
+turn = [0, 56, 0]
+body = "none"
+
+[[piece]]
+name = "reeds-18"
+file = "art/pieces.gltf"
+node = "reeds"
+at = [6.2, -0.6, -61]
+turn = [0, 127, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-1"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [2, 0, 1.4]
+turn = [0, 0, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-2"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [-2.6, 0, 4.2]
+turn = [0, 71, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-3"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [4.2, 0, -3.6]
+turn = [0, 142, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-4"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [-1.8, 0, -16.4]
+turn = [0, 213, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-5"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [2.2, 0, -21.4]
+turn = [0, 284, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-6"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [1.8, 0.4, -34]
+turn = [0, 355, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-7"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [-1.6, 0.4, -39]
+turn = [0, 66, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-8"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [1.6, 0.4, -56.6]
+turn = [0, 137, 0]
+body = "none"
+
+[[piece]]
+name = "tuft-9"
+file = "art/pieces.gltf"
+node = "tuft"
+at = [-1.4, 0.4, -59.4]
+turn = [0, 208, 0]
+body = "none"
+
+[[light]]
+name = "lamp-1"
+at = [-3.2, 1.75, -2.6]
+power = [420, 230, 90]
+range = 9
+
+[[light]]
+name = "lamp-2"
+at = [2.6, 1.75, -19]
+power = [420, 230, 90]
+range = 9
+
+[[light]]
+name = "lamp-3"
+at = [-2.6, 2.15, -36.4]
+power = [420, 230, 90]
+range = 9
+
+[[light]]
+name = "lamp-4"
+at = [10.2, 2.15, -36.8]
+power = [420, 230, 90]
+range = 9
+
+[[light]]
+name = "lamp-5"
+at = [-3, 2.15, -57.6]
+power = [420, 230, 90]
+range = 9
+
+[[light]]
+name = "lamp-6"
+at = [3, 2.15, -59.4]
+power = [420, 230, 90]
+range = 9

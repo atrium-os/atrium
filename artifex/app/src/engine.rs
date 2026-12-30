@@ -122,7 +122,7 @@ pub struct Engine {
     level_shown: Option<u64>,
     /// What the last cook that was shown told of the pieces' materials, and
     /// of which project.
-    level_surfaces: (String, crate::properties::Cooked),
+    level_surfaces: (String, String, crate::properties::Cooked),
     /// The pieces of the level last asked to be shown.
     level_pieces: Vec<ludus_level::Piece>,
     level_asked: u64,
@@ -484,6 +484,7 @@ impl Engine {
                 }
             }
             Act::LevelReload => self.cook_level(s),
+            Act::LevelOpen(at) => self.open_level(&at, s),
             Act::LevelChoose(name) => {
                 self.choose_level(name, s);
             }
@@ -536,7 +537,7 @@ impl Engine {
             Act::LevelLine(name) => {
                 let line = s.level.as_ref().and_then(|v| v.things.iter().find(|t| t.name == name)).map(|t| t.line);
                 if let Some(line) = line {
-                    let rel = level_rel(&s.project);
+                    let rel = level_rel(&s.project, s.level.as_ref().map_or("", |v| v.at.as_str()));
                     self.open(&rel, s);
                     if self.active.and_then(|i| self.docs.get(i)).is_some_and(|d| d.rel == rel) {
                         self.goto(line, Some(0), None);
@@ -998,10 +999,31 @@ impl Engine {
         }
     }
 
+    /// Show another of the project's levels.
+    fn open_level(&mut self, at: &str, s: &mut State) {
+        let Some(v) = s.level.as_mut().filter(|v| v.at != at && (at.is_empty() || v.further.iter().any(|name| name == at))) else { return };
+        // A cook that runs is of all of them.
+        *v = crate::level::LevelView {
+            project: std::mem::take(&mut v.project),
+            at: at.to_string(),
+            further: std::mem::take(&mut v.further),
+            tool: v.tool,
+            cooking: v.cooking,
+            ..Default::default()
+        };
+        if self.level_shown.take().is_some() {
+            self.tell_level(crate::level::Tell::Close);
+        }
+        self.tell_level(crate::level::Tell::Choose(None));
+        self.cook_level(s);
+    }
+
     /// Read the project's level for the list, and have the workspace cook it
     /// for the picture.
     fn cook_level(&mut self, s: &mut State) {
+        let dir = self.project_dir(s);
         let Some(v) = s.level.as_mut() else { return };
+        v.further = crate::level::further(&dir);
         self.list_level(v);
         if v.cooking || v.error.is_some() {
             return;
@@ -1016,9 +1038,9 @@ impl Engine {
         }
     }
 
-    /// Where among the open files the project's `level.toml` is.
-    fn level_doc(&self, project: &str) -> Option<usize> {
-        let rel = level_rel(project);
+    /// Where among the open files the project's level `at` is.
+    fn level_doc(&self, project: &str, at: &str) -> Option<usize> {
+        let rel = level_rel(project, at);
         self.docs.iter().position(|d| d.rel == rel)
     }
 
@@ -1129,16 +1151,16 @@ impl Engine {
     /// Make these edits of the level's text, and arrange the picture as it
     /// then says. An error is one of the text; nothing is changed then.
     fn edit_level(&mut self, edits: impl FnOnce(&str) -> Result<Vec<ludus_level::Edit>, ludus_level::Error>, s: &mut State) -> Result<(), String> {
-        let Some(project) = s.level.as_ref().map(|v| v.project.clone()) else { return Ok(()) };
-        if self.level_doc(&project).is_none() {
+        let Some((project, at)) = s.level.as_ref().map(|v| (v.project.clone(), v.at.clone())) else { return Ok(()) };
+        if self.level_doc(&project, &at).is_none() {
             let back = self.active;
-            self.open(&level_rel(&project), s);
+            self.open(&level_rel(&project, &at), s);
             if back.is_some() {
                 self.active = back;
             }
             self.sync_tabs(s);
         }
-        let Some(i) = self.level_doc(&project) else {
+        let Some(i) = self.level_doc(&project, &at) else {
             // Why is said by what didn't open it.
             self.arrange_level(s);
             return Ok(());
@@ -1164,7 +1186,7 @@ impl Engine {
 
     /// Undo or redo a change of the open `level.toml`.
     fn step_level(&mut self, redo: bool, s: &mut State) {
-        let Some(i) = s.level.as_ref().and_then(|v| self.level_doc(&v.project)) else { return };
+        let Some(i) = s.level.as_ref().and_then(|v| self.level_doc(&v.project, &v.at)) else { return };
         let mut b = self.docs[i].cells.buffer.get_cloned();
         if if redo { b.redo() } else { b.undo() } {
             self.changed(i, b);
@@ -1173,7 +1195,7 @@ impl Engine {
     }
 
     fn save_level(&mut self, s: &mut State) {
-        if let Some(i) = s.level.as_ref().and_then(|v| self.level_doc(&v.project)) {
+        if let Some(i) = s.level.as_ref().and_then(|v| self.level_doc(&v.project, &v.at)) {
             self.over(i);
             self.save_doc(i, s);
         }
@@ -1208,13 +1230,13 @@ impl Engine {
     /// level it says. One that can't be read leaves the last list and says
     /// why.
     fn list_level(&mut self, v: &mut crate::level::LevelView) -> Option<ludus_level::Level> {
-        if let Some(i) = self.level_doc(&v.project) {
+        if let Some(i) = self.level_doc(&v.project, &v.at) {
             self.follow(i);
         }
-        let open = self.level_doc(&v.project).map(|i| self.docs[i].cells.buffer.get_cloned());
+        let open = self.level_doc(&v.project, &v.at).map(|i| self.docs[i].cells.buffer.get_cloned());
         v.unsaved = open.as_ref().is_some_and(|b| b.is_dirty());
-        let text = open.map_or_else(|| crate::level::saved(&self.root, &v.project), |b| Ok(b.to_string()));
-        match text.and_then(|text| crate::level::read(&text)) {
+        let text = open.map_or_else(|| crate::level::saved(&self.root, &v.project, &v.at), |b| Ok(b.to_string()));
+        match text.and_then(|text| crate::level::read(&v.at, &text)) {
             Ok((level, things)) => {
                 v.things = things;
                 v.error = None;
@@ -1224,7 +1246,7 @@ impl Engine {
                 }
                 let told = &self.level_surfaces;
                 let none = crate::properties::Cooked::default();
-                let told = if told.0 == v.project { &told.1 } else { &none };
+                let told = if (&told.0, &told.1) == (&v.project, &v.at) { &told.2 } else { &none };
                 v.panel = crate::properties::entries(&level, v.chosen.as_deref(), told);
                 Some(level)
             }
@@ -1248,7 +1270,7 @@ impl Engine {
         }
         // Read again: the file may have changed since the cook was asked for.
         // What was cooked is the file as it is saved.
-        let level = match crate::level::saved(&self.root, project).and_then(|text| crate::level::read(&text)) {
+        let level = match crate::level::saved(&self.root, project, &v.at).and_then(|text| crate::level::read(&v.at, &text)) {
             Ok((level, _)) => level,
             Err(e) => {
                 v.error = Some(e);
@@ -1266,7 +1288,7 @@ impl Engine {
         v.picture = crate::level::Picture::Starting;
         self.level_asked += 1;
         self.level_shown = Some(self.level_asked);
-        let of = crate::level::Project { work: self.root.clone(), folder: project.to_string() };
+        let of = crate::level::Project { work: self.root.clone(), folder: project.to_string(), level: v.at.clone() };
         let ahead = now.filter(|now| *now != level);
         self.level_pieces.clone_from(&level.pieces);
         self.tell_level(crate::level::Tell::Show { id: self.level_asked, of, level: Box::new(level) });
@@ -1297,7 +1319,7 @@ impl Engine {
             match told.told {
                 Told::Shown(surfaces) => {
                     v.picture = Picture::Shown;
-                    self.level_surfaces = (v.project.clone(), crate::properties::Cooked::new(surfaces, self.level_pieces.clone()));
+                    self.level_surfaces = (v.project.clone(), v.at.clone(), crate::properties::Cooked::new(surfaces, self.level_pieces.clone()));
                     self.list_level(v);
                     if v.game == Some(true) {
                         self.follow_game(true);
@@ -1550,7 +1572,7 @@ impl Engine {
                 s.view = Main::Code;
             }
         } else if s.level.as_ref().is_none_or(|v| v.project != p) {
-            s.level = Some(crate::level::LevelView { project: p.to_string(), ..Default::default() });
+            s.level = Some(crate::level::LevelView { project: p.to_string(), further: crate::level::further(&dir), ..Default::default() });
             if s.view == Main::Level {
                 self.cook_level(s);
             }
@@ -2345,14 +2367,14 @@ impl Engine {
     /// that was changed: in the panel, by typing or by undoing. A text that
     /// is no level at the moment changes nothing.
     fn give_live(&mut self, s: &mut State) {
-        let project = self.live.as_ref().map(|live| live.project.clone());
+        let playing = self.live.as_ref().map(|live| (live.project.clone(), live.level.clone()));
         if let Some(v) = s.level.as_mut() {
-            let game = self.live.as_ref().filter(|live| live.project == v.project.trim_matches('/')).map(|live| live.follows);
+            let game = self.live.as_ref().filter(|live| live.project == v.project.trim_matches('/') && live.level == v.at).map(|live| live.follows);
             if v.game != game {
                 v.game = game;
             }
         }
-        let Some(i) = project.and_then(|project| self.level_doc(&project)) else { return };
+        let Some((i, at)) = playing.and_then(|(project, at)| Some((self.level_doc(&project, &at)?, at))) else { return };
         let Some(buffer) = self.docs.get(i).map(|d| &d.cells.buffer) else { return };
         let (Some(live), Some(c)) = (&mut self.live, &mut self.inspector) else { return };
         let version = buffer.read(|b| b.version());
@@ -2360,7 +2382,7 @@ impl Engine {
             return;
         }
         live.read = Some(version);
-        if let Ok((level, _)) = crate::level::read(&buffer.read(|b| b.to_string())) {
+        if let Ok((level, _)) = crate::level::read(&at, &buffer.read(|b| b.to_string())) {
             for (name, value) in live.give(&level) {
                 c.send(&pergola::inspect::Ask::Value { name, value });
             }
@@ -2438,11 +2460,13 @@ impl Engine {
                     want_tree = true;
                 }
                 Tell::Changed => self.inspect_stale = true,
-                Tell::Game { values, things } => {
+                Tell::Game { level, values, things } => {
                     // It has no tree for the inspector's own view.
                     v.answers = false;
                     want_tree = false;
-                    self.live = crate::live::Live::new(&v.project, values, things);
+                    // Another level of the same game takes the last one's place.
+                    self.end_live();
+                    self.live = crate::live::Live::new(&v.project, level, values, things);
                     if self.live.is_none() {
                         s.output.push_str("[The game says it has more than a level can hold; it is not followed]\n");
                     }
@@ -3689,9 +3713,10 @@ impl Engine {
     }
 }
 
-/// `level.toml` of a project, in work.
-fn level_rel(project: &str) -> String {
-    if project.is_empty() { crate::level::SOURCE.into() } else { format!("{project}/{}", crate::level::SOURCE) }
+/// The file of the level `at` of a project, in work.
+fn level_rel(project: &str, at: &str) -> String {
+    let file = crate::level::file(at);
+    if project.is_empty() { file } else { format!("{project}/{file}") }
 }
 
 fn placeholder() -> Doc {
@@ -4013,7 +4038,7 @@ mod tests {
             Some((says, Show::Typed { value, .. })) => Some((says, value)),
             _ => None,
         };
-        let now = |e: &Engine| e.docs[e.level_doc("game").unwrap()].cells.buffer.get_cloned().to_string();
+        let now = |e: &Engine| e.docs[e.level_doc("game", "").unwrap()].cells.buffer.get_cloned().to_string();
         // A material is known once its cook is shown.
         e.act(Act::LevelChoose(Some("crate".into())), &mut s);
         let rough = piece(&["materials", "red", "roughness"]);
@@ -4080,7 +4105,7 @@ mod tests {
         e.act(Act::LevelUndo, &mut s);
         assert_eq!(now(&e), third);
         // A text that is no level has no panel, and gets it back.
-        let doc = e.docs[e.level_doc("game").unwrap()].cells.buffer.clone();
+        let doc = e.docs[e.level_doc("game", "").unwrap()].cells.buffer.clone();
         doc.set(CodeBuffer::new("format = 9"));
         e.act(Act::LevelChoose(Some("lamp".into())), &mut s);
         assert!(s.level.as_ref().unwrap().panel.is_empty());
@@ -4127,7 +4152,7 @@ mod tests {
         };
         let says = |game: &mut std::os::unix::net::UnixStream, tell: Tell| game.write_all(&encode(&tell).unwrap()).unwrap();
         says(&mut game, Tell::Hello { pid: 1 });
-        says(&mut game, Tell::Game { values: vec![("push".into(), Value::Number(2.0)), ("wind".into(), Value::Number(1.0))], things: vec!["ball".into()] });
+        says(&mut game, Tell::Game { level: String::new(), values: vec![("push".into(), Value::Number(2.0)), ("wind".into(), Value::Number(1.0))], things: vec!["ball".into()] });
         e.tick(&mut s);
         assert_eq!(s.level.as_ref().unwrap().game, Some(false));
         assert!(!crate::ui::strip(&s).iter().any(|v| v.0 == "Inspect"), "a game has no tree to inspect");
@@ -4145,7 +4170,7 @@ mod tests {
         e.act(Act::LevelUndo, &mut s);
         e.tick(&mut s);
         assert_eq!(asked(&mut game), [push(2.0)]);
-        let doc = e.docs[e.level_doc("game").unwrap()].cells.buffer.clone();
+        let doc = e.docs[e.level_doc("game", "").unwrap()].cells.buffer.clone();
         let text = doc.get_cloned().to_string();
         for (text, want) in [(text.replace("push = 2", "push = "), vec![]), (text.replace("push = 2", "push = 7"), vec![push(7.0)])] {
             let mut b = doc.get_cloned();
@@ -4182,6 +4207,76 @@ mod tests {
         assert!(matches!(tells.try_recv(), Ok(Say::Follow(None))));
         e.tick(&mut s);
         assert_eq!(s.level.as_ref().unwrap().game, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_further_level_is_opened_changed_in_its_own_file_and_followed_while_it_is_played() {
+        use crate::level::{Answer, Link, Picture, Tell as Say, Told};
+        use pergola::inspect::{encode, Tell, Value};
+        use std::io::Write;
+        let (d, mut e, mut s) = setup("further");
+        let p = d.join("proj/game");
+        std::fs::create_dir_all(p.join("levels")).unwrap();
+        std::fs::write(p.join("atrium.toml"), "[app]\nid = \"dev.game\"\nname = \"Game\"\nversion = \"0.1.0\"\nentry = \"bin/game\"\n").unwrap();
+        let first = "format = 1\n\n[[piece]]\nname = \"ball\"\nfile = \"a.glb\"\n";
+        let second = "format = 1\n\n[[piece]]\nname = \"crate\"\nfile = \"a.glb\"\n\n[values]\npush = 2\n";
+        std::fs::write(p.join("level.toml"), first).unwrap();
+        std::fs::write(p.join("levels/2-b.toml"), second).unwrap();
+        e.act(Act::Use("proj".into()), &mut s);
+        e.wait_jobs(&mut s);
+        e.set_project("game", &mut s);
+        let (tell, tells) = std::sync::mpsc::channel();
+        let (answer, told) = std::sync::mpsc::channel();
+        e.set_level_link(Link { tell, told });
+        e.act(Act::View(Main::Level), &mut s);
+        e.wait_jobs(&mut s);
+        e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
+        let Ok(Say::Show { id: before, of, .. }) = tells.try_recv() else { panic!() };
+        assert_eq!(of.level, "");
+
+        // Another one: the picture of the last is ended and not heard of
+        // again, and it is the file of this one that is read and changed.
+        e.act(Act::LevelOpen("none".into()), &mut s);
+        assert_eq!(s.level.as_ref().unwrap().at, "", "there is no such level");
+        e.act(Act::LevelOpen("2-b".into()), &mut s);
+        assert!(matches!(tells.try_recv(), Ok(Say::Close)));
+        e.wait_jobs(&mut s);
+        e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
+        let shows = tells.try_iter().find_map(|tell| match tell { Say::Show { id, of, level } => Some((id, of.level, level.pieces[0].name.clone())), _ => None });
+        let (id, at, piece) = shows.unwrap();
+        assert_eq!((at.as_str(), piece.as_str()), ("2-b", "crate"));
+        answer.send(Answer { id: before, told: Told::Shown(Default::default()) }).unwrap();
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().picture, Picture::Starting);
+        answer.send(Answer { id, told: Told::Shown(Default::default()) }).unwrap();
+        e.tick(&mut s);
+        let v = s.level.clone().unwrap();
+        assert_eq!((v.picture.clone(), v.things.len(), v.things[0].name.as_str(), v.beside()), (Picture::Shown, 1, "crate", [Some(""), None]));
+        e.act(Act::LevelEdit(crate::properties::Key { of: crate::properties::Of::Values, path: vec!["push".into()] }), &mut s);
+        e.act(Act::LevelEnter("3.5".into()), &mut s);
+        e.act(Act::LevelSave, &mut s);
+        let disk = |name: &str| std::fs::read_to_string(p.join(name)).unwrap();
+        assert_eq!((disk("level.toml").as_str(), disk("levels/2-b.toml")), (first, second.replace("push = 2", "push = 3.5")));
+
+        // A game is on the first one, which isn't this; then it goes on.
+        let (ours, mut game) = std::os::unix::net::UnixStream::pair().unwrap();
+        e.attach_inspector("dev.p.proj.game", "game", ours.into(), &mut s);
+        let mut plays = |level: &str| game.write_all(&encode(&Tell::Game { level: level.into(), values: vec![("push".into(), Value::Number(2.0))], things: vec![] }).unwrap()).unwrap();
+        plays("");
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, None);
+        plays("2-b");
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, Some(false));
+        e.act(Act::LevelFollow, &mut s);
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, Some(true));
+        while tells.try_recv().is_ok() {}
+        plays("");
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, None);
+        assert!(matches!(tells.try_recv(), Ok(Say::Follow(None))), "and the picture is the level's own again");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -4262,12 +4357,12 @@ mod tests {
         s.view = Main::Level;
         e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
         assert!(matches!(tells.try_recv(), Ok(Tell::Show { id: 3, .. })));
-        let i = e.level_doc("game").unwrap();
+        let i = e.level_doc("game", "").unwrap();
         e.close(i, &mut s);
         let to = Placing { at: [1.25, 0.0, -2.0], turn: [0.0, 45.0, 0.0], scale: [1.0; 3] };
         answer.send(Answer { id: 3, told: Told::Did(Did::Placed("crate".into(), to)) }).unwrap();
         e.tick(&mut s);
-        let now = |e: &Engine| e.docs[e.level_doc("game").unwrap()].cells.buffer.get_cloned().to_string();
+        let now = |e: &Engine| e.docs[e.level_doc("game", "").unwrap()].cells.buffer.get_cloned().to_string();
         let placed = level.replace("name = \"crate\"\n", "name = \"crate\"\nat = [1.25, 0, -2]\nturn = [0, 45, 0]\n");
         assert_eq!(now(&e), placed);
         assert_eq!(std::fs::read_to_string(p.join("level.toml")).unwrap(), level, "not saved by itself");
@@ -4319,7 +4414,7 @@ mod tests {
         assert!(s.note.as_ref().is_some_and(|n| n.1 && n.0.starts_with("Not saved")), "{:?}", s.note);
         assert_eq!((disk(), now(&e)), (again.clone(), mine.clone()));
         // Closing it saves nothing over it, and so doesn't close it.
-        let i = e.level_doc("game").unwrap();
+        let i = e.level_doc("game", "").unwrap();
         e.close(i, &mut s);
         assert_eq!((disk(), now(&e)), (again.clone(), mine.clone()));
         // Another change since they were told: told again.
@@ -4344,7 +4439,7 @@ mod tests {
         assert_eq!(disk(), now(&e));
         // Bytes that are no text can't be taken, and are not written over by
         // the next save for having been looked at.
-        let i = e.level_doc("game").unwrap();
+        let i = e.level_doc("game", "").unwrap();
         let mut b = e.docs[i].cells.buffer.get_cloned();
         b.insert("#");
         e.docs[i].cells.buffer.set(b);
@@ -4372,7 +4467,7 @@ mod tests {
         e.act(Act::LevelSave, &mut s);
         assert_eq!(disk(), now(&e));
         // As it was before all this.
-        let i = e.level_doc("game").unwrap();
+        let i = e.level_doc("game", "").unwrap();
         std::fs::write(p.join("level.toml"), level).unwrap();
         e.reread(i);
         answer.send(Answer { id: 4, told: Told::Did(Did::Placed("crate".into(), to)) }).unwrap();

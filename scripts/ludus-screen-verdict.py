@@ -32,8 +32,8 @@ goes along. The last line is `lamplighter ok` or `lamplighter FAIL: why`.
     ludus-screen-verdict.py RUN_DIRECTORY menu
 
 judges screen-lamplighter{title,pause,still}.png: the game's title page and
-its pause, each beside a smaller scene with the figure in it, and the pause
-the same a while later. The last line is `menu ok` or `menu FAIL: why`.
+its pause, each over the scene, which is as large and in the same place as
+in play, and the pause the same a while later. The last line is `menu ok` or `menu FAIL: why`.
 
     ludus-screen-verdict.py RUN_DIRECTORY level
 
@@ -290,26 +290,65 @@ def menu():
     inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(title))) for x in range(max(x0, 0), min(x0 + w, len(title[0])))]
     def near(p, q):
         return max(abs(a - b) for a, b in zip(p, q)) <= 6
-    # PAGE in ludus/src/play.rs: the page's ground, and the line chosen.
-    ground, chosen = (18, 23, 31), (43, 61, 84)
+    # PAGE in ludus/src/play.rs: the line that is chosen.
+    chosen = (43, 61, 84)
+    left = [(x, y) for x, y in inside if x < x0 + w * 0.38]
+    def light(screen):
+        return sum(sum(screen[y][x]) for x, y in left) / (3 * max(len(left), 1))
+    # What the page only dims: the scene there is the played one, darker.
+    right = [(x, y) for x, y in inside if x > x0 + w * 0.75]
+    def grey(screen):
+        return [sum(screen[y][x]) for x, y in right]
+    def alike(one, other):
+        ma, mb = sum(one) / len(one), sum(other) / len(other)
+        va, vb = sum((a - ma) ** 2 for a in one), sum((b - mb) ** 2 for b in other)
+        return sum((a - ma) * (b - mb) for a, b in zip(one, other)) / max((va * vb) ** 0.5, 1)
+    bright = light(playing)
     for name, screen in (("title", title), ("pause", pause), ("play", playing)):
-        page = sum(near(screen[y][x], ground) for x, y in inside) / len(inside)
         line = sum(near(screen[y][x], chosen) for x, y in inside)
-        # The words of the page, and nothing of the scene, are this bright.
-        words = sum(min(screen[y][x]) > 200 for x, y in inside if x < x0 + w * 0.45)
-        coat, _ = ball(screen, window)
-        print(f"{name}: page {page:.0%}, chosen line {line} pixels, words {words}, coat {coat}")
+        words = sum(min(screen[y][x]) > 200 for x, y in left)
+        seen, same = len({screen[y][x] for x, y in right}), alike(grey(screen), grey(playing))
+        print(f"{name}: chosen line {line} pixels, words {words}, left side {light(screen):.0f} bright, right of it {seen} colours, {same:.2f} like the play")
         if name == "play":
-            if page > 0.2:
+            if line > 500:
                 return "the page is still there while the game is played"
-        elif page < 0.3 or line < 500 or words < 40:
+        elif line < 500 or words < 40 or light(screen) > 0.75 * bright:
             return f"the {name} page is not on the screen"
-        elif coat < 10:
-            return f"the scene is not beside the {name} page"
+        elif seen < 60:
+            return f"the scene is not under the {name} page"
+        elif name == "title" and same < 0.9:
+            return "the scene under the title page is not where it is played"
     moved = sum(pause[y][x] != still[y][x] for x, y in inside)
     print(f"{moved} pixels changed in the pause")
     if moved:
         return "something moved while the game was paused"
+    return None
+
+
+def levels():
+    run = Path(sys.argv[1])
+    window = window_of_the_scene(run / "geometry-lamplighternext.tsv")
+    x0, y0, w, h = window
+    home, after = (png(run / f"screen-lamplighter{name}.png") for name in ("home", "next"))
+    inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(after))) for x in range(max(x0, 0), min(x0 + w, len(after[0])))]
+    def other(now, then):
+        return sum(max(abs(a - b) for a, b in zip(now[y][x], then[y][x])) > 12 for x, y in inside) / max(len(inside), 1)
+    colours = len({after[y][x] for x, y in inside})
+    coats = [ball(screen, window)[0] for screen in (home, after)]
+    print(f"window {window}: {colours} colours, coats {coats} pixels, {other(after, home):.0%} of the picture is another than at home")
+    if colours < 200 or coats[1] < 60:
+        return "the next level is not on the screen with its figure"
+    if other(after, home) < 0.4:
+        return "the picture is still the last level's"
+    most = 0.0
+    for path in sorted(run.glob("pushed-lamplighternext-*.png")):
+        try:
+            most = max(most, other(png(path), after))
+        except (ValueError, zlib.error, struct.error) as e:
+            print(f"{path.name}: {e}")
+    print(f"at most {most:.0%} of the picture changed while the up arrow was held")
+    if most < 0.15:
+        return "the figure did not walk in the next level: the keys are not the game's any more"
     return None
 
 
@@ -401,7 +440,7 @@ def live():
 
 
 if __name__ == "__main__":
-    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "lamplighter": ("lamplighter", lamplighter), "menu": ("menu", menu), "level": ("level", level), "live": ("live", live)}.get(
+    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "lamplighter": ("lamplighter", lamplighter), "menu": ("menu", menu), "levels": ("levels", levels), "level": ("level", level), "live": ("live", live)}.get(
         "".join(sys.argv[2:3]), ("screen", main))
     try:
         why = judge()

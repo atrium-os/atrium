@@ -106,7 +106,11 @@ pub(crate) fn real_dir(d: &Path, make: bool) -> Result<(), String> {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => Err(format!("{} isn't a directory", d.display())),
         Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))
+            match std::fs::create_dir(d) {
+                // Somebody else made it since: it is judged like any other.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => real_dir(d, false),
+                made => made.map_err(|e| format!("{}: {e}", d.display())),
+            }
         }
         Err(e) => Err(format!("{}: {e}", d.display())),
     }

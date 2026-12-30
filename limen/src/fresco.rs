@@ -56,6 +56,7 @@ impl Compositor for Frescod {
         let kind_of = kind;
         let kind = match kind {
             SlotKind::Plain => slot::kind::PLAIN,
+            SlotKind::Under => slot::kind::UNDER,
             SlotKind::Credential => slot::kind::CREDENTIAL,
             SlotKind::SignInPage => slot::kind::SIGN_IN_PAGE,
             SlotKind::SmimePicker => slot::kind::SMIME_PICKER,

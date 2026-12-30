@@ -2962,6 +2962,17 @@ pub mod slot {
         pub const SIGN_IN_PAGE: u8 = 4;
         /// The brokered Scrinium picker inside Arca’s S/MIME provisioning sheet.
         pub const SMIME_PICKER: u8 = 5;
+        /// Pinned and clipped as `PLAIN`, and right below its parent, not
+        /// above it: a game's 3D scene, which the game's own menus and text
+        /// stand over (limen.md §5.1). The child shows, and takes the
+        /// pointer, where the parent left its pixels transparent. The
+        /// parent's other slots stay above the parent.
+        ///
+        /// Never for anything a person must be able to trust (a credential,
+        /// a sheet, a picker): the parent draws over it as it likes. So a
+        /// press in it is never one on something seen whole, and pictures
+        /// take it for a part of its parent.
+        pub const UNDER: u8 = 6;
     }
 
     pub mod refusal {
@@ -2986,6 +2997,7 @@ pub mod slot {
         /// Stacking among the parent's slots: a higher `z` sits above a
         /// lower one where they overlap, ties go by window (stable), and a
         /// credential slot sits above every plain one whatever its `z`.
+        /// Of two `UNDER` the higher is the nearer to the parent.
         pub z: u8,
         /// With `rect: None`: the child stays on screen, a window of its
         /// own the WM places (picture-in-picture, atrium-player-pip-keys.md
