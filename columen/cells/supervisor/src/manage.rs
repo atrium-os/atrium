@@ -68,17 +68,20 @@ pub enum How {
     Failed,
     /// It is down because somebody said so.
     Stopped,
+    /// It is down: the device it drives is not there.
+    Absent,
 }
 
 impl How {
     /// All of them.
-    pub const ALL: [How; 6] = [
+    pub const ALL: [How; 7] = [
         How::Starts,
         How::Runs,
         How::Ends,
         How::Done,
         How::Failed,
         How::Stopped,
+        How::Absent,
     ];
 
     /// The number.
@@ -91,6 +94,7 @@ impl How {
             How::Done => 4,
             How::Failed => 5,
             How::Stopped => 6,
+            How::Absent => 7,
         }
     }
 
@@ -102,6 +106,7 @@ impl How {
             Stage::Down(Why::Done) => How::Done,
             Stage::Down(Why::Failed) => How::Failed,
             Stage::Down(Why::Stopped) => How::Stopped,
+            Stage::Down(Why::Absent) => How::Absent,
         }
     }
 }

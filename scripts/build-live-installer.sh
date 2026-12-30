@@ -853,7 +853,7 @@ stage_bin "atrium-tpm"         "$ROOT/arca/atrium-tpm/target/$RUST_TARGET/releas
 stage_bin "arcad"              "$ROOT/arca/arcad/target/$RUST_TARGET/release/arcad"              0
 stage_bin "arca-probe"         "$ROOT/arca/arcad/target/$RUST_TARGET/release/arca-probe"         0
 
-# Stage tessera_fs.ko and atrium_ksig.ko into /boot/kernel when built on the host.
+# Stage tessera_fs.ko, atrium_ksig.ko and atrium_bootfb.ko into /boot/kernel when built on the host.
 stage_kmod() {
     _ko="$1"
     shift
@@ -886,6 +886,8 @@ stage_kmod "tessera_fs.ko" \
 stage_kmod "atrium_ksig.ko" \
     "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${KLP_MACH_ARCH}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
     "$ROOT/atrium-ksig/kmod/atrium_ksig.ko"
+stage_kmod "atrium_bootfb.ko" \
+    "${BOOTFB_KO:-$ROOT/atrium-kmod/bootfb/out/${ARCH}-ATRIUM-NODEBUG/atrium_bootfb.ko}"
 
 # The app platform of the installed system (conditor.md §5.5 step 3): what makes
 # it able to install and run an app. All of it or none: a system with some of
@@ -936,6 +938,8 @@ EOF
     IFS="$_ifs"
     # frescod draws an app's window only through this bundle.
     [ -n "$_renderer" ] || _missing="$_missing org.atrium.fresco.renderer(--bundle)"
+    # The screen as the firmware set it up: all there is without a graphics driver.
+    [ -f "$PAYLOAD_TREE/boot/kernel/atrium_bootfb.ko" ] || _missing="$_missing atrium_bootfb.ko(scripts/bootfb-kmod.sh)"
     if [ -n "$_missing" ]; then
         printf 'build-live-installer: warning: the installed system gets NO login screen; missing:%s\n' "$_missing" >&2
         [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] || die "missing parts of the login screen for $ARCH"
@@ -1134,7 +1138,7 @@ else
         cp "$ROOT_STAGE/etc/rc.d/atrium-liveupd" "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
         chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
     fi
-    for target_kmod in tessera_fs.ko atrium_ksig.ko; do
+    for target_kmod in tessera_fs.ko atrium_ksig.ko atrium_bootfb.ko; do
         if [ -f "$ROOT_STAGE/boot/kernel/$target_kmod" ]; then
             cp "$ROOT_STAGE/boot/kernel/$target_kmod" "$PAYLOAD_TREE/boot/kernel/$target_kmod"
             chmod 0555 "$PAYLOAD_TREE/boot/kernel/$target_kmod"

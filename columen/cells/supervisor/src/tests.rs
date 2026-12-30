@@ -117,6 +117,9 @@ const TO_SCHEDULER_: u32 = 3;
 const HEARS: u32 = 4;
 const SPARE: u32 = 5;
 const MEMORY: u32 = 6;
+/// To the root task, and to whoever manages the devices.
+const ABOVE: u32 = 7;
+const TO_DEVICES: u32 = 8;
 const NAMES: u32 = 10;
 const REPLIES: u32 = 50;
 const ROWS_AT: u32 = 100;
@@ -146,6 +149,8 @@ struct World {
     traps: Cell<u32>,
     /// Who is held by which Reply object: a thread, or somebody else.
     held: RefCell<BTreeMap<Id, Id>>,
+    /// Who says next that it is ready: a thread and its badge.
+    says: Cell<Option<(Id, u64)>>,
     /// What was asked of the loader but for files: the label and words.
     asked: RefCell<Vec<(u16, Vec<u64>)>>,
     /// Who was answered that waited: the label and words.
@@ -158,6 +163,8 @@ struct World {
     to_scheduler: Id,
     to_supervisor: Id,
     names: Vec<Id>,
+    /// The root task and whoever manages the devices.
+    others: device_tests::Others,
 }
 
 impl World {
@@ -205,6 +212,7 @@ impl World {
             let said = words[..usize::from(info.words())].to_vec();
             self.asked.borrow_mut().push((info.label(), said));
         }
+        self.others.see(info.label(), words[0]);
         self.small.root.set(CLIENTS);
         let answer = self.loader.borrow_mut().handle(&loader::Request {
             badge,
@@ -214,6 +222,7 @@ impl World {
             caps: info.caps(),
         });
         self.small.root.set(self.supervisor);
+        self.others.begun(info.label(), words[0], &answer);
         Small::answer(r, None, answer.label, answer.words(), 0);
     }
 
@@ -263,9 +272,28 @@ impl Gate for World {
             let at = self.small.resolve(raw);
             at.and_then(|at| self.small.cap(at))
         };
+        if r.trap == Trap::Recv.raw() {
+            let reply = there(r.second).unwrap().object;
+            // Somebody speaks at the last moment, just when something else
+            // is due.
+            let now = self.now.get();
+            let last = r.timeout.min(now + 100 * MILLI);
+            let Some((who, badge)) = self.says.take() else {
+                self.now.set(now.max(last.min(now + MILLI)));
+                r.trap = u64::from(Status::TimedOut.raw());
+                return;
+            };
+            let before = self.held.borrow_mut().insert(reply, who);
+            assert_eq!(before, None, "it cannot receive with that");
+            self.now.set(now.max(last));
+            Small::answer(r, None, READY, &[], 0);
+            r.capability = badge;
+            return;
+        }
         if r.trap == Trap::ReplyRecv.raw() {
             let reply = there(r.capability).unwrap().object;
             let there = self.held.borrow_mut().remove(&reply);
+            self.others.answered(there);
             if let Some(who) = there.filter(|who| *who >= MANAGES) {
                 let label = MessageInfo::from_raw(r.info).unwrap().label();
                 self.late.borrow_mut().push((who, label, r.words));
@@ -293,7 +321,7 @@ impl Gate for World {
         }
         if to.object == self.to_loader {
             self.call_loader(to.badge, r);
-        } else {
+        } else if !self.others.are_asked(&to, r) {
             assert_eq!(to.object, self.to_scheduler, "it calls a cell");
             let taking = Taking::from_raw(self.word(at::TAKING)).unwrap();
             let into = self.word(at::TAKEN);
@@ -452,6 +480,7 @@ fn plan() -> &'static Plan {
         serves: None,
         uses: uses(&[("namer", 0), ("store", ALL_RIGHTS)]),
         again: true,
+        devices: plan::Devices::None,
     };
     let server = Entry {
         time: reserve,
@@ -545,6 +574,10 @@ fn supervisor(
 ) -> Supervisor<'static, World> {
     let own = Own {
         root: Cap::at(SlotAddr::root(HERE)),
+        above: Above(Cap::at(SlotAddr::root(ABOVE))),
+        devices: plan
+            .manager()
+            .map(|_| Devices(Cap::at(SlotAddr::root(TO_DEVICES)))),
         loader: Loader(Cap::at(SlotAddr::root(TO_LOADER))),
         scheduler: Way(Cap::at(SlotAddr::root(TO_SCHEDULER_))),
         endpoint: Cap::at(SlotAddr::root(HEARS)),
@@ -564,7 +597,10 @@ fn supervisor(
 
 impl Bench {
     fn new(seed: u64) -> Bench {
-        let plan = plan();
+        Bench::with(seed, plan())
+    }
+
+    fn with(seed: u64, plan: &'static Plan) -> Bench {
         let small: &'static Small = leak(Small::new(seed));
         let words: &'static [AtomicU64; BUFFER_WORDS] =
             leak([const { AtomicU64::new(0) }; BUFFER_WORDS]);
@@ -655,6 +691,11 @@ impl Bench {
             let id = small.fresh(object(ObjectType::Reply, 0, 0, None));
             small.hang(here(REPLIES + n), id, 0, true, None);
         }
+        let above = endpoint();
+        small.hang(here(ABOVE), above, 1, false, None);
+        if let Some(m) = plan.manager() {
+            small.hang(here(TO_DEVICES), names[m], devices::SUPERVISOR, false, None);
+        }
         let spare = root(4);
         small.hang(here(SPARE), spare, 0, true, None);
         let block = small.fresh(object(ObjectType::Untyped, 20, 1 << 40, None));
@@ -668,6 +709,7 @@ impl Bench {
             trouble: Cell::new(None),
             traps: Cell::new(0),
             held: RefCell::default(),
+            says: Cell::new(None),
             asked: RefCell::default(),
             late: RefCell::default(),
             supervisor: supervisor_root,
@@ -675,6 +717,7 @@ impl Bench {
             to_loader,
             to_scheduler,
             to_supervisor,
+            others: device_tests::Others::new(above, plan, &names),
             names,
         });
         let mut memory: Untypeds<1> = Untypeds::none();
@@ -961,7 +1004,7 @@ impl Bench {
             let stage = self.supervisor.rows[cell.n].stage;
             let there = matches!(
                 stage,
-                Stage::Ready | Stage::Waiting(_) | Stage::Ending(Left::Cell, _)
+                Stage::Ready | Stage::Waiting(_) | Stage::Ending(Left::Device | Left::Cell, _)
             );
             assert!(there, "it runs still: {stage:?}");
             self.holds(cell);
@@ -1028,7 +1071,11 @@ impl Bench {
             assert!(has || down || cut, "{} has lost {}", entry.name, uses.name);
             assert!(!has || due || !(down || cut), "it has {} still", uses.name);
         }
-        let own = usize::from(entry.account) + usize::from(entry.memory);
+        self.world.others.holds(self, cell, row);
+        // Its address space, and the box is nothing that is kept here.
+        let space = entry.devices == plan::Devices::Manages;
+        let own = [entry.account, entry.memory, space];
+        let own = own.into_iter().filter(|has| *has).count();
         assert_eq!(slots.len(), own, "{slots:?}");
 
         let objects = self.small.objects.borrow();
@@ -1059,6 +1106,24 @@ impl Bench {
                 && ![world.supervisor, self.stash].contains(&p.cnode)
         });
         assert_eq!(receives.count(), usize::from(entry.serves.is_some()));
+    }
+
+    /// The supervisor is gone, and the next one is there.
+    fn next_supervisor(&mut self) {
+        let starts = self.supervisor.starts;
+        // Whoever is above takes away what it had made for itself: every
+        // way goes with it.
+        let small = self.small;
+        for slot in self.within(self.world.supervisor).range(ROWS_AT..) {
+            let at = place(self.world.supervisor, *slot.0);
+            while small.strip(at).is_err() {}
+            if small.cap(at).is_ok() {
+                small.remove(at);
+            }
+        }
+        self.supervisor = supervisor(self.world, self.plan, self.nobody, starts);
+        (self.event, self.last) = (0, BTreeMap::new());
+        self.handed.clear();
     }
 
     /// End everything, for good.
@@ -1724,19 +1789,7 @@ fn the_next_supervisor_ends_what_the_last_one_had() {
         }
         let before = b.cells();
         let starts = b.supervisor.starts;
-        // Whoever is above takes away what it had made for itself: every
-        // way goes with it.
-        let small = b.small;
-        for slot in b.within(b.world.supervisor).range(ROWS_AT..) {
-            let at = place(b.world.supervisor, *slot.0);
-            while small.strip(at).is_err() {}
-            if small.cap(at).is_ok() {
-                small.remove(at);
-            }
-        }
-        b.supervisor = supervisor(b.world, b.plan, b.nobody, starts);
-        (b.event, b.last) = (0, BTreeMap::new());
-        b.handed.clear();
+        b.next_supervisor();
         for _ in 0..5_000 {
             // Not `look`: the cells that run are the last one's still.
             if b.supervisor.step() != NO_WAIT {
@@ -1930,10 +1983,12 @@ fn only_the_last_events_of_each_are_kept() {
         What::Wrong(Wrong::Start),
         What::Wrong(Wrong::Late),
         What::Wrong(Wrong::Said(u16::MAX)),
+        What::Wrong(Wrong::Silent),
         What::CutOff(3, u32::MAX),
         What::Down(Why::Done),
         What::Down(Why::Failed),
         What::Down(Why::Stopped),
+        What::Down(Why::Absent),
         What::ToStop,
         What::ToStart,
         What::Unknown,
@@ -1947,9 +2002,11 @@ fn only_the_last_events_of_each_are_kept() {
         [0; 3],
         [9, 0, 0],
         [1, 0, 1],
-        [3, 4, 0],
+        [3, 5, 0],
+        [3, 4, 1],
         [3, 3, 1 << 16],
         [5, 0, 0],
+        [5, 5, 0],
     ] {
         assert_eq!(What::from_raw(raw), None);
     }
@@ -2170,7 +2227,12 @@ fn so_many_requests_are_done_in_a_second() {
 }
 
 fn random(seed: u64) {
-    let mut b = Bench::new(seed);
+    let up = random_on(Bench::new(seed));
+    assert!(up > 1_000, "hardly anything ran: {up}");
+}
+
+/// How many cells ran, over all the steps.
+fn random_on(mut b: Bench) -> usize {
     let small = b.small;
     let (mut up, mut strangers, mut managers) = (0, 0, 0);
     for _ in 0..3_000 {
@@ -2241,10 +2303,10 @@ fn random(seed: u64) {
         b.threads_gone();
         up += b.cells().len();
     }
-    assert!(up > 1_000, "hardly anything ran: {up}");
     b.world.trouble.set(None);
     small.trouble.set(0);
     b.down();
+    up
 }
 
 #[test]
@@ -2263,5 +2325,8 @@ fn anything_at_any_time_c() {
 fn anything_at_any_time_d() {
     (400..410).for_each(random);
 }
+
+#[path = "device_tests.rs"]
+mod device_tests;
 
 const _: () = assert!(MOST_USES == 8);

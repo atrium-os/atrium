@@ -7650,7 +7650,9 @@ Asked for by the cells thread, for the device manager. The first note bound a no
 - **Where the wait for the entry is.** There is none: a refusal judged by the old entry is noted for nobody or not told, and neither is wrong. The reads are bounded.
 - **The stamp is looked at before the signal,** and a planted fault shows that the walk finds it missing.
 - **256 events in one hold** of the lock. Under KVM (828df6a11, three runs of the smoke, 2026-12-30) every check passed, with the unit's own interrupt and the endless storm of refused interrupts. The longest hold in the boots with the IOMMU was 430,672 to 431,420 counts, 98 µs, below the 150 µs asked; the boots without it had 297,308 to 330,264.
-  The latest end of a wait there was 29 and 30 µs late in two runs and 0.67 ms in one. **Open:** whether that one was the host or the storm: more boots.
+  The latest end of a wait there was 29 and 30 µs late in two runs and 0.67 ms in one. Ten more boots with the storm and ten without, in turn (646c3464c, 2026-12-30): the latest end was 136,172 to 384,040 counts late with it (the middle 172,000; at most 87 µs) and 126,448 to 206,440 without.
+  0.67 ms did not come again, so nothing says the storm did it. The longest hold was 424,292 to 474,672 counts, and once 1,314,808 (0.30 ms), in the storm's own question to the unit (`Device.Refused`, which zeroed nothing). Each of its register reads leaves the virtual machine, so a host that is away in one is the likely reason; that is a guess.
+  **Open:** the same hold on a real unit.
 - **C-RF-1 (Medium), built:** the unit must be told of every change of the bit that holds events back, and a storm must be bounded even if the bit never takes. The command was posted already, and a test looks for it. The bound is new (C-RF-4).
 - **C-RF-2 (Medium, found by the author after the review), built:** the bit does not hold back refused interrupt requests and malformed ones, so any device could keep the unit interrupting for nobody. The same bound ends it.
 - **C-RF-4 (Medium), built:** the first bound counted interrupts in a row that told nobody anything. A supervisor that answers at once began the count anew each time, and the work is charged to nobody. The bound is now by time:
@@ -7661,3 +7663,13 @@ Asked for by the cells thread, for the device manager. The first note bound a no
 - **A log that was full, and a unit that cannot interrupt,** are said in the answer (two marks), and a full log signals every handler once.
 - **What firmware left in the unit's message address** is written over and read back before the unit is on.
 - **Found while building:** the unit's own function was not allowed to write memory, so its interrupt never came. Only the boot showed it: no host test has a unit that sends anything.
+
+### The free cells under KVM: a budget that names a thread that is gone (C-SC-21, High, found 2026-12-30)
+
+The cells that do as they like (core spec §4z) had only run on the software machine. Under KVM their programs do about a hundred times as much, and in the third boot the kernel stopped itself on its check of its own memory. Eleven more boots with a kernel that says what it found met it twice.
+
+- **What happened.** A thread that has a pair of budgets gets the first back when a wait ends, if there is time in it again. A thread that was deleted in the middle of a wait read which of the two it had, then ended the wait, and then let go of the one it had read. The first, which the end of the wait had just put in its place, went on naming the thread. The next that looked at that budget found no object there, and the kernel stopped.
+  Any cell with a pair, or that serves a caller with one, could do it: the whole machine stops, so High.
+- **Now** what the thread has is read after its wait has ended. The model had the same mistake, so the walks beside it could not see it: no walk deleted a thread that waited on its second budget with the first filled.
+- **Tests that fail without it:** `a_thread_that_goes_while_it_waits_lets_go_of_the_pair` (model, with the pair its own and lent), the model's random walk over pairs, which now deletes threads, and `a_server_that_goes_while_it_waits_lets_go_of_the_pair` beside the model.
+- **What a stop says.** A kernel that finds its own memory wrong names the kind of fault and the place, and the sweeping kernel the last 48 entries of all cores. Without that the two stops said nothing to go by.

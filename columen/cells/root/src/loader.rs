@@ -19,7 +19,7 @@ include!(concat!(env!("OUT_DIR"), "/LOADER_IMAGE.rs"));
 /// The loader's number among the cells.
 pub const LOADER: u64 = 2;
 /// The badge the root task asks the loader with.
-pub const ASKER: u64 = 1;
+pub const ASKER: u64 = columen_loader::calls::ABOVE;
 /// The badge the loader has an opener's way to the memory manager
 /// with.
 const OPENS: u64 = OPENER | LOADER;
@@ -133,8 +133,10 @@ impl<G: Gate> Root<'_, G> {
             root.fill(new, &plan)
         })?;
         let [cells, ..] = self.ready(LOADER, (READY, 1), RESERVE)?;
+        let asker = Asker(Cap::at(way_at));
+        self.devices.loader = Some(asker);
         Ok(Loader {
-            asker: Asker(Cap::at(way_at)),
+            asker,
             endpoint,
             cells,
         })

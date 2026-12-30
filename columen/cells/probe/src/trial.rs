@@ -10,9 +10,10 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Error as Status, FOREVER};
+    use columen_devices::client::{Devices, No as NoDevice};
     use columen_log::calls::{Severity, MOST_TEXT};
     use columen_log::client::{No, Reads, Says};
-    use columen_rt::arch::x86_64::{counter, stop};
+    use columen_rt::arch::own::{counter, stop};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Reply};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};
@@ -202,6 +203,32 @@ mod program {
                 let more = ask(3, into, slice).is_ok();
                 tell([u64::from(given), u64::from(more), 0, 0])?;
                 parent_hears(DONE)?;
+            }
+            DRIVES => {
+                let devices = Devices(to(TO_DEVICES)?);
+                let device = devices.claim(&k, counter());
+                let first = devices.config(&k, 0, counter());
+                let beyond = devices.config(&k, 0x1000, counter());
+                let odd = u64::from(beyond != Err(NoDevice::Refused));
+                tell([device.ok()?.ids, first.ok()?.into(), odd, epoch])?;
+                // It has its device until it is ended.
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                loop {
+                    let _ = ipc::recv(&k, nobody, reply, FOREVER);
+                }
+            }
+            LOOKS => {
+                let devices = Devices(to(TO_DEVICES)?);
+                let device = devices.claim(&k, counter()).err();
+                let word = devices.config(&k, 0, counter()).err();
+                let refused = (device, word) == (Some(NoDevice::Refused), Some(NoDevice::Refused));
+                tell([u64::from(refused), epoch, 0, 0])?;
+                parent_hears(DONE)?;
+            }
+            LACKS => {
+                tell([epoch, 0, 0, 0])?;
             }
             _ => {}
         }

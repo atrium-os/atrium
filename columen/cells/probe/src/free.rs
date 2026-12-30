@@ -18,7 +18,7 @@ mod program {
         Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer, Trap, FOREVER,
         NO_WAIT,
     };
-    use columen_rt::arch::x86_64::{address_of, counter, stop, touch, TrapPage};
+    use columen_rt::arch::own::{address_of, counter, stop, touch, TrapPage};
     use columen_rt::cap::{invoke, Arg, Cap, Kernel, Reply, Sched, Thread, OFFERED};
     use columen_rt::ipc::{self, Heard, Message};
     use columen_rt::record::Given;
@@ -68,8 +68,24 @@ mod program {
     /// Random words, each from the last (xorshift).
     struct Dice(u64);
 
+    /// Methods no cell makes from a list, to see what a run is without
+    /// them: `COLUMEN_FREE_WITHOUT`, their names with commas between.
+    fn skipped(method: Method) -> bool {
+        option_env!("COLUMEN_FREE_WITHOUT")
+            .is_some_and(|names| names.split(',').any(|name| name == method.name()))
+    }
+
+    /// How often a dice was found at nought.
+    static NOUGHTS: AtomicU64 = AtomicU64::new(0);
+
     impl Dice {
         fn word(&mut self) -> u64 {
+            // Never nought by itself, and nothing comes after nought:
+            // whoever may write this thread's registers did it.
+            if self.0 == 0 {
+                NOUGHTS.fetch_add(1, Ordering::Relaxed);
+                self.0 = counter() | 1;
+            }
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -189,6 +205,9 @@ mod program {
                 53..56 => Method::FrameMap,
                 _ => Method::CNodeDelete,
             });
+            if skipped(method) {
+                return;
+            }
             let Some(words) = layout(method).and_then(|l| l.words) else {
                 return;
             };
@@ -396,6 +415,7 @@ mod program {
             } else {
                 let label = OFFERED
                     .get(usize::try_from(self.dice.below(48)).unwrap_or(0))
+                    .filter(|m| !skipped(**m))
                     .map_or(7, |m| m.raw());
                 let words = u8::try_from(self.dice.below(9)).unwrap_or(0);
                 let caps = u8::try_from(self.dice.below(8)).unwrap_or(0) / 5;
@@ -542,7 +562,15 @@ mod program {
         }
 
         fn tells(&mut self) {
-            let words = [self.made, self.done, self.methods, self.served, self.raw];
+            let noughts = NOUGHTS.swap(0, Ordering::Relaxed);
+            let words = [
+                self.made,
+                self.done,
+                self.methods,
+                self.served,
+                self.raw,
+                noughts,
+            ];
             let message = Message {
                 label: 1,
                 words: &words,

@@ -7,10 +7,11 @@
 use columen_abi::Taking;
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest};
-use columen_supervisor::plan::{Entry, Machine, Plan, Serves, Time, Uses};
+use columen_supervisor::devices::{self, MAY_CLAIM};
+use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
 use columen_supervisor::trial as cell;
 
-use crate::files::{LOG, TRIAL};
+use crate::files::{DEVICES, LOG, TRIAL};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -50,6 +51,12 @@ const TO_LOG: Uses = Uses {
     rights: 0,
 };
 
+const TO_DEVICES: Uses = Uses {
+    name: "devices",
+    number: cell::TO_DEVICES,
+    rights: MAY_CLAIM,
+};
+
 const APP: Entry = Entry {
     name: "asks",
     file: TRIAL,
@@ -67,6 +74,7 @@ const APP: Entry = Entry {
     serves: None,
     uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
     again: true,
+    devices: Devices::None,
 };
 
 const fn serves(name: &'static str) -> Option<Serves> {
@@ -146,6 +154,26 @@ const ENTRIES: &[Entry] = &[
         ..APP
     },
     Entry {
+        name: "drives",
+        memory: true,
+        limit: 3,
+        uses: &[TO_DEVICES, witness(cell::DRIVES)],
+        devices: Devices::Drives(cell::DEVICE),
+        ..APP
+    },
+    Entry {
+        name: "looks",
+        uses: &[TO_DEVICES, witness(cell::LOOKS)],
+        again: false,
+        ..APP
+    },
+    Entry {
+        name: "lacks",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::NO_DEVICE),
+        ..APP
+    },
+    Entry {
         name: "store",
         time: RESERVE,
         asks: NO_TIMES,
@@ -173,6 +201,24 @@ const ENTRIES: &[Entry] = &[
         limit: 3,
         serves: serves("witness"),
         uses: &[],
+        ..APP
+    },
+    // Whoever manages the devices comes after whoever drives them: they
+    // wait for it.
+    Entry {
+        name: "devices",
+        file: DEVICES,
+        slot_bits: 10,
+        time: RESERVE,
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        serves: serves("devices"),
+        uses: &[Uses {
+            number: devices::TO_LOG,
+            ..TO_LOG
+        }],
+        devices: Devices::Manages,
         ..APP
     },
 ];

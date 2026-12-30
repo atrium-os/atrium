@@ -13,7 +13,7 @@ use crate::Root;
 use columen_abi::boot::{Object, What};
 use columen_abi::{Access, SlotAddr, FOREVER};
 use columen_place::making::{BUFFER, PARENT, STACK, TRAP_PAGE};
-use columen_rt::arch::x86_64::{address_of, counter, stop, touch};
+use columen_rt::arch::own::{address_of, counter, stop, touch};
 use columen_rt::cap::{Cap, Endpoint, Kernel};
 use columen_rt::ipc::{self, Message};
 use columen_rt::start::{given, Begin};

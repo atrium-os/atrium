@@ -1,8 +1,8 @@
 //! How a program begins, and how a thread of its own is begun.
 
-use crate::arch::x86_64::{self as arch, TrapPage};
+use crate::arch::own::{self as arch, TrapPage};
 use crate::buffer::{Buffer, IMAGE, MOST_CAPS};
-use crate::cap::{self, Cap, Endpoint, Kernel};
+use crate::cap::{self, Cap, Endpoint, Frame, Kernel};
 use crate::clock::Clock;
 use crate::memory::{Space, Untypeds};
 use crate::record::{Given, Record};
@@ -11,7 +11,7 @@ use crate::window::Window;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
 use columen_abi::x86_64::Register;
-use columen_abi::{Access, SlotAddr, Taking};
+use columen_abi::{Access, SlotAddr, Taking, PAGE_SIZE};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// What the kernel gave the root task.
@@ -244,6 +244,7 @@ impl Started {
         Some(OwnSpace {
             started: self,
             space: Space::new(Cap::at(space)),
+            next: MAPPED_AT,
         })
     }
 }
@@ -340,14 +341,82 @@ impl Service {
 /// what whoever built it put there, and with nothing mapped.
 pub const WINDOW_AT: u64 = 0x6006_0000;
 
+/// Where a cell with its own address space maps frames that it keeps, and
+/// where that ends: beyond the window, likewise.
+pub const MAPPED_AT: u64 = 0x7000_0000;
+/// See [`MAPPED_AT`].
+const MAPPED_END: u64 = 0x8000_0000;
+const _: () = assert!(WINDOW_AT + (1 << crate::window::WINDOW_BITS) <= MAPPED_AT);
+
 /// The address space the program runs in. There is one of these in a
 /// program at most, so there is one window at [`WINDOW_AT`].
 pub struct OwnSpace<'a> {
     started: &'a Started,
     space: Space,
+    /// Nothing is mapped from here up to [`MAPPED_END`].
+    next: u64,
+}
+
+/// A frame that is mapped for the rest of the program: of memory, or of
+/// a device's registers, whose words may be others each time.
+#[derive(Clone, Copy, Debug)]
+pub struct Mapped {
+    at: usize,
+    bytes: usize,
+}
+
+impl Mapped {
+    /// The four bytes at `offset`. Nothing beyond the end, or if it is no
+    /// multiple of four.
+    #[must_use]
+    pub fn read32(&self, offset: usize) -> Option<u32> {
+        let end = offset.checked_add(4)?;
+        if offset & 3 != 0 || end > self.bytes {
+            return None;
+        }
+        let at = self.at.checked_add(offset)?;
+        // SAFETY: `OwnSpace::map` alone makes one of these, for a frame it
+        // mapped at `at`, a multiple of its size, at a place where nothing
+        // else ever is. A frame that is shorter than was said ends the
+        // cell by a fault, as does one that was taken back.
+        Some(unsafe { arch::read_register(at) })
+    }
 }
 
 impl OwnSpace<'_> {
+    /// Map a frame of `2^bits` bytes, less than 2 MiB, for the rest of the
+    /// program. Tables that are missing are made from `memory` into
+    /// `slots`.
+    ///
+    /// # Errors
+    /// `NoMemory` if there is no room left for it, `BadArgument` for a
+    /// size no frame has; as [`Space::map`].
+    pub fn map<const N: usize, const S: usize>(
+        &mut self,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
+        frame: Cap<Frame>,
+        bits: u8,
+        access: Access,
+    ) -> Result<Mapped, Error> {
+        let bad = Error::Kernel(columen_abi::Error::BadArgument);
+        let full = Error::Kernel(columen_abi::Error::NoMemory);
+        if !(PAGE_SIZE.trailing_zeros()..21).contains(&u32::from(bits)) {
+            return Err(bad);
+        }
+        let size = 1u64.checked_shl(bits.into()).ok_or(bad)?;
+        let at = self.next.checked_next_multiple_of(size).ok_or(full)?;
+        let end = at.checked_add(size).filter(|end| *end <= MAPPED_END);
+        // Whatever comes of it, nothing else is mapped there.
+        self.next = end.ok_or(full)?;
+        let k = Kernel::new(&self.started.gate).with(self.started.buffer);
+        self.space.map(&k, memory, slots, frame, at, access, None)?;
+        Ok(Mapped {
+            at: usize::try_from(at).map_err(|_| bad)?,
+            bytes: usize::try_from(size).map_err(|_| bad)?,
+        })
+    }
+
     /// The window. The tables on the way to it, if any are missing,
     /// are made from `memory` into `slots`.
     #[must_use]
@@ -382,7 +451,7 @@ macro_rules! cell_entry {
             let started = unsafe { $crate::start::Started::take(at) };
             match started {
                 Some(started) => $main(started),
-                None => $crate::arch::x86_64::stop(),
+                None => $crate::arch::own::stop(),
             }
         }
     };
@@ -404,7 +473,7 @@ macro_rules! root_entry {
             let boot = unsafe { $crate::start::Boot::take(at) };
             match boot {
                 Some(boot) => $main(boot),
-                None => $crate::arch::x86_64::stop(),
+                None => $crate::arch::own::stop(),
             }
         }
     };

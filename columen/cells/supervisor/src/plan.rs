@@ -5,6 +5,7 @@
 //! every rule looked at when that is built, so a wrong one is no
 //! program, and the supervisor that runs has nothing to look up.
 
+use crate::devices::Description;
 use columen_abi::Taking;
 use columen_loader::{CELL_SLOT_BITS, MOST_ENTRIES as MOST_GIVEN, MOST_FILE, STACK_BITS};
 use columen_rt::badge::ALL_RIGHTS;
@@ -62,6 +63,19 @@ pub struct Uses {
     pub rights: u32,
 }
 
+/// What a cell has to do with the machine's devices
+/// (docs/spec/columen-devices.md).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Devices {
+    /// Nothing.
+    None,
+    /// It manages them: it gets the device box and its own address space.
+    Manages,
+    /// It drives that one, and asks for it by the name of whoever manages
+    /// them.
+    Drives(Description),
+}
+
 /// One service or app.
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
@@ -95,6 +109,8 @@ pub struct Entry {
     pub uses: &'static [Uses],
     /// Whether it is started again when it stops.
     pub again: bool,
+    /// What it has to do with devices.
+    pub devices: Devices,
 }
 
 /// The machine a plan is made for, at least.
@@ -136,6 +152,10 @@ pub enum Wrong {
     Patience(usize),
     /// No core has room for its time.
     Full(usize),
+    /// A second that manages the devices, or one that nobody can ask; a
+    /// driver that has no way to whoever does, or whose device is another
+    /// entry's too.
+    Devices(usize),
 }
 
 /// A plan with nothing wrong in it.
@@ -146,6 +166,8 @@ pub struct Plan {
     servers: [[u8; MOST_USES]; MOST_ENTRIES],
     /// For each entry, a bit for everybody its calls can lead to.
     leads: [u32; MOST_ENTRIES],
+    /// Who manages the devices.
+    manager: Option<usize>,
 }
 
 /// The check, which runs when a plan is built.
@@ -168,6 +190,7 @@ impl Plan {
             entries,
             servers: [[0; MOST_USES]; MOST_ENTRIES],
             leads: [0; MOST_ENTRIES],
+            manager: None,
         };
         let mut n = 0;
         while n < entries.len() {
@@ -185,6 +208,9 @@ impl Plan {
                 return Err(wrong);
             }
             n += 1;
+        }
+        if let Err(wrong) = plan.devices() {
+            return Err(wrong);
         }
         // Whoever leads to `over` leads to all that `over` leads to.
         let mut over = 0;
@@ -209,6 +235,51 @@ impl Plan {
             Ok(()) => Ok(plan),
             Err(wrong) => Err(wrong),
         }
+    }
+
+    /// Look up who manages the devices, and who has which.
+    const fn devices(&mut self) -> Result<(), Wrong> {
+        let entries = self.entries;
+        let mut n = 0;
+        while n < entries.len() {
+            if let Devices::Manages = entries[n].devices {
+                // Its address space is its own to map in, and not the
+                // memory manager's.
+                let asked = entries[n].serves.is_some() && !entries[n].account;
+                if !asked || self.manager.is_some() {
+                    return Err(Wrong::Devices(n));
+                }
+                self.manager = Some(n);
+            }
+            n += 1;
+        }
+        let mut n = 0;
+        while n < entries.len() {
+            if let Devices::Drives(device) = entries[n].devices {
+                let Some(manager) = self.manager else {
+                    return Err(Wrong::Devices(n));
+                };
+                let (mut i, mut asks) = (0, false);
+                while i < entries[n].uses.len() {
+                    asks |= self.servers[n][i] as usize == manager;
+                    i += 1;
+                }
+                let mut before = 0;
+                while before < n {
+                    if let Devices::Drives(other) = entries[before].devices {
+                        if other.is(device) {
+                            return Err(Wrong::Devices(n));
+                        }
+                    }
+                    before += 1;
+                }
+                if !asks {
+                    return Err(Wrong::Devices(n));
+                }
+            }
+            n += 1;
+        }
+        Ok(())
     }
 
     /// Look up what entry `n` serves and uses.
@@ -330,6 +401,12 @@ impl Plan {
         self.entries
     }
 
+    /// Which entry manages the devices.
+    #[must_use]
+    pub const fn manager(&self) -> Option<usize> {
+        self.manager
+    }
+
     /// Who serves the `i`th name that entry `n` uses.
     #[must_use]
     pub fn server(&self, n: usize, i: usize) -> Option<usize> {
@@ -402,6 +479,8 @@ impl Entry {
             + self.serves.is_some() as usize
             + self.memory as usize
             + self.has_scheduler() as usize
+            // The box and the address space.
+            + 2 * matches!(self.devices, Devices::Manages) as usize
     }
 
     /// The parts of a core that its time is, or nothing if the scheduler

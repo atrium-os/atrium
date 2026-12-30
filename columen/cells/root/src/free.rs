@@ -9,12 +9,13 @@ use crate::starting::{Plan, Time};
 use crate::tour::{Noted, PROBE};
 use crate::{Event, Root};
 use columen_abi::{Rights, SlotAddr};
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint, Frame, Kernel, Notification, Sched, Untyped};
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
 use columen_rt::record::Given;
 use columen_rt::{again, Error, Gate};
+use columen_scheduler::levels;
 
 /// How long it goes on, in milliseconds.
 const MILLIS: Option<&str> = option_env!("COLUMEN_FREE_MILLIS");
@@ -113,6 +114,9 @@ struct Seen {
     served: u64,
     /// Traps of theirs by chance alone.
     raw: u64,
+    /// Times a cell's random number was found at nought: written by
+    /// another cell, which may write its registers.
+    noughts: u64,
     /// Levels given, and pairs of times linked.
     ranked: u64,
     linked: u64,
@@ -140,6 +144,10 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
         frame: (frame.0, root.memory.make_at(&k, frame.1, 12)?),
         second: (second.0, root.memory.make_at(&k, second.1, 0)?),
     };
+    // Above every cell, or one that never waits keeps the core.
+    root.own
+        .thread
+        .set_priority(&k, levels::ROOT, root.own.thread)?;
     let left = root.slots.free();
     let mut seen = Seen::default();
     for cell in 0..CELLS {
@@ -170,13 +178,14 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
         match event {
             Ok(Event::Called(m)) => {
                 seen.calls = seen.calls.saturating_add(1);
-                if m.label == 1 && m.words == 5 {
-                    let [traps, went, methods, served, raw, _] = m.first;
+                if m.label == 1 && m.words == 6 {
+                    let [traps, went, methods, served, raw, noughts] = m.first;
                     seen.traps = seen.traps.saturating_add(traps);
                     seen.went = seen.went.saturating_add(went);
                     seen.methods |= methods;
                     seen.served = seen.served.saturating_add(served);
                     seen.raw = seen.raw.saturating_add(raw);
+                    seen.noughts = seen.noughts.saturating_add(noughts);
                 }
                 answer = match dice.below(8) {
                     // Its caller finds that nobody answers.
@@ -223,6 +232,7 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
         ("methods", u64::from(seen.methods.count_ones())),
         ("served", seen.served),
         ("raw", seen.raw),
+        ("noughts", seen.noughts),
         ("ranked", seen.ranked),
         ("linked", seen.linked),
         ("meddled", seen.meddled),

@@ -48,12 +48,25 @@ pub const EVENTS: u16 = 6;
 /// while one waits for its turn ([`crate::manage::RATE`]).
 pub const DONE_SO: u16 = 0;
 
-/// What the supervisor itself says to the root task, in the one call it
-/// ever makes there: it is there and serves when that is answered. Word:
+/// What the supervisor itself says to the root task, once and first of
+/// all: it is there and serves when that is answered. Word:
 /// how many entries its plan has. Answer: how many starts there can have
 /// been before it ([`crate::Own::starts`]) and how many counts of the
 /// time counter a second has.
 pub const SERVES: u16 = 1;
+
+/// To the root task: that this cell of the supervisor's have the device
+/// box, and nobody else any more. Words: its number with the loader, and
+/// the number of its account as the loader told it. Refused unless its
+/// file is the device manager's and it does not run yet.
+pub const GIVE_BOX: u16 = 2;
+/// To the root task: that nobody have the box. Answered when nothing is
+/// left that was made of what is in it.
+pub const TAKE_BOX: u16 = 3;
+/// The root task's answer to these two: done.
+pub const BOX_DONE: u16 = 0;
+/// Or not.
+pub const BOX_REFUSED: u16 = 1;
 
 /// What the numbers of its `Service`s stand for in its start record: the
 /// loader, the scheduler (without a badge), and from here on the

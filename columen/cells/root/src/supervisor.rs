@@ -7,11 +7,11 @@ use crate::memory::{bytes_for, STACK_BITS};
 use crate::scheduler::Scheduler;
 use crate::starting::{Plan, Time};
 use crate::{Event, Root, KEPT_BITS};
-use columen_abi::{Error as Status, Rights, FOREVER, NO_WAIT};
+use columen_abi::{Error as Status, Rights, FOREVER};
 use columen_place::Image;
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint, Sched, Untyped};
-use columen_rt::ipc::Message;
+use columen_rt::ipc::{self, HandedOver, Message};
 use columen_rt::record::{Entry, Given, MOST_GIVEN};
 use columen_rt::{Error, Gate};
 use columen_scheduler::client::No;
@@ -215,10 +215,10 @@ impl<G: Gate> Root<'_, G> {
             words: &[before << STARTS_BITS, self.hz()],
             caps: &[],
         };
-        match self.next(Some(&answer), NO_WAIT) {
-            Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(()),
-            Ok(_) => Err(gone),
-            Err(e) => Err(e),
+        // It may call at once: that is for whoever serves.
+        match ipc::hand_over(&k, self.reply, &self.nobody, &answer)? {
+            HandedOver::Whole => Ok(()),
+            _ => Err(gone),
         }
     }
 }
@@ -243,6 +243,9 @@ impl Supervisor {
             Ok(_) | Err(Error::Kernel(Status::EmptySlot)) => {}
             Err(e) => return Err(e),
         }
+        // Whoever manages the devices is ended by the next one, which
+        // starts with nothing given.
+        root.devices.take(&root.k)?;
         root.run_supervisor(self)
     }
 
@@ -255,6 +258,7 @@ impl Supervisor {
     pub fn down<G: Gate>(self, root: &mut Root<'_, G>, asks: Way) -> Result<(), Error> {
         let k = root.k;
         root.take_down(SUPERVISOR)?;
+        root.devices.take(&k)?;
         let soon = root.within(READY_WITHIN);
         let (way, at) = root.slots.take().ok_or(Error::NoSlot)?;
         let from = self.loader.slot();
