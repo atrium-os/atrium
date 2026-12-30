@@ -5069,6 +5069,12 @@ Kernel spec §7.5; this replaces two sentences of "The unit's log (H5-10), as bu
   Before that the device interrupts as fast as it can, without end, at a unit that refuses each: the program that hears the group is signalled with the mark alone, stops the device, and asks until the unit may interrupt again and nothing is left.
   A second device, in a group of its own, is refused a write meanwhile: its holder is signalled with the mark too, and finds that write by asking while the storm goes on (C-RF-5). (Until 2026-12-30 this storm sent nothing, its device's message interrupt being off; the smoke counts its messages now.)
 - **Under KVM** (828df6a11, 2026-12-30): the smoke three times, 280 of 280 each, both `device-refused` lines among them. With an endless storm that sends, and the second device (8c8c1d1b9, the same day): 283 of 283 three times, and twenty short boots with and without that storm, whose longest holds and latest ends do not differ by it (the findings register, C-RF-4). Not on a board yet.
+- **Holds of the lock over the 150 µs asked, as seen under KVM only.** Both are few accesses for their length, and are put down to the hypervisor until a host's trace (C-B-15) or a board says otherwise:
+
+  | What held it | Longest | What it did | Seen |
+  |---|---|---|---|
+  | a device's interrupt (vector 0xb0) | 4,644,112 counts, 1.06 ms | 129 accesses to memory, and register writes to the IOMMU and the interrupt controller | once in 20 short boots, with no storm |
+  | `Device.Refused` | 1,314,808 counts, 0.30 ms; 794,244, 0.18 ms | zeroed nothing; 505 accesses in the second; register reads of the unit. Its usual hold is 0.1 ms | once in each of two rounds of 20 boots |
 
 ## 11. How it is checked
 
