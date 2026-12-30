@@ -90,16 +90,16 @@ fn a_new_projects_level_cooks_and_plays_by_its_rules() {
     }
     assert!(back, "the ball fell to {lowest} and was not put back");
     game.input().release(Button::UP);
-    // The space bar puts it back too.
+    // R puts it back too.
     run(&mut game, 120);
     game.input().press(Button::LEFT);
     let away = run(&mut game, 60);
     game.input().release(Button::LEFT);
     assert!(away.x < start.x - 1.0, "{away}");
-    game.input().press(Button::ACTION);
+    game.input().press(Button::AGAIN);
     let back = run(&mut game, 2);
     assert!(back.distance(start) < 0.1, "{back}");
-    game.input().release(Button::ACTION);
+    game.input().release(Button::AGAIN);
 
     // An editor follows it, and changes how hard a push is.
     let (ours, theirs) = UnixStream::pair().unwrap();

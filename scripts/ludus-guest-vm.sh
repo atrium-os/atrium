@@ -554,7 +554,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 28 * newgame + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 29 * newgame + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=10
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -576,13 +576,16 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" lamplighter 2>&1 | tee "$evidence/lamplighter-verdict.txt" | tail -1)
             cat "$evidence/lamplighter-verdict.txt"
             check "Lamplighter is on the screen, and its figure walks on while the up arrow is held" "lamplighter ok" "$verdict"
+            verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" menu 2>&1 | tee "$evidence/menu-verdict.txt" | tail -1)
+            cat "$evidence/menu-verdict.txt"
+            check "its title page and its pause stand beside the scene, and in the pause nothing moves" "menu ok" "$verdict"
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" level 2>&1 | tee "$evidence/level-verdict.txt" | tail -1)
             cat "$evidence/level-verdict.txt"
             check "the level is on the screen in Artifex, and the ball is marked when it is chosen" "level ok" "$verdict"
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" live 2>&1 | tee "$evidence/live-verdict.txt" | tail -1)
             cat "$evidence/live-verdict.txt"
             check "Artifex shows its running game's ball where the game has it, and a value changed there is felt in the game" "live ok" "$verdict"
-            GATE_EXPECT=$((GATE_EXPECT + 4))
+            GATE_EXPECT=$((GATE_EXPECT + 5))
         fi
         if [ "$sound" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-sound-verdict.py" "$evidence/jail-evidence/lyra-mix.raw" \

@@ -19,6 +19,7 @@
 pub mod anim;
 pub mod host;
 pub mod live;
+pub mod menu;
 pub mod play;
 pub mod save;
 pub mod sound;
@@ -36,7 +37,7 @@ use std::collections::{BTreeSet, HashMap};
 use bevy_app::{App, FixedUpdate, PostUpdate};
 use bevy_ecs::prelude::*;
 use bevy_math::{Mat3, Mat4, Quat, Vec2, Vec3};
-use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
+use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
@@ -60,6 +61,7 @@ pub use walk::Walker;
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
+    pub use crate::menu::Controls;
     pub use crate::play::Headline;
     pub use crate::sound::Sounds;
     pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
@@ -669,6 +671,7 @@ impl Game {
         }
         app.init_resource::<Input>();
         app.init_resource::<play::Headline>();
+        app.init_resource::<menu::Controls>();
         app.init_resource::<sound::Sounds>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
         app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
@@ -730,6 +733,15 @@ impl Game {
         self.app.update();
         self.link_mut().picks = 0;
         link_fault(self.link())
+    }
+
+    /// Have the game's time stand still, or go on: frames are drawn, and no
+    /// step of the simulation runs. The time it stood is not made up for.
+    pub fn stand_still(&mut self, still: bool) {
+        let mut time = self.app.world_mut().resource_mut::<Time<Virtual>>();
+        if still != time.is_paused() {
+            if still { time.pause() } else { time.unpause() }
+        }
     }
 
     /// Send what changed as one version, and run nothing else: no system of

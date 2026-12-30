@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 39
+gate_begin ludus-m2 40
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -166,6 +166,19 @@ ran "a figure walks where it is asked, climbs what it may, jumps as high as its 
     a_body_put_back_stands_and_is_turned_as_it_was_and_is_at_rest"
 ran "a pad's cross and stick go the way the keys do" "
     a_pads_cross_and_stick_go_the_way_the_keys_do_and_are_let_go_with_it"
+ran "a game with a menu begins, is paused and ended from it, keeps the volume and keys its player chose, and stands still meanwhile" "
+    a_play_begins_is_paused_and_goes_on_begins_again_or_ends
+    a_volume_and_a_key_are_chosen_and_kept_for_the_next_play
+    a_key_taken_from_another_leaves_none_without_one
+    kept_choices_that_are_none_are_not_believed
+    a_stick_pushed_and_held_is_one_step_and_a_pointer_chooses_what_it_is_on
+    a_page_fits_any_window_and_the_scene_beside_it_keeps_its_shape
+    a_menu_names_only_what_a_key_does
+    the_menus_keys_never_reach_the_game_nor_the_games_the_menu
+    a_game_nobody_looks_at_is_paused_and_one_an_editor_follows_is_not
+    the_level_stands_a_moment_behind_the_title_and_then_time_does
+    what_is_held_goes_on_where_it_stopped_and_the_volume_is_over_all
+    a_game_that_stands_still_draws_on_and_makes_up_for_none_of_it"
 ran "Lamplighter opens in the editor, is played from its first lantern to its gate, its water and its restart lead back, and its best time is kept" "
     it_is_played_from_the_first_lantern_to_the_gate
     a_whole_games_level_opens_and_a_lantern_moved_in_it_is_where_it_cooks

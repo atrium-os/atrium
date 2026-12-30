@@ -402,6 +402,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls (design §9.43) | One fixture each; the yard's figure places its feet on the ramp |
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 | M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
+| M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -4252,6 +4253,47 @@ its steps reach the sound device. It has not run on a real GPU.
 **Left out.** No menu, no pause (§9.8's window has none). The level was written as text and not
 placed by hand in the Level view. The figure does not hold the pole with its hand when limp. Lanterns'
 lights cast no shadow. The iron of a lit lantern is so near its light that it is drawn white.
+
+### 9.49 M8: menus, pause and settings
+
+Shankar's choice, 2026-12-30: "Any game gets a title screen, pause, volume and key choices, tried out in
+Lamplighter."
+
+**Where it is drawn.** A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
+could stand over it, but one opens only from the window that has the keys, and in a game the scene may
+have them; it also goes when the keys do. So the menu is a page at the left of the game's own window, and
+the scene is made smaller and stands beside it, in the shape it is played in (`menu::layout`). Where there
+is no room for both, the scene is hidden while the page is open. Neither the compositor nor limend is asked
+for anything new, and the worker draws on at its own size.
+
+**What a game writes.** `Settings { menu: Some(Menu { about, actions }) }`: a line under the title, and
+what its player may choose keys for, in the game's words. Without a menu a game starts at once, as before.
+A system that tells the player what to press asks `Res<Controls>` for the key's name.
+
+**What the player has.** Play, Settings and Quit on the title page; Continue, Start again (where the game
+names `Button::AGAIN`), Settings and Quit in the pause, with the game's own line of text under the title.
+Settings has the volume in ten steps and off, and the controls: one is chosen, then a key or a pad's button
+is pressed for it. What that key did before is done by the one it replaced, so nothing is left without a
+key. Arrows, Enter, space and Escape, a pad's cross, stick, A, B and Start, or the mouse. Those are always
+the menu's own, whatever the game's keys are; Escape and Start cannot be chosen. In a game with a menu a
+pad's Start is the menu's and View starts again.
+
+**What stands still.** The game's time (`Game::stand_still`): frames are drawn and no step runs, and the
+time is not made up for afterwards. The game's sounds are held where they are; the menu's own tick, for the
+volume, is heard. Behind the title page the level first runs for 30 frames, unheard and without the
+player's keys, so that things have come to rest and the view is the game's. Whoever goes to another window
+finds the game paused: 0.4 seconds and three frames after the keys left, since between the window and its
+scene they pass by two ways. A game an editor follows (§9.41) begins at once and is not paused so.
+
+**What is kept.** The volume and the keys, in the game's saves as `settings`: a version, then numbers, all
+checked against what a player can choose; anything else is said once and the game's own are used.
+
+**Checks.** `ludus/src/menu.rs` and `play.rs` test it without a window. In the guest gate Lamplighter's
+title page and pause must be on the screen beside a scene with the figure in it, two pictures of the pause
+five seconds apart must be the same, and Quit in the menu must end the game.
+
+**Left out.** Full screen and the window's size are the window manager's. No choice of picture quality, no
+page of the game's own, no second key for one action, and the names of keys are those of a US keyboard.
 
 ## 10. Where it will not work
 
