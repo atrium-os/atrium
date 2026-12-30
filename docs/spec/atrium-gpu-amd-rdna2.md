@@ -1061,7 +1061,13 @@ INDIRECT_BUFFER packet, and only a GPU reset helps. No kill is needed. It takes 
 gating and RLC power gating together: 0 of 3 runs passed with both on, also when
 `AllowGfxOff` was never sent, and 3 of 3 with either one left out (`gfxoff_cg=0`, or
 no `GFX_PG_ENABLE`). A queue that stays open keeps working, idle gaps included. The
-cause is not known yet.
+cause is not known yet. In kit next62 (`hang-20261230T222344Z-next62`) one of three
+cures held, 6 of 6: every VMID's hub context written again and the TLB flushed before
+the queue is mapped and before its first job. Changing the queue in RLC safe mode, and
+no gating while no graphics queue is mapped, did not help. At the stall those contexts
+read right and no fault is latched, and writing and flushing then no longer helps.
+Which part of the cure works is still to be split. (Trial code on branch
+`rdna2-gate-probe`.)
 
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
