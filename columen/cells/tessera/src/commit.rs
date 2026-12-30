@@ -273,6 +273,15 @@ fn closed(what: &'static str, at: u64) -> Wrong {
     Wrong::ReadOnly(Damage { what, at })
 }
 
+/// A state in which nobody finds anything changed may be there or not: what
+/// was asked for is not done, for certain.
+fn certain(wrong: Wrong) -> Wrong {
+    match wrong {
+        Wrong::Unsure(_) => Wrong::Failed,
+        wrong => wrong,
+    }
+}
+
 /// What is done with an entry on a walk.
 type Each<'m, const K: usize, const V: usize, D> =
     fn(&mut Blocks<'m, D>, &mut Desk, &Entry<K, V>) -> Result<(), Wrong>;
@@ -406,7 +415,7 @@ impl<D: Disk> Tessera<'_, D> {
         }
         // Now both superblocks are to name this state, so that nothing but
         // it is needed. Until that is on the disk nothing else is written.
-        self.lands()?;
+        self.lands().map_err(certain)?;
         if let Some(desk) = self.desk.as_mut() {
             desk.stage = Stage::Ready;
         }
@@ -561,7 +570,7 @@ impl<D: Disk> Tessera<'_, D> {
     ) -> Result<T, Wrong> {
         match self.commits(deletes, &mut change) {
             Err(Wrong::NoRoom) if self.is_full() => {
-                self.commits(true, |_| Ok(()))?;
+                self.commits(true, |_| Ok(())).map_err(certain)?;
                 self.commits(deletes, change)
             }
             other => other,
@@ -585,7 +594,7 @@ impl<D: Disk> Tessera<'_, D> {
         self.deletes = false;
         match self.puts_blob(what, bytes) {
             Err(Wrong::NoRoom) if self.is_full() => {
-                self.commits(true, |_| Ok(()))?;
+                self.commits(true, |_| Ok(())).map_err(certain)?;
                 self.deletes = false;
                 self.puts_blob(what, bytes)
             }
@@ -653,10 +662,10 @@ impl<D: Disk> Tessera<'_, D> {
                 .ends(trees.blocks, name, volume.saturating_add(1))?;
             let entry = Pack::entry(&made).ok_or(Wrong::Failed)?;
             trees.puts(PACKS, &mut next.packs, &made.name, &entry)?;
-            if next.blobs != 0 {
-                for name in desk.making.names() {
-                    trees.puts(BLOBS, &mut next.blobs, name, &made.name)?;
-                }
+            // If the volume has no index of blobs it gets one, as from
+            // Atrium's kernel: without it each pack may have to be asked.
+            for name in desk.making.names() {
+                trees.puts(BLOBS, &mut next.blobs, name, &made.name)?;
             }
             if !trees.removes(FREE, &mut next.free, &made.run.start.to_le_bytes())? {
                 return Err(damaged("free blocks that are gone", made.run.start));

@@ -102,6 +102,9 @@ enum Fault {
     Reset,
     /// The same, but all is there.
     Restart,
+    /// It is refused, and what no flush has kept is gone if this was a
+    /// flush, but the driver goes on.
+    Lost,
 }
 
 /// A disk that has what was written in no order until it is flushed.
@@ -120,6 +123,8 @@ struct Platter {
     good: BTreeSet<Vec<u8>>,
     /// After so many more transfers.
     fault: Option<(u64, Fault)>,
+    /// The same, counted from the next superblock that is written.
+    later: Option<(u64, Fault)>,
     faults: u32,
 }
 
@@ -139,6 +144,7 @@ impl Paper {
             needed,
             good: BTreeSet::new(),
             fault: None,
+            later: None,
             faults: 0,
         })))
     }
@@ -205,6 +211,9 @@ impl Disk for Paper {
     }
     fn write(&mut self, first: u64, count: u64) -> Option<u64> {
         let all = &mut *self.0.borrow_mut();
+        if first < 16 {
+            all.fault = all.later.take().or(all.fault);
+        }
         let fault = all.fails();
         if matches!(fault, Some(fault) if fault != Fault::Unheard) {
             return None;
@@ -230,6 +239,9 @@ impl Disk for Paper {
     fn flush(&mut self) -> Option<u64> {
         let all = &mut *self.0.borrow_mut();
         let fault = all.fails();
+        if fault == Some(Fault::Lost) {
+            all.now = all.certain.clone();
+        }
         if matches!(fault, Some(fault) if fault != Fault::Unheard) {
             return None;
         }
@@ -376,6 +388,7 @@ impl Table {
 
     fn open(&mut self, disk: &Paper) -> Tessera<'_, Paper> {
         self.desk.forgets();
+        self.desk.closed = None;
         for pen in self.pens.iter_mut() {
             pen.clears();
         }
@@ -1078,4 +1091,100 @@ fn files_of_many_lists() {
         Act::Move(name("wide"), name("new"), How::Any),
     ];
     many_acts(picture, tree, acts.into_iter());
+}
+
+/// Whatever fails, and whenever: what was answered is so, and all goes on.
+fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
+    let random = &mut Random(seed);
+    let (picture, mut tree) = beginning(random, hash);
+    let disk = Paper::new(picture);
+    let mut table = Table::new();
+    let mut reader = Memory::new();
+    let mut store = table.open(&disk);
+    let mut seen = BTreeMap::<&str, u32>::new();
+    for time in 0..u64::from(acts) {
+        let act = anything_to_do(random, &tree);
+        let wanted = model(&tree, &act, time);
+        let most = [5, 30, 100][random.below(3) as usize];
+        let after = random.below(most);
+        let fault = [
+            Fault::Refused,
+            Fault::Unheard,
+            Fault::Reset,
+            Fault::Restart,
+            Fault::Lost,
+        ][random.below(5) as usize];
+        if random.below(3) == 0 {
+            disk.0.borrow_mut().later = Some((after % 4, fault));
+        } else {
+            disk.0.borrow_mut().fault = Some((after, fault));
+        }
+        let result = does(&mut store, &disk, &act, time);
+        disk.0.borrow_mut().fault = None;
+        disk.0.borrow_mut().later = None;
+        disk.takes();
+        let now = found(&mut reader, disk.0.borrow().now.clone());
+        let certain = found(&mut reader, disk.0.borrow().certain.clone());
+        let what = format!("{act:?} {after} {fault:?} {result:?}");
+        let is = match result {
+            Ok(()) => {
+                let after = wanted.expect(&what);
+                assert!(certain == after, "answered, and not there: {what}");
+                assert!(now == after, "{what}");
+                tree = after;
+                "done"
+            }
+            Err(Wrong::Failed) => {
+                assert!(now == tree, "failed, and there: {what}");
+                assert!(certain == tree, "failed, and there: {what}");
+                "failed"
+            }
+            Err(Wrong::Unsure(_)) => {
+                let after = wanted.expect(&what);
+                assert!(now == tree || now == after, "{what}");
+                assert!(certain == tree || certain == after, "{what}");
+                tree = now;
+                "unsure"
+            }
+            Err(Wrong::ReadOnly(_)) => {
+                assert!(now == tree && certain == tree, "{what}");
+                // It is written again when the store was started again.
+                drop(store);
+                store = table.open(&disk);
+                "read only"
+            }
+            Err(wrong) => {
+                assert_eq!(Some(wrong), wanted.err(), "{what}");
+                assert!(now == tree && certain == tree, "{what}");
+                "not done"
+            }
+        };
+        *seen.entry(is).or_default() += 1;
+    }
+    println!("{seen:?} {} faults", disk.0.borrow().faults);
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    let last = Act::Directory(b"last".to_vec());
+    tree = model(&tree, &last, 1).unwrap();
+    drop(store);
+    let mut store = table.open(&disk);
+    assert_eq!(does(&mut store, &disk, &last, 1), Ok(()));
+    let (all, wrong) = look(&mut store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &tree);
+    others_agree(&disk.0.borrow().certain, &tree);
+}
+
+#[test]
+fn a_disk_that_fails_at_any_time() {
+    with_a_failing_disk(0x71, "blake3", 400);
+}
+
+#[test]
+fn a_disk_that_fails_at_any_time_with_the_other_hash() {
+    with_a_failing_disk(0x72, "sha256", 200);
+}
+
+#[test]
+fn a_disk_that_fails_at_other_times() {
+    with_a_failing_disk(0x73, "blake3", 400);
 }

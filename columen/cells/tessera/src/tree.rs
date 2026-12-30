@@ -307,6 +307,15 @@ impl<D: Disk> Trees<'_, '_, D> {
         Ok(new)
     }
 
+    /// The root of a tree with nothing in it.
+    fn begins<const K: usize, const V: usize>(&mut self, kind: Kind<K, V>) -> Result<u64, Wrong> {
+        let root = self.nodes.takes(self.deletes)?;
+        let shape = kind.shape().ok_or(kind.wrong(root))?;
+        let bytes = self.blocks.blank(root)?;
+        head(bytes, &shape, true, 0).ok_or(kind.wrong(root))?;
+        Ok(root)
+    }
+
     fn gives(&mut self, at: u64) {
         if self.nodes.is_fresh(at) {
             self.blocks.drops(at);
@@ -327,7 +336,10 @@ impl<D: Disk> Trees<'_, '_, D> {
         value: &[u8; V],
     ) -> Result<(), Wrong> {
         let mut path = Path::NONE;
-        *root = self.own(*root)?;
+        *root = match *root {
+            0 => self.begins(kind)?,
+            root => self.own(root)?,
+        };
         let mut at = *root;
         let bad = |at| kind.wrong(at);
         // Down to the leaf, with nodes that can be changed.
