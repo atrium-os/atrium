@@ -371,6 +371,8 @@ pub struct Renderer<D: Device> {
     /// Lazy `depth_equal` colour-pass pipelines for plain/rows/skin and
     /// opaque/bare/cut-out finishes, plus depth-only pre-pass pipelines.
     depth_prepass: bool,
+    /// Step 1.4 Visibility Buffer + tile-classified compute shading A/B toggle (default `false`).
+    visbuf: bool,
     depth_cut_stage: Vec<u32>,
     depth_only_pipelines: Option<[PipelineId; 3]>,
     depth_cut_pipelines: Option<[PipelineId; 3]>,
@@ -1252,6 +1254,7 @@ impl<D: Device> Renderer<D> {
             alpha_stages,
             finish,
             depth_prepass: true,
+            visbuf: false,
             depth_cut_stage: shaders.depth_cut_fragment.to_vec(),
             depth_only_pipelines: None,
             depth_cut_pipelines: None,
@@ -1488,6 +1491,19 @@ impl<D: Device> Renderer<D> {
     /// Whether reverse-Z depth pre-pass mode is active.
     pub fn depth_prepass(&self) -> bool {
         self.depth_prepass
+    }
+
+    /// Enable or disable Step 1.4 Visibility Buffer + tile-classified compute
+    /// shading on the underlying device. Defaults to `false` (Decision D8).
+    pub fn set_visbuf(&mut self, on: bool) -> Result<bool> {
+        let active = self.device.set_visbuf(on)?;
+        self.visbuf = active;
+        Ok(active)
+    }
+
+    /// Whether Step 1.4 Visibility Buffer shading is active.
+    pub fn visbuf_enabled(&self) -> bool {
+        self.visbuf
     }
 
     /// How many frames had particles and were shown without them: a device
@@ -1837,7 +1853,7 @@ impl<D: Device> Renderer<D> {
             (How::Cut(_), false) => 2,
             (_, bare) => usize::from(bare),
         };
-        let use_depth_equal = self.depth_prepass && slot < 3;
+        let use_depth_equal = self.depth_prepass && !self.visbuf && slot < 3;
         let cached = if use_depth_equal {
             self.finish_depth_equal[slot]
         } else {
@@ -2466,6 +2482,7 @@ impl<D: Device> Renderer<D> {
             }
 
             let has_prepass_casters = self.depth_prepass
+                && !self.visbuf
                 && dressed.iter().any(|(how, _)| !matches!(how, How::Sheer | How::Absent));
             let prepass_pipes = if has_prepass_casters {
                 Some((self.depth_only_pipelines()?, self.depth_equal_scene()?))

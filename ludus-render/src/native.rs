@@ -35,7 +35,8 @@ use atrium_gpu_native_proto::{
     PipelineCreateDesc, QualityBias as WireQualityBias, ReadbackMode, Request, Response, RowsDesc,
     ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
     TargetBudget as WireTargetBudget, ThermalTier as WireThermalTier, VertexAttrDesc,
-    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, CAP_VISBUF,
+    DEFAULT_MRT_REMAP,
     JOINTS_BLOCK, JOINT_BYTES, MAX_BUFFERS, MAX_BUFFER_BYTES, MAX_COMPILE_RESPONSE_BYTES,
     MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_EXTENT, MAX_FRAME_BYTES, MAX_FRAME_CONSTANTS, MAX_GROUPS,
     MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_OWNS, MAX_PIPELINES, MAX_POSES, MAX_SHADOW_SIDE,
@@ -2504,6 +2505,27 @@ impl Device for NativeDevice {
             Response::Ok => Ok(()),
             other => {
                 let msg = format!("unexpected response to SetRenderScale: {other:?}");
+                self.set_fatal(msg.clone());
+                Err(Error::Device(msg))
+            }
+        }
+    }
+
+    fn set_visbuf(&mut self, enabled: bool) -> Result<bool> {
+        if (self.caps_flags & CAP_VISBUF) == 0 {
+            if enabled {
+                return Err(Error::Device(
+                    "native executor does not advertise CAP_VISBUF (rebuild/load 58-entry AOT archive)"
+                        .to_string(),
+                ));
+            }
+            return Ok(false);
+        }
+        let resp = self.send_and_recv(&Request::SetVisbuf { enabled })?;
+        match resp {
+            Response::Ok => Ok(enabled),
+            other => {
+                let msg = format!("unexpected response to SetVisbuf: {other:?}");
                 self.set_fatal(msg.clone());
                 Err(Error::Device(msg))
             }

@@ -610,6 +610,11 @@ fn run() -> Result<(), String> {
                 let target = backend.shader_target();
 
                 let aot = discover_and_load_aot(&cfg, Some(target))?;
+                if let Some(ref archive) = aot {
+                    backend
+                        .load_visbuf_aot(archive)
+                        .map_err(|e| format!("VisBuf AOT shader upload failed: {e}"))?;
+                }
                 let cache = ExecutorShaderCache::new();
                 adopt_cache(&cache, &cfg, Some(gpu_raw_fd), env_cache_fd, jailed_fd4);
 

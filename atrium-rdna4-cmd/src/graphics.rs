@@ -3375,7 +3375,6 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect requires an active render pass and bound pipeline");
         }
@@ -3453,7 +3452,6 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
         }
@@ -3641,7 +3639,6 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect_count requires an active render pass and bound pipeline");
         }
@@ -3676,7 +3673,6 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        self.gfx10_refuse("indirect draws are not implemented for RDNA2 (gfx1036) yet")?;
         if !self.in_render_pass || !self.has_pipeline {
             return Err(
                 "draw_indexed_indirect_count requires an active render pass and bound pipeline",

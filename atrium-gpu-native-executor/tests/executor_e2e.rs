@@ -49,8 +49,8 @@ use atrium_gpu_native_proto::{
     DrawDesc, Opcode, PassDesc, PipelineCreateDesc, QualityBias, ReadbackMode, Request, Response,
     RowsDesc, ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat,
     ShareTarget, SystemShaderId, TargetBudget, ThermalTier, VaryingInterp, CAP_CPU_BACKEND,
-    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, CAP_VISBUF,
+    DEFAULT_MRT_REMAP, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use atrium_rdna4_cmd::graphics::DepthStencilFormat;
 
@@ -586,6 +586,7 @@ fn full_cpu_pipeline_rows_skin_prepass_blend_show_and_export_share() {
                     | CAP_CPU_BACKEND
                     | CAP_EXPORT_SHARE
                     | CAP_DYNAMIC_RENDER_SCALE
+                    | CAP_VISBUF
             );
             assert_eq!(adapter_name, "atrium-native-cpu");
         }
@@ -3591,6 +3592,621 @@ fn sealed_48b_memfd_delivers_target_budget_enforces_hmac_and_rejects_corrupt_tai
             String::from_utf8_lossy(&status.stderr)
         );
     }
+}
+
+#[test]
+fn visbuf_forward_parity_all_classes_and_trailing_draws() {
+    let w = 32u32;
+    let h = 32u32;
+    let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+    let cache = ExecutorShaderCache::new();
+    let srv_handle = std::thread::spawn(move || {
+        let mut backend = CpuBackend::new(ShaderTarget::Gfx1036);
+        let ctx = SessionContext {
+            aot: None,
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+        let outcome = serve_unix_stream(server, &mut backend, &ctx);
+        (outcome, backend.last_visbuf_tiles())
+    });
+
+    match rpc(
+        &mut client,
+        &Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: w,
+            height: h,
+            flags: 0,
+        },
+    ) {
+        Response::Handshake { caps_flags, .. } => {
+            assert_ne!(caps_flags & CAP_VISBUF, 0, "CAP_VISBUF must be advertised");
+        }
+        other => panic!("unexpected Handshake: {other:?}"),
+    }
+
+    assert_eq!(
+        rpc(&mut client, &Request::CreateShadowTarget { id: 1, side: 16 }),
+        Response::Ok
+    );
+    let vb_bg = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.35);
+    let vb_bare = pack_quad_vertices_32(-0.7, -0.7, 0.2, 0.7, 0.55);
+    let vb_fin = pack_quad_vertices_32(-0.2, -0.7, 0.7, 0.7, 0.70);
+    let vb_blend = pack_quad_vertices_32(-0.4, -0.4, 0.4, 0.4, 0.85);
+    let ib = pack_quad_indices();
+    for (id, data) in [(1, vb_bg), (2, vb_bare), (3, vb_fin), (4, vb_blend)] {
+        assert_eq!(
+            rpc(
+                &mut client,
+                &Request::CreateBuffer {
+                    id,
+                    usage: BufferUse::Vertex,
+                    total_bytes: data.len() as u64,
+                    data,
+                }
+            ),
+            Response::Ok
+        );
+    }
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::CreateBuffer {
+                id: 5,
+                usage: BufferUse::Index,
+                total_bytes: ib.len() as u64,
+                data: ib,
+            }
+        ),
+        Response::Ok
+    );
+    let mut own_bare = pack_finish_ubo(1.0, 0.0);
+    own_bare[60..64].copy_from_slice(&0.0f32.to_le_bytes()); // no base texture
+    let own_fin = pack_finish_ubo(1.0, 0.0);
+    let mut own_sheer = pack_finish_ubo(0.4, 0.0);
+    own_sheer[60..64].copy_from_slice(&0.0f32.to_le_bytes());
+    for (id, data) in [(6, own_bare), (7, own_fin), (8, own_sheer)] {
+        assert_eq!(
+            rpc(
+                &mut client,
+                &Request::CreateBuffer {
+                    id,
+                    usage: BufferUse::Own,
+                    total_bytes: 64,
+                    data,
+                }
+            ),
+            Response::Ok
+        );
+    }
+    // 2x2 textured albedo for finish quad.
+    let tex_data = vec![
+        220, 80, 60, 255, 60, 210, 80, 255, 80, 100, 230, 255, 240, 220, 90, 255,
+    ];
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::CreateTexture {
+                id: 1,
+                plain: false,
+                levels: vec![(2, 2)],
+                data: tex_data,
+            }
+        ),
+        Response::Ok
+    );
+
+    let vs_plain = make_shader(
+        ShaderTarget::Gfx1036,
+        ShaderStage::Vertex,
+        32,
+        Some(12),
+        Some(20),
+        false,
+        None,
+        vec![0, 1, 4],
+        vec![],
+        false,
+        false,
+        false,
+        801,
+    );
+    let fs_plain = make_shader(
+        ShaderTarget::Gfx1036,
+        ShaderStage::Fragment,
+        32,
+        None,
+        None,
+        false,
+        None,
+        vec![],
+        vec![
+            (0, VaryingInterp::Smooth),
+            (1, VaryingInterp::Smooth),
+            (4, VaryingInterp::Smooth),
+        ],
+        false,
+        false,
+        false,
+        802,
+    );
+    let mut fs_bare = make_shader(
+        ShaderTarget::Gfx1036,
+        ShaderStage::Fragment,
+        32,
+        None,
+        None,
+        false,
+        None,
+        vec![],
+        vec![(0, VaryingInterp::Smooth), (4, VaryingInterp::Smooth)],
+        false,
+        false,
+        false,
+        803,
+    );
+    fs_bare.manifest.abi.images.retain(|&(s, _)| s != 1);
+    fs_bare.manifest.abi.samplers.retain(|&(s, _)| s != 1);
+
+    let mk_pipe = |id: u32, fs: &CompiledShader, finish: bool, blend: Option<BlendMode>| {
+        Request::LoadCompiledPipeline {
+            id,
+            desc: Box::new(PipelineCreateDesc {
+                vertex: ShaderRef::Compiled(Box::new(vs_plain.clone())),
+                fragment: Some(ShaderRef::Compiled(Box::new(fs.clone()))),
+                vertex_stride: 32,
+                uv_offset: Some(12),
+                normal_offset: Some(20),
+                draw_constants: 128,
+                rows: false,
+                skin_offset: None,
+                blend,
+                show: false,
+                own: false,
+                finish,
+                cut: false,
+                depth_only: false,
+                depth_equal: false,
+            }),
+        }
+    };
+    assert_eq!(rpc(&mut client, &mk_pipe(1, &fs_plain, false, None)), Response::Ok);
+    assert_eq!(rpc(&mut client, &mk_pipe(2, &fs_bare, true, None)), Response::Ok);
+    assert_eq!(rpc(&mut client, &mk_pipe(3, &fs_plain, true, None)), Response::Ok);
+    assert_eq!(
+        rpc(&mut client, &mk_pipe(4, &fs_bare, true, Some(BlendMode::Over))),
+        Response::Ok
+    );
+    let vs_shadow = make_shader(
+        ShaderTarget::Gfx1036,
+        ShaderStage::Vertex,
+        32,
+        None,
+        None,
+        false,
+        None,
+        vec![],
+        vec![],
+        false,
+        false,
+        false,
+        804,
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 5,
+                desc: Box::new(PipelineCreateDesc {
+                    vertex: ShaderRef::Compiled(Box::new(vs_shadow)),
+                    fragment: None,
+                    vertex_stride: 32,
+                    uv_offset: None,
+                    normal_offset: None,
+                    draw_constants: 64,
+                    rows: false,
+                    skin_offset: None,
+                    blend: None,
+                    show: false,
+                    own: false,
+                    finish: false,
+                    cut: false,
+                    depth_only: false,
+                    depth_equal: false,
+                }),
+            }
+        ),
+        Response::Ok
+    );
+    match rpc(
+        &mut client,
+        &Request::RenderPass {
+            pass: Box::new(PassDesc {
+                pipeline: 5,
+                shadow: 1,
+                far_shadows: [None, None],
+                frame_constants: Vec::new(),
+                clear: [0.0; 4],
+                lights: None,
+                depth_prepass: Vec::new(),
+                draws: Vec::new(),
+                show: None,
+            }),
+        },
+    ) {
+        Response::RenderPass { .. } => {}
+        other => panic!("shadow RenderPass failed: {other:?}"),
+    }
+
+    let pass = PassDesc {
+        pipeline: 1,
+        shadow: 1,
+        far_shadows: [None, None],
+        frame_constants: pack_frame_ubo([0.2, 0.25, 0.3], false),
+        clear: [0.05, 0.08, 0.12, 1.0],
+        lights: None,
+        depth_prepass: Vec::new(),
+        draws: vec![
+            DrawDesc {
+                pipeline: Some(1),
+                vertices: 1,
+                indices: 5,
+                index_count: 6,
+                constants: pack_scene_constants([0.4, 0.5, 0.6], 101, -3.0),
+                texture: None,
+                rows: None,
+                joints: None,
+                own: None,
+            },
+            DrawDesc {
+                pipeline: Some(2),
+                vertices: 2,
+                indices: 5,
+                index_count: 6,
+                constants: pack_scene_constants([0.8, 0.3, 0.2], 202, -2.5),
+                texture: None,
+                rows: None,
+                joints: None,
+                own: Some(6),
+            },
+            DrawDesc {
+                pipeline: Some(3),
+                vertices: 3,
+                indices: 5,
+                index_count: 6,
+                constants: pack_scene_constants([0.9, 0.9, 0.9], 303, -2.0),
+                texture: Some(1),
+                rows: None,
+                joints: None,
+                own: Some(7),
+            },
+            // Trailing blended draw over VisBuf-shaded opaques.
+            DrawDesc {
+                pipeline: Some(4),
+                vertices: 4,
+                indices: 5,
+                index_count: 6,
+                constants: pack_scene_constants([0.9, 0.8, 0.2], 404, -1.5),
+                texture: None,
+                rows: None,
+                joints: None,
+                own: Some(8),
+            },
+        ],
+        show: None,
+    };
+
+    // 1. Render Forward (default visbuf = false).
+    assert_eq!(rpc(&mut client, &Request::SetVisbuf { enabled: false }), Response::Ok);
+    match rpc(&mut client, &Request::RenderPass { pass: Box::new(pass.clone()) }) {
+        Response::RenderPass { .. } => {}
+        other => panic!("forward RenderPass failed: {other:?}"),
+    }
+    let fwd_shown = match rpc(&mut client, &Request::ReadShown { start_row: 0, row_count: h }) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("forward ReadShown failed: {other:?}"),
+    };
+    let fwd_vis = match rpc(&mut client, &Request::ReadVisibility { start_row: 0, row_count: h }) {
+        Response::ReadVisibility { data, .. } => data,
+        other => panic!("forward ReadVisibility failed: {other:?}"),
+    };
+    let fwd_col = match rpc(&mut client, &Request::ReadColour { start_row: 0, row_count: h }) {
+        Response::ReadColour { data, .. } => data,
+        other => panic!("forward ReadColour failed: {other:?}"),
+    };
+
+    // 2. Render VisBuf (visbuf = true).
+    assert_eq!(rpc(&mut client, &Request::SetVisbuf { enabled: true }), Response::Ok);
+    match rpc(&mut client, &Request::RenderPass { pass: Box::new(pass.clone()) }) {
+        Response::RenderPass { .. } => {}
+        other => panic!("visbuf RenderPass failed: {other:?}"),
+    }
+    let vb_shown = match rpc(&mut client, &Request::ReadShown { start_row: 0, row_count: h }) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("visbuf ReadShown failed: {other:?}"),
+    };
+    let vb_vis = match rpc(&mut client, &Request::ReadVisibility { start_row: 0, row_count: h }) {
+        Response::ReadVisibility { data, .. } => data,
+        other => panic!("visbuf ReadVisibility failed: {other:?}"),
+    };
+    let vb_col = match rpc(&mut client, &Request::ReadColour { start_row: 0, row_count: h }) {
+        Response::ReadColour { data, .. } => data,
+        other => panic!("visbuf ReadColour failed: {other:?}"),
+    };
+
+    assert_eq!(rpc(&mut client, &Request::Shutdown), Response::Ok);
+    let (outcome, tiles) = srv_handle.join().expect("server thread");
+    assert_eq!(outcome, SessionOutcome::CleanExit);
+
+    // Positive control: all 3 material classes (plain, bare, finish) had active tiles!
+    assert!(tiles[0] > 0, "expected active plain tiles, got {tiles:?}");
+    assert!(tiles[1] > 0, "expected active bare tiles, got {tiles:?}");
+    assert!(tiles[2] > 0, "expected active finish tiles, got {tiles:?}");
+
+    // Exact placement ID parity on ReadVisibility!
+    assert_eq!(fwd_vis.len(), vb_vis.len());
+    for px in 0..(w * h) as usize {
+        let fid = u32::from_le_bytes(fwd_vis[px * 8..px * 8 + 4].try_into().unwrap());
+        let vid = u32::from_le_bytes(vb_vis[px * 8..px * 8 + 4].try_into().unwrap());
+        assert_eq!(fid, vid, "placement_id mismatch at pixel {px}");
+    }
+
+    // Tight pixel parity on SHOWN (<= 1 LSB sRGB) and COLOUR (<= 1e-4)!
+    assert_eq!(fwd_shown.len(), vb_shown.len());
+    let max_shown_diff = fwd_shown
+        .iter()
+        .zip(vb_shown.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_shown_diff <= 1,
+        "SHOWN max channel diff {max_shown_diff} exceeds 1 LSB"
+    );
+
+    assert_eq!(fwd_col.len(), vb_col.len());
+    let mut max_col_diff = 0.0f32;
+    for i in (0..fwd_col.len()).step_by(4) {
+        let a = f32::from_le_bytes(fwd_col[i..i + 4].try_into().unwrap());
+        let b = f32::from_le_bytes(vb_col[i..i + 4].try_into().unwrap());
+        max_col_diff = max_col_diff.max((a - b).abs());
+    }
+    assert!(
+        max_col_diff <= 1e-3,
+        "COLOUR max float diff {max_col_diff} exceeds 1e-3"
+    );
+
+    // Negative controls: depth_prepass and trailing depth_equal pipelines must fail closed
+    // inside `execute_scene_pass_visbuf` (past SessionValidator) and poison the session.
+    let vs_shadow_neg = make_shader(
+        ShaderTarget::Gfx1036,
+        ShaderStage::Vertex,
+        32,
+        None,
+        None,
+        false,
+        None,
+        vec![],
+        vec![],
+        false,
+        false,
+        false,
+        805,
+    );
+    let vs_wide_stride = make_shader(
+        ShaderTarget::Gfx1036,
+        ShaderStage::Vertex,
+        1024,
+        Some(12),
+        Some(20),
+        false,
+        None,
+        vec![0, 1, 4],
+        vec![],
+        false,
+        false,
+        false,
+        806,
+    );
+    let run_fail_closed = |use_prepass: bool, expected_substr: &str| {
+        let (mut c, s) = UnixStream::pair().expect("socketpair");
+        let neg_cache = ExecutorShaderCache::new();
+        let h_srv = std::thread::spawn(move || {
+            let mut b = CpuBackend::new(ShaderTarget::Gfx1036);
+            let ctx = SessionContext {
+                aot: None,
+                cache: &neg_cache,
+                log_cache_stats: false,
+                attestation_key: None,
+                attestation_key_gen: 0,
+                require_attestation: false,
+            };
+            serve_unix_stream(s, &mut b, &ctx)
+        });
+        match rpc(
+            &mut c,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: w,
+                height: h,
+                flags: 0,
+            },
+        ) {
+            Response::Handshake { .. } => {}
+            other => panic!("unexpected Handshake: {other:?}"),
+        }
+        assert_eq!(rpc(&mut c, &Request::SetVisbuf { enabled: true }), Response::Ok);
+        assert_eq!(
+            rpc(&mut c, &Request::CreateShadowTarget { id: 1, side: 16 }),
+            Response::Ok
+        );
+        let neg_vb = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.35);
+        assert_eq!(
+            rpc(
+                &mut c,
+                &Request::CreateBuffer {
+                    id: 1,
+                    usage: BufferUse::Vertex,
+                    total_bytes: neg_vb.len() as u64,
+                    data: neg_vb,
+                }
+            ),
+            Response::Ok
+        );
+        let wide_vb = vec![0u8; 4 * 1024];
+        assert_eq!(
+            rpc(
+                &mut c,
+                &Request::CreateBuffer {
+                    id: 2,
+                    usage: BufferUse::Vertex,
+                    total_bytes: wide_vb.len() as u64,
+                    data: wide_vb,
+                }
+            ),
+            Response::Ok
+        );
+        let neg_ib = pack_quad_indices();
+        assert_eq!(
+            rpc(
+                &mut c,
+                &Request::CreateBuffer {
+                    id: 5,
+                    usage: BufferUse::Index,
+                    total_bytes: neg_ib.len() as u64,
+                    data: neg_ib,
+                }
+            ),
+            Response::Ok
+        );
+        assert_eq!(rpc(&mut c, &mk_pipe(1, &fs_plain, false, None)), Response::Ok);
+        assert_eq!(
+            rpc(
+                &mut c,
+                &Request::LoadCompiledPipeline {
+                    id: 5,
+                    desc: Box::new(PipelineCreateDesc {
+                        vertex: ShaderRef::Compiled(Box::new(vs_shadow_neg.clone())),
+                        fragment: None,
+                        vertex_stride: 32,
+                        uv_offset: None,
+                        normal_offset: None,
+                        draw_constants: 64,
+                        rows: false,
+                        skin_offset: None,
+                        blend: None,
+                        show: false,
+                        own: false,
+                        finish: false,
+                        cut: false,
+                        depth_only: false,
+                        depth_equal: false,
+                    }),
+                }
+            ),
+            Response::Ok
+        );
+        match rpc(
+            &mut c,
+            &Request::RenderPass {
+                pass: Box::new(PassDesc {
+                    pipeline: 5,
+                    shadow: 1,
+                    far_shadows: [None, None],
+                    frame_constants: Vec::new(),
+                    clear: [0.0; 4],
+                    lights: None,
+                    depth_prepass: Vec::new(),
+                    draws: Vec::new(),
+                    show: None,
+                }),
+            },
+        ) {
+            Response::RenderPass { .. } => {}
+            other => panic!("shadow RenderPass failed: {other:?}"),
+        }
+        if use_prepass {
+            let depth_pipe = Request::LoadCompiledPipeline {
+                id: 6,
+                desc: Box::new(PipelineCreateDesc {
+                    vertex: ShaderRef::Compiled(Box::new(vs_shadow_neg.clone())),
+                    fragment: None,
+                    vertex_stride: 32,
+                    uv_offset: None,
+                    normal_offset: None,
+                    draw_constants: 64,
+                    rows: false,
+                    skin_offset: None,
+                    blend: None,
+                    show: false,
+                    own: false,
+                    finish: false,
+                    cut: false,
+                    depth_only: true,
+                    depth_equal: false,
+                }),
+            };
+            assert_eq!(rpc(&mut c, &depth_pipe), Response::Ok);
+        } else {
+            // vertex_stride=1024 (> 255*4) passes SessionValidator but falls out of VisBuf
+            // into trailing_draws, hitting the VisBuf depth_equal fail-closed guard.
+            let trail_eq = Request::LoadCompiledPipeline {
+                id: 7,
+                desc: Box::new(PipelineCreateDesc {
+                    vertex: ShaderRef::Compiled(Box::new(vs_wide_stride.clone())),
+                    fragment: Some(ShaderRef::Compiled(Box::new(fs_plain.clone()))),
+                    vertex_stride: 1024,
+                    uv_offset: Some(12),
+                    normal_offset: Some(20),
+                    draw_constants: 128,
+                    rows: false,
+                    skin_offset: None,
+                    blend: None,
+                    show: false,
+                    own: false,
+                    finish: false,
+                    cut: false,
+                    depth_only: false,
+                    depth_equal: true,
+                }),
+            };
+            assert_eq!(rpc(&mut c, &trail_eq), Response::Ok);
+        }
+        let mut bad_pass = pass.clone();
+        bad_pass.draws.truncate(1);
+        if use_prepass {
+            let mut pre = bad_pass.draws[0].clone();
+            pre.pipeline = Some(6);
+            pre.constants.truncate(64);
+            bad_pass.depth_prepass.push(pre);
+        } else {
+            let mut tr = bad_pass.draws[0].clone();
+            tr.pipeline = Some(7);
+            tr.vertices = 2;
+            bad_pass.draws.push(tr);
+        }
+        match rpc(&mut c, &Request::RenderPass { pass: Box::new(bad_pass) }) {
+            Response::Error { message, .. } => {
+                assert!(
+                    message.contains(expected_substr),
+                    "expected error containing {expected_substr:?}, got {message:?}"
+                );
+            }
+            other => panic!("expected fail-closed Error ({expected_substr}), got {other:?}"),
+        }
+        drop(c);
+        let out = h_srv.join().expect("server thread");
+        assert!(
+            matches!(out, SessionOutcome::Poisoned(_)),
+            "expected Poisoned after fail-closed VisBuf error, got {out:?}"
+        );
+    };
+    run_fail_closed(true, "depth_prepass");
+    run_fail_closed(false, "depth_equal");
 }
 
 

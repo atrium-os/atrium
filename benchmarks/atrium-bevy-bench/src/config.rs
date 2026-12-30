@@ -149,6 +149,8 @@ pub struct BenchConfig {
     pub shadow_side: u32,
     pub quality_auto: bool,
     pub depth_prepass: bool,
+    pub visbuf: bool,
+    pub visbuf_explicit: bool,
     pub present: bool,
     pub fresco_socket: Option<PathBuf>,
 }
@@ -173,6 +175,8 @@ impl Default for BenchConfig {
             shadow_side: 512,
             quality_auto: false,
             depth_prepass: true,
+            visbuf: false,
+            visbuf_explicit: false,
             present: false,
             fresco_socket: None,
         }
@@ -194,6 +198,7 @@ pub fn usage() -> &'static str {
        --shaders <DIR>                 Ludus SPIR-V shader directory for atrium-native\n\
        --quality auto|fixed            Enable/disable §5 DRS in atrium-native (default: fixed)\n\
        --depth-prepass on|off          Enable/disable depth pre-pass in atrium-native (default: on)\n\
+       --visbuf on|off                 Enable/disable Step 1.4 Visibility Buffer in atrium-native (default: off)\n\
        --present                       Present live frames to an Atrium frescod SHM window (atrium-native)\n\
        --fresco-socket <PATH>          Explicit frescod Unix socket path (implies --present)\n\
        --gltf <PATH>                   Optional external glTF/GLB stress scene\n\
@@ -324,6 +329,16 @@ where
                     }
                 };
             }
+            "--visbuf" => {
+                cfg.visbuf = match next_val("--visbuf")?.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => {
+                        return Err(format!("invalid --visbuf {other:?}; expected on | off"))
+                    }
+                };
+                cfg.visbuf_explicit = true;
+            }
             "--present" => {
                 cfg.present = true;
             }
@@ -435,9 +450,21 @@ mod tests {
         assert_eq!(cfg.shadow_side, 256);
         assert!(cfg.quality_auto);
         assert!(!cfg.depth_prepass);
+        assert!(!cfg.visbuf);
         assert!(!cfg.present);
         assert_eq!(cfg.dump_ppm, Some(PathBuf::from("/tmp/out.ppm")));
         assert!(cfg.headless);
+
+        let ParseOutcome::Config(vb_on) = parse_args(["--visbuf", "on"]).unwrap() else {
+            panic!("expected Config");
+        };
+        assert!(vb_on.visbuf);
+        let ParseOutcome::Config(vb_off) =
+            parse_args(["--visbuf", "on", "--visbuf", "off"]).unwrap()
+        else {
+            panic!("expected Config");
+        };
+        assert!(!vb_off.visbuf);
 
         let ParseOutcome::Config(pres) = parse_args([
             "--fresco-socket",
@@ -462,6 +489,7 @@ mod tests {
         assert!(parse_args(["--shadow-side", "32"]).is_err());
         assert!(parse_args(["--quality", "bogus"]).is_err());
         assert!(parse_args(["--depth-prepass", "maybe"]).is_err());
+        assert!(parse_args(["--visbuf", "maybe"]).is_err());
         assert!(parse_args(["--headless", "--present"]).is_err());
         assert!(parse_args(["--fresco-socket", ""]).is_err());
         assert!(parse_args(["--headless", "--frames", "0"]).is_err());

@@ -31,6 +31,8 @@ pub const CAP_TIMESTAMPS: u32 = 1 << 2;
 pub const CAP_CPU_BACKEND: u32 = 1 << 3;
 /// Server supports zero-reallocation `SetRenderScale` and `GetTargetBudget`.
 pub const CAP_DYNAMIC_RENDER_SCALE: u32 = 1 << 4;
+/// Server supports Step 1.4 Visibility Buffer + tile-classified compute shading (`SetVisbuf`).
+pub const CAP_VISBUF: u32 = 1 << 5;
 
 /// §5 System quality preference from Curia / `gpu-brokerd` (`gpu-policy.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -704,6 +706,9 @@ pub enum Request {
         render_width: u32,
         render_height: u32,
     },
+    SetVisbuf {
+        enabled: bool,
+    },
 }
 
 impl Request {
@@ -732,6 +737,7 @@ impl Request {
             Request::Shutdown => Opcode::Shutdown,
             Request::GetTargetBudget => Opcode::GetTargetBudget,
             Request::SetRenderScale { .. } => Opcode::SetRenderScale,
+            Request::SetVisbuf { .. } => Opcode::SetVisbuf,
         }
     }
 
@@ -850,6 +856,9 @@ impl Request {
                 w.write_u32(*render_width)?;
                 w.write_u32(*render_height)?;
             }
+            Request::SetVisbuf { enabled } => {
+                w.write_bool(*enabled)?;
+            }
         }
         Ok(w.into_bytes())
     }
@@ -959,6 +968,9 @@ impl Request {
             Opcode::SetRenderScale => Request::SetRenderScale {
                 render_width: r.read_u32()?,
                 render_height: r.read_u32()?,
+            },
+            Opcode::SetVisbuf => Request::SetVisbuf {
+                enabled: r.read_bool()?,
             },
             _ => return Err(ProtoError::UnknownOpcode(op as u16)),
         };
