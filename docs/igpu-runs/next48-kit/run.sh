@@ -1,5 +1,5 @@
 #!/bin/bash
-# next48, host side. Run it as: box run --who atrium-igpu -q alone --gpu --mem 14 --time 30m -- bash run.sh (box holds both locks). Seven guests, one after another; each is a fresh start as on
+# next48, host side. Run it as: box run --who atrium-igpu -q alone --gpu --mem 14 --time 150m -- bash run.sh (box holds both locks). Seven guests, one after another; each is a fresh start as on
 # 2026-12-28. Everything is under $D and on disk as it happens: steps.log, host.log (per-CPU heartbeat), kernel.log, N/serial.log.
 set -u; H=$HOME/atrium-vm-amd64/igpu-tools/next48; cd $H; G="bash $H/guest.sh"; T=$HOME/atrium-vm-amd64/igpu-tools
 D=$HOME/atrium-vm-amd64/hang-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p $D
@@ -21,8 +21,13 @@ PCI=/sys/bus/pci/devices/0000:7c:00.0
 # Read only, from sysfs and the kernel log; nothing of the iGPU's own registers is read from the host.
 state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PCI/driver)); last reset lines: $(grep -a '7c:00.0' $D/kernel.log | tail -2 | sed 's/.*kernel: //' | tr '\n' ';')"; }
 . $H/health.sh
+# box kills this script at --time, which would kill a VM that holds the iGPU. So no guest starts unless its worst case still fits: up to 6 min to
+# come up, 7 for the reboot, 8 for the runs, 1 to go down, and some copying.
+LIMIT=${LIMIT:-9000}; GUEST_MAX=1500
 # number, module, trail, runs, arm. The arm with the wait first: it is the one expected to pass.
-while read -r n m t r a <&3; do w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mkdir $R; say "guest $n: $m trail $t, $a x $r: start"
+while read -r n m t r a <&3; do
+  [ $((SECONDS + GUEST_MAX)) -le $LIMIT ] || { say "guest $n: not started, $((SECONDS / 60)) min gone and a guest can take $((GUEST_MAX / 60)): stopped cleanly"; exit 1; }
+  w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mkdir $R; say "guest $n: $m trail $t, $a x $r: start"
   $G up $R $w || { say "guest $n did not start"; $G down $R; exit 1; }
   state "at the start of guest $n"; say "guest $n: up; copying"
   $G run 'mkdir -p /boot/atrium /boot/firmware/amdgpu' && $G put ~/obj-amd64/home/user/freebsd-src/amd64.amd64/sys/ATRIUM/kernel $H/$m /boot/atrium/ && $G run "cp /boot/atrium/$m /boot/atrium/atrium_gpu_amd_rdna2.ko" &&
@@ -32,7 +37,7 @@ while read -r n m t r a <&3; do w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mk
   # With a trail: the driver's own first line, said at load before any device is touched, must be in trail.log, or no attach is made.
   if [ $w = each ]; then $G run "kenv hw.atrium_rdna2.trail=$t && kldload /boot/atrium/atrium_gpu_amd_rdna2.ko && kldunload atrium_gpu_amd_rdna2" > $R/load.txt 2>&1
     L=$(grep -a -m1 -E '^@s [0-9]+ cpu[0-9]+ load '"$t 0\$" $R/trail.log); [ -n "$L" ] || { say "guest $n: NO TRAIL from the driver at load: stopped before any attach: $(tail -1 $R/load.txt)"; $G down $R; exit 1; }; say "guest $n: trail path ok: $L"; fi
-  say "guest $n: the run"; timeout 900 $G run "DRY=${DRY:-} sh /root/next.sh $m $t $r $a > /root/next.txt 2>&1"; rc=$?
+  say "guest $n: the run"; timeout 480 $G run "DRY=${DRY:-} sh /root/next.sh $m $t $r $a > /root/next.txt 2>&1"; rc=$?
   $G get /root/next.txt $R/; $G get '/root/out/*' $R/; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
   # And the steps of the run itself: SMU messages, PSP commands and doorbells.
   if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; [ $t != 3 ] || echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
