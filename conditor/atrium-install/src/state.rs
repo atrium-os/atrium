@@ -230,6 +230,8 @@ pub struct WizardState {
     // Shell & window state
     pub viewport: Mutable<(f32, f32)>,
     pub try_live_mode: Mutable<bool>,
+    /// The installer is all there is (its USB stick): no session to go on in.
+    pub installer_only: Mutable<bool>,
     pub theme_mode: Mutable<Mode>,
     pub rail_state: StepRailState,
     pub highest_step: Mutable<usize>,
@@ -334,6 +336,7 @@ impl WizardState {
             dirty: dirty.clone(),
             viewport: Mutable::with_dirty((1280.0, 720.0), dirty.clone()),
             try_live_mode: Mutable::with_dirty(try_live_mode, dirty.clone()),
+            installer_only: Mutable::with_dirty(false, dirty.clone()),
             theme_mode: Mutable::with_dirty(Mode::Light, dirty.clone()),
             rail_state: StepRailState::with_dirty(0, dirty.clone()),
             highest_step: Mutable::with_dirty(0, dirty.clone()),
