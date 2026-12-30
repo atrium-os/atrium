@@ -11,7 +11,7 @@ use columen_supervisor::devices::{self, MAY_CLAIM};
 use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
 use columen_supervisor::trial as cell;
 
-use crate::files::{DEVICES, DISK, LOG, TRIAL};
+use crate::files::{DEVICES, DISK, LOG, STORE, TRIAL};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -101,6 +101,42 @@ const fn serves(name: &'static str) -> Option<Serves> {
         alone: false,
     })
 }
+
+/// The driver of a disk, for one client.
+const fn disk_as(name: &'static str) -> Option<Serves> {
+    Some(Serves {
+        name,
+        takes: NOTHING,
+        // Longer than it waits itself for its device.
+        patience: 2 * cell::PATIENCE,
+        alone: true,
+    })
+}
+
+const THE_DISK: Entry = Entry {
+    name: "disk",
+    file: DISK,
+    slot_bits: 6,
+    time: RESERVE,
+    asks: NO_TIMES,
+    memory: true,
+    limit: 3,
+    serves: disk_as("disk"),
+    uses: &[
+        Uses {
+            number: cell::DISKS_DEVICES,
+            ..TO_DEVICES
+        },
+        Uses {
+            number: cell::DISKS_LOG,
+            ..TO_LOG
+        },
+    ],
+    devices: Devices::Drives(cell::DISK),
+    interrupts: 1,
+    transfers: true,
+    ..APP
+};
 
 const ENTRIES: &[Entry] = &[
     // As in the system's plan, but for how long its clients wait: a slow
@@ -223,12 +259,34 @@ const ENTRIES: &[Entry] = &[
         ..APP
     },
     Entry {
+        name: "reads",
+        memory: true,
+        limit: 3,
+        uses: &[
+            Uses {
+                name: "files",
+                number: cell::TO_FILES,
+                rights: cell::FILES_READS,
+                shares: cell::FILES_SHARE,
+            },
+            witness(cell::READS),
+        ],
+        ..APP
+    },
+    Entry {
         name: "store",
         time: RESERVE,
         asks: NO_TIMES,
         memory: true,
         limit: 3,
-        serves: serves("store"),
+        // It is made to stop three times, and each time a call may stand
+        // behind the next that does it: longer than all of these together.
+        serves: Some(Serves {
+            name: "store",
+            takes: NOTHING,
+            patience: 4 * cell::PATIENCE,
+            alone: false,
+        }),
         uses: &[TO_LOG, witness(cell::STORE)],
         ..APP
     },
@@ -252,36 +310,44 @@ const ENTRIES: &[Entry] = &[
         uses: &[],
         ..APP
     },
+    // Its tables take more than one chunk, and more than others use of
+    // their stacks.
     Entry {
-        name: "disk",
-        file: DISK,
-        slot_bits: 6,
+        name: "files",
+        file: STORE,
+        stack_bits: 16,
         time: RESERVE,
         asks: NO_TIMES,
         memory: true,
-        limit: 3,
-        // Longer than it waits itself for its device.
+        limit: 4,
+        // Longer than it waits itself for its disk, twice.
         serves: Some(Serves {
-            name: "disk",
+            name: "files",
             takes: NOTHING,
-            patience: 2 * cell::PATIENCE,
-            alone: true,
+            patience: 5 * cell::PATIENCE,
+            alone: false,
         }),
         uses: &[
             Uses {
-                number: cell::DISKS_DEVICES,
-                ..TO_DEVICES
+                name: "disk-of-files",
+                number: cell::FILES_TO_DISK,
+                rights: cell::DISK_READS,
+                shares: cell::FILES_DISK_SHARES,
             },
             Uses {
-                number: cell::DISKS_LOG,
+                number: cell::FILES_LOG,
                 ..TO_LOG
             },
         ],
-        devices: Devices::Drives(cell::DISK),
-        interrupts: 1,
-        transfers: true,
         ..APP
     },
+    Entry {
+        name: "disk-of-files",
+        devices: Devices::Drives(cell::FILES_DISK),
+        serves: disk_as("disk-of-files"),
+        ..THE_DISK
+    },
+    THE_DISK,
     // Whoever manages the devices comes after whoever drives them: they
     // wait for it.
     Entry {

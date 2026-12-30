@@ -703,6 +703,22 @@ outside the critical set, and planned reboots only for the items above.** "Years
 true when updates to the memory manager can be applied live and its fault rate is shown
 to be low; neither is promised yet.
 
+### 9.5 Firmware updates (proposal, 2026-12-30; not decided, not built)
+
+| firmware | who installs it | by what right |
+|---|---|---|
+| loaded at each start (GPU, Wi-Fi) | its driver, from the driver's own signed package | none beyond its device |
+| stored in the device (disk, dock) | its driver, since only it can speak to the device | a right to ask the driver for it, held by one update service only |
+| the board's (UEFI) | the boot loader hands the file to the firmware before the kernel starts; the firmware checks and installs it | no cell reaches the board's flash |
+| the processor's microcode | the boot loader or the kernel, from a signed file | no cell passes any in |
+
+The update service checks the signature, that the file is for that very device and not older than what
+is there, and asks the person. **What this does not stop:** a driver that was taken over can send its
+device the update command itself, through the registers it works with. What is left then is the device's
+own check of the maker's signature, where it has one, and the IOMMU, which bounds what a device with bad
+firmware reaches while Columen runs. Where a device keeps its control registers in other pages than its
+data path, a guard cell can hold the former.
+
 ## 10. What is actually trusted
 
 For each property, the parts that must be correct. "Kernel core" always includes the CPU

@@ -1,0 +1,42 @@
+[package]
+name = "columen-tessera"
+description = "A Tessera volume, to be read, and the program that serves its files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-tessera"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-blake3 = { path = "../blake3" }
+columen-files = { path = "../files" }
+columen-sha256 = { path = "../sha256" }
+tessera-decode = { path = "../../../atrium-tessera/rs/tessera-decode" }
+
+# It is an empty program anywhere else.
+[target.'cfg(target_os = "none")'.dependencies]
+columen-abi = { path = "../../abi" }
+columen-disk = { path = "../disk" }
+columen-log = { path = "../log" }
+columen-rt = { path = "../rt" }
+columen-supervisor = { path = "../supervisor" }

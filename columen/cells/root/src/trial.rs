@@ -25,7 +25,7 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BLOCKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK,
-    LOOKS, LOUD, NEVER, PRODUCT_OF, ROLES, STRAYS_TO, WIDE, WRITES,
+    LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, STRAYS_TO, WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -37,12 +37,13 @@ const WITNESS: usize = 3;
 /// How often a cell that stops each time is started.
 const STARTS: u64 = 6;
 /// The times there are once everything is settled: the supervisor's, that
-/// of the one that asks, of the driver and of whoever uses the disk, and
-/// the reserves of the store, the witness, the log, the disk and the device
-/// manager.
-const TIMES: u64 = 9;
-/// How long all of them may take, in nanoseconds.
-const PATIENCE: u64 = 90_000_000_000;
+/// of the one that asks, of the driver, of whoever uses the disk and of
+/// whoever reads the files, and the reserves of the store, the witness, the
+/// log, the files, their disk, the other disk and the device manager.
+const TIMES: u64 = 12;
+/// How long all of them may take, in nanoseconds: some two times what it
+/// takes on a slow machine.
+const PATIENCE: u64 = 150_000_000_000;
 
 /// What the witness knows of a cell: the number of the instance that
 /// told it last, how often it was told, and four words.
@@ -70,10 +71,11 @@ impl Seen {
         let [_, never, ..] = self.of(NEVER);
         let [_, wrote, ..] = self.of(WRITES);
         let ([_, drives, ..], [_, looked, ..]) = (self.of(DRIVES), self.of(LOOKS));
-        let [_, blocks, ..] = self.of(BLOCKS);
+        let ([_, blocks, ..], [_, reads, ..]) = (self.of(BLOCKS), self.of(READS));
         last == BROKEN.saturating_add(1)
             && drives != 0
             && blocks != 0
+            && reads != 0
             && looked != 0
             && hoped != 0
             && wrote != 0
@@ -176,8 +178,8 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 7], new: bool) {
-    let [served, broken, given_up, loud, times, devices, disk] = names;
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 8], new: bool) {
+    let [served, broken, given_up, loud, times, devices, disk, files] = names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
     // calls that stood in the queue are answered by the next.
@@ -219,6 +221,10 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 7], new: b
     // anew.
     let [_, shares, before, ..] = seen.of(WIDE);
     said.check(disk, told != 0 && is && shares != 0 && before == 0);
+    // Whoever reads files found all of them as the script made them, and
+    // the one it spoiled to be damaged.
+    let [_, told, rounds, _, wrong, _] = seen.of(READS);
+    said.check(files, told != 0 && rounds != 0 && wrong == 0);
 }
 
 /// Whether what the driver told is of its device: what it was told that
@@ -406,7 +412,7 @@ fn devices<G: Gate>(
     let own = root.own.root;
     own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(120_000_000_000);
+    let until = root.within(180_000_000_000);
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     let (drives, manages) = (entry(b"drives"), entry(b"devices"));
     let lacks = by.state(&k, entry(b"lacks"), until);
@@ -420,8 +426,7 @@ fn devices<G: Gate>(
     let blocks = look(&k, witness, BLOCKS, until);
     // An instance of the driver later than that number has its device.
     let later = |root: &mut Root<'_, Noted<G>>, than: u64| {
-        (0..LOOKS_AGAIN).any(|_| {
-            let _ = root.pause(root.within(100_000_000));
+        becomes(root, until, || {
             let told = look(&k, witness, DRIVES, until);
             let [who, ..] = told;
             let [.., is] = told;
@@ -471,13 +476,9 @@ fn devices<G: Gate>(
     // Who uses the disk ran on, saw that it is another epoch, and found
     // what it had written.
     let [user, ..] = blocks;
-    let goes_on = (0..LOOKS_AGAIN).any(|_| {
+    let goes_on = becomes(root, until, || {
         let [who, _, epoch, _, wrong, _] = look(&k, witness, BLOCKS, until);
-        let goes_on = (who, epoch, wrong) == (user, 3, 0);
-        if !goes_on {
-            let _ = root.pause(root.within(100_000_000));
-        }
-        goes_on
+        (who, epoch, wrong) == (user, 3, 0)
     });
     let disk = by.state(&k, entry(b"disk"), until);
     let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
@@ -488,19 +489,16 @@ fn devices<G: Gate>(
         by.stop(&k, entry(b"blocks"), until),
         by.start(&k, entry(b"blocks"), until),
     );
-    let finds = (0..LOOKS_AGAIN).any(|_| {
+    let finds = becomes(root, until, || {
         let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
         let [other, _, before, ..] = look(&k, witness, WIDE, until);
-        let is = who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1);
-        if !is {
-            let _ = root.pause(root.within(100_000_000));
-        }
-        is
+        who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1)
     });
     let other = by.state(&k, entry(b"disk"), until);
     let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
     let ended = ended.0 == Ok(()) && ended.1.is_ok();
     said.check("what-two-share-outlives-both", ended && finds && stays);
+    files(root, said, (by, witness), until);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
         let line = Line::new().text("root device state").hex(n);
@@ -536,6 +534,60 @@ fn devices<G: Gate>(
     own.delete(&k, index)?;
     root.slots.give_back(index);
     Ok(())
+}
+
+/// Look ten times a second until it is so, and not beyond that time.
+fn becomes<G: Gate>(root: &mut Root<'_, Noted<G>>, until: u64, so: impl Fn() -> bool) -> bool {
+    for _ in 0..LOOKS_AGAIN {
+        if so() {
+            return true;
+        }
+        if counter() >= until {
+            return false;
+        }
+        let _ = root.pause(root.within(100_000_000));
+    }
+    false
+}
+
+/// Whoever reads files goes on when the driver of their disk is another one,
+/// and when the store is (docs/spec/columen-store.md §9).
+fn files<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (by, witness): (Manager, Cap<Endpoint>),
+    until: u64,
+) {
+    let k = root.k;
+    let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
+    let [reader, ..] = look(&k, witness, READS, until);
+    // It has read everything twice more: once, it may have been about to
+    // end when this began.
+    let goes_on = |root: &mut Root<'_, Noted<G>>| {
+        let [_, _, before, ..] = look(&k, witness, READS, until);
+        becomes(root, until, || {
+            let [who, _, rounds, _, wrong, _] = look(&k, witness, READS, until);
+            who == reader && wrong == 0 && rounds >= before.saturating_add(2)
+        })
+    };
+    for (name, epoch, check) in [
+        // This one came again twice with whoever manages the devices.
+        (&b"disk-of-files"[..], 4, "files-outlast-their-disks-driver"),
+        (b"files", 2, "files-outlast-the-store"),
+    ] {
+        let it = entry(name);
+        // Each only if what is before it was so: they can wait long.
+        let good = goes_on(root)
+            && by.stop(&k, it, until) == Ok(())
+            && by.start(&k, it, until).is_ok()
+            && goes_on(root);
+        let is = by.state(&k, it, until);
+        let is = is.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, epoch, 0));
+        said.check(check, good && is);
+    }
+    let line = Line::new().text("root files");
+    let told = look(&k, witness, READS, until);
+    told.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
 }
 
 /// The log, asked by whoever may read (docs/spec/columen-log.md §10).
@@ -597,6 +649,16 @@ impl Lines {
             "last-words-are-kept",
             last.is_some_and(|(n, b)| n == BROKEN && (b.pushed, b.lost) == (0, 0)),
         );
+        // The store of files names what is damaged, and once.
+        let damaged = self.all(&k, entry(b"files"), |_, line| {
+            let text = line.text.iter().flat_map(|word| word.to_le_bytes());
+            let length = usize::from(line.about.length);
+            line.about.severity == Severity::Error && text.take(length).eq(SPOILED.bytes())
+        });
+        said.check(
+            "a-damaged-file-is-in-the-log",
+            damaged.is_some_and(|(n, b)| (n, b.lost) == (1, 0)),
+        );
         // One said more than a ring holds: its last lines are there, and
         // how many are not is known.
         let [_, _, refused, ..] = seen.of(WRITES);
@@ -649,6 +711,9 @@ impl Lines {
         );
     }
 }
+
+/// What the store says of the file that the script spoiled.
+const SPOILED: &str = "a blob is not what its name says";
 
 /// Eight letters of the one that says too much.
 const WS: u64 = u64::from_le_bytes([b'w'; 8]);
@@ -725,6 +790,7 @@ pub(crate) fn run<G: Gate>(
             "its-times-end-with-a-cell",
             "a-driver-has-its-device",
             "a-disk-is-read-and-written",
+            "files-are-read",
         ],
         true,
     );
@@ -781,6 +847,7 @@ pub(crate) fn run<G: Gate>(
             "times-end-again",
             "device-again",
             "disk-again",
+            "files-again",
         ],
         false,
     );
@@ -806,7 +873,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 18 && down == Ok(()) && after == before && before.is_some(),
+        entries == 21 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

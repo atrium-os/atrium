@@ -3,7 +3,8 @@
 //! way to its parent, and who it is, the badge says.
 
 /// It is there and serves. Once. Answer: its epoch, which is how
-/// manieth instance of its entry it is.
+/// manieth instance of its entry it is, and how many counts of the time
+/// counter a second has.
 pub const READY: u16 = 1;
 /// It has nothing more to do. There is no answer: it is ended.
 pub const DONE: u16 = 2;
