@@ -1,6 +1,7 @@
 #!/bin/bash
 # next50, host side. Run it as: box run --who atrium-igpu -q alone --gpu --mem 14 --time 90m -- env LIMIT=5400 bash run.sh (box holds both locks).
-# Guests 1 to 3: four arms, 7 rounds each. Only if the ping cured the lost job there (the gate below) do guests 4 to 6 soak it; guest 7 loses a ping on purpose.
+# Guest 1 loses a ping on purpose: the guard that all later guests rely on. Guests 2 to 4: four arms, 7 rounds each. Only if the ping cured the lost job there
+# (the gate below) do guests 5 to 7 soak it.
 # Everything is under $D and on disk as it happens: steps.log, host.log (per-CPU heartbeat), kernel.log, N/serial.log, N/trail.log.
 set -u; H=$HOME/atrium-vm-amd64/igpu-tools/next50; cd $H; G="bash $H/guest.sh"; T=$HOME/atrium-vm-amd64/igpu-tools
 D=$HOME/atrium-vm-amd64/hang-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p $D
@@ -25,12 +26,14 @@ state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PC
 # The slot booked is --time long (box only flags an overrun, others wait for it). So no guest starts unless its worst case still fits: up to 6 min to
 # come up, 7 for the reboot, 20 for the runs, 1 to go down, and some copying.
 LIMIT=${LIMIT:-9000}; GUEST_MAX=2220
-arm() { cat $D/[1-3]/ones 2>/dev/null | awk -v a=$1 '$2==a{n++; l+=$8} END{print n+0, l+0}'; }
+arm() { cat $D/[2-4]/ones 2>/dev/null | awk -v a=$1 '$2==a{n++; l+=$8} END{print n+0, l+0}'; }
 gate() { local n l c m; read -r n l < <(arm ping3); read -r c m < <(arm ctl3); say "gate: ping3 lost $l of $n, ctl3 lost $m of $c"; [ $n = 21 ] && [ $c = 21 ] && [ $l -le 1 ] && [ $m -ge 12 ]; }
+# realping DIR ARMS: did a guest other than the deliberate one lose a ping?
+realping() { [ $2 != lost ] && cat $1/ones $1/next.txt 2>/dev/null | grep -a -q '^ONE .* other-ping '; }
 # number, module, trail, rounds, arms (next.sh).
 while read -r n m t r a <&3; do [ $n -ge ${FROM:-1} ] || continue	# FROM=2: go on after guest 1
   [ $((SECONDS + GUEST_MAX)) -le $LIMIT ] || { say "guest $n: not started, $((SECONDS / 60)) min gone and a guest can take $((GUEST_MAX / 60)): stopped cleanly"; exit 1; }
-  [ $n != 4 ] || [ "${DRY:-}" = 1 ] || gate || { say "the ping did not clearly cure the lost job: no soak, stopped cleanly"; break; }
+  [ $n != 5 ] || [ "${DRY:-}" = 1 ] || gate || { say "the ping did not clearly cure the lost job: no soak, stopped cleanly"; break; }
   w=each; case $t in -|0) w=bg;; esac; R=$D/$n; mkdir $R; say "guest $n: $m trail $t, $a x $r: start"
   $G up $R $w || { say "guest $n did not start"; $G down $R; exit 1; }
   state "at the start of guest $n"; say "guest $n: up; copying"
@@ -46,15 +49,16 @@ while read -r n m t r a <&3; do [ $n -ge ${FROM:-1} ] || continue	# FROM=2: go o
   # And the steps of the run itself: SMU messages, PSP commands and doorbells.
   if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; [ $a = all ] && echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
     [ "${DRY:-}" = 1 ] || ! echo " $X " | grep -q ' 0 ' || { say "guest $n: a kind of trail line is missing: stopped"; $G down $R; exit 1; }; fi
-  say "$($G down $R)"; [ $rc = 0 ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }; state "after guest $n"; health $n
+  say "$($G down $R)"; realping $R $a && { say "guest $n: A PING WAS REALLY LOST: everything stops. THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)"; exit 1; }
+  [ $rc = 0 ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }; state "after guest $n"; health $n
 done 3< <([ "${DRY:-}" = 1 ] && echo "1 mod-wake.ko 1 1 ${DRYA:-all}" || cat <<L
-1 mod-wake.ko 1 7 all
+1 mod-wake.ko 1 1 lost
 2 mod-wake.ko 1 7 all
 3 mod-wake.ko 1 7 all
-4 mod-wake.ko 1 77 soak
+4 mod-wake.ko 1 7 all
 5 mod-wake.ko 1 77 soak
 6 mod-wake.ko 1 77 soak
-7 mod-wake.ko 1 1 lost
+7 mod-wake.ko 1 77 soak
 L
 )
 for a in ctl3 ping3 nopg3 pgon3 soak; do cat $D/[1-9]/ones 2>/dev/null | awk -v a=$a '$2==a{n++; j+=$6; l+=$8} END{if(n)print "TOTAL " a ": lost " l " of " j " jobs in " n " attaches"}' | tee -a $D/steps.log; done

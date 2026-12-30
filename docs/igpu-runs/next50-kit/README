@@ -1,8 +1,10 @@
 next50: does asking the CP through memory after a GFXOFF wake (kenv wake_ping) cure the lost first job, and does RLC power gating cause it?
-Guests 1 to 3, 21 runs an arm at trail=3: ctl3 (loses most, next48: 101 of 120), ping3, nopg3 (GFXOFF without RLC power gating), pgon3 (RLC power gating without GFXOFF).
+Guest 1: a ping lost on purpose (its doorbell is not rung; GFX is fine). The driver must give GFX up and refuse GC registers from then on, power-off included.
+Guests 2 to 4, 21 runs an arm at trail=3: ctl3 (loses most, next48: 101 of 120), ping3, nopg3 (GFXOFF without RLC power gating), pgon3 (RLC power gating without GFXOFF).
 Gate: ping3 lost at most 1 of 21 and ctl3 at least 12 of 21; otherwise it stops cleanly there.
-Guests 4 to 6: soak, wake_ping at normal speed, 231 attaches with 3 wakes each (the freezes came at about 1 in 75 first wakes: 231 clean ones by luck is about 5%).
-Guest 7: a ping lost on purpose; the driver must give GFX up and refuse GC registers from then on, power-off included.
-A lost ping or any odd run stops the guest at once (other-ping, other-...), with no detach after a lost ping. It may still freeze the host: the arms without the ping wake GFX as before (42 wakes).
+Guests 5 to 7: soak, wake_ping at normal speed, 231 attaches with 3 wakes each (the freezes came at about 1 in 75 first wakes: 231 clean ones by luck is about 5%).
+A lost ping or any odd run stops the guest at once (other-ping, other-...), with no detach after a lost ping.
+After a ping that was really lost the host needs a power cycle before the next iGPU guest. After other-refused or other-dead, read the first REFUSED offset in dmesg-all.txt.
+The run may still freeze the host: the arms without the ping wake GFX as before (42 wakes).
 Needs: capture.sh on (sudo), box with both locks, the iGPU on vfio-pci.
 Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 90m -- env LIMIT=5400 bash run.sh   (about an hour)
