@@ -2246,7 +2246,9 @@ fn user(
     // The state is whole whenever the lock is free, so this finds what
     // the entry before left.
     #[cfg(feature = "sweep")]
-    if !sweep::entry(&mut shared, cell, serial, || local.hw.cpu().time()) {
+    let hz = local.facts.time.map_or(u64::MAX, |(hz, _)| hz);
+    #[cfg(feature = "sweep")]
+    if !sweep::entry(&mut shared, cell, serial, hz, || local.hw.cpu().time()) {
         return Err(sweep::BROKEN);
     }
     // And what the core has beside it: at every entry, since it is
@@ -3038,6 +3040,8 @@ mod sweep {
 
     /// A sweep at each so manyth entry from a program.
     const EACH: u32 = 64;
+    /// Seconds after which a run is one that should have ended.
+    const LONG: u64 = 90;
     pub const BROKEN: &str = "the kernel's state is not whole";
 
     pub struct Sweeps {
@@ -3047,6 +3051,8 @@ mod sweep {
         next: u32,
         /// Counts of the time counter the longest took.
         longest: u64,
+        /// When the first was, until the run was said to go on.
+        began: Option<u64>,
     }
 
     impl Sweeps {
@@ -3055,6 +3061,7 @@ mod sweep {
             made: 0,
             next: 0,
             longest: 0,
+            began: Some(0),
         };
     }
 
@@ -3120,6 +3127,7 @@ mod sweep {
         shared: &mut Shared,
         cell: Cell,
         serial: &mut Serial<Io>,
+        hz: u64,
         time: impl Fn() -> u64,
     ) -> bool {
         if let Err(broken) = shared.booted.kernel.sweep_runs() {
@@ -3131,6 +3139,16 @@ mod sweep {
             return true;
         }
         damage(shared, cell);
+        // A run that does not come to its end says once what it does.
+        match shared.sweeps.began {
+            Some(0) => shared.sweeps.began = Some(time()),
+            Some(at) if time().wrapping_sub(at).checked_div(hz) >= Some(LONG) => {
+                shared.sweeps.began = None;
+                serial.text("columen: TEST the run goes on; what was asked for last:\n");
+                tell(shared, 0, serial);
+            }
+            _ => {}
+        }
         let next = shared.sweeps.next;
         match sweep(shared, Count::One(next), serial, time) {
             Some(swept) => {

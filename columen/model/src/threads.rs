@@ -142,7 +142,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
             }
         }
-        if let Some((other, _)) = o.sched {
+        // Read now: the end of a wait may have changed which of a pair
+        // the thread has (review finding C-SC-21).
+        if let Some((other, _)) = self.obj(id)?.sched {
             // A thread that waits with a deadline keeps it on the
             // timer of the core its time was on.
             let (t, s) = if o.kind == Some(Kind::Thread) {
