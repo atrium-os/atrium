@@ -4382,6 +4382,11 @@ and had the keys when it went.
 down and up between two of its slow frames, and a system that asks `Input::held` never met it. A button that
 is pressed is now held for at least one simulation step, unless the player's keys are let go meanwhile.
 
+Checked 2026-12-30 for §9.50 and §9.51 together: the host gates 43 of 43 (`ludus-m2-check.sh`) and 33 of 33
+(`ludus-m1-check.sh`) at d92376b6b, and a guest in the cloud (an emulated processor, no real GPU) 63 and 19
+of 19 at 960c3107b. There the next level was on the screen, and the last one's worker gone, 15 seconds after
+the jump.
+
 **Left out.** No picture between two levels but the last one's own; a game that wants one draws it as text.
 Artifex starts a game at its first level and not at the one on show, and makes no new level file by itself.
 
