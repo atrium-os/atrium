@@ -134,6 +134,16 @@ impl Screen {
         println!("LUDUS_GATE the {which} window has the keys: {focus}");
         Ok(())
     }
+    /// Press a key and let it go.
+    fn press(&self, key: &str) -> Result<()> {
+        let usage = match key {
+            "enter" => 0x28,
+            "escape" => 0x29,
+            "up" => KEY_UP,
+            _ => return Err("the key enter, escape or up".into()),
+        };
+        self.input(&[format!("KEY {usage} 1"), format!("KEY {usage} 0")])
+    }
     /// Hold the up arrow, and keep the screen again and again meanwhile. The
     /// key is let go whether or not a picture could be kept.
     fn push(&self, out: &Path, name: &str) -> Result<()> {
@@ -416,17 +426,18 @@ fn value(report: &[String], name: &str) -> Result<Vec<f64>> {
 }
 
 fn main() -> Result<()> {
-    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep|--push|--focus DIRECTORY NAME")?;
-    if out == "--keep" || out == "--push" || out == "--focus" {
+    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep|--push|--focus|--press DIRECTORY NAME")?;
+    if out == "--keep" || out == "--push" || out == "--focus" || out == "--press" {
         let mut rest = std::env::args_os().skip(2);
         let (Some(dir), Some(name)) = (rest.next(), rest.next()) else {
-            return Err("usage: ludus-gate-host --keep|--push|--focus DIRECTORY NAME".into());
+            return Err("usage: ludus-gate-host --keep|--push|--focus|--press DIRECTORY NAME".into());
         };
         let name = name.to_str().filter(|n| n.bytes().all(|b| b.is_ascii_alphanumeric())).ok_or("bad name")?;
         let screen = Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?;
         return match out.to_str() {
             Some("--keep") => screen.keep(Path::new(&dir), name),
             Some("--focus") => screen.focus(name),
+            Some("--press") => screen.press(name),
             _ => screen.push(Path::new(&dir), name),
         };
     }

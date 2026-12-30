@@ -1,5 +1,5 @@
 //! The rules: the arrow keys (or W A S D) push the ball, and one that falls
-//! off the floor, or the space bar, puts it back where it started.
+//! off the floor, or R, puts it back where it started.
 
 use ludus::prelude::*;
 
@@ -36,7 +36,7 @@ fn steer(input: Res<Input>, values: Res<Values>, ball: Res<Ball>, mut physics: R
 
 fn start_again(input: Res<Input>, ball: Res<Ball>, at: Query<&Transform>, mut physics: ResMut<Physics>) {
     let fallen = at.get(ball.entity).is_ok_and(|at| at.translation.y < -10.0);
-    if fallen || input.held(Button::ACTION) {
+    if fallen || input.held(Button::AGAIN) {
         physics.place(ball.body, ball.start);
     }
 }

@@ -412,14 +412,15 @@ fn clock(ticks: u32) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
-fn say(course: Res<Course>, mut line: ResMut<Headline>) {
+fn say(course: Res<Course>, controls: Res<Controls>, mut line: ResMut<Headline>) {
+    let (jump, again) = (controls.key(Button::ACTION), controls.key(Button::AGAIN));
     let best = course.best.map_or(String::new(), |best| format!("   best {}", clock(best)));
     let now = match course.state {
-        State::Waits => format!("Light the {} lanterns and go home through the gate. Arrows walk, space jumps.{best}", course.lanterns.len()),
+        State::Waits => format!("Light the {} lanterns and go home through the gate. {jump} jumps.{best}", course.lanterns.len()),
         State::Plays | State::Lies(_) if course.lit == course.lanterns.len() => format!("The gate is open   {}{best}", clock(course.ticks)),
         State::Plays | State::Lies(_) => format!("Lanterns {} of {}   {}{best}", course.lit, course.lanterns.len(), clock(course.ticks)),
-        State::Home(true) => format!("Home in {}, the best yet. R starts again.", clock(course.ticks)),
-        State::Home(false) => format!("Home in {}. R starts again.{best}", clock(course.ticks)),
+        State::Home(true) => format!("Home in {}, the best yet. {again} starts again.", clock(course.ticks)),
+        State::Home(false) => format!("Home in {}. {again} starts again.{best}", clock(course.ticks)),
     };
     if line.0 != now {
         line.0 = now;

@@ -27,10 +27,12 @@ use fresco_client::{Connection, Event, JAILED_FRESCO_SOCKET};
 use fresco_protocol::{RectParams, WindowHints};
 use limen::client::Parent;
 use limen::proto::ParentEvent;
-use pergola_gamepad::{Button as PadButton, Change, Pads};
+use pergola_gamepad::{Change, Pads};
 
 use crate::live::Live;
-use crate::sound::{Mixer, Sounds, System};
+use crate::menu::{self, Asked, Controls, Front, Menu, Page, Pressed};
+use crate::save::Saves;
+use crate::sound::{Clip, Mixer, Sounds, System};
 use crate::anim::Clips;
 use crate::{system, Button, Clock, Game, Heard, Index, Input, TICK_RATE};
 
@@ -49,38 +51,23 @@ const LARGEST: u32 = 4096;
 /// above, where the line is.
 const MARGIN: u32 = 16;
 const HEADER: u32 = 40;
+/// The menu's colours: the ground, the line that is chosen, what is bright
+/// and what is not. Linear light, as Fresco takes colours.
+const PAGE: [[f32; 3]; 4] = [[0.0060, 0.0086, 0.0137], [0.0242, 0.0467, 0.0887], [0.887, 0.913, 0.930], [0.342, 0.407, 0.491]];
+/// The pointer's first button, as Fresco numbers them.
+const FIRST: u8 = 1;
+/// How long nobody has the keys before the game is paused, in seconds and
+/// in frames: they pass from the window to its scene by two ways, and one
+/// may be later.
+const AWAY: (Duration, u32) = (Duration::from_millis(400), 3);
+/// How long the level stands behind the title page before it is held
+/// still, for what lies in it to come to rest and for the view to be the
+/// game's.
+const STANDS: u32 = 30;
+/// How long "Start again" holds its button: some steps see it.
+const TAP: Duration = Duration::from_millis(100);
 /// How long the compositor may take to answer.
 const WAIT: Duration = Duration::from_secs(15);
-
-impl Button {
-    /// The button a key is, by its USB HID usage: the arrow keys and
-    /// W A S D for the four directions, space for the action, and R to
-    /// start again.
-    pub fn of_key(hid_usage: u16) -> Option<Self> {
-        Some(match hid_usage {
-            0x50 | 0x04 => Self::LEFT,
-            0x4f | 0x07 => Self::RIGHT,
-            0x52 | 0x1a => Self::UP,
-            0x51 | 0x16 => Self::DOWN,
-            0x2c => Self::ACTION,
-            0x15 => Self::AGAIN,
-            _ => return None,
-        })
-    }
-    /// The button a pad's is: its cross for the four directions, its lower
-    /// button for the action, and Start to start again.
-    fn of_pad(button: PadButton) -> Option<Self> {
-        Some(match button {
-            PadButton::DpadLeft => Self::LEFT,
-            PadButton::DpadRight => Self::RIGHT,
-            PadButton::DpadUp => Self::UP,
-            PadButton::DpadDown => Self::DOWN,
-            PadButton::South => Self::ACTION,
-            PadButton::Start => Self::AGAIN,
-            _ => return None,
-        })
-    }
-}
 
 /// What a game's window is made like.
 pub struct Opening<'a> {
@@ -102,21 +89,32 @@ pub struct Window {
     display: Connection,
     id: u32,
     token: [u8; 16],
-    /// The font of the line above the scene, in a window that has one.
+    /// The system's font, once something was written in it.
     font: Option<u32>,
+    /// There is room for a line of text above the scene.
+    lined: bool,
     /// The whole window, in points.
     size: (f32, f32),
-    /// The line of text on show.
-    shown: Option<String>,
+    /// What is on show beside the scene.
+    shown: Option<Shown>,
     /// The pads that are this window's while it has the keys.
     pads: Pads,
+}
+
+#[derive(Clone, PartialEq)]
+enum Shown {
+    Line(String),
+    Page(Page),
 }
 
 /// What the player did at the window since the last look.
 #[derive(Default)]
 pub struct Happened {
-    /// Buttons that went down (`true`) or up, in order.
-    pub buttons: Vec<(bool, Button)>,
+    /// Keys and pad buttons that went down (`true`) or up, in order.
+    pub presses: Vec<(bool, Pressed)>,
+    /// Where the pointer is in the window beside the scene, in points, if
+    /// it moved, and whether its first button went down there.
+    pub pointer: Option<(Vec2, bool)>,
     /// The keys came to this window (`true`) or left it, if they moved.
     pub focus: Option<bool>,
     /// Where the stick of the pad that is pushed farthest is.
@@ -131,7 +129,7 @@ impl Happened {
     fn pad(&mut self, pads: &Pads, changes: &[Change]) {
         for change in changes {
             if let Change::Button { button, pressed, .. } = *change {
-                self.buttons.extend(Button::of_pad(button).map(|button| (pressed, button)));
+                self.presses.push((pressed, Pressed::Pad(button)));
             }
         }
         let sticks = pads.iter().map(|pad| Vec2::from(pad.stick(true)));
@@ -166,16 +164,7 @@ impl Window {
                 _ => (),
             }
         };
-        let font = if opening.line {
-            let font = display.font_open("system-sans").map_err(|e| io("font", e))?.font_id;
-            if font == 0 {
-                return Err("window: the system font is not available".into());
-            }
-            Some(font)
-        } else {
-            None
-        };
-        let mut window = Self { display, id, token, font, size, shown: None, pads: Pads::new() };
+        let mut window = Self { display, id, token, font: None, lined: opening.line, size, shown: None, pads: Pads::new() };
         window.line(opening.title)?;
         Ok(window)
     }
@@ -185,16 +174,34 @@ impl Window {
         self.token
     }
 
-    /// The scene's place in the window, in points: x, y, width, height.
+    /// The scene's place in the window while the game plays, in points: x,
+    /// y, width, height.
     fn scene_at(&self) -> [f32; 4] {
-        let (x, y, bottom) = if self.font.is_some() { (MARGIN as f32, HEADER as f32, MARGIN as f32) } else { (0.0, 0.0, 0.0) };
+        let (x, y, bottom) = if self.lined { (MARGIN as f32, HEADER as f32, MARGIN as f32) } else { (0.0, 0.0, 0.0) };
         [x, y, (self.size.0 - 2.0 * x).max(1.0), (self.size.1 - y - bottom).max(1.0)]
     }
 
-    /// The scene's place in the window, in the window's surface pixels.
+    /// The scene's place in the window while the game plays, in the
+    /// window's surface pixels.
     pub fn scene_rect(&self) -> [f32; 4] {
         let k = self.display.window_scale(self.id);
         self.scene_at().map(|side| side * k)
+    }
+    /// The scene's place now: beside a page if one is on show, and nowhere
+    /// if there is no room beside it.
+    fn scene_now(&self) -> Option<[f32; 4]> {
+        let Some(Shown::Page(page)) = &self.shown else { return Some(self.scene_rect()) };
+        let k = self.display.window_scale(self.id);
+        self.beside(page).scene.map(|scene| scene.map(|side| side * k))
+    }
+    fn beside(&self, page: &Page) -> menu::Layout {
+        let [_, _, w, h] = self.scene_at();
+        menu::layout(self.size, (w, h), page.lines.len())
+    }
+    /// The line of the page on show that is at a place in the window.
+    fn line_at(&self, at: Vec2) -> Option<usize> {
+        let Some(Shown::Page(page)) = &self.shown else { return None };
+        self.beside(page).line_at(at, page.lines.len())
     }
 
     /// The scene's size in points.
@@ -208,9 +215,21 @@ impl Window {
     /// there is room for one: the game's 2D, which is ordinary app drawing
     /// and never the worker's. A line already on show costs nothing.
     pub fn line(&mut self, line: &str) -> Result<(), String> {
-        if self.shown.as_deref() == Some(line) {
+        if matches!(&self.shown, Some(Shown::Line(shown)) if shown == line) {
             return Ok(());
         }
+        self.draw(Shown::Line(line.to_owned()))
+    }
+    /// Draw a page of the menu. One already on show costs nothing.
+    fn page(&mut self, page: Page) -> Result<(), String> {
+        let page = Shown::Page(page);
+        if self.shown.as_ref() == Some(&page) {
+            return Ok(());
+        }
+        self.draw(page)
+    }
+
+    fn draw(&mut self, what: Shown) -> Result<(), String> {
         let io = |e: std::io::Error| format!("window: draw: {e}");
         let k = self.display.window_scale(self.id);
         let rect = |x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]| RectParams {
@@ -225,19 +244,62 @@ impl Window {
             radius: 0.0,
         };
         let [x, y, w, h] = self.scene_at();
+        let beside = match &what {
+            Shown::Page(page) => Some(self.beside(page)),
+            Shown::Line(_) => None,
+        };
+        if beside.is_some() || self.lined {
+            if self.font.is_none() {
+                let font = self.display.font_open("system-sans").map_err(io)?.font_id;
+                if font == 0 {
+                    return Err("window: the system font is not available".into());
+                }
+                self.font = Some(font);
+            }
+        }
         let mut frame = self.display.frame().map_err(io)?;
-        if let Some(font) = self.font {
-            frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.92, 0.94, 0.95])).map_err(io)?;
-            // A dark border one point outside the scene; the scene covers its inside.
-            frame.rect(rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.20, 0.25, 0.28])).map_err(io)?;
-            frame.text_run(font, 15.0 * k, x * k, 12.0 * k, [0.08, 0.12, 0.18, 1.0], line).map_err(io)?;
-        } else {
+        match (&what, beside, self.font) {
+            (Shown::Page(page), Some(at), Some(font)) => {
+                let [ground, chosen, bright, dim] = PAGE;
+                let four = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
+                let text = |frame: &mut fresco_client::FrameBuilder<'_>, size: f32, x: f32, y: f32, rgb, text: &str| {
+                    // An empty run is no run.
+                    if text.is_empty() { Ok(()) } else { frame.text_run(font, size * at.size * k, x * k, y * k, four(rgb), text).map(|_| ()).map_err(io) }
+                };
+                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, ground)).map_err(io)?;
+                if let Some([x, y, w, h]) = at.scene {
+                    // What shows there until the scene does.
+                    frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
+                }
+                let left = 32.0 * at.size;
+                text(&mut frame, 30.0, left, 30.0 * at.size, bright, &page.title)?;
+                text(&mut frame, 14.0, left, 76.0 * at.size, dim, &page.about)?;
+                for (n, line) in page.lines.iter().enumerate() {
+                    let top = at.first + at.high * n as f32;
+                    if n == page.at {
+                        frame.rect(rect(left / 2.0, top, at.page - left, at.high * 0.9, chosen)).map_err(io)?;
+                    }
+                    let rgb = if n == page.at { bright } else { dim };
+                    text(&mut frame, 18.0, left, top + 8.0 * at.size, rgb, &line.name)?;
+                    text(&mut frame, 18.0, at.page * 0.56, top + 8.0 * at.size, rgb, &line.value)?;
+                }
+                let foot = at.first + at.high * page.lines.len() as f32 + 14.0 * at.size;
+                text(&mut frame, 13.0, left, foot, dim, &page.foot)?;
+            }
+            (Shown::Line(line), _, Some(font)) if self.lined => {
+                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.92, 0.94, 0.95])).map_err(io)?;
+                // A dark border one point outside the scene; the scene covers its inside.
+                frame.rect(rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.20, 0.25, 0.28])).map_err(io)?;
+                frame.text_run(font, 15.0 * k, x * k, 12.0 * k, [0.08, 0.12, 0.18, 1.0], line.as_str()).map_err(io)?;
+            }
             // What shows until the scene does.
-            frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
+            _ => {
+                frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
+            }
         }
         frame.finish().map_err(io)?;
         self.display.window_present(self.id).map_err(io)?;
-        self.shown = Some(line.to_owned());
+        self.shown = Some(what);
         Ok(())
     }
 
@@ -250,7 +312,7 @@ impl Window {
             match self.display.poll_event().map_err(|e| format!("window: {e}"))? {
                 None => break,
                 Some(Event::Key { window_id, hid_usage, pressed, repeat: false, .. }) if window_id == self.id => {
-                    out.buttons.extend(Button::of_key(hid_usage).map(|button| (pressed, button)));
+                    out.presses.push((pressed, Pressed::Key(hid_usage)));
                 }
                 Some(Event::GamepadConnect { window_id, device_id, vendor, product, buttons, axes, name }) if window_id == self.id => {
                     pad.extend(self.pads.connect(device_id, vendor, product, buttons, axes, &name));
@@ -263,6 +325,16 @@ impl Window {
                 }
                 Some(Event::GamepadAxis { window_id, device_id, usage, value }) if window_id == self.id => {
                     pad.extend(self.pads.axis(device_id, usage, value));
+                }
+                Some(Event::PointerMotion { window_id, x, y }) if window_id == self.id => {
+                    // A press in the same look is not lost to a move after it.
+                    let pressed = out.pointer.is_some_and(|(_, pressed)| pressed);
+                    if !pressed {
+                        out.pointer = Some((Vec2::new(x, y), false));
+                    }
+                }
+                Some(Event::PointerButton { window_id, x, y, button: FIRST, pressed: true, .. }) if window_id == self.id => {
+                    out.pointer = Some((Vec2::new(x, y), true));
                 }
                 Some(Event::FocusChanged { window_id, gained, .. }) if window_id == self.id => out.focus = Some(gained),
                 Some(Event::Resized { window_id, width, height, .. }) if window_id == self.id => {
@@ -279,8 +351,8 @@ impl Window {
         }
         out.pad(&self.pads, &pad);
         if out.resized {
-            if let Some(line) = self.shown.take() {
-                self.line(&line)?;
+            if let Some(shown) = self.shown.take() {
+                self.draw(shown)?;
             }
         }
         Ok(out)
@@ -298,30 +370,53 @@ pub struct Player {
 }
 
 impl Player {
-    /// Put what the player did into `input`, which has already heard the
-    /// scene's own events ([`Game::hear`]). How many buttons went down.
-    pub fn take(&mut self, input: &mut Input, happened: &Happened) -> usize {
-        input.set_stick(happened.stick);
-        let had = self.keys;
+    /// The keys and pad buttons that went down or up at the window or at
+    /// its scene, whose events `input` has already heard ([`Game::hear`]).
+    fn presses(&mut self, input: &Input, happened: &Happened) -> Vec<(bool, Pressed)> {
         self.keys[0] = happened.focus.unwrap_or(self.keys[0]);
-        let mut buttons = happened.buttons.clone();
+        let mut presses = happened.presses.clone();
         for event in input.happened() {
             match *event {
-                Heard::Key { usage, pressed, repeat: false, .. } => buttons.extend(Button::of_key(usage).map(|button| (pressed, button))),
+                Heard::Key { usage, pressed, repeat: false, .. } => presses.push((pressed, Pressed::Key(usage))),
                 Heard::Focus { gained } => self.keys[1] = gained,
                 _ => (),
             }
         }
+        presses
+    }
+
+    /// Whether the window or its scene has the keys.
+    fn here(&self) -> bool {
+        self.keys != [false; 2]
+    }
+
+    /// Let go of all the player holds.
+    fn let_go(&mut self, input: &mut Input) {
+        for button in std::mem::take(&mut self.held) {
+            input.release(button);
+        }
+        input.set_stick(Vec2::ZERO);
+    }
+
+    /// Put what the player did into `input`, which has already heard the
+    /// scene's own events ([`Game::hear`]), by the game's own keys. How
+    /// many buttons went down.
+    pub fn take(&mut self, input: &mut Input, happened: &Happened) -> usize {
+        let had = self.here();
+        let presses = self.presses(input, happened);
+        self.put(input, happened.stick, &presses, had, &Controls::default())
+    }
+
+    fn put(&mut self, input: &mut Input, stick: Vec2, presses: &[(bool, Pressed)], had: bool, controls: &Controls) -> usize {
         // Keys gone to neither window, or some that were dropped on the
         // way: a key let go now would not be heard of.
-        let deaf = had != self.keys && self.keys == [false; 2];
-        if deaf || input.happened().contains(&Heard::Lost) {
-            for button in std::mem::take(&mut self.held) {
-                input.release(button);
-            }
+        if (had && !self.here()) || input.happened().contains(&Heard::Lost) {
+            self.let_go(input);
         }
+        input.set_stick(stick);
         let mut downs = 0;
-        for (press, button) in buttons {
+        for &(press, pressed) in presses {
+            let Some(button) = controls.does(pressed) else { continue };
             if press {
                 downs += 1;
                 self.held.insert(button);
@@ -335,6 +430,100 @@ impl Player {
     }
 }
 
+/// A game with a menu being played: the menu, and what follows from it.
+struct Around {
+    front: Front,
+    /// Whether the game may be paused by looking elsewhere, and since when
+    /// and for how many frames nobody has had the keys.
+    minds: bool,
+    away: Option<(Instant, u32)>,
+    /// When the button for starting again is let go.
+    tap: Option<Instant>,
+    /// Frames the level still stands behind the title page.
+    stands: u32,
+}
+
+/// What the loop is to do after [`Around::take`].
+#[derive(Default, Debug, PartialEq)]
+struct Told {
+    quit: bool,
+    /// The menu has something to be heard.
+    tick: bool,
+}
+
+impl Around {
+    fn new(front: Front, minds: bool) -> Self {
+        Self { front, minds, away: None, tap: None, stands: STANDS }
+    }
+
+    /// Give what the player did to the menu if it is open, and else to the
+    /// game. `line` is the line of the page the pointer is on.
+    fn take(&mut self, player: &mut Player, input: &mut Input, happened: &Happened, line: Option<usize>, now: Instant) -> Told {
+        if self.tap.is_some_and(|until| now >= until) {
+            self.tap = None;
+            input.release(Button::AGAIN);
+        }
+        let had = player.here();
+        let presses = player.presses(input, happened);
+        self.away = if player.here() || !self.minds { None } else { self.away.or(had.then_some((now, 0))) };
+        if let Some((since, frames)) = &mut self.away {
+            *frames += 1;
+            if now.saturating_duration_since(*since) >= AWAY.0 && *frames >= AWAY.1 {
+                self.front.pause();
+            }
+        }
+        let mut told = Told::default();
+        let mut play = Vec::new();
+        let mut asked = Vec::new();
+        for (down, pressed) in presses {
+            if !self.front.is_open() {
+                if down && Front::opens(pressed) {
+                    self.front.pause();
+                    player.let_go(input);
+                    play.clear();
+                } else {
+                    play.push((down, pressed));
+                }
+            } else if down {
+                asked.extend(self.front.press(pressed));
+            }
+        }
+        if self.front.is_open() {
+            asked.extend(self.front.stick(happened.stick));
+            if let (Some(line), Some((_, pressed))) = (line, happened.pointer) {
+                asked.extend(self.front.point(line, pressed));
+            }
+        }
+        for asked in asked {
+            match asked {
+                Asked::Quit => told.quit = true,
+                Asked::Again => {
+                    input.press(Button::AGAIN);
+                    self.tap = Some(now + TAP);
+                }
+                Asked::Loud => told.tick = true,
+                Asked::Go | Asked::Moved => (),
+            }
+        }
+        if self.front.is_open() {
+            player.let_go(input);
+        } else {
+            player.put(input, happened.stick, &play, had, self.front.controls());
+        }
+        told
+    }
+
+    /// Whether the game's time stands still in this frame.
+    fn still(&mut self) -> bool {
+        if !self.front.is_open() {
+            self.stands = 0;
+            return false;
+        }
+        self.stands = self.stands.saturating_sub(1);
+        self.stands == 0
+    }
+}
+
 /// What the window of a game is like.
 pub struct Settings<'a> {
     pub title: &'a str,
@@ -345,10 +534,13 @@ pub struct Settings<'a> {
     /// The game is heard: its [`Sounds`]. It needs the `audio` capability,
     /// and plays on in silence where the system has no sound.
     pub sound: bool,
+    /// A title page, a pause, and settings kept in the game's saves
+    /// ([`Menu`]). Without one the game starts at once and has no pause.
+    pub menu: Option<Menu<'a>>,
 }
 impl Default for Settings<'_> {
     fn default() -> Self {
-        Self { title: "Ludus", size: (1280, 720), line: false, sound: false }
+        Self { title: "Ludus", size: (1280, 720), line: false, sound: false, menu: None }
     }
 }
 
@@ -381,6 +573,9 @@ fn index(level: &Path) -> Result<Index, String> {
 /// start its scene, build the level, let `rules` add the game's systems,
 /// which find its movements in [`Clips`], and run by the wall clock until the player closes the window.
 pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(), String>) -> Result<(), String> {
+    if let Some(Button(none)) = settings.menu.as_ref().and_then(menu::unknown) {
+        return Err(format!("the menu offers keys for button {none}, which no key is"));
+    }
     let level = bundle().join(LEVEL);
     let index = index(&level)?;
     let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, line: settings.line, at: None })?;
@@ -398,7 +593,7 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     .map_err(|e| format!("scene: {e}"))?;
     let embed = granted.embed;
     let place = |window: &Window, limend: &mut Parent| {
-        limend.place(embed, Some(window.scene_rect())).map_err(|e| format!("limend: place: {e:?}"))
+        limend.place(embed, window.scene_now()).map_err(|e| format!("limend: place: {e:?}"))
     };
     place(&window, &mut limend)?;
     let mut game = Game::open(granted.scene, &index, Clock::Wall).map_err(|e| e.to_string())?;
@@ -407,6 +602,17 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     // Only in a dev build that an editor's Run started.
     let mut live = Live::from_env(&mut game);
     rules(&mut game)?;
+    // The editor that started a game follows its play: no title is in the
+    // way, and looking at the editor is no reason to pause.
+    let mut around = settings.menu.as_ref().map(|menu| {
+        let mut front = Front::new(settings.title, menu, Saves::of_this_game());
+        if live.is_some() {
+            front.go();
+        }
+        Around::new(front, live.is_none())
+    });
+    let ticks = Clip::struck(660.0, 0.12);
+    let (mut open, mut paged) = (false, None);
 
     let mut mixer = None;
     if settings.sound {
@@ -433,7 +639,27 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
             }
         }
         game.hear().map_err(|e| e.to_string())?;
-        player.take(&mut game.input(), &happened);
+        if let Some(around) = &mut around {
+            let line = happened.pointer.and_then(|(at, _)| window.line_at(at));
+            let told = around.take(&mut player, &mut game.input(), &happened, line, Instant::now());
+            if told.quit {
+                break;
+            }
+            let controls = around.front.controls();
+            if game.app.world().resource::<Controls>() != controls {
+                game.app.insert_resource(controls.clone());
+            }
+            if let Some(mixer) = &mut mixer {
+                mixer.set_volume(around.front.volume());
+                mixer.hold(around.front.is_open());
+                if let (true, Some(tick)) = (told.tick, &ticks) {
+                    mixer.play_over(tick, 0.6);
+                }
+            }
+            game.stand_still(around.still());
+        } else {
+            player.take(&mut game.input(), &happened);
+        }
         if let Some(Err(gone)) = live.as_mut().map(|live| live.hear(&mut game)) {
             eprintln!("ludus: the editor: {gone}; the game plays on without it");
             live = None;
@@ -441,14 +667,25 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
         game.frame()?;
         let heard = game.app.world_mut().resource_mut::<Sounds>().take();
         if let Some(mixer) = &mut mixer {
-            for (clip, gain) in heard {
+            // What the level does behind the title page is not heard.
+            for (clip, gain) in heard.into_iter().filter(|_| !open) {
                 mixer.play(&clip, gain);
             }
             mixer.pump();
         }
-        if settings.line {
-            window.line(&game.app.world().resource::<Headline>().0)?;
+        let now = &game.app.world().resource::<Headline>().0;
+        let page = around.as_ref().and_then(|around| around.front.page(now));
+        let opened = page.is_some();
+        match page {
+            Some(page) => window.page(page)?,
+            None if settings.line => window.line(now)?,
+            None if open => window.line("")?,
+            None => (),
         }
+        if opened != open || opened && paged != window.scene_now() {
+            place(&window, &mut limend)?;
+        }
+        (open, paged) = (opened, window.scene_now());
         if let Some(live) = &mut live {
             live.tell(&mut game);
         }
@@ -464,9 +701,17 @@ mod tests {
     use super::*;
 
     const RIGHT: u16 = 0x4f;
+    const ESCAPE: Pressed = Pressed::Key(0x29);
+    const ENTER: Pressed = Pressed::Key(0x28);
+
+    /// A key that does `button`.
+    fn key(button: Button) -> Pressed {
+        let does = |usage: &u16| Controls::default().does(Pressed::Key(*usage)) == Some(button);
+        Pressed::Key((0..256).find(does).unwrap())
+    }
 
     fn window(buttons: &[(bool, Button)], focus: Option<bool>) -> Happened {
-        Happened { buttons: buttons.to_vec(), focus, ..Default::default() }
+        Happened { presses: buttons.iter().map(|(down, button)| (*down, key(*button))).collect(), focus, ..Default::default() }
     }
 
     /// The scene's side of a look: what the worker told.
@@ -526,6 +771,97 @@ mod tests {
         // Unplugged, or the keys gone elsewhere: nothing is held.
         let changes = pads.disconnect(3);
         assert_eq!(look(&pads, changes), (Vec2::ZERO, false));
+    }
+
+    /// The menu around a game: what a look at `presses` does at `now`
+    /// milliseconds in.
+    struct Seat {
+        around: Around,
+        player: Player,
+        input: Input,
+        start: Instant,
+    }
+    impl Seat {
+        const ACTIONS: [(Button, &'static str); 2] = [(Button::ACTION, "Jump"), (Button::AGAIN, "Start again")];
+        fn new(minds: bool) -> Self {
+            let front = Front::new("A game", &Menu { about: "", actions: &Self::ACTIONS }, None);
+            Self { around: Around::new(front, minds), player: Player::default(), input: Input::default(), start: Instant::now() }
+        }
+        fn look(&mut self, now: u64, happened: &Happened, line: Option<usize>) -> Told {
+            self.around.take(&mut self.player, &mut self.input, happened, line, self.start + Duration::from_millis(now))
+        }
+        fn down(&mut self, now: u64, pressed: Pressed) -> Told {
+            self.look(now, &Happened { presses: vec![(true, pressed)], ..Default::default() }, None)
+        }
+    }
+
+    #[test]
+    fn the_menus_keys_never_reach_the_game_nor_the_games_the_menu() {
+        let mut seat = Seat::new(true);
+        let space = key(Button::ACTION);
+        seat.look(0, &window(&[], Some(true)), None);
+        // Space chooses Play, and is no jump, down or up.
+        assert_eq!(seat.down(10, space), Told::default());
+        assert!(!seat.around.front.is_open() && !seat.input.held(Button::ACTION));
+        seat.look(20, &window(&[(false, Button::ACTION)], None), None);
+        assert!(!seat.input.held(Button::ACTION) && seat.player.held.is_empty());
+        seat.look(30, &window(&[(true, Button::ACTION), (true, Button::UP)], None), None);
+        assert!(seat.input.held(Button::ACTION) && seat.input.held(Button::UP));
+        // The pause lets go of all that was held, and a stick pushed
+        // meanwhile moves the menu alone.
+        seat.down(40, ESCAPE);
+        assert!(seat.around.front.is_open() && !seat.input.held(Button::ACTION));
+        seat.look(50, &Happened { stick: Vec2::Y, ..Default::default() }, None);
+        assert_eq!((seat.input.way(), seat.around.front.page("").unwrap().at), (Vec2::ZERO, 1));
+        // The line under it starts again: its button goes down for a tenth
+        // of a second.
+        seat.down(60, ENTER);
+        assert!(!seat.around.front.is_open() && seat.input.held(Button::AGAIN));
+        seat.look(100, &Happened::default(), None);
+        assert!(seat.input.held(Button::AGAIN));
+        seat.look(161, &Happened::default(), None);
+        assert!(!seat.input.held(Button::AGAIN));
+        // The mouse on the last line quits.
+        seat.down(200, ESCAPE);
+        let click = Happened { pointer: Some((Vec2::ZERO, true)), ..Default::default() };
+        assert_eq!(seat.look(210, &click, None), Told::default());
+        assert!(seat.look(220, &click, Some(3)).quit);
+    }
+
+    #[test]
+    fn a_game_nobody_looks_at_is_paused_and_one_an_editor_follows_is_not() {
+        for minds in [true, false] {
+            let mut seat = Seat::new(minds);
+            seat.look(0, &window(&[], Some(true)), None);
+            seat.down(1, ENTER);
+            // The keys pass from the window to its scene, a little late.
+            seat.look(10, &window(&[], Some(false)), None);
+            seat.look(300, &Happened::default(), None);
+            scene(&mut seat.input, &[Heard::Focus { gained: true }]);
+            seat.look(500, &Happened::default(), None);
+            scene(&mut seat.input, &[]);
+            seat.look(2000, &Happened::default(), None);
+            assert!(!seat.around.front.is_open());
+            // And then to another window.
+            scene(&mut seat.input, &[Heard::Focus { gained: false }]);
+            seat.look(2010, &Happened::default(), None);
+            scene(&mut seat.input, &[]);
+            seat.look(2500, &Happened::default(), None);
+            assert!(!seat.around.front.is_open(), "two frames are no time, however long they took");
+            seat.look(2510, &Happened::default(), None);
+            assert_eq!(seat.around.front.is_open(), minds);
+        }
+    }
+
+    #[test]
+    fn the_level_stands_a_moment_behind_the_title_and_then_time_does() {
+        let mut seat = Seat::new(true);
+        let still = (0..STANDS + 5).map(|_| seat.around.still()).collect::<Vec<_>>();
+        assert_eq!(still.iter().filter(|still| !**still).count() as u32, STANDS - 1);
+        seat.down(0, ENTER);
+        assert!(!seat.around.still());
+        seat.down(1, ESCAPE);
+        assert!(seat.around.still(), "a pause holds at once");
     }
 
     #[test]
