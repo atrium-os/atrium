@@ -40,7 +40,7 @@ while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
   # 124: over its limit; 255: the guest does not answer. An ELF core of it, taken before it is reset.
   if [ $rc = 255 ]; then say "guest $n does not answer: a core of it first"; printf 'pause\ndump %s/guest.core\n' "$R" | timeout 600 socat - UNIX-CONNECT:$R/ctl.sock > $R/ctl.txt 2>&1; ls -la $R/guest.core; else
     $G get /root/next.txt $R/; $G get '/root/out/*' $R/; fi
-  grep -a -E '^VGQ|^gate FAIL|^STOP|^REPORT (wakes|queues by|busy apps|compute stops|client jobs)' $R/next.txt | cut -c1-400 | tee -a $D/steps.log; say "guest $n: $s: rc $rc"
+  grep -a -E '^VGQ|^gate FAIL|^STOP|^REPORT (wakes|queues by|busy apps|compute stops|handover, middle|allows put off)' $R/next.txt | cut -c1-400 | tee -a $D/steps.log; say "guest $n: $s: rc $rc"
   say "$($G down $R)"
   [ $rc = 0 ] || FAILED="$FAILED $s:$rc"
   case $s in lost) [ $rc = 0 ] || { [ "${DRY:-}" = 1 ] || { say "guest $n: a lost ping was not caught: stopped"; power; exit 1; }; };; *)
@@ -51,7 +51,7 @@ while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
 done 3< <(cat ${TABLE:-/dev/stdin} <<'L'
 0 quick 600 stop
 1 full 2700 go
-2 follow 1500 go
+2 follow 1800 go
 3 lost 300 stop
 4 on 2400 go
 L

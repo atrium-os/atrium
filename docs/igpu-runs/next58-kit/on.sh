@@ -10,10 +10,12 @@
 #  - kb and sb are COUNTS of compute stops that did not take (main: 1 of 120): they gate only that they ran.
 #  - soak: SOAK attaches of 10 wakes, each wake followed by a job on a new queue, then all 12 places at once. 250 clean wakes bound the
 #    freeze rate below 1.2 % (95 %); with the other wakes here it is said at the end. The freezes were at the 5th and 7th wake.
+#  - GFXOFF must really go on and off in the soak: each attach's own count of allows and wakes, or the soak fails.
 #  - Any lost ping, refused GC access, silent SMU or given-up device stops the run at once, without a detach (lib.sh, exit 3).
 . /root/lib.sh; GATE_N=14; SOAK=${SOAK:-25}
-wakes10() { w=1; while [ $w -le 10 ]; do k=0; while [ "$(sysctl -n $N.gfxoff_allows)" -le "$(sysctl -n $N.gfxoff_wakes)" ]; do k=$((k+1)); [ $k -gt 100 ] && { echo "GFX not let off"; return 1; }; sleep 0.1; done
-  sleep 1; say "$n wake $w"; x=$(sysctl -n $N.gds_word) && [ -n "$x" ] || { echo "job $w lost"; return 1; }; w=$((w+1)); done; }
+wakes10() { w=1; W0=$(sysctl -n $N.gfxoff_wakes) A0=$(sysctl -n $N.gfxoff_allows); while [ $w -le 10 ]; do k=0; while [ "$(sysctl -n $N.gfxoff_allows)" -le "$(sysctl -n $N.gfxoff_wakes)" ]; do k=$((k+1)); [ $k -gt 100 ] && { echo "GFX not let off"; return 1; }; sleep 0.1; done
+  sleep 1; say "$n wake $w"; x=$(sysctl -n $N.gds_word) && [ -n "$x" ] || { echo "job $w lost"; return 1; }; w=$((w+1)); done
+  echo "SOAK wakes $(($(sysctl -n $N.gfxoff_wakes) - W0)) allows $(($(sysctl -n $N.gfxoff_allows) - A0 + (A0 > W0)))"; }
 # mute: one app's job, its first after a wake, and the close whose unmap the KIQ does not hear; then the reset that is owed for it.
 mute() { waits_off || return 1; SI_LEFT_ONLY=wakefirst timeout 60 /root/si-leftover; k=0; while [ "$(sysctl -n $N.gpu_resets)" = 0 ]; do k=$((k+1)); [ $k -gt 100 ] && return 1; sleep 0.1; done; sleep 1; }
 kenv hw.atrium_rdna2.gfxoff=1 >/dev/null
@@ -44,12 +46,14 @@ ki_() { wn ki $1 && grep -q '^RESULT: wakefirst: 0$' /root/out/ki$1.pre && [ "$(
 ck "a KIQ silent inside a hold: one GPU reset, the device lives, every job after it lands, 3 of 3" 'all3 ki_'
 rw_() { wn rw $1 && [ "$(v rw$1 gpu_resets)" = 1 ]; }
 ck "after a GPU reset GFX goes off and wakes again, and no first job is lost, 3 of 3" 'all3 rw_'
-so_() { r=1; while [ $r -le $SOAK ]; do p1 so slots $r && [ "$(v so$r gfxoff_wakes)" -ge 10 ] || { echo "so$r: $(cat /root/out/so$r.guard /root/out/so$r.pre 2>/dev/null | tail -2)"; return 1; }; r=$((r+1)); done; }
+# Really off and on again: 10 allows and 10 wakes in each attach's ten rounds (the driver's own wakes may add some), none skipped.
+so_() { r=1; while [ $r -le $SOAK ]; do p1 so slots $r && awk '/^SOAK wakes/ && $3 >= 10 && $5 >= 10 {ok=1} END{exit !ok}' /root/out/so$r.pre && [ "$(v so$r gfxoff_allow_skips)" = 0 ] || { echo "so$r: $(cat /root/out/so$r.guard /root/out/so$r.pre 2>/dev/null | tail -2)"; return 1; }; r=$((r+1)); done; }
 ck "soak: $SOAK attaches of 10 wakes, no job lost, then every place at once" so_
 # Every wake was pinged and answered, nothing was refused, and the KIQ failed only where it was told to.
 all() { for f in /root/out/*[0-9].txt; do n=$(basename $f .txt); [ "$(v $n pings)" = "$(v $n gfxoff_wakes)" ] && [ "$(v $n gfx_refused) $(v $n gpu_dead) $(v $n turn_foreign)" = "0 0 0" ] || { echo "$n: pings $(v $n pings) of $(v $n gfxoff_wakes), refused $(v $n gfx_refused), dead $(v $n gpu_dead), foreign $(v $n turn_foreign)"; return 1; }
   case $n in ki*) ;; *) grep -a -q -E 'UNMAP_QUEUES failed|not active after|KIQ fence .* missing' /root/out/$n.dmesg && { echo "$n: the KIQ failed"; return 1; };; esac; done; return 0; }
 ck "after every run: each wake pinged and answered, no GC access refused, the GPU never given up, the KIQ silent only where told" all
+echo "REPORT allows put off for an owed reset: $(for f in /root/out/*[0-9].txt; do n=$(basename $f .txt); k=$(v $n gfxoff_allow_skips); [ "${k:-0}" = 0 ] || echo "$n $k"; done | tr '\n' ' ')"
 W=$(cat /root/out/*[0-9].txt | sed -n "s/^$N.gfxoff_wakes: //p" | awk '{s+=$1} END{print s+0}'); echo "REPORT wakes: $W, no freeze: the rate is below $(echo $W | awk '{printf "%.2f", ($1 > 0 ? 300 / $1 : 100)}') % (95 %); slowest ping $(cat /root/out/*[0-9].txt | sed -n "s/^$N.ping_max_us: //p" | sort -n | tail -1) us, slowest map $(cat /root/out/*[0-9].txt | sed -n "s/^$N.hq_map_us: //p" | sort -n | tail -1) us, slowest unmap $(cat /root/out/*[0-9].txt | sed -n "s/^$N.hq_unmap_us: //p" | sort -n | tail -1) us"
 WANT=$((54 + SOAK))
 ck "all $NR runs finished, $WANT of them, none refused by its guard, each after 12 slots took a queue; the module was the one named" '[ $NR = $WANT ] && [ $MB = 0 ] && runs "*[0-9]" $WANT'
