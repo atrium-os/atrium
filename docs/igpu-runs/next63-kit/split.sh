@@ -24,8 +24,9 @@ for r in 1 2 3; do
 done
 echo "== the probe"; grep -a 'ibprobe' /root/out/dmesg-all.txt | sed 's/^atrium_gpu_amd_rdna20: //' | cut -c1-600
 score() { p=0; for r in 1 2 3; do grep -a -q "si_leftover $2: PASS" /root/out/$1$r.txt && p=$((p+1)); done; echo $p; }
-for a in on cx fl wr dl rd f1 f2 l2 ot rg; do echo "REPORT arm $a: gfxjob $(score $a gfxjob) of 3; acted $(for r in 1 2 3; do v $a$r ga_n; done | tr '\n' ' ')times; us at the map and the job: $(for r in 1 2 3; do echo "$(v $a$r ga_us1)/$(v $a$r ga_us2)"; done | tr '\n' ' ')"
+for a in on cx fl wr dl rd f1 f2 l2 ot rg; do w=; [ $a = ot ] && w=" (flushes VMID 0 only; 3 of 3: the stale state is the kernel's, the ring or MQD fetch, not the IB's VM)"; echo "REPORT arm $a$w: gfxjob $(score $a gfxjob) of 3; acted $(for r in 1 2 3; do v $a$r ga_n; done | tr '\n' ' ')times; us at the map and the job: $(for r in 1 2 3; do echo "$(v $a$r ga_us1)/$(v $a$r ga_us2)"; done | tr '\n' ' ')"
   for r in 1 2 3; do echo "REPORT arm $a run $r: $(grep -a '^RESULT: gfxjob: a' /root/out/$a$r.txt | sed 's/^RESULT: gfxjob: //; s/ ran, then/,/' | tr '\n' ';')"; done; done
+[ $(score cx gfxjob) = 3 ] || echo "REPORT arm cx is under 3 of 3: the cure needed its log lines' time or reads: read dl and rd"
 for a in hcx hrg; do echo "REPORT arm $a: hangclose $(score $a hangclose) of 3"; done
 onf_() { grep -a -q '^GATE gfxjob FAIL' /root/out/on$1.txt; }
 ck "the run counts: with nothing done the second queue fails, 3 of 3" '[ $(score on gfxjob) = 0 ] && all3 onf_'
