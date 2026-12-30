@@ -35,8 +35,11 @@ pub fn default_app_quota(vram_bytes: u64) -> Quota {
         va_bytes: 0,
         max_vms: 4,
         max_queues: 8,
-        max_syncobjs: 256,
-        max_inflight: 64,
+        // Leave `max_syncobjs = 0` and `max_inflight = 0` so each kernel driver
+        // applies its audited defaults (RDNA2 counts all BOs+syncobjs against
+        // `max_objs` with DEF_OBJS=4096 and returns EOPNOTSUPP if max_inflight != 0).
+        max_syncobjs: 0,
+        max_inflight: 0,
     }
 }
 
