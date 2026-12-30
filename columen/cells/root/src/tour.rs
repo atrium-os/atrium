@@ -3152,7 +3152,7 @@ fn devices<G: Gate>(
         "device-refused",
         device.refused(&k).and_then(|r| match r.count {
             0 => Ok(()),
-            _ => Err(Error::NotReady),
+            n => Err(Error::BadAnswer(u64::from(n))),
         }),
     );
     said.done("device-refused-address", device.refused_address(&k));

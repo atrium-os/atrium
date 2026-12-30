@@ -7626,6 +7626,7 @@ Asked for by the cells thread, for the device manager. The first note bound a no
 - **C-RF-4 (Medium), built:** the first bound counted interrupts in a row that told nobody anything. A supervisor that answers at once began the count anew each time, and the work is charged to nobody. The bound is now by time:
   32 at once, one in a millisecond for long, whoever is told. The review asked too that a group's events be held back from the first refusal until its acknowledgement. Not built: the storm rule does it after the third, which the model and the core have already,
   and the sum over all groups is bounded by the unit's own limit. **Open:** the longest hold and the lateness of deadlines on the boot core with a device that refuses as fast as it can, under KVM.
+- **C-RF-5 (Low), written down:** a storm behind one group can hush the other groups of its unit, which then have to ask. A host test has the innocent group's question answered so. To hold a group's events back from its first refusal would slow such a storm and not end it.
 - **C-RF-3 (Medium, found by the boot test of C-RF-2), built:** a question read 32 events. A full log read in part is not started again, so no more was logged and no interrupt came. A question now reads the whole log.
 - **A log that was full, and a unit that cannot interrupt,** are said in the answer (two marks), and a full log signals every handler once.
 - **What firmware left in the unit's message address** is written over and read back before the unit is on.
