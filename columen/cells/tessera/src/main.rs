@@ -9,8 +9,8 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Access, FOREVER};
-    use columen_disk::client::{Sectors, Size, Wide};
-    use columen_files::blocks::{Blocks, Disk, Held};
+    use columen_disk::client::{Sectors, Wide};
+    use columen_files::blocks::{Blocks, Disk, Held, Is};
     use columen_files::calls::ROOM;
     use columen_files::service::{Client, Request, Service as Files, Shares};
     use columen_files::{Damage, Run};
@@ -65,45 +65,29 @@ mod program {
         disk: Sectors,
         memory: Mapped,
         bytes: usize,
-        /// What disk it is, once it has said so.
-        is: Option<(Size, Wide)>,
-    }
-
-    impl Medium<'_> {
-        /// It is asked first what it is, and again after whatever went
-        /// wrong: until it has answered, it may still be at work for the
-        /// call before.
-        fn is(&mut self) -> Option<(Size, Wide)> {
-            if self.is.is_none() {
-                self.is = Wide::over(&self.k, self.disk, self.memory, counter()).ok();
-            }
-            self.is
-        }
+        /// The way to read into that, from when it last said what it is.
+        wide: Option<Wide>,
     }
 
     impl Disk for Medium<'_> {
-        fn sectors(&mut self) -> Option<u64> {
-            self.is().map(|(size, _)| size.sectors)
+        fn asks(&mut self) -> Option<Is> {
+            self.wide = None;
+            let is = Wide::over(&self.k, self.disk, self.memory, counter());
+            let (size, wide) = is.ok()?;
+            self.wide = Some(wide);
+            Some(Is {
+                sectors: size.sectors,
+                epoch: size.epoch,
+            })
         }
 
         fn room(&self) -> usize {
             self.bytes
         }
 
-        /// Twice at most: a driver that was started again has lost nothing
-        /// that matters to whoever only reads.
-        fn read(&mut self, first: u64, count: u64) -> bool {
-            (0..2).any(|_| {
-                let Some((size, wide)) = self.is() else {
-                    return false;
-                };
-                let read = wide.read(&self.k, (first, count), 0, counter());
-                let good = read == Ok(size.epoch);
-                if !good {
-                    self.is = None;
-                }
-                good
-            })
+        fn read(&mut self, first: u64, count: u64) -> Option<u64> {
+            let wide = self.wide.as_ref()?;
+            wide.read(&self.k, (first, count), 0, counter()).ok()
         }
 
         fn copy(&self, at: usize, into: &mut [u8]) -> bool {
@@ -236,7 +220,7 @@ mod program {
             disk: Sectors(Service::of_record(record, TO_DISK)?),
             memory: with_disk,
             bytes,
-            is: None,
+            wide: None,
         };
         let mut blobs = BLOBS.take(0)?.chunks_exact_mut(MOST_BLOB);
         let mut slot = || blobs.next().map(Slot::new);

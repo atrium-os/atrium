@@ -12,7 +12,7 @@
 
 use crate::packs::MOST_BLOB;
 use crate::volume::{Node, Slot, Tessera};
-use columen_files::blocks::{Blocks, Disk, Held, BLOCK};
+use columen_files::blocks::{Blocks, Disk, Held, Is as DiskIs, BLOCK};
 use columen_files::calls::{BEGINNING, END};
 use columen_files::names::is_name;
 use columen_files::{Allowed, Kind, Run, Volume, Wrong};
@@ -286,6 +286,7 @@ struct Rubble {
     bytes: Rc<RefCell<Vec<u8>>>,
     memory: Rc<RefCell<Vec<u8>>>,
     reads: Rc<std::cell::Cell<u64>>,
+    epoch: Rc<std::cell::Cell<u64>>,
 }
 
 impl Rubble {
@@ -294,22 +295,26 @@ impl Rubble {
             bytes: Rc::new(RefCell::new(bytes)),
             memory: Rc::new(RefCell::new(vec![0; 64 * 1024])),
             reads: Rc::default(),
+            epoch: Rc::default(),
         }
     }
 }
 
 impl Disk for Rubble {
-    fn sectors(&mut self) -> Option<u64> {
-        Some(self.bytes.borrow().len() as u64 / 512)
+    fn asks(&mut self) -> Option<DiskIs> {
+        Some(DiskIs {
+            sectors: self.bytes.borrow().len() as u64 / 512,
+            epoch: self.epoch.get(),
+        })
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()
     }
-    fn read(&mut self, first: u64, count: u64) -> bool {
+    fn read(&mut self, first: u64, count: u64) -> Option<u64> {
         self.reads.set(self.reads.get() + 1);
         let (at, length) = (first as usize * 512, count as usize * 512);
         self.memory.borrow_mut()[..length].copy_from_slice(&self.bytes.borrow()[at..at + length]);
-        true
+        Some(self.epoch.get())
     }
     fn copy(&self, at: usize, into: &mut [u8]) -> bool {
         into.copy_from_slice(&self.memory.borrow()[at..at + into.len()]);
@@ -1583,6 +1588,51 @@ fn the_newer_superblock_that_is_whole_counts() {
         });
         assert_eq!(made.wrong(), wrong, "{at} {is}");
         made.disk.bytes.borrow_mut().copy_from_slice(&good);
+    }
+}
+
+/// The state that one start of the disk's driver has read is not what the
+/// next one is held to; nor is it after something was damaged.
+#[test]
+fn a_wrong_read_does_not_stay_for_everybody() {
+    let mut plan = Plan::new();
+    let inode = plan.file(0o644, "inline 0 0", b"it");
+    let mut made = Made::new(&mut plan, &[inode], 1);
+    let good = made.disk.bytes.borrow().clone();
+    let generation = |n: usize| u64::from_le_bytes(good[n * BLOCK + 24..][..8].try_into().unwrap());
+    let newer = usize::from(generation(1) > generation(0));
+    let short = |disk: &Rubble| Allowed {
+        reads: 100,
+        until: disk.reads.get() + 50,
+    };
+    let count = |store: &mut Store<'_>| {
+        let root = store.root().unwrap();
+        let mut names = 0;
+        let each = |_: &[u8]| {
+            names += 1;
+            true
+        };
+        store.list(&root, &mut [0; 2], each).unwrap();
+        names
+    };
+    for doubt in [false, true] {
+        // As if the newer superblock was read wrong: the older one has no
+        // file yet.
+        made.disk.bytes.borrow_mut()[newer * BLOCK + 300] ^= 1;
+        let (mut store, disk) = made.open();
+        store.begins(short(&disk));
+        assert_eq!(count(&mut store), 0);
+        disk.bytes.borrow_mut().copy_from_slice(&good);
+        store.begins(short(&disk));
+        assert_eq!(count(&mut store), 0);
+        if doubt {
+            store.doubts();
+        } else {
+            disk.epoch.set(disk.epoch.get() + 1);
+            disk.reads.set(disk.reads.get() + 100);
+        }
+        store.begins(short(&disk));
+        assert_eq!(count(&mut store), 1);
     }
 }
 

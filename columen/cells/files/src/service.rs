@@ -195,6 +195,7 @@ impl<'m, N: Copy> Service<'m, N> {
             Err(No::Wrong(Wrong::Failed)) => FAILED,
             Err(No::Wrong(Wrong::TooMuch)) => TOO_MUCH,
             Err(No::Wrong(Wrong::Damaged(what))) => {
+                volume.doubts();
                 damage = Some(what);
                 DAMAGED
             }

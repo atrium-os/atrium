@@ -98,6 +98,10 @@ pub trait Volume {
     /// How often the disk was read since then.
     fn reads(&self) -> u32;
 
+    /// Something was found damaged. It may have been read wrong, once: it
+    /// is not to be so for everybody from now on, but to be read again.
+    fn doubts(&mut self);
+
     /// The directory that everything is in.
     ///
     /// # Errors

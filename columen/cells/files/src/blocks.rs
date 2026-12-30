@@ -16,15 +16,26 @@ pub const MOST_STEPS: u32 = 1 << 14;
 const SECTORS: u64 = 8;
 const _: () = assert!(BLOCK == 8 * SECTOR);
 
+/// What a disk is, by its driver.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Is {
+    /// How many sectors it has.
+    pub sectors: u64,
+    /// Which start of the driver says so.
+    pub epoch: u64,
+}
+
 /// A disk, and memory that is shared with its driver.
 pub trait Disk {
-    /// How many sectors it has. Nothing if there is no disk now.
-    fn sectors(&mut self) -> Option<u64>;
+    /// Ask the driver what the disk is. Nothing if it doesn't say. Once it
+    /// has answered it is not at work any more for a read before this.
+    fn asks(&mut self) -> Option<Is>;
     /// How many bytes the memory has: some blocks.
     fn room(&self) -> usize;
     /// Read so many sectors from this one on to the beginning of the
-    /// memory. Whether it was done.
-    fn read(&mut self, first: u64, count: u64) -> bool;
+    /// memory, once. Which start of the driver has done it, if it was done;
+    /// if not, it may be at work still.
+    fn read(&mut self, first: u64, count: u64) -> Option<u64>;
     /// Copy what is in the memory from this byte on. Whether all of that is
     /// in it.
     fn copy(&self, at: usize, into: &mut [u8]) -> bool;
@@ -53,7 +64,13 @@ impl Held {
 
 /// A disk with its table.
 pub struct Blocks<'m, D> {
-    disk: D,
+    pub(crate) disk: D,
+    /// What it is, until that has to be asked again.
+    is: Option<Is>,
+    /// When it has to be, whatever happens.
+    asked_until: u64,
+    /// The start of the driver that all in the table is from.
+    epoch: Option<u64>,
     held: &'m mut [Held],
     clock: u64,
     allowed: Allowed,
@@ -67,6 +84,9 @@ impl<'m, D: Disk> Blocks<'m, D> {
     pub fn new(disk: D, held: &'m mut [Held]) -> Blocks<'m, D> {
         Blocks {
             disk,
+            is: None,
+            asked_until: 0,
+            epoch: None,
             held,
             clock: 0,
             allowed: Allowed { reads: 0, until: 0 },
@@ -75,17 +95,43 @@ impl<'m, D: Disk> Blocks<'m, D> {
         }
     }
 
-    /// How many blocks the disk has.
+    /// What the disk is. It is asked before the first read, and again after
+    /// each that failed: only an answer says that the driver writes no more
+    /// into the memory for that one. And it is asked now and then, so that a
+    /// driver that was started again is noticed though all that is wanted
+    /// is in the table. What came from another start of it is forgotten:
+    /// not everything on a disk has a hash that would show it to be wrong.
     ///
     /// # Errors
     /// [`Wrong::Failed`].
-    pub fn count(&mut self) -> Result<u64, Wrong> {
-        let sectors = self.disk.sectors().ok_or(Wrong::Failed)?;
-        Ok(sectors / SECTORS)
+    pub fn is(&mut self) -> Result<Is, Wrong> {
+        if let Some(is) = self.is {
+            return Ok(is);
+        }
+        // The first time may only show that the driver was started again.
+        let is = (0..2).find_map(|_| self.disk.asks()).ok_or(Wrong::Failed)?;
+        if self.epoch != Some(is.epoch) {
+            self.forgets();
+            self.epoch = Some(is.epoch);
+        }
+        self.is = Some(is);
+        self.asked_until = self.allowed.until;
+        Ok(is)
     }
 
-    /// A call begins, which may cost no more than this.
+    /// Have nothing in the table.
+    pub fn forgets(&mut self) {
+        for held in self.held.iter_mut() {
+            held.number = None;
+        }
+    }
+
+    /// A call begins, which may cost no more than this. What the disk is
+    /// was asked within the time that one call has, or is asked again.
     pub fn begins(&mut self, allowed: Allowed) {
+        if self.disk.now() >= self.asked_until {
+            self.is = None;
+        }
         self.allowed = allowed;
         self.reads = 0;
         self.steps = 0;
@@ -111,21 +157,26 @@ impl<'m, D: Disk> Blocks<'m, D> {
         Ok(())
     }
 
-    /// Have the disk read into the memory, if this call may.
+    /// Have the disk read into the memory, if this call may. Twice at most:
+    /// a driver that was started again has lost nothing that matters to
+    /// whoever only reads.
     fn fetch(&mut self, first: u64, count: u64) -> Result<(), Wrong> {
-        let end = first.checked_add(count);
-        let sectors = self.disk.sectors().ok_or(Wrong::Failed)?;
-        if end.is_none_or(|end| end > sectors) {
-            return Err(damaged("a place beyond the disk", first));
+        for _ in 0..2 {
+            let is = self.is()?;
+            let end = first.checked_add(count);
+            if end.is_none_or(|end| end > is.sectors) {
+                return Err(damaged("a place beyond the disk", first));
+            }
+            if self.reads >= self.allowed.reads {
+                return Err(Wrong::TooMuch);
+            }
+            self.reads = self.reads.saturating_add(1);
+            if self.disk.read(first, count) == Some(is.epoch) {
+                return Ok(());
+            }
+            self.is = None;
         }
-        if self.reads >= self.allowed.reads {
-            return Err(Wrong::TooMuch);
-        }
-        self.reads = self.reads.saturating_add(1);
-        self.disk
-            .read(first, count)
-            .then_some(())
-            .ok_or(Wrong::Failed)
+        Err(Wrong::Failed)
     }
 
     /// The block of this number.
@@ -134,6 +185,7 @@ impl<'m, D: Disk> Blocks<'m, D> {
     /// [`Wrong`].
     pub fn block(&mut self, number: u64) -> Result<&[u8; BLOCK], Wrong> {
         self.step()?;
+        self.is()?;
         let clock = self.clock;
         let has = |held: &Held| held.number == Some(number);
         if !self.held.iter().any(has) {

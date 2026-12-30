@@ -9,7 +9,7 @@
     clippy::as_conversions
 )]
 
-use crate::blocks::{Blocks, Disk, Held, BLOCK, MOST_STEPS, SECTOR};
+use crate::blocks::{Blocks, Disk, Held, Is, BLOCK, MOST_STEPS, SECTOR};
 use crate::calls::*;
 use crate::names::{is_name, names};
 use crate::service::{
@@ -146,6 +146,14 @@ struct Rubble {
     now: std::rc::Rc<Cell<u64>>,
     /// Reads that fail.
     fails: u32,
+    /// Which start of the driver this is, and how often it was asked.
+    epoch: u64,
+    asked: u32,
+    /// How often it doesn't say.
+    silent: u32,
+    /// One that failed is still being written: until it is asked, whatever
+    /// is read is overwritten.
+    late: bool,
 }
 
 impl Rubble {
@@ -157,30 +165,47 @@ impl Rubble {
             log: Vec::new(),
             now: std::rc::Rc::default(),
             fails: 0,
+            epoch: 1,
+            asked: 0,
+            silent: 0,
+            late: false,
         }
     }
 }
 
 impl Disk for &mut Rubble {
-    fn sectors(&mut self) -> Option<u64> {
-        Some((self.bytes.len() / SECTOR) as u64)
+    fn asks(&mut self) -> Option<Is> {
+        self.asked += 1;
+        if self.silent > 0 {
+            self.silent -= 1;
+            return None;
+        }
+        self.late = false;
+        Some(Is {
+            sectors: (self.bytes.len() / SECTOR) as u64,
+            epoch: self.epoch,
+        })
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()
     }
-    fn read(&mut self, first: u64, count: u64) -> bool {
+    fn read(&mut self, first: u64, count: u64) -> Option<u64> {
         self.log.push((first, count));
         if self.fails > 0 {
             self.fails -= 1;
             self.memory.borrow_mut().fill(0xee);
-            return false;
+            self.late = true;
+            return None;
         }
         let at = first as usize * SECTOR;
         let bytes = &self.bytes[at..at + count as usize * SECTOR];
         let mut memory = self.memory.borrow_mut();
         let room = memory.len().min(bytes.len());
         memory[..room].copy_from_slice(&bytes[..room]);
-        true
+        if self.late {
+            memory.fill(0xcc);
+        }
+        Some(self.epoch)
     }
     fn copy(&self, at: usize, into: &mut [u8]) -> bool {
         let mut memory = self.memory.borrow_mut();
@@ -323,14 +348,85 @@ fn a_call_costs_no_more_than_it_may() {
 fn what_failed_is_not_kept() {
     let mut disk = Rubble::new(40, 4 * BLOCK);
     let bytes = disk.bytes.clone();
-    disk.fails = 2;
+    disk.fails = 4;
     let mut held = [Held::NONE; 1];
     let mut blocks = Blocks::new(&mut disk, &mut held);
     blocks.begins(MUCH);
     assert_eq!(blocks.block(7), Err(Wrong::Failed));
     assert_eq!(blocks.bytes(7, &mut vec![0; 9000]), Err(Wrong::Failed));
     assert_eq!(blocks.block(7).unwrap()[..], bytes[7 * BLOCK..][..BLOCK]);
+    assert_eq!(blocks.reads(), 5);
+}
+
+#[test]
+fn a_read_that_failed_is_over_before_the_next_begins() {
+    let mut disk = Rubble::new(40, 4 * BLOCK);
+    let bytes = disk.bytes.clone();
+    disk.fails = 1;
+    disk.silent = 1;
+    let mut held = [Held::NONE; 2];
+    let mut blocks = Blocks::new(&mut disk, &mut held);
+    blocks.begins(MUCH);
+    assert_eq!(blocks.block(7).unwrap()[..], bytes[7 * BLOCK..][..BLOCK]);
+    let mut into = vec![0; 9000];
+    blocks.disk.fails = 1;
+    blocks.bytes(5, &mut into).unwrap();
+    assert!(into == bytes[5..9005]);
+    // First one that says nothing and one that does, then one each.
+    assert_eq!((blocks.reads(), blocks.disk.asked), (4, 4));
+    // It says nothing at all.
+    blocks.disk.fails = 1;
+    blocks.disk.silent = 2;
+    assert_eq!(blocks.block(8), Err(Wrong::Failed));
+    assert_eq!(blocks.block(8).unwrap()[..], bytes[8 * BLOCK..][..BLOCK]);
+}
+
+/// Whatever is in the table is from one start of the driver, though nobody
+/// has to read.
+#[test]
+fn what_another_start_of_the_driver_has_read_is_forgotten() {
+    let mut disk = Rubble::new(40, 4 * BLOCK);
+    let now = disk.now.clone();
+    let bytes = disk.bytes.clone();
+    // The first driver reads something wrong.
+    disk.bytes.fill(1);
+    let mut held = [Held::NONE; 5];
+    let mut blocks = Blocks::new(&mut disk, &mut held);
+    let call = |until| Allowed { reads: 9, until };
+    blocks.begins(call(10));
+    for n in 0..3 {
+        assert_eq!(blocks.block(n).unwrap()[..], [1; BLOCK]);
+    }
+    blocks.disk.bytes.clone_from(&bytes);
+    blocks.disk.epoch = 2;
+    // Nobody knows as long as it isn't asked, but not for longer than one
+    // call may take.
+    now.set(9);
+    blocks.begins(call(19));
+    assert_eq!(blocks.block(1).unwrap()[..], [1; BLOCK]);
+    now.set(10);
+    blocks.begins(call(20));
+    for n in 0..3 {
+        assert_eq!(
+            blocks.block(n).unwrap()[..],
+            bytes[n as usize * BLOCK..][..BLOCK]
+        );
+    }
+    assert_eq!((blocks.reads(), blocks.disk.asked), (3, 2));
+    // The same one says the same: that costs no reads.
+    now.set(20);
+    blocks.begins(call(30));
+    assert!(blocks.block(0).is_ok());
+    assert_eq!((blocks.reads(), blocks.disk.asked), (0, 3));
+    // A read that another start did is none, and what was there goes too.
+    blocks.disk.epoch = 3;
+    assert!(blocks.block(9).is_ok());
+    assert_eq!((blocks.reads(), blocks.disk.asked), (2, 4));
+    assert!(blocks.block(0).is_ok());
     assert_eq!(blocks.reads(), 3);
+    blocks.forgets();
+    assert!(blocks.block(0).is_ok());
+    assert_eq!(blocks.reads(), 4);
 }
 
 #[test]
@@ -366,6 +462,8 @@ struct Tree {
     /// How many reads each look costs.
     cost: u32,
     reads: u32,
+    /// How often something was damaged.
+    doubts: u32,
     /// It says that there is more, and gives nothing.
     stuck: bool,
 }
@@ -386,6 +484,7 @@ impl Tree {
             allowed: Allowed { reads: 0, until: 0 },
             cost: 1,
             reads: 0,
+            doubts: 0,
             stuck: false,
         };
         // /own is what the first place names, and /secret is beside it.
@@ -460,6 +559,9 @@ impl Volume for Tree {
     }
     fn reads(&self) -> u32 {
         self.reads
+    }
+    fn doubts(&mut self) {
+        self.doubts += 1;
     }
     fn root(&mut self) -> Result<usize, Wrong> {
         Ok(0)
@@ -909,6 +1011,8 @@ fn what_is_damaged_is_said_and_what_is_before_it_given() {
     assert_eq!((all, end), (5000, DAMAGED));
     let (answer, _) = store.call(me, READ, &[EPOCH, file, 5000, 1]);
     assert_eq!(answer.damage.map(|d| d.at), Some(7));
+    // The end of the reading above was one too.
+    assert_eq!(store.tree.doubts, 2);
     let many = store.tree.at("own/many");
     store.tree.things[many].good = 3;
     let many = store.open(me, "many");

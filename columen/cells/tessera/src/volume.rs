@@ -103,8 +103,9 @@ pub const MANIFESTS: usize = 3;
 /// A volume.
 pub struct Tessera<'m, D> {
     blocks: Blocks<'m, D>,
-    /// What the superblock says, once it was read.
-    roots: Option<(Roots, u64)>,
+    /// What the superblock says, once it was read, and by which start of
+    /// the disk's driver: nothing shows it to be wrong if that was.
+    roots: Option<(u64, (Roots, u64))>,
     manifests: [Slot<'m>; MANIFESTS],
     content: Slot<'m>,
     clock: u64,
@@ -146,7 +147,8 @@ impl<'m, D: Disk> Tessera<'m, D> {
     /// What the newer superblock that is whole says, and which tree the
     /// inodes are in.
     fn roots(&mut self) -> Result<(Roots, u64), Wrong> {
-        if let Some(roots) = self.roots {
+        let is = self.blocks.is()?;
+        if let Some((_, roots)) = self.roots.filter(|(of, _)| *of == is.epoch) {
             return Ok(roots);
         }
         let mut newest = None;
@@ -161,7 +163,6 @@ impl<'m, D: Disk> Tessera<'m, D> {
             }
         }
         let (_, at) = newest.ok_or(damaged("no Tessera volume", 0))?;
-        let sectors = self.blocks.count()?;
         let bytes = self.blocks.block(at)?;
         let bad = damaged("a superblock", at);
         let word = |at| u64_at(bytes, at).ok_or(bad);
@@ -180,7 +181,7 @@ impl<'m, D: Disk> Tessera<'m, D> {
             (1, OTHER_HASH) => true,
             _ => return Err(bad),
         };
-        superblock_layout(bytes, sectors).map_err(|_| bad)?;
+        superblock_layout(bytes, is.sectors / 8).map_err(|_| bad)?;
         let roots = Roots {
             packs: word(superblock_at::PACKS)?,
             blobs: word(superblock_at::BLOBS)?,
@@ -188,7 +189,7 @@ impl<'m, D: Disk> Tessera<'m, D> {
             blake3,
         };
         let roots = (roots, word(superblock_at::INODES)?);
-        self.roots = Some(roots);
+        self.roots = Some((is.epoch, roots));
         Ok(roots)
     }
 
@@ -496,6 +497,12 @@ impl<D: Disk> Volume for Tessera<'_, D> {
 
     fn reads(&self) -> u32 {
         self.blocks.reads()
+    }
+
+    /// What is kept by its hash is right, whoever has read it.
+    fn doubts(&mut self) {
+        self.blocks.forgets();
+        self.roots = None;
     }
 
     fn root(&mut self) -> Result<Node, Wrong> {
