@@ -107,7 +107,7 @@ fn stdio_compiles_vs_fs_and_toon_for_both_targets() {
             let resp = decode_compile_response(&out.stdout)
                 .unwrap_or_else(|e| panic!("{label} ({target:?}) bad response: {e}"));
             match resp {
-                CompileResponse::Ok(cs) => {
+                CompileResponse::Ok(cs) | CompileResponse::OkGen { shader: cs, .. } => {
                     cs.validate(Some(target))
                         .unwrap_or_else(|e| panic!("{label} ({target:?}) invalid manifest: {e}"));
                     assert_eq!(cs.manifest.abi.gfx10, target.is_gfx10());
@@ -370,7 +370,7 @@ fn cli_zero_arg_stdio_with_hmac_attestation_signs_compiled_shader() {
     );
     let resp = decode_compile_response(&out.stdout).expect("decode response");
     match resp {
-        CompileResponse::Ok(cs) => {
+        CompileResponse::Ok(cs) | CompileResponse::OkGen { shader: cs, .. } => {
             cs.validate(Some(ShaderTarget::Gfx1036)).expect("validate");
             cs.verify_attestation(&key)
                 .expect("compiled shader must carry valid HMAC-SHA256 attestation");

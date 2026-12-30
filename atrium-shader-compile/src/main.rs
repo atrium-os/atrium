@@ -261,6 +261,7 @@ fn run_stdio() -> ExitCode {
 
     match compile_request(&req) {
         Ok(mut compiled) => {
+            let mut signed_gen = 0u64;
             if let Some((ref key, key_gen)) = attest_key {
                 if let Err(e) = compiled.sign_with_gen(key, key_gen) {
                     let msg = format!("shader attestation signing failed: {e}");
@@ -268,11 +269,18 @@ fn run_stdio() -> ExitCode {
                     eprintln!("atrium-shader-compile: {msg}");
                     return ExitCode::from(2);
                 }
+                signed_gen = key_gen;
             }
+            let resp = if signed_gen != 0 {
+                CompileResponse::OkGen {
+                    key_gen: signed_gen,
+                    shader: Box::new(compiled),
+                }
+            } else {
+                CompileResponse::Ok(Box::new(compiled))
+            };
             let mut stdout = io::stdout().lock();
-            if let Err(e) =
-                write_compile_response(&mut stdout, &CompileResponse::Ok(Box::new(compiled)))
-            {
+            if let Err(e) = write_compile_response(&mut stdout, &resp) {
                 eprintln!("atrium-shader-compile: stdout write failed: {e}");
                 return ExitCode::from(2);
             }

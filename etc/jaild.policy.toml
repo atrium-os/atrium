@@ -793,6 +793,11 @@ allowed_keys = [
     "PRAECO_SOCKET",
     "PRAECO_FRESCOD_ACTIVATION",
     "PRAECO_SYSTEM_POSTERS",
+    # gpu-brokerd: peer service UIDs resolved by the launcher (docs/spec/gpu-brokerd.md §2.2).
+    "GPU_BROKER_FRESCOD_UID",
+    "GPU_BROKER_MODERAMEN_UID",
+    "GPU_BROKER_MEMFED_UID",
+    "GPU_BROKER_MEMORYD_UID",
 ]
 allowed_prefixes = [
     "ATRIUM_",        # all Atrium-namespaced vars
@@ -1347,7 +1352,10 @@ ioctls = [
     "0xc010414d",   # BO_IMPORT_SHARE
     "0xc018414f",   # QUEUE_CREATE
     "0xc0404153",   # QUEUE_SUBMIT
+    "0xc0304158",   # QUERY_TELEMETRY (ABI v3 thermal tier + own-jail busy ns)
+    "0xc0204159",   # CLOCK_CALIBRATE (ABI v3 GPU/CPU timestamp correlation)
     "0xc0104160",   # BO_EXPORT_MAP (a map fd of the client's own buffer)
+    "0xc0184164",   # QUERY_CAPS_V3 (ABI v3 TLV capabilities query)
 ]
 
 # The per-app GPU executor that drives the device itself

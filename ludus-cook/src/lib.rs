@@ -3,8 +3,9 @@
 //!
 //! - `assets/<sha-256 in hex>`: one cooked blob per distinct geometry and
 //!   texture, in the formats the scene worker loads (`LUDUSGEO`, `LUDUSTEX`);
-//! - `assets/<sha-256 in hex>` too for each animation of a cooked skin: a
-//!   clip the game reads (`ludus_scene::clip`, `LUDUSCLP`);
+//! - `assets/<sha-256 in hex>` too for the morph targets of a mesh
+//!   (`LUDUSMOR`), and for each animation of a cooked skin or of a mesh's
+//!   targets: a clip the game reads (`ludus_scene::clip`, `LUDUSCLP`);
 //! - `scene.ludus`: the scene index a game reads (`ludus_scene::index`).
 //!
 //! The same input gives the same bytes. What a scene holds that Ludus does
@@ -21,13 +22,16 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
-use fresco_3d::{cook_skinned_geometry, cook_texture, MAX_GEOMETRY_TRIANGLES, MAX_TEXTURE_SIDE};
+use fresco_3d::{
+    cook_skinned_geometry, cook_targets, cook_texture, Target, MAX_GEOMETRY_TRIANGLES, MAX_TARGETS, MAX_TEXTURE_SIDE, MAX_WEIGHT,
+};
 use glam::{Mat4, Quat, Vec3};
 use gltf::khr_lights_punctual::Kind;
 use ludus_level::{Change, Level, Piece, Surface, Surfaces, SURFACES};
 use ludus_scene::clip::{self, Clip, Track};
 use ludus_scene::index::{
-    Body, Camera, ClipRef, Finish, Index, Joint, Look, Material, Model, Setting, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
+    Body, Camera, ClipRef, Finish, Index, Joint, Look, Material, Model, Morph, MorphClip, Morphs, Setting, Shape, Skin, Sun,
+    MAX_JOINTS, MAX_NAME,
 };
 
 /// The largest scene file, buffer or image the cooker will read.
@@ -83,6 +87,13 @@ pub struct Report {
     pub stage_bytes: u64,
     /// Things the scene holds that were left out, one line each, in order.
     pub notes: Vec<String>,
+}
+
+/// What a mesh's `extras` say of its morph targets.
+#[derive(serde::Deserialize)]
+struct MeshExtras {
+    #[serde(default, rename = "targetNames")]
+    target_names: Vec<String>,
 }
 
 /// `{"ludus": {"body": "fixed" | "dynamic", "shape": "box" | "ball"}}` in a
@@ -170,12 +181,25 @@ struct File {
     /// material index.
     materials: BTreeMap<Option<usize>, Vec<(Change, u32)>>,
     /// A primitive, by its mesh, its place there and the skin it is under,
-    /// to its cooked geometry and the box around it.
-    meshes: BTreeMap<(usize, usize, Option<usize>), (u32, [Vec3; 2])>,
+    /// to what it was cooked to.
+    meshes: BTreeMap<(usize, usize, Option<usize>), Cooked>,
     /// Each glTF node's parent, and its placement relative to it.
     parents: Vec<Option<usize>>,
     locals: Vec<Mat4>,
 }
+
+/// What a primitive was cooked to.
+#[derive(Clone, Copy)]
+struct Cooked {
+    geometry: u32,
+    /// The box around its positions, no target added.
+    bounds: [Vec3; 2],
+    /// Its targets' place among the index's morphs.
+    morph: Option<u32>,
+}
+
+/// The targets of a geometry: their cooked hash and their names.
+type Named = ([u8; 32], Vec<String>);
 
 /// The piece of a level being cooked. A plain scene is cooked without one.
 struct Placing<'a> {
@@ -194,7 +218,8 @@ struct Cook<'a> {
     placing: Option<Placing<'a>>,
     index: Index,
     /// Hash to its place in the index, so identical content is stored once.
-    geometries: BTreeMap<[u8; 32], u32>,
+    /// A geometry with targets is another than the same without.
+    geometries: BTreeMap<([u8; 32], Option<Named>), u32>,
     textures: BTreeMap<[u8; 32], u32>,
     /// A surface function's file to its cooked stage's hash.
     stages: BTreeMap<PathBuf, [u8; 32]>,
@@ -207,6 +232,9 @@ struct Cook<'a> {
     /// the joint's number in it, and the placement of the nodes folded
     /// into the joint from above.
     joints: BTreeMap<usize, Vec<(u32, u8, Mat4)>>,
+    /// For a glTF node whose mesh has targets: the morph of each of its
+    /// primitives.
+    morphs: BTreeMap<usize, Vec<u32>>,
     clip_bytes: u64,
     geometry_bytes: u64,
     texture_bytes: u64,
@@ -587,13 +615,17 @@ impl Cook<'_> {
     /// With `joints`, the cooked number of each joint of the node's skin,
     /// the primitive is cooked with its skin: four joints a vertex, their
     /// weights as bytes that sum to 255.
+    ///
+    /// Its morph targets are cooked beside it: for each, the vertices it
+    /// moves. `names` are theirs, as far as the mesh names them.
     fn geometry(
         &mut self,
         which: &str,
         primitive: &gltf::Primitive<'_>,
         textured: bool,
         joints: Option<&[u8]>,
-    ) -> Result<(u32, [Vec3; 2])> {
+        names: &[String],
+    ) -> Result<Cooked> {
         if primitive.mode() != gltf::mesh::Mode::Triangles {
             return refuse(format!("{which}: only triangle lists are cooked"));
         }
@@ -624,9 +656,48 @@ impl Cook<'_> {
         if reader.read_colors(0).is_some() {
             notes.push(format!("{which}: vertex colours are not cooked"));
         }
-        if primitive.morph_targets().len() != 0 {
-            notes.push(format!("{which}: morph targets are not cooked"));
+        let count = primitive.morph_targets().len();
+        if count > MAX_TARGETS as usize {
+            return refuse(format!("{which}: {count} morph targets; a mesh holds at most {MAX_TARGETS}"));
         }
+        let (mut targets, mut leaning) = (Vec::with_capacity(count), false);
+        for (at, (moved, turned, tangents)) in reader.read_morph_targets().enumerate() {
+            let moved: Option<Vec<[f32; 3]>> = moved.map(Iterator::collect);
+            let turned: Option<Vec<[f32; 3]>> = turned.map(Iterator::collect);
+            if [&moved, &turned].into_iter().flatten().any(|changes| changes.len() != positions.len()) {
+                return refuse(format!("{which}: morph target {at} and its positions differ in length"));
+            }
+            if tangents.is_some() {
+                notes.push(format!("{which}: a morph target's tangents are not cooked"));
+            }
+            if turned.is_some() && normals.is_none() {
+                notes.push(format!("{which}: a morph target's normals are left out, for the mesh has none"));
+            }
+            let turned = turned.filter(|_| normals.is_some());
+            leaning |= turned.is_some();
+            targets.push((moved, turned));
+        }
+        // Only the vertices a target changes are kept.
+        let targets: Vec<Target> = targets
+            .into_iter()
+            .map(|(moved, turned)| {
+                let mut target = Target::default();
+                for vertex in 0..positions.len() {
+                    let of = |changes: &Option<Vec<[f32; 3]>>| {
+                        changes.as_ref().and_then(|changes| changes.get(vertex)).copied().unwrap_or([0.0; 3])
+                    };
+                    let (moved, turned) = (of(&moved), of(&turned));
+                    if moved != [0.0; 3] || turned != [0.0; 3] {
+                        target.vertices.push(entry(vertex)?);
+                        target.positions.push(moved);
+                        if leaning {
+                            target.normals.push(turned);
+                        }
+                    }
+                }
+                Ok(target)
+            })
+            .collect::<Result<_>>()?;
         let skin = match joints {
             None => None,
             Some(joints) => {
@@ -659,17 +730,30 @@ impl Cook<'_> {
             high = high.max(Vec3::from(*p));
         }
         let hash = self.store(&blob)?;
-        let at = match self.geometries.get(&hash) {
+        let morph = if targets.is_empty() {
+            None
+        } else {
+            let bytes = cook_targets(entry(positions.len())?, &targets, leaning)
+                .map_err(|e| Error(format!("{which}: its morph targets: {e}")))?;
+            let names = (0..targets.len()).map(|at| names.get(at).cloned().unwrap_or_default()).collect();
+            Some((bytes.len(), (self.store(&bytes)?, names)))
+        };
+        let (bytes, named) = morph.unzip();
+        let key = (hash, named);
+        let at = match self.geometries.get(&key) {
             Some(at) => *at,
             None => {
                 let at = entry(self.index.geometries.len())?;
                 self.index.geometries.push(hash);
-                self.geometries.insert(hash, at);
-                self.geometry_bytes += blob.len() as u64;
+                self.geometry_bytes += (blob.len() + bytes.unwrap_or(0)) as u64;
+                if let Some((targets, names)) = key.1.clone() {
+                    self.index.morphs.morphs.push(Morph { geometry: at, targets, names });
+                }
+                self.geometries.insert(key, at);
                 at
             }
         };
-        Ok((at, [low, high]))
+        Ok(Cooked { geometry: at, bounds: [low, high], morph: self.index.morph_of(at).map(|(morph, _)| morph) })
     }
 
     /// Cook a skin: its joints with each one's parent before it, placed
@@ -797,16 +881,66 @@ impl Cook<'_> {
         Ok((at, cooked))
     }
 
-    /// Cook one animation: a clip for each cooked skin it moves a joint of.
+    /// A channel's key times, its values as straight runs or steps, and
+    /// which: `width` numbers a key.
+    fn keys(
+        which: &str,
+        times: Vec<f32>,
+        values: Vec<f32>,
+        width: usize,
+        interpolation: gltf::animation::Interpolation,
+        notes: &mut Vec<String>,
+    ) -> Result<(Vec<f32>, Vec<f32>, clip::Mode)> {
+        use gltf::animation::Interpolation;
+        if times.is_empty() || times.len() > clip::MAX_KEYS as usize {
+            return refuse(format!("{which}: a channel holds {} keys; from 1 to {}", times.len(), clip::MAX_KEYS));
+        }
+        if !times.iter().all(|t| t.is_finite() && *t >= 0.0) || times.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return refuse(format!("{which}: a channel's key times do not rise from zero or later"));
+        }
+        let per_key = if interpolation == Interpolation::CubicSpline { 3 * width } else { width };
+        if values.len() != times.len() * per_key || values.iter().any(|v| !v.is_finite()) {
+            return refuse(format!("{which}: a channel's keys and values differ in number, or a value is no number"));
+        }
+        Ok(match interpolation {
+            Interpolation::Step => (times, values, clip::Mode::Step),
+            Interpolation::Linear => (times, values, clip::Mode::Linear),
+            Interpolation::CubicSpline => {
+                notes.push(format!("{which}: cubic-spline keys are resampled {RESAMPLE_RATE} times a second, as straight runs"));
+                let (times, values) = resample(&times, &values, width)
+                    .ok_or(Error(format!("{which}: a cubic-spline channel resamples to more than {} keys", clip::MAX_KEYS)))?;
+                (times, values, clip::Mode::Linear)
+            }
+        })
+    }
+
+    /// The tracks of a clip, in a clip's order, cooked and stored.
+    fn clip(&mut self, which: &str, joints: usize, mut tracks: Vec<Track>) -> Result<[u8; 32]> {
+        tracks.sort_by_key(|track| (track.joint, track.path));
+        if tracks.windows(2).any(|pair| (pair[0].joint, pair[0].path) == (pair[1].joint, pair[1].path)) {
+            return refuse(format!("{which}: two channels move the same thing"));
+        }
+        let last = tracks.iter().filter_map(|t| t.times.last()).fold(0.0f32, |m, t| m.max(*t));
+        // A clip of one moment still lasts a step.
+        let cooked = Clip { joints: entry(joints)?, duration: last.max(1.0 / RESAMPLE_RATE as f32), tracks };
+        let blob = cooked.encode().map_err(|e| Error(format!("{which}: {e}")))?;
+        self.clip_bytes += blob.len() as u64;
+        self.store(&blob)
+    }
+
+    /// Cook one animation: a clip for each cooked skin it moves a joint of,
+    /// and one for each morph it weighs.
     fn animation(&mut self, animation: &gltf::Animation<'_>) -> Result<()> {
         use gltf::animation::util::ReadOutputs;
-        use gltf::animation::{Interpolation, Property};
+        use gltf::animation::Property;
         let which = animation.name().map_or(format!("animation {}", animation.index()), str::to_owned);
         if which.len() > MAX_NAME {
             return refuse(format!("{which}: a name may be at most {MAX_NAME} bytes"));
         }
         let mut notes = Vec::new();
         let mut by_skin: BTreeMap<u32, Vec<Track>> = BTreeMap::new();
+        // By the node whose weights they are, then by morph.
+        let mut by_morph: BTreeMap<(usize, u32), Vec<Track>> = BTreeMap::new();
         for channel in animation.channels() {
             let node = channel.target().node();
             let path = match channel.target().property() {
@@ -814,7 +948,35 @@ impl Cook<'_> {
                 Property::Rotation => clip::Path::Rotation,
                 Property::Scale => clip::Path::Scale,
                 Property::MorphTargetWeights => {
-                    notes.push(format!("{which}: morph target weights are not cooked"));
+                    let Some(morphs) = self.morphs.get(&node.index()) else {
+                        let named = node.name().map_or(format!("node {}", node.index()), str::to_owned);
+                        notes.push(format!("{which}: it weighs the morph targets of {named}, of which none are cooked; that is left out"));
+                        continue;
+                    };
+                    let buffers = &self.file.buffers;
+                    let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+                    let (Some(times), Some(ReadOutputs::MorphTargetWeights(values))) =
+                        (reader.read_inputs(), reader.read_outputs())
+                    else {
+                        return refuse(format!("{which}: a channel's values do not fit what it moves"));
+                    };
+                    let (times, values): (Vec<f32>, Vec<f32>) = (times.collect(), values.into_f32().collect());
+                    let first = morphs.first().and_then(|morph| self.index.morphs.morphs.get(*morph as usize));
+                    let width = first.map_or(0, |morph| morph.names.len());
+                    let (times, values, mode) =
+                        Self::keys(&which, times, values, width, channel.sampler().interpolation(), &mut notes)?;
+                    for morph in morphs {
+                        let tracks = by_morph.entry((node.index(), *morph)).or_default();
+                        for target in 0..width {
+                            tracks.push(Track {
+                                joint: u16::try_from(target).map_err(|_| Error(format!("{which}: too many targets")))?,
+                                path: clip::Path::Weight,
+                                mode,
+                                times: times.clone(),
+                                values: values.iter().skip(target).step_by(width).copied().collect(),
+                            });
+                        }
+                    }
                     continue;
                 }
             };
@@ -836,27 +998,8 @@ impl Cook<'_> {
                 Some(ReadOutputs::Rotations(v)) if path == clip::Path::Rotation => v.into_f32().flatten().collect(),
                 _ => return refuse(format!("{which}: a channel's values do not fit what it moves")),
             };
-            if times.is_empty() || times.len() > clip::MAX_KEYS as usize {
-                return refuse(format!("{which}: a channel holds {} keys; from 1 to {}", times.len(), clip::MAX_KEYS));
-            }
-            if !times.iter().all(|t| t.is_finite() && *t >= 0.0) || times.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return refuse(format!("{which}: a channel's key times do not rise from zero or later"));
-            }
-            let interpolation = channel.sampler().interpolation();
-            let per_key = if interpolation == Interpolation::CubicSpline { 3 * width } else { width };
-            if values.len() != times.len() * per_key || values.iter().any(|v| !v.is_finite()) {
-                return refuse(format!("{which}: a channel's keys and values differ in number, or a value is no number"));
-            }
-            let (times, mut values, mode) = match interpolation {
-                Interpolation::Step => (times, values, clip::Mode::Step),
-                Interpolation::Linear => (times, values, clip::Mode::Linear),
-                Interpolation::CubicSpline => {
-                    notes.push(format!("{which}: cubic-spline keys are resampled {RESAMPLE_RATE} times a second, as straight runs"));
-                    let (times, values) = resample(&times, &values, width)
-                        .ok_or(Error(format!("{which}: a cubic-spline channel resamples to more than {} keys", clip::MAX_KEYS)))?;
-                    (times, values, clip::Mode::Linear)
-                }
-            };
+            let (times, mut values, mode) =
+                Self::keys(&which, times, values, width, channel.sampler().interpolation(), &mut notes)?;
             if path == clip::Path::Rotation {
                 for q in values.chunks_exact_mut(4) {
                     let length = q.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -886,6 +1029,8 @@ impl Cook<'_> {
                             q.copy_from_slice(&(rotation * Quat::from_slice(q)).normalize().to_array());
                         }),
                         clip::Path::Scale => values.iter_mut().for_each(|s| *s *= scale.x),
+                        // A joint has none; weights are cooked above.
+                        clip::Path::Weight => (),
                     }
                 }
                 by_skin.entry(*skin).or_default().push(Track {
@@ -900,25 +1045,46 @@ impl Cook<'_> {
         for note in notes {
             self.note(note);
         }
-        for (skin, mut tracks) in by_skin {
-            tracks.sort_by_key(|track| (track.joint, track.path));
-            if tracks.windows(2).any(|pair| (pair[0].joint, pair[0].path) == (pair[1].joint, pair[1].path)) {
-                return refuse(format!("{which}: two channels move the same thing"));
-            }
+        for (skin, tracks) in by_skin {
             let joints = self.index.skins.get(skin as usize).map_or(0, |s| s.joints.len());
-            let last = tracks.iter().filter_map(|t| t.times.last()).fold(0.0f32, |m, t| m.max(*t));
-            let cooked = Clip {
-                joints: entry(joints)?,
-                // A clip of one moment still lasts a step.
-                duration: last.max(1.0 / RESAMPLE_RATE as f32),
-                tracks,
-            };
-            let blob = cooked.encode().map_err(|e| Error(format!("{which}: {e}")))?;
-            let hash = self.store(&blob)?;
-            self.clip_bytes += blob.len() as u64;
+            let hash = self.clip(&which, joints, tracks)?;
             self.index.clips.push(ClipRef { name: animation.name().unwrap_or("").to_owned(), skin, hash });
         }
+        for ((_, morph), tracks) in by_morph {
+            let targets = self.index.morphs.morphs.get(morph as usize).map_or(0, |m| m.names.len());
+            let hash = self.clip(&which, targets, tracks)?;
+            let clip = MorphClip { name: animation.name().unwrap_or("").to_owned(), morph, hash };
+            // Models of one mesh share its morph, so one that is animated
+            // otherwise than another has no clip of its own to hold it.
+            match self.index.morphs.clips.iter().find(|held| (&held.name, held.morph) == (&clip.name, morph)) {
+                None => self.index.morphs.clips.push(clip),
+                Some(held) if held.hash == hash => (),
+                Some(_) => self.note(format!("{which}: it weighs one mesh's targets in two ways; the first is kept")),
+            }
+        }
         Ok(())
+    }
+
+    /// The names a mesh gives its morph targets (`extras.targetNames`, as
+    /// Blender and others write them), an empty one where it gives none.
+    fn target_names(&mut self, which: &str, mesh: &gltf::Mesh<'_>, targets: usize) -> Result<Vec<String>> {
+        let given = mesh.extras().as_ref().map(|raw| serde_json::from_str::<MeshExtras>(raw.get()));
+        let mut names = match given {
+            Some(Ok(extras)) => extras.target_names,
+            Some(Err(_)) => {
+                self.note(format!("{which}: its mesh's extras name no morph targets that can be read"));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        if let Some(long) = names.iter().find(|name| name.len() > MAX_NAME) {
+            return refuse(format!("{which}: morph target \"{long}\": a name may be at most {MAX_NAME} bytes"));
+        }
+        if names.len() != targets && !names.is_empty() {
+            self.note(format!("{which}: it names {} morph targets and has {targets}", names.len()));
+        }
+        names.resize(targets, String::new());
+        Ok(names)
     }
 
     fn node(&mut self, node: &gltf::Node<'_>, parent: Mat4, depth: usize) -> Result<()> {
@@ -995,6 +1161,21 @@ impl Cook<'_> {
             if physics.is_some() && primitives.len() != 1 {
                 return refuse(format!("{which}: a body needs a mesh of one primitive"));
             }
+            let targets = primitives.iter().map(|primitive| primitive.morph_targets().len()).max().unwrap_or(0);
+            if primitives.iter().any(|primitive| primitive.morph_targets().len() != targets) {
+                return refuse(format!("{which}: the parts of its mesh have different numbers of morph targets"));
+            }
+            let names = if targets == 0 { Vec::new() } else { self.target_names(&which, &mesh, targets)? };
+            let weights = match node.weights().or(mesh.weights()) {
+                Some(weights) if weights.len() != targets => {
+                    return refuse(format!("{which}: it has {targets} morph targets and {} weights", weights.len()));
+                }
+                Some(weights) if weights.iter().any(|w| !(w.abs() <= MAX_WEIGHT)) => {
+                    return refuse(format!("{which}: a morph target's weight is at most {MAX_WEIGHT}, either way"));
+                }
+                Some(weights) => weights,
+                None => &[],
+            };
             for primitive in &primitives {
                 let material = primitive.material();
                 let textured = material.pbr_metallic_roughness().base_color_texture().is_some()
@@ -1005,10 +1186,10 @@ impl Cook<'_> {
                 let material = self.material(&material)?;
                 let joints = skin.as_ref().map(|(_, joints)| joints.as_slice());
                 let key = (mesh.index(), primitive.index(), node.skin().map(|skin| skin.index()));
-                let (geometry, [low, high]) = match self.file.meshes.get(&key) {
+                let Cooked { geometry, bounds: [low, high], morph } = match self.file.meshes.get(&key) {
                     Some(known) => *known,
                     None => {
-                        let made = self.geometry(&which, primitive, textured, joints)?;
+                        let made = self.geometry(&which, primitive, textured, joints, &names)?;
                         self.file.meshes.insert(key, made);
                         made
                     }
@@ -1040,6 +1221,12 @@ impl Cook<'_> {
                         (body, shape)
                     }
                 };
+                if let Some(morph) = morph {
+                    self.morphs.entry(node.index()).or_default().push(morph);
+                    if weights.iter().any(|weight| *weight != 0.0) {
+                        self.index.morphs.standing.push((entry(self.index.models.len())?, weights.to_vec()));
+                    }
+                }
                 self.index.models.push(Model {
                     name: name.clone(),
                     geometry,
@@ -1242,12 +1429,14 @@ impl<'a> Cook<'a> {
                 finishes: Vec::new(),
                 lights: Vec::new(),
                 settings: Vec::new(),
+                morphs: Morphs::default(),
                 models: Vec::new(),
             },
             geometries: BTreeMap::new(),
             textures: BTreeMap::new(),
             skins: BTreeMap::new(),
             joints: BTreeMap::new(),
+            morphs: BTreeMap::new(),
             clip_bytes: 0,
             stages: BTreeMap::new(),
             stage_bytes: 0,
@@ -1297,6 +1486,7 @@ impl<'a> Cook<'a> {
         // A skin holds where its piece stands, so each piece has its own.
         self.skins.clear();
         self.joints.clear();
+        self.morphs.clear();
 
         let mut top = None;
         if let Some(name) = &piece.node {
@@ -1334,12 +1524,12 @@ impl<'a> Cook<'a> {
     }
 
     /// Cook `nodes` and what is under them, then the animations of the
-    /// skins they brought in.
+    /// skins and morphs they brought in.
     fn parts(&mut self, nodes: &[gltf::Node<'_>], document: &gltf::Document) -> Result<()> {
         for node in nodes {
             self.node(node, self.place, 0)?;
         }
-        if self.skins.is_empty() && self.placing.is_some() {
+        if self.skins.is_empty() && self.morphs.is_empty() && self.placing.is_some() {
             return Ok(());
         }
         for animation in document.animations() {

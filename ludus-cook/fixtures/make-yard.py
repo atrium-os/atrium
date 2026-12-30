@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the yard: a small glTF scene for the Ludus checks.
 
-    make-yard.py OUT_DIR [--figure] [--fountain] [--toon] [--lit]
+    make-yard.py OUT_DIR [--figure] [--fountain] [--toon] [--lit] [--walker]
 
 Writes yard.gltf, yard.bin and ground.png. It uses each way a glTF file
 holds data that the cooker reads: a buffer in a file, a buffer in a data
@@ -44,6 +44,12 @@ half a metre across stands at x = 2, z = 4 (no body); a warm lamp of
 300 W hangs a metre and a half over the ramp and reaches 6 m; and a
 cool spot of 500 W shines straight down from 3.5 m over where the
 fountain stands, 0.5 radians wide, reaching 8 m and casting shadows.
+
+With --walker a figure of boxes 1.6 m tall stands across the middle of the
+ramp, facing +x: hips, chest, head, two arms and two legs under thirteen
+joints, each box held by one. As drawn it stands on level ground at the
+height of the ramp's middle, so its left foot (towards -z) hangs over the
+ramp and its right one is in it. It has no body and no animation.
 """
 import base64, json, math, struct, sys, zlib
 from pathlib import Path
@@ -172,19 +178,19 @@ def main():
     scene_nodes = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]
     extra = {}
     materials_more = []
+    UBYTE = 5121
+
+    def put(fmt, rows, kind, component, target=None):
+        accessor = in_uri.add(1, fmt, rows, kind, component, target, bounds=(kind == "VEC3" and target == ARRAY))
+        view = in_uri.views[-1]
+        if target is None:
+            del view["target"]
+        accessor["bufferView"] = len(views)
+        views.append(view)
+        accessors.append(accessor)
+        return len(accessors) - 1
+
     if "--figure" in sys.argv[2:]:
-        UBYTE = 5121
-
-        def put(fmt, rows, kind, component, target=None):
-            accessor = in_uri.add(1, fmt, rows, kind, component, target, bounds=(kind == "VEC3" and target == ARRAY))
-            view = in_uri.views[-1]
-            if target is None:
-                del view["target"]
-            accessor["bufferView"] = len(views)
-            views.append(view)
-            accessors.append(accessor)
-            return len(accessors) - 1
-
         at = (5.5, 0.0, -3.0)
         positions, held, weights, indices = [], [], [], []
         rings = 20
@@ -235,6 +241,58 @@ def main():
                          {"sampler": 1, "target": {"node": first + 2, "path": "rotation"}}]}]
         materials_more.append({"name": "green", "doubleSided": True,
                                "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.7, 0.3, 1], "metallicFactor": 0}})
+    if "--walker" in sys.argv[2:]:
+        # Over the middle of the ramp's top, which is turned 0.2 about x.
+        foot = (-5.25, 0.1 + 0.1 / math.cos(0.2), 2.5)
+        # Name, parent, place from the parent, and the box the joint holds:
+        # its middle from the joint, and its half sizes.
+        bones = [
+            ("hips", None, (0, 0.92, 0), (0, 0.06, 0), (0.09, 0.08, 0.16)),
+            ("chest", 0, (0, 0.15, 0), (0, 0.2, 0), (0.1, 0.2, 0.19)),
+            ("head", 1, (0, 0.44, 0), (0, 0.12, 0), (0.1, 0.12, 0.09)),
+            ("arm.l", 1, (0, 0.36, -0.26), (0, -0.14, 0), (0.05, 0.14, 0.05)),
+            ("elbow.l", 3, (0, -0.28, 0), (0, -0.14, 0), (0.04, 0.14, 0.04)),
+            ("arm.r", 1, (0, 0.36, 0.26), (0, -0.14, 0), (0.05, 0.14, 0.05)),
+            ("elbow.r", 5, (0, -0.28, 0), (0, -0.14, 0), (0.04, 0.14, 0.04)),
+            ("hip.l", 0, (0, 0, -0.2), (0, -0.21, 0), (0.07, 0.21, 0.07)),
+            ("knee.l", 7, (0, -0.42, 0), (0, -0.21, 0), (0.06, 0.21, 0.06)),
+            ("ankle.l", 8, (0, -0.42, 0), (0.06, -0.04, 0), (0.14, 0.04, 0.06)),
+            ("hip.r", 0, (0, 0, 0.2), (0, -0.21, 0), (0.07, 0.21, 0.07)),
+            ("knee.r", 10, (0, -0.42, 0), (0, -0.21, 0), (0.06, 0.21, 0.06)),
+            ("ankle.r", 11, (0, -0.42, 0), (0.06, -0.04, 0), (0.14, 0.04, 0.06)),
+        ]
+        first, places = len(nodes), []
+        positions, held, weights, indices, binds = [], [], [], [], []
+        corners, _, _, faces = box()
+        for index, (name, parent, place, middle, half) in enumerate(bones):
+            under = foot if parent is None else places[parent]
+            rests = tuple(u + p for u, p in zip(under, place))
+            places.append(rests)
+            node = {"name": "walker-" + name, "translation": list(rests if parent is None else place)}
+            under = [first + at for at, bone in enumerate(bones) if bone[1] == index]
+            if under:
+                node["children"] = under
+            nodes.append(node)
+            start = len(positions)
+            for corner in corners:
+                positions.append(tuple(r + m + c * h for r, m, c, h in zip(rests, middle, corner, half)))
+                held.append((index, 0, 0, 0))
+                weights.append((1.0, 0.0, 0.0, 0.0))
+            indices += [start + face for face in faces]
+            binds.append((1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -rests[0], -rests[1], -rests[2], 1))
+        attributes = {"POSITION": put("f", positions, "VEC3", FLOAT, ARRAY),
+                      "JOINTS_0": put("B", held, "VEC4", UBYTE, ARRAY),
+                      "WEIGHTS_0": put("f", weights, "VEC4", FLOAT, ARRAY)}
+        meshes.append({"name": "walker", "primitives": [{
+            "attributes": attributes, "indices": put("H", indices, "SCALAR", USHORT, ELEMENT),
+            "material": 4 + len(materials_more)}]})
+        skins = extra.setdefault("skins", [])
+        skins.append({"name": "walker", "joints": list(range(first, first + len(bones))),
+                      "inverseBindMatrices": put("f", binds, "MAT4", FLOAT)})
+        scene_nodes += [first, len(nodes)]
+        nodes.append({"name": "walker", "mesh": len(meshes) - 1, "skin": len(skins) - 1})
+        materials_more.append({"name": "sand", "doubleSided": True,
+                               "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.7, 0.4, 1], "metallicFactor": 0}})
     (out / "yard.bin").write_bytes(bytes(in_file.data))
     (out / "ground.png").write_bytes(png(64, 64, lambda x, y: (230, 230, 230) if (x // 8 + y // 8) % 2 else (90, 110, 90)))
     if "--fountain" in sys.argv[2:]:

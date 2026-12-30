@@ -86,16 +86,42 @@ pub const MAX_ACCOUNTS: usize = 128;
 
 pub const MAX_SCHED_JAIL_LEASES: usize = 128;
 
+/// Allocate `[Option<T>; N]` directly on the kernel heap without staging an
+/// N-element array on FreeBSD's 16 KiB kernel stack.
+fn box_none_array<T, const N: usize>() -> Box<[Option<T>; N]> {
+    use core::mem::{align_of, size_of};
+    use kpi::malloc::Malloc;
+
+    let raw = malloc_aligned(
+        size_of::<[Option<T>; N]>(),
+        align_of::<[Option<T>; N]>(),
+        M_DEVBUF::malloc_type(),
+        M_WAITOK,
+    )
+    .cast::<[Option<T>; N]>();
+    assert!(!raw.is_null(), "M_WAITOK allocation returned NULL");
+    // SAFETY: `raw` is a properly aligned, exclusive heap allocation for
+    // `[Option<T>; N]`. Each element is initialized to `None` in place before
+    // transferring ownership to `Box::from_raw`.
+    unsafe {
+        let elem_ptr = raw.cast::<Option<T>>();
+        for i in 0..N {
+            elem_ptr.add(i).write(None);
+        }
+        Box::from_raw(raw)
+    }
+}
+
 pub struct Fe {
     /// The live queues, for the service task. A queue's drop takes itself out first.
-    pub queues: SxLock<[Option<NonNull<queue::Queue>>; MAX_QUEUES]>,
+    pub queues: SxLock<Box<[Option<NonNull<queue::Queue>>; MAX_QUEUES]>>,
     /// The accounts of jails with a minted client (jail id > 0), shared by
     /// every mint for that jail. An entry is reused once its account is idle.
-    pub accounts: SxLock<[Option<(i32, kpi::sync::arc::Arc<account::Account>)>; MAX_ACCOUNTS]>,
+    pub accounts: SxLock<Box<[Option<(i32, kpi::sync::arc::Arc<account::Account>)>; MAX_ACCOUNTS]>>,
     /// Active `(jail_id, owner_lease_id, expires_monotonic_ns)` overrides
     /// installed via `ATRIUM_GPU_IOC_SCHED_JAIL`, swept every 100 ms by
     /// `rdna2_rs_fe_service` (`SIGSTOP`) and on `BrokerPriv` drop (`SIGKILL`).
-    pub sched_leases: SxLock<[Option<(i32, u64, u64)>; MAX_SCHED_JAIL_LEASES]>,
+    pub sched_leases: SxLock<Box<[Option<(i32, u64, u64)>; MAX_SCHED_JAIL_LEASES]>>,
 }
 
 // SAFETY: the pointers are reached only under the lock, while the queues are live.
@@ -106,9 +132,9 @@ unsafe impl Sync for Fe {}
 pub extern "C" fn rdna2_rs_fe_new(_sc: *mut sys::rdna2_softc) -> *mut c_void {
     let fe: Box<Fe> = Box::new(
         Fe {
-            queues: SxLock::new([None; MAX_QUEUES]),
-            accounts: SxLock::new([const { None }; MAX_ACCOUNTS]),
-            sched_leases: SxLock::new([None; MAX_SCHED_JAIL_LEASES]),
+            queues: SxLock::new(box_none_array()),
+            accounts: SxLock::new(box_none_array()),
+            sched_leases: SxLock::new(box_none_array()),
         },
         M_WAITOK,
     );

@@ -74,6 +74,7 @@ fn level(geometry: [u8; 32]) -> Index {
         finishes: vec![],
         lights: vec![],
         settings: vec![],
+        morphs: Default::default(),
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -774,6 +775,7 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
         finishes: vec![],
         lights: vec![],
         settings: vec![],
+        morphs: Default::default(),
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,
@@ -912,6 +914,149 @@ fn a_pick_finds_a_rig_where_its_pose_puts_it() {
     let differ = picks.iter().zip(&drawn).filter(|(a, b)| a != b).count();
     println!("a bent rig: {on} of {} points on it, {differ} picked otherwise than drawn", drawn.len());
     assert!(on > 40 && differ * 20 <= on, "{on} {differ}");
+}
+
+#[test]
+fn a_morph_weighed_by_the_game_is_the_mesh_changed_by_hand_and_costs_its_weights() {
+    use fresco_3d::{cook_targets, Target};
+    use ludus::anim::Clips;
+    use ludus::{Morph, MorphAnimator};
+    use ludus_scene::clip::{Clip, Mode, Path, Track};
+    let store = Store::new("morph");
+    let (positions, triangles, skin) = arm();
+    let skinned = store.put(&cook_skinned_geometry(&positions, &triangles, None, None, Some(&skin)).unwrap());
+    // "swell" doubles the arm's thickness about its middle; "droop" lowers
+    // the last ring by a metre.
+    let swells: Vec<[f32; 3]> = positions.iter().map(|p| [0.0, p[1] - 1.0, p[2]]).collect();
+    let count = u32::try_from(positions.len()).unwrap();
+    let targets = [
+        Target { vertices: (0..count).collect(), positions: swells.clone(), normals: vec![] },
+        Target { vertices: (count - 4..count).collect(), positions: vec![[0.0, -1.0, 0.0]; 4], normals: vec![] },
+    ];
+    let targets = store.put(&cook_targets(count, &targets, false).unwrap());
+    // Swell goes from none to one in a second.
+    let track = Track { joint: 0, path: Path::Weight, mode: Mode::Linear, times: vec![0.0, 1.0], values: vec![0.0, 1.0] };
+    let clip = Clip { joints: 2, duration: 1.0, tracks: vec![track] };
+    let mut level = arm_level(skinned, true);
+    level.morphs = index::Morphs {
+        morphs: vec![index::Morph { geometry: 0, targets, names: vec!["swell".into(), "droop".into()] }],
+        standing: vec![(0, vec![0.0, 0.5])],
+        clips: vec![index::MorphClip { name: "breathe".into(), morph: 0, hash: store.put(&clip.encode().unwrap()) }],
+    };
+    let read = |hash: &[u8; 32]| {
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::read(store.0.join(name)).map_err(|e| e.to_string())
+    };
+    let clips = Clips::load(&level, read).unwrap();
+    // A clip for a morph of another size, and one of joints, are refused.
+    for (other, says) in [
+        (Clip { joints: 3, ..clip.clone() }, "it weighs 3 targets and its morph has 2"),
+        (
+            Clip {
+                tracks: vec![Track { path: Path::Translation, values: vec![0.0; 6], ..clip.tracks[0].clone() }],
+                ..clip.clone()
+            },
+            "it moves joints",
+        ),
+    ] {
+        let mut bad = level.clone();
+        bad.morphs.clips[0].hash = store.put(&other.encode().unwrap());
+        let why = Clips::load(&bad, read).unwrap_err();
+        assert!(why.contains(says), "{why}");
+    }
+
+    let (scene, drawn) = watched(&store);
+    let mut game = Game::open(scene, &level, Clock::Stepped).unwrap();
+    let arm = game.named("arm").unwrap();
+    game.frame().unwrap();
+    let (commits, bytes) = (game.link().commits, game.link().sent_bytes());
+    game.frame().unwrap();
+    assert_eq!((game.link().commits, game.link().sent_bytes(), game.link().weights), (commits, bytes, 0));
+    let weigh = |game: &mut Game, name: &str, weight: f32| {
+        game.app.world_mut().get_mut::<Morph>(arm).unwrap().weigh(name, weight)
+    };
+    // One weight is one number, however many vertices it moves.
+    assert!(weigh(&mut game, "droop", 1.0) && !weigh(&mut game, "wink", 1.0));
+    game.frame().unwrap();
+    let edit = game.link().last_bytes;
+    assert_eq!((game.link().weights, game.link().last_placements), (1, 0));
+    assert!((12..96).contains(&edit), "one weight cost {edit} bytes");
+    // The same again is nothing; what the worker would refuse is brought
+    // to what it takes, and the game goes on.
+    weigh(&mut game, "droop", 1.0);
+    game.frame().unwrap();
+    assert_eq!(game.link().weights, 1);
+    weigh(&mut game, "droop", f32::NAN);
+    weigh(&mut game, "swell", f32::INFINITY);
+    game.frame().unwrap();
+    game.frame().unwrap();
+    assert_eq!(game.link().weights, 3);
+    game.app.world_mut().get_mut::<Morph>(arm).unwrap().weights.clear();
+    game.frame().unwrap();
+    assert_eq!(game.link().weights, 4);
+
+    // The clip for half a second, with the elbow at an eighth of a turn. A
+    // target the clip has no track for goes where the level had it.
+    let breathe = clips.of_morph(game.app.world().get::<Morph>(arm).unwrap(), "breathe").unwrap();
+    let mut animator = MorphAnimator::default();
+    animator.0.play(breathe, false);
+    game.app.world_mut().entity_mut(arm).insert(animator);
+    let angle = std::f32::consts::FRAC_PI_4;
+    game.app.world_mut().get_mut::<Rig>(arm).unwrap().joints[1].rotation = Quat::from_rotation_z(angle);
+    for _ in 0..30 {
+        game.frame().unwrap();
+    }
+    let weights = game.app.world().get::<Morph>(arm).unwrap().weights.clone();
+    assert!((weights[0] - 0.5).abs() < 1e-5 && weights[1] == 0.5, "{weights:?}");
+    // A second of it, far off, has weights of its own.
+    let twin = game.twin(arm, Transform::from_xyz(0.0, 500.0, 0.0)).unwrap();
+    game.app.world_mut().get_mut::<Morph>(twin).unwrap().weights = vec![-1.0, 0.0];
+    game.app.world_mut().entity_mut(arm).remove::<MorphAnimator>();
+    game.frame().unwrap();
+    // The worker's pick finds the swollen arm where the thin one is not:
+    // 0.2 m above the shoulder's middle.
+    let view = *game.app.world().resource::<View>();
+    let above = view.rotation.inverse() * (Vec3::new(0.3, 1.2, 0.2) - view.origin);
+    let half = (view.field_of_view / 2.0).tan();
+    let at = Vec2::new(
+        160.0 + 160.0 * above.x / (-above.z * half * view.aspect),
+        90.0 - 90.0 * above.y / (-above.z * half),
+    );
+    assert_eq!(game.pick(at).unwrap().map(|(entity, _)| entity), Some(arm));
+    game.quit().unwrap();
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The same arm swollen by half and its end lowered here, then bent by
+    // `angle` about the elbow at (1.2, 1), and drawn as a plain model.
+    let picture = |swell: f32, droop: f32| {
+        let (sin, cos) = angle.sin_cos();
+        let changed: Vec<[f32; 3]> = positions
+            .iter()
+            .zip(&skin)
+            .enumerate()
+            .map(|(i, (p, held))| {
+                let fall = if i + 4 >= positions.len() { droop } else { 0.0 };
+                let p = [p[0], p[1] + swell * (p[1] - 1.0) - fall, p[2] + swell * p[2]];
+                let (x, y) = (p[0] - 1.2, p[1] - 1.0);
+                let moved = [1.2 + cos * x - sin * y, 1.0 + sin * x + cos * y];
+                let stays = f32::from(held[4]) / 255.0;
+                [p[0] * stays + moved[0] * (1.0 - stays), p[1] * stays + moved[1] * (1.0 - stays), p[2]]
+            })
+            .collect();
+        let plain = store.put(&cook_geometry(&changed, &triangles, None, None).unwrap());
+        let (scene, seen) = watched(&store);
+        Game::open(scene, &arm_level(plain, false), Clock::Stepped).unwrap().quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let by_hand = picture(0.5, 0.5);
+    let seen = by_hand.iter().flatten().count();
+    assert!(seen > 1000, "only {seen} pixels of the arm are in view");
+    let differ = |other: &[Option<u32>]| drawn.iter().zip(other).filter(|(a, b)| a != b).count();
+    let (same, thin, straight) = (differ(&by_hand), differ(&picture(0.0, 0.5)), differ(&picture(0.5, 0.0)));
+    println!("a morphed arm against one changed by hand: {seen} px, {same} differ; not swollen {thin}, not lowered {straight}");
+    assert!(same * 2_000 <= drawn.len(), "{same} pixels differ from the arm changed by hand");
+    // The comparison does notice either target left out.
+    assert!(thin > 300 && straight > 40, "{thin} {straight}");
 }
 
 #[test]

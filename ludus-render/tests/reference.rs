@@ -3124,3 +3124,66 @@ fn a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it() {
         assert!(cells.left_out >= least && (least == 0 || fullest == fresco_3d::MAX_CELL_LIGHTS), "{name}: fullest {fullest}, {} left out", cells.left_out);
     }
 }
+
+/// One renderer shows a mesh at one set of weights after another, on a
+/// floor in the sun: each picture, its shadow with it, is the one a
+/// renderer that never saw another shape makes.
+#[test]
+fn a_morphed_mesh_and_its_shadow_are_drawn_anew_as_its_weights_change() {
+    use fresco_3d::{cook_geometry, cook_targets, Target, Targets, HAS_NORMALS};
+    let flat = grid(64, |_, _| 0.0);
+    let bump = |p: &[f32; 3]| 0.6 * (1.0 - p[0] * p[0]) * (1.0 - p[1] * p[1]);
+    let leans = |p: &[f32; 3]| [1.2 * p[0] * (1.0 - p[1] * p[1]), 1.2 * p[1] * (1.0 - p[0] * p[0]), 0.0];
+    let count = u32::try_from(flat.positions.len()).unwrap();
+    let every: Vec<u32> = (0..count).collect();
+    let targets = [
+        Target {
+            vertices: every.clone(),
+            positions: flat.positions.iter().map(|p| [0.0, 0.0, bump(p)]).collect(),
+            normals: flat.positions.iter().map(leans).collect(),
+        },
+        Target {
+            vertices: every,
+            positions: flat.positions.iter().map(|p| [p[0] * 0.5, 0.0, 0.0]).collect(),
+            normals: vec![[0.0; 3]; flat.positions.len()],
+        },
+    ];
+    let normals = vec![[0.0, 0.0, 1.0]; flat.positions.len()];
+    let mesh = cook_geometry(&flat.positions, &flat.triangles, Some(&normals), None).unwrap();
+    let mesh = Arc::new(Geometry::from_cooked(&mesh, [1; 32]).unwrap());
+    assert_ne!(mesh.declared.streams & HAS_NORMALS, 0);
+    let targets = Targets::from_cooked(&cook_targets(count, &targets, true).unwrap(), [2; 32]).unwrap();
+
+    let floor = grid(4, |_, _| 0.0);
+    let scene = |weights: [f32; 2]| Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            placed(&floor, 0.7, Some([[3.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], [0.0, 0.0, 1.0, -1.0]])),
+            placed(&Arc::new(targets.applied(&mesh, &weights).unwrap()), 0.4, Some([[0.5, 0.0, 0.0, -0.4], [0.0, 0.5, 0.0, 0.3], [0.0, 0.0, 1.0, 0.0]])),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3; 3] },
+        sun: Some(sun([-0.5, 0.6, 1.0])),
+        emitters: Vec::new(),
+        lights: Vec::new(),
+    };
+    let mut kept = renderer();
+    let mut before: Option<Vec<[f32; 4]>> = None;
+    for weights in [[1.0, 0.0], [-0.5, 1.0], [0.0, 0.0]] {
+        let snapshot = scene(weights);
+        let frame = kept.render(&snapshot).unwrap();
+        let alone = renderer().render(&snapshot).unwrap();
+        let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+            a.iter().zip(b).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| (a - b).abs() > 1e-3)).count()
+        };
+        assert_eq!(differ(&frame.colour, &alone.colour), 0, "{weights:?}");
+        let (compared, wrong, dark) = lighting(&frame, &snapshot);
+        println!("a mesh morphed by {weights:?}: {compared} px lit, {wrong} wrong, {dark} in shadow");
+        assert!(wrong * 200 <= compared, "{weights:?}: {wrong} of {compared} pixels lit otherwise than the reference");
+        assert!(dark > 500, "{weights:?}: {dark} pixels in shadow");
+        if let Some(before) = &before {
+            assert!(differ(&frame.colour, before) > 2_000, "{weights:?} looks like the weights before");
+        }
+        before = Some(frame.colour);
+    }
+}

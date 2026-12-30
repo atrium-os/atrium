@@ -22,11 +22,12 @@ use aqueduct::{envelope, flag, Header};
 use fresco_3d::{
     BatchParams, GeometryAssetParams, Limits, MaterialParams, ModelParams, TextureAssetParams, ACCEPT, BATCH,
     BATCH_ROW_BYTES, CAMERA, DATA, ENVIRONMENT, FRAME, GEOMETRY_ASSET, HELLO, INPUT, LIMITS, MATERIAL, MAX_RECORD, MODEL,
-    PICK, QUIT, ROWS, ROWS_HEADER, STREAM_ROWS, SUN, TEXTURE_ASSET,
+    MORPH, MorphParams, PICK, QUIT, ROWS, ROWS_HEADER, STREAM_ROWS, SUN, TARGETS_ASSET, TEXTURE_ASSET, TargetsAssetParams,
 };
 pub use fresco_3d::{Hit, Input};
 pub use fresco_3d::MAX_BATCH_ROWS;
 pub use fresco_3d::{Joint, MAX_POSE_JOINTS};
+pub use fresco_3d::{MAX_TARGETS, MAX_WEIGHT};
 pub use fresco_3d::{EmitterParams, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES};
 use fresco_3d::EMITTER;
 use fresco_3d::{FinishParams, FINISH};
@@ -185,7 +186,34 @@ impl Row {
     }
 }
 
-/// Rows a record carries.
+/// The targets of a mesh in the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Targets(u32);
+
+/// A geometry with its targets, each at a weight. A model, a skinned model
+/// or a batch draws it by its [`Morph::geometry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Morph {
+    node: u32,
+    base: Geometry,
+    targets: Targets,
+    weights: u32,
+}
+
+impl Morph {
+    /// What a model names to be drawn as the weights have it.
+    pub fn geometry(&self) -> Geometry {
+        Geometry(self.node)
+    }
+    /// The mesh with every weight at zero.
+    pub fn base(&self) -> Geometry {
+        self.base
+    }
+    pub fn targets(&self) -> Targets {
+        self.targets
+    }
+}
+
 /// A pose: a table of joints that skinned models are drawn under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pose {
@@ -497,6 +525,45 @@ impl Scene {
         let node = self.node()?;
         self.set(node, GEOMETRY_ASSET, &GeometryAssetParams { hash })?;
         Ok(Geometry(node))
+    }
+
+    /// A mesh's cooked targets from the title's assets, by their SHA-256.
+    pub fn targets_asset(&mut self, hash: [u8; 32]) -> Result<Targets> {
+        let node = self.node()?;
+        self.set(node, TARGETS_ASSET, &TargetsAssetParams { hash })?;
+        Ok(Targets(node))
+    }
+
+    /// `base` changed by `targets`, a weight for each: from one to
+    /// [`MAX_TARGETS`] of them, none further from zero than
+    /// [`MAX_WEIGHT`].
+    pub fn morph(&mut self, base: Geometry, targets: Targets, weights: &[f32]) -> Result<Morph> {
+        let count = u32::try_from(weights.len()).ok().filter(|n| (1..=MAX_TARGETS).contains(n));
+        let count = count.ok_or(Error::Protocol("weights in a morph"))?;
+        let node = self.node()?;
+        self.set(node, MORPH, &MorphParams { geometry: base.0, targets: targets.0, weights: count })?;
+        let mut payload = node.to_le_bytes().to_vec();
+        payload.push(STREAM_ROWS);
+        payload.extend(weights.iter().flat_map(|weight| weight.to_le_bytes()));
+        self.send(DATA, 0, &payload)?;
+        Ok(Morph { node, base, targets, weights: count })
+    }
+
+    /// Replace the weights from `first` on with `weights`, all of which the
+    /// morph must already have. Only these are sent, and no vertex.
+    pub fn set_weights(&mut self, morph: Morph, first: u32, weights: &[f32]) -> Result<()> {
+        let end = u32::try_from(weights.len()).ok().and_then(|n| first.checked_add(n));
+        if end.is_none_or(|end| end > morph.weights) {
+            return Err(Error::Protocol("weights outside their morph"));
+        }
+        let mut payload = [morph.node.to_le_bytes(), first.to_le_bytes()].concat();
+        payload.extend(weights.iter().flat_map(|weight| weight.to_le_bytes()));
+        self.send(ROWS, 0, &payload)
+    }
+
+    /// Remove a morph. Every model that draws it must go in the same commit.
+    pub fn remove_morph(&mut self, morph: Morph) -> Result<()> {
+        self.clear(morph.node)
     }
 
     /// A cooked texture from the title's assets, by its SHA-256.
