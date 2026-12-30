@@ -110,6 +110,8 @@
  *   killbusy: (turns 0) SI_STOPS busy apps killed; counts the stops that did
  *          not take; wakejob: (kenv gfxoff 1) counts first jobs that fail
  *          after GFX was off;
+ *   oldqueue: jobs on one queue after idle gaps of 1 to 300 ms, counted,
+ *          SI_OLD_N of each gap (20);
  *   wakefirst: (kenv gfxoff 1) the first compute job since an attach;
  *   gdsblock: (turns 0, turns_test 0x1000) a GDS that is never zeroed, with
  *          the clients' ranges closed, or open (inject 0x2000);
@@ -3724,7 +3726,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, oldqueue, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5584,6 +5586,70 @@ wake_job(void)
 }
 
 /*
+ * Is work on a queue that already exists lost too, or only a new queue's first
+ * job? One client queue does a job, then more, each after an idle gap longer
+ * than the RLC's 200 us. Counts, not a pass. A lost job costs its queue: a new
+ * one is made, warmed with a job that is not counted. Ends at three GPU resets.
+ */
+static void
+old_queue(void)
+{
+	static const int gap_ms[] = { 1, 5, 20, 300 };
+	const char *e = getenv("SI_OLD_N");
+	int n = e != NULL ? atoi(e) : 20, ran[4] = { 0 }, bad[4] = { 0 };
+	int i, w, r, warm = 0, warm_bad = 0, setup = 0;
+	long r0 = dev_sysctl("gpu_resets");
+	int up = 0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	for (i = 0; i < n * 4 && setup == 0; i++) {
+		w = i % 4;
+		while (!up && setup == 0) {
+			if (dev_sysctl("gpu_resets") - r0 >= 3 || warm_bad >= 5)
+				goto out;
+			if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) !=
+			    0) {
+				setup = errno;
+				cl_close(&c);
+				break;
+			}
+			warm++;
+			up = cl_pass(&c, 1, 0x1ecc0000u, 1) == 0;
+			if (!up) {
+				warm_bad++;
+				cl_close(&c);
+				usleep(500000);
+			}
+		}
+		if (!up)
+			break;
+		usleep((useconds_t)gap_ms[w] * 1000);
+		ran[w]++;
+		if ((r = cl_pass(&c, 1, 0x1ecc0000u, 1)) != 0) {
+			bad[w]++;
+			printf("RESULT: oldqueue: after %d ms, try %d: %d\n",
+			    gap_ms[w], ran[w], r);
+			cl_close(&c);
+			up = 0;
+			usleep(500000);
+		}
+	}
+out:
+	if (up)
+		cl_close(&c);
+	for (w = 0; w < 4; w++)
+		printf("RESULT: oldqueue: gap %d ms: %d of %d failed\n",
+		    gap_ms[w], bad[w], ran[w]);
+	printf("RESULT: oldqueue: new queues' first jobs: %d of %d failed; "
+	    "setup %d, gpu_resets +%ld\n", warm_bad, warm, setup,
+	    dev_sysctl("gpu_resets") - r0);
+	check(setup == 0 && warm > warm_bad, "oldqueue ran", NULL);
+	gate("oldqueue-ran", setup == 0 && warm > warm_bad);
+}
+
+/*
  * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
  * first compute job since the attach. Prints 0, or 60 if it never landed.
  */
@@ -6396,6 +6462,8 @@ gfx_turn_modes(const char *mode)
 		draw_excl();
 	else if (strcmp(mode, "wakefirst") == 0)
 		wake_first();
+	else if (strcmp(mode, "oldqueue") == 0)
+		old_queue();
 	else if (strcmp(mode, "gdsblock") == 0)
 		gds_block();
 	else if (strcmp(mode, "gdsreg") == 0)

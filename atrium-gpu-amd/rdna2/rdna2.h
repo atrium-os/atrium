@@ -363,6 +363,7 @@ struct rdna2_softc {
 	u_int			pg_ons, pg_offs;	/* hq_try 256: done */
 	u_int			hq_maps, hq_map_us;	/* hq_try 512: by the */
 	u_int			hq_unmaps, hq_unmap_us;	/* KIQ; the slowest */
+	u_int			hq_differs;	/* an HQD unlike its MQD */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
@@ -636,6 +637,7 @@ int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+bool	rdna2_gfx_silent(struct rdna2_softc *sc, const char *at);
 bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
 int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
 uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);

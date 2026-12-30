@@ -513,9 +513,44 @@ hq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)
 	m[CMQD_REG(CP_HQD_IB_CONTROL)] = gc_r(sc, CP_HQD_IB_CONTROL) |
 	    0x00300000u;
 	m[CMQD_REG(CP_HQD_QUANTUM)] = 1u | (1u << 4) | (1u << 8);
-	/* MAP_QUEUES activates a queue itself; the KIQ is loaded by hand. */
-	m[CMQD_REG(CP_HQD_ACTIVE)] = q->kiq ? 1 : 0;
+	/* As in the graphics queue's MQD, which the KIQ maps with it set. */
+	m[CMQD_REG(CP_HQD_ACTIVE)] = 1;
 	wmb();
+}
+
+/*
+ * Does the HQD hold what its MQD says? The queue is selected, active and still
+ * empty. Said once per register that differs, and counted.
+ */
+static void
+hq_mqd_check(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	static const struct { uint32_t reg, mask; } c[] = {
+		{ CP_MQD_BASE_ADDR, ~0u }, { CP_MQD_BASE_ADDR_HI, ~0u },
+		{ CP_HQD_VMID, ~0u }, { CP_HQD_PERSISTENT_STATE, 0x3ff00 },
+		{ CP_HQD_QUANTUM, 0x3f11 }, { CP_HQD_PQ_BASE, ~0u },
+		{ CP_HQD_PQ_BASE_HI, ~0u },
+		{ CP_HQD_PQ_RPTR_REPORT_ADDR, ~0u },
+		{ CP_HQD_PQ_RPTR_REPORT_ADDR_HI, ~0u },
+		{ CP_HQD_PQ_WPTR_POLL_ADDR, ~0u },
+		{ CP_HQD_PQ_WPTR_POLL_ADDR_HI, ~0u },
+		{ CP_HQD_PQ_DOORBELL_CONTROL, 0x4ffffffc },
+		{ CP_HQD_PQ_CONTROL, ~0u }, { CP_HQD_IB_CONTROL, 0x300000 },
+		{ CP_MQD_CONTROL, ~0u }, { CP_HQD_EOP_BASE_ADDR, ~0u },
+		{ CP_HQD_EOP_BASE_ADDR_HI, ~0u }, { CP_HQD_EOP_CONTROL, 0x3f },
+	};
+	const uint32_t *m = q->page[HQ_MQD];
+
+	for (u_int i = 0; i < nitems(c); i++) {
+		uint32_t is = gc_r(sc, c[i].reg), want = m[CMQD_REG(c[i].reg)];
+
+		if (((is ^ want) & c[i].mask) == 0)
+			continue;
+		sc->hq_differs++;
+		device_printf(sc->dev, "hq: pipe %u queue %u: register %#x is "
+		    "%#x, its MQD says %#x\n", q->pipe, q->queue, c[i].reg, is,
+		    want);
+	}
 }
 
 /* gfx_v10_0_kiq_init_register, the MQD's values inline, ring empty. */
@@ -636,6 +671,8 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
 	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
+	if ((sc->hq_try & 512) != 0)
+		hq_mqd_check(sc, q);
 	hq_slow(sc, SLOW_ACTIVE_TO_BELL);
 	if ((v & 1) == 0) {
 		uint32_t dq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST),
@@ -1616,10 +1653,19 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * active, a queue with work on it and the KIQ itself go by registers.
 	 */
 	if ((sc->hq_try & 512) != 0 && !q->kiq && rdna2_hq_done(q, q->seq) &&
-	    (unmap = hq_unmap(sc, q)) != 0)
+	    (unmap = hq_unmap(sc, q)) != 0) {
 		device_printf(sc->dev, "hq: pipe %u queue %u: UNMAP_QUEUES "
-		    "failed (%d); stopped by registers\n", q->pipe, q->queue,
-		    unmap);
+		    "failed (%d)%s\n", q->pipe, q->queue, unmap,
+		    unmap == EBUSY ? "; stopped by registers" : "");
+		/* A silent KIQ: GFX may not be up, so no register is touched. */
+		if (unmap != EBUSY) {
+			if (!sc->gpu_dead) {
+				hq_mark_bad(sc, q, "was not unmapped", false);
+				owed = true;
+			}
+			goto out;
+		}
+	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
@@ -2029,13 +2075,15 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 	err = kiq_send(sc, p, nitems(p));
 	RDNA2_STEP("mapped", q->slot, err);
 	if (err != 0) {
-		if (err == ETIMEDOUT)
+		if (err == ETIMEDOUT && !rdna2_gfx_silent(sc, "a map"))
 			hq_mark_bad(sc, q, "the KIQ did not map it", false);
 		return (err);
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	active = gc_r(sc, CP_HQD_ACTIVE);
 	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
+	if ((active & 1) != 0)
+		hq_mqd_check(sc, q);
 	grbm_select(sc, 0, 0, 0, 0);
 	if ((active & 1) == 0) {
 		device_printf(sc->dev, "hq: pipe %u queue %u: not active after "
@@ -2050,7 +2098,11 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 	return (0);
 }
 
-/* PREEMPT_QUEUES (action 0) for an idle compute queue. hq_mtx held. */
+/*
+ * PREEMPT_QUEUES (action 0) for an idle compute queue. EBUSY: the KIQ answered
+ * but the HQD stays active. Any other error: no register may be trusted.
+ * hq_mtx held.
+ */
 static int
 hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
@@ -2064,8 +2116,11 @@ hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 	p[3] = p[4] = p[5] = 0;
 	err = kiq_send(sc, p, nitems(p));
 	RDNA2_STEP("unmapped", q->slot, err);
-	if (err != 0)
+	if (err != 0) {
+		if (err == ETIMEDOUT)
+			(void)rdna2_gfx_silent(sc, "an unmap");
 		return (err);
+	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	for (us = 0; us < 10000; us++) {
 		if ((gc_r(sc, CP_HQD_ACTIVE) & 1) == 0)

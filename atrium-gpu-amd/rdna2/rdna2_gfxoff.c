@@ -439,6 +439,23 @@ rdna2_gfx_put(struct rdna2_softc *sc)
 	sx_xunlock(&sc->gfx_sx);
 }
 
+/*
+ * The KIQ did not answer while GFX was held. With GFXOFF in use GFX may be down,
+ * so it is taken as lost, as after a ping: true, and no GC register is touched
+ * again. False without GFXOFF, where a GPU reset is the answer.
+ */
+bool
+rdna2_gfx_silent(struct rdna2_softc *sc, const char *at)
+{
+	if (!sc->gfxoff_on)
+		return (false);
+	sc->gfx_off = sc->gfx_lost = true;
+	device_printf(sc->dev, "gfxoff: KIQ SILENT at %s: GFX is taken as lost\n",
+	    at);
+	gfx_give_up(sc);
+	return (true);
+}
+
 /* May GC registers be touched now? For reads that must not wake GFX. */
 bool
 rdna2_gfx_is_held(struct rdna2_softc *sc)
@@ -481,7 +498,8 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
-	if (rdna2_wake_ping > 0 || (sc->hq_try & 256) != 0) {
+	/* Made now, with GFX up; a lazy one could be programmed after a wake. */
+	if (rdna2_wake_ping > 0 || (sc->hq_try & (256 | 512)) != 0) {
 		sx_slock(&sc->reset_sx);
 		err = rdna2_hq_kiq_ensure(sc);
 		sx_sunlock(&sc->reset_sx);
