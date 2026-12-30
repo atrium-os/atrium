@@ -474,6 +474,25 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	return (err);
 }
 
+/* Trial: what the GFX hub holds for a VMID, and any latched fault. */
+void
+rdna2_hub_ctx_say(struct rdna2_softc *sc, u_int vmid, const char *when)
+{
+	struct hub h;
+	uint64_t page;
+	uint32_t b, st;
+
+	if (vmid >= NUM_CTX || !hub_open(sc, true, &h))
+		return;
+	b = h.g->ctx0_base_lo + vmid * h.g->ctx_addr_distance;
+	st = rdna2_gfxhub_fault(sc, &page);
+	device_printf(sc->dev, "ibprobe: %s: GFX hub VMID %u: CNTL %#x base "
+	    "%#x %#x end %#x; fault status %#x page %#jx\n", when, vmid,
+	    hr(&h, h.g->ctx0_cntl + vmid), hr(&h, b + 1), hr(&h, b),
+	    hr(&h, h.g->ctx0_end_lo + vmid * h.g->ctx_addr_distance), st,
+	    (uintmax_t)page);
+}
+
 int
 rdna2_hub_flush_vmid(struct rdna2_softc *sc, u_int vmid)
 {

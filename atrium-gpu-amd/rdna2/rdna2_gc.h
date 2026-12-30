@@ -221,4 +221,8 @@ grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue,
 	    ((vmid & 0xf) << 4) | ((queue & 7) << 8));
 }
 
+/* Every client VMID's (rdna2_cp_vmid_init). */
+#define SH_MEM_CONFIG_DEFAULT	((3u << 2) | (3u << 14))
+#define SH_MEM_BASES_CLIENT	0x60006000
+
 #endif /* !_RDNA2_GC_H_ */

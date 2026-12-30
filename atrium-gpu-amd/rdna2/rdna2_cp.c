@@ -174,8 +174,6 @@ emit_dispatch(struct rdna2_softc *sc, uint32_t *ring, u_int *w, uint64_t code,
  * A client VMID's shader memory config (gfx_v10_0_init_compute_vmid):
  * 64-bit addressing, unaligned, LDS/scratch apertures at 0x6000'....
  */
-#define SH_MEM_CONFIG_DEFAULT	((3u << 2) | (3u << 14))
-#define SH_MEM_BASES_CLIENT	0x60006000
 void
 rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid)
 {

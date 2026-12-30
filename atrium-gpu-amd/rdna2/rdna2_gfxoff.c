@@ -239,11 +239,11 @@ gfx_cg(struct rdna2_softc *sc, bool on)
  * has gated GFX idle. GFX must be held on.
  */
 void
-rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
+rdna2_gating_locked(struct rdna2_softc *sc, bool on)
 {
 	uint32_t pg;
 
-	mtx_lock(&sc->hq_mtx);
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	(void)rdna2_rlc_safe_mode(sc, true);
 	if (sc->gfxoff_cg && on)
 		gfx_cg(sc, true);
@@ -260,6 +260,13 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 	if (sc->gfxoff_cg && !on)
 		gfx_cg(sc, false);
 	(void)rdna2_rlc_safe_mode(sc, false);
+}
+
+void
+rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
+{
+	mtx_lock(&sc->hq_mtx);
+	rdna2_gating_locked(sc, on);
 	mtx_unlock(&sc->hq_mtx);
 }
 

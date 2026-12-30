@@ -626,7 +626,13 @@ void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 #define RDNA2_GT_NO_ALLOW	0x2	/* AllowGfxOff is never sent */
 #define RDNA2_GT_OLD_ORDER	0x4	/* after a reset gating first */
 #define RDNA2_GT_PROBE		0x8	/* a graphics ring not read is probed */
+#define RDNA2_GT_SAFE		0x10	/* a graphics queue changes in RLC safe mode */
+#define RDNA2_GT_OFF_UNMAPPED	0x20	/* no gating while none is mapped */
 #define RDNA2_GT_STEPS		4
+void	rdna2_gating_locked(struct rdna2_softc *sc, bool on);
+void	rdna2_hub_ctx_say(struct rdna2_softc *sc, u_int vmid, const char *when);
+void	rdna2_vm_again(struct rdna2_softc *sc, u_int v);
+void	rdna2_gq_ib_probe(struct rdna2_softc *sc, struct rdna2_hq *q);
 const char *rdna2_gating_step(struct rdna2_softc *sc, u_int step);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
 bool	rdna2_reset_owed(struct rdna2_softc *sc);

@@ -250,6 +250,15 @@ rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm)
 	return (rdna2_hub_flush_vmid(sc, vm->vmid));
 }
 
+/* Trial: a VMID's hub context again, as rdna2_vm_restore writes it. */
+void
+rdna2_vm_again(struct rdna2_softc *sc, u_int v)
+{
+	if (v != 0 && v < 16 && (sc->vmids_used & (1u << v)) != 0)
+		rdna2_hub_ctx_set(sc, v, page_pde(sc, sc->vmid_root[v]),
+		    sc->vmid_last[v]);
+}
+
 /*
  * After a GFX reset: GDS closed to clients, every live VMID's context on
  * both hubs and its SH_MEM apertures again, then a flush of each. The tables themselves are

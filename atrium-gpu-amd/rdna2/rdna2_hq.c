@@ -647,8 +647,17 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	int err, tries;
 
-	if (q->gfx)
-		return (gq_program(sc, q));
+	if (q->gfx) {
+		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
+			(void)rdna2_rlc_safe_mode(sc, true);
+		err = gq_program(sc, q);
+		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
+			(void)rdna2_rlc_safe_mode(sc, false);
+		if (err == 0 && sc->gfxoff_on &&
+		    (sc->gfxoff_test & RDNA2_GT_OFF_UNMAPPED) != 0)
+			rdna2_gating_locked(sc, true);
+		return (err);
+	}
 	if (q->kiq) {
 		/* gfx_v10_0_kiq_setting: the RLC learns which HQD is the KIQ. */
 		uint32_t v = gc1_r(sc, RLC_CP_SCHEDULERS) & 0xffffff00u;
@@ -2228,9 +2237,15 @@ gq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 	p[1] = (0u << 4) | (4u << 26) | (1u << 29);
 	p[2] = (uint32_t)q->db << 2;
 	p[3] = p[4] = p[5] = 0;
-	if ((err = kiq_send(sc, p, nitems(p))) != 0)
-		return (err);
-	return (gq_wait_inactive(sc));
+	if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_OFF_UNMAPPED) != 0)
+		rdna2_gating_locked(sc, false);
+	if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
+		(void)rdna2_rlc_safe_mode(sc, true);
+	if ((err = kiq_send(sc, p, nitems(p))) == 0)
+		err = gq_wait_inactive(sc);
+	if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
+		(void)rdna2_rlc_safe_mode(sc, false);
+	return (err);
 }
 
 /* Has the CP read the graphics ring to its end? Bounded at us. */
@@ -2309,6 +2324,81 @@ gq_probe(struct rdna2_softc *sc, struct rdna2_hq *q, const char *when)
 		    gc_r(sc, CP_GFX_HQD_WPTR));
 	}
 	device_printf(sc->dev, "gqprobe: %s: NOTHING HELPED\n", when);
+}
+
+static bool
+gq_landed(struct rdna2_hq *q, int us)
+{
+	for (; us > 0; us -= 10) {
+		if (rdna2_hq_done(q, q->seq))
+			return (true);
+		DELAY(10);
+	}
+	return (false);
+}
+
+/*
+ * Trial (RDNA2_GT_PROBE): a graphics job that has not landed in 50 ms (the tests
+ * that use it have short jobs only). The state its IB fetch needs, then one push
+ * after another until the fence lands. hq_mtx held.
+ */
+void
+rdna2_gq_ib_probe(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	static const char *const name[] = { "the VMID's TLB flushed",
+	    "the VMID's hub context written again and flushed",
+	    "its SH_MEM registers written again", "RLC safe mode in and out" };
+	const char *what;
+	uint32_t cfg, bases;
+	u_int s, v = q->vmid;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if ((sc->gfxoff_test & RDNA2_GT_PROBE) == 0 || gq_landed(q, 50000))
+		return;
+	gc_w(sc, GRBM_GFX_CNTL, (v & 0xf) << 4);
+	cfg = gc_r(sc, SH_MEM_CONFIG);
+	bases = gc_r(sc, SH_MEM_BASES);
+	grbm_select(sc, 0, 0, 0, 0);
+	device_printf(sc->dev, "ibprobe: fence %u of %u; HQD RPTR %#x of %#x; "
+	    "CP_STAT %#x STALLED1 %#x STALLED3 %#x GRBM %#x; ME header %#x PFP "
+	    "header %#x; VMID %u SH_MEM %#x %#x\n", rdna2_hq_landed(q), q->seq,
+	    gc_r(sc, CP_GFX_HQD_RPTR), q->wptr, gc_r(sc, CP_STAT),
+	    gc_r(sc, CP_STALLED_STAT1), gc_r(sc, 0x0f3c), gc_r(sc, GRBM_STATUS),
+	    gc_r(sc, CP_ME_HEADER_DUMP), gc_r(sc, CP_PFP_HEADER_DUMP), v, cfg,
+	    bases);
+	rdna2_hub_ctx_say(sc, 0, "stuck");
+	rdna2_hub_ctx_say(sc, v, "stuck");
+	for (s = 0; s < nitems(name) + RDNA2_GT_STEPS; s++) {
+		what = s < nitems(name) ? name[s] : NULL;
+		switch (s) {
+		case 1:
+			rdna2_vm_again(sc, v);
+			rdna2_hub_ctx_say(sc, v, "written again");
+			/* FALLTHROUGH */
+		case 0:
+			(void)rdna2_hub_flush_vmid(sc, v);
+			break;
+		case 2:
+			gc_w(sc, GRBM_GFX_CNTL, (v & 0xf) << 4);
+			gc_w(sc, SH_MEM_CONFIG, SH_MEM_CONFIG_DEFAULT);
+			gc_w(sc, SH_MEM_BASES, SH_MEM_BASES_CLIENT);
+			grbm_select(sc, 0, 0, 0, 0);
+			break;
+		case 3:
+			(void)rdna2_rlc_safe_mode(sc, true);
+			(void)rdna2_rlc_safe_mode(sc, false);
+			break;
+		default:
+			what = rdna2_gating_step(sc, s - nitems(name));
+			break;
+		}
+		if (gq_landed(q, 10000)) {
+			device_printf(sc->dev, "ibprobe: LANDED after: %s\n",
+			    what);
+			return;
+		}
+	}
+	device_printf(sc->dev, "ibprobe: NOTHING HELPED\n");
 }
 
 /*

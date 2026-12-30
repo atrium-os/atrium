@@ -5661,47 +5661,64 @@ wake_job(void)
 
 /*
  * Graphics alone: SI_GFXJOB rounds (4) of a second's idle and one job on a queue
- * kept open, then the same with a new queue each time. No compute work, no kill.
+ * kept open; then on a new queue each time on the same VM, a second after the
+ * last one closed; then on a new VM and queue. No compute work, no kill.
  */
 static void
 gfx_job(void)
 {
-	static const char *const how[] = { "a queue kept open", "a new queue" };
+	static const char *const how[] = { "a queue kept open",
+	    "a new queue on its VM", "a new VM and queue" };
+	struct atrium_gpu_queue_create qc;
 	const char *e = getenv("SI_GFXJOB");
-	int n = e != NULL ? atoi(e) : 4, i, w, r, bad[2] = { 0, 0 };
+	int n = e != NULL ? atoi(e) : 4, i, w, r, bad[3] = { 0, 0, 0 };
 	long r0 = dev_sysctl("gpu_resets");
 	struct cl c;
 
 	K = &kinds[2];
 	nwg = 1;
-	for (w = 0; w < 2; w++) {
+	for (w = 0; w < 3; w++) {
 		r = 0;
 		if (w == 0 && cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
 			r = errno;
 		for (i = 0; i < n; i++) {
-			usleep(1000000);
-			if (w == 1)
+			if (w != 1)
+				usleep(1000000);
+			if (w == 1 && c.vm >= 0) {
+				close(c.q);
+				c.q = -1;
+				usleep(1000000);
+				memset(&qc, 0, sizeof(qc));
+				qc.struct_size = sizeof(qc);
+				qc.family_id = ATRIUM_GPU_QUEUE_FAMILY_GFX;
+				if (ioctl(c.vm, ATRIUM_GPU_IOC_QUEUE_CREATE,
+				    &qc) != 0)
+					r = errno;
+				else
+					c.q = qc.out_queue_fd;
+			}
+			if (w == 2)
 				r = cl_open(&c, fd,
 				    ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ?
 				    errno : 0;
 			if (r == 0)
 				r = cl_pass(&c, 1, 0x1ecc0000u, 1);
-			if (w == 1)
+			if (w == 2)
 				cl_close(&c);
 			if (r != 0) {
 				bad[w]++;
 				break;
 			}
 		}
-		if (w == 0)
+		if (w == 1)
 			cl_close(&c);
 		printf("RESULT: gfxjob: %s: %d of %d ran, then %s\n", how[w], i,
 		    n, r == 0 ? "done" : strerror(r));
 	}
 	printf("RESULT: gfxjob: gpu_resets +%ld\n",
 	    dev_sysctl("gpu_resets") - r0);
-	check(bad[0] + bad[1] == 0, "gfxjob: graphics alone, after idle", NULL);
-	gate("gfxjob", bad[0] + bad[1] == 0);
+	check(bad[0] + bad[1] + bad[2] == 0, "gfxjob: graphics alone, after idle", NULL);
+	gate("gfxjob", bad[0] + bad[1] + bad[2] == 0);
 }
 
 /*

@@ -1297,6 +1297,8 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 		return (rdna2_turn_submit(sc, q, va, dw, vmid, seq));
 	mtx_lock(&sc->hq_mtx);
 	err = rdna2_fe_q_put(sc, q, va, dw, vmid, seq);
+	if (err == 0 && ((struct rdna2_hq *)q)->gfx)
+		rdna2_gq_ib_probe(sc, q);
 	mtx_unlock(&sc->hq_mtx);
 	return (err);
 }
