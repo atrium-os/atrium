@@ -7,6 +7,10 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-blake3"
+version = "0.0.1"
+
+[[package]]
 name = "columen-devices"
 version = "0.0.1"
 dependencies = [
@@ -31,6 +35,14 @@ dependencies = [
 [[package]]
 name = "columen-elf"
 version = "0.0.1"
+
+[[package]]
+name = "columen-files"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
 
 [[package]]
 name = "columen-loader"

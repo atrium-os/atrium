@@ -63,6 +63,12 @@ impl InstanceBadge {
         usize::try_from(entry).unwrap_or(usize::MAX)
     }
 
+    /// All its rights.
+    #[must_use]
+    pub fn rights(self) -> u32 {
+        u32::try_from(self.0 >> RIGHTS_AT).unwrap_or(0)
+    }
+
     /// Whether it may do all of this. What the bits mean is the
     /// service's to say.
     #[must_use]
