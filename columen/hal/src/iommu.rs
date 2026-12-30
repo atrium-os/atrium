@@ -40,6 +40,9 @@ pub struct Unit {
     /// It cannot interrupt for its log: what it refuses is found by
     /// whoever asks ([`Noted::answer`] says so).
     pub silent: bool,
+    /// How often its interrupt may come for long: once in this many
+    /// counts of the time counter ([`spent`]).
+    pub every: u64,
 }
 
 /// Why a unit cannot be used. Each stops the machine: with a unit
@@ -180,7 +183,7 @@ pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     for n in 0..Seen::WORDS {
         io.store(unit.seen.wrapping_add(n.wrapping_mul(8)), 0);
     }
-    io.store(vain_at(unit), 0);
+    io.store(allowed_at(unit), 0);
     let registers = unit.registers;
     write(io, registers, amdvi::register::EVENT_LOG, events)?;
     write(io, registers, amdvi::register::EVENT_HEAD, 0)?;
@@ -432,42 +435,59 @@ pub fn spoken(io: &mut impl Io, unit: &Unit) -> Result<bool, Refused> {
     Ok(was & mark != 0)
 }
 
-/// How many interrupts of a unit in a row may tell nobody anything
-/// before it is not let interrupt any more ([`vain`]).
-pub const MOST_VAIN: u64 = 32;
+/// How many interrupts of a unit's may come at once. Beyond that one
+/// may come in every [`Unit::every`] counts ([`spent`]).
+pub const MOST_AT_ONCE: u64 = 32;
 
-/// Where the interrupts of a unit's that told nobody anything are
-/// counted: after what is counted of its log.
-fn vain_at(unit: &Unit) -> u64 {
+/// Set in the word at [`allowed_at`]: the unit is not let interrupt.
+/// The time counter does not get there in centuries.
+const HUSHED: u64 = 1 << 63;
+
+/// Where it is kept, after what is counted of the unit's log, until
+/// when its interrupts have used what they may.
+fn allowed_at(unit: &Unit) -> u64 {
     unit.seen.wrapping_add(Seen::WORDS.wrapping_mul(8))
 }
 
+/// Whether a unit is not let interrupt at present: it did too often.
+pub fn hushed(io: &impl Io, unit: &Unit) -> bool {
+    io.load(allowed_at(unit)) & HUSHED != 0
+}
+
 /// The control register of a unit that runs: with its own interrupt,
-/// or without for one that has interrupted for nobody too often.
+/// or without for one that is [`hushed`].
 fn control(io: &impl Io, unit: &Unit) -> u64 {
-    match io.load(vain_at(unit)) >= MOST_VAIN {
+    match hushed(io, unit) {
         true => amdvi::control::VALUE & !amdvi::control::EVENT_INTERRUPT,
         false => amdvi::control::VALUE,
     }
 }
 
-/// The unit interrupted and nobody was told anything. A device can
-/// cause that at will and nothing else would end it: what holds back a
-/// device's refused accesses holds back neither its requests that no
-/// device may make nor what it does while its own holder is slow. So
-/// after [`MOST_VAIN`] in a row the unit's interrupt is off until
-/// [`speak`], and every group that is heard is told that it may have
-/// missed something: its holder asks, and that turns it on. `tables` as
-/// for [`events`].
+/// The unit interrupted, at `now`. A device can cause that at will,
+/// and what it costs is charged to nobody: so it is bounded by time,
+/// whoever is told and whatever they answer. Each interrupt uses
+/// [`Unit::every`] counts of what the unit may, and time gives that
+/// back. When [`MOST_AT_ONCE`] are used the unit's interrupt goes off,
+/// and every group that is heard is told that it may have missed
+/// something; [`speak`] turns it on. `tables` as for [`events`].
 ///
 /// # Errors
 /// [`Refused::Register`].
-pub fn vain(io: &mut impl Io, unit: &Unit, tables: Option<u64>) -> Result<(), Refused> {
-    let count = io.load(vain_at(unit)).saturating_add(1);
-    io.store(vain_at(unit), count);
-    if count != MOST_VAIN {
+pub fn spent(io: &mut impl Io, unit: &Unit, tables: Option<u64>, now: u64) -> Result<(), Refused> {
+    if hushed(io, unit) {
+        // One that was on its way when it was switched off.
         return Ok(());
     }
+    let until = io
+        .load(allowed_at(unit))
+        .max(now)
+        .saturating_add(unit.every)
+        .min(HUSHED.wrapping_sub(1));
+    if until < now.saturating_add(unit.every.saturating_mul(MOST_AT_ONCE)) {
+        io.store(allowed_at(unit), until);
+        return Ok(());
+    }
+    io.store(allowed_at(unit), until | HUSHED);
     let word = control(io, unit);
     write(io, unit.registers, amdvi::register::CONTROL, word)?;
     if let Some(places) = tables.and_then(|base| base.checked_add(NOTED)) {
@@ -476,28 +496,17 @@ pub fn vain(io: &mut impl Io, unit: &Unit, tables: Option<u64>) -> Result<(), Re
     Ok(())
 }
 
-/// The unit interrupted and somebody was told: the count of those
-/// for nobody begins anew.
-pub fn worth(io: &mut impl Io, unit: &Unit) {
-    if io.load(vain_at(unit)) < MOST_VAIN {
-        io.store(vain_at(unit), 0);
-    }
-}
-
-/// Somebody asks, or begins to hear: the count of interrupts for
-/// nobody begins anew, and a unit that was not let interrupt is.
+/// Somebody asks, or begins to hear, at `now`: a unit that was not let
+/// interrupt is again once time has given back all it had used, and
+/// not before.
 ///
 /// # Errors
 /// [`Refused::Register`].
-pub fn speak(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
-    let was = io.load(vain_at(unit));
-    if was == 0 {
+pub fn speak(io: &mut impl Io, unit: &Unit, now: u64) -> Result<(), Refused> {
+    if !hushed(io, unit) || io.load(allowed_at(unit)) & !HUSHED > now {
         return Ok(());
     }
-    io.store(vain_at(unit), 0);
-    if was < MOST_VAIN {
-        return Ok(());
-    }
+    io.store(allowed_at(unit), 0);
     // What was logged meanwhile left its mark, and a unit interrupts
     // when the mark appears.
     spoken(io, unit)?;
@@ -895,6 +904,7 @@ mod tests {
         events: 0x7020_2000,
         seen: 0x7020_1100,
         silent: false,
+        every: 1000,
     };
 
     /// A unit that does what its registers are told, as far as these
