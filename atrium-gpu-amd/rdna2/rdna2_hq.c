@@ -953,6 +953,10 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
  * lock that numbers it on both, the submission is recorded as vq's owner's.
  * *seq is vq's number (a wave kill's marks, hq_kill_mark, can't miss it).
  */
+static bool gq_read_all(struct rdna2_hq *q, int us);
+static void gq_probe(struct rdna2_softc *sc, struct rdna2_hq *q,
+    const char *when);
+
 int
 rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
     const uint32_t *dw, u_int n, uint32_t *seq, struct rdna2_hq *vq)
@@ -965,6 +969,9 @@ rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	 */
 	mtx_lock(&sc->hq_mtx);
 	err = rdna2_hq_submit_locked(sc, q, dw, n, seq, vq);
+	if (err == 0 && q->gfx && (sc->gfxoff_test & RDNA2_GT_PROBE) != 0 &&
+	    !gq_read_all(q, 20000))
+		gq_probe(sc, q, "submission");
 	mtx_unlock(&sc->hq_mtx);
 	return (err);
 }
@@ -2226,6 +2233,84 @@ gq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 	return (gq_wait_inactive(sc));
 }
 
+/* Has the CP read the graphics ring to its end? Bounded at us. */
+static bool
+gq_read_all(struct rdna2_hq *q, int us)
+{
+	for (; us > 0; us -= 10) {
+		if (((hq_wb(q)[WB_RPTR / 4] ^ q->wptr) & (HQ_RING_DW - 1)) == 0)
+			return (true);
+		DELAY(10);
+	}
+	return (false);
+}
+
+/*
+ * Trial (RDNA2_GT_PROBE): the graphics ring has work the CP does not read. The
+ * registers, then one push after another until it does. hq_mtx held.
+ */
+static void
+gq_probe(struct rdna2_softc *sc, struct rdna2_hq *q, const char *when)
+{
+	const char *what;
+	uint32_t before = hq_wb(q)[WB_RPTR / 4];
+	u_int s;
+
+	grbm_select(sc, 0, 0, 0, 0);
+	device_printf(sc->dev, "gqprobe: %s: rptr %u of %u not read; HQD ACTIVE "
+	    "%#x RPTR %#x WPTR %#x DB_CTL %#x DB_RANGE %#x POLL %#x ME_CNTL "
+	    "%#x\n", when, before, q->wptr, gc_r(sc, 0x1e80), gc_r(sc, 0x1e88),
+	    gc_r(sc, 0x1e91), gc_r(sc, 0x1e8d), gc_r(sc, 0x1dfa),
+	    gc_r(sc, 0x0f62), gc_r(sc, CP_ME_CNTL));
+	device_printf(sc->dev, "gqprobe: CP_STAT %#x BUSY %#x STALLED1 %#x "
+	    "STALLED3 %#x CPF_STATUS %#x GRBM %#x INT_CNTL0 %#x INT_STATUS0 "
+	    "%#x RLC_STAT %#x GPM_STAT %#x CGCG %#x PG %#x\n",
+	    gc_r(sc, CP_STAT), gc_r(sc, 0x0f3f), gc_r(sc, 0x0f3d),
+	    gc_r(sc, 0x0f3c), gc_r(sc, 0x0e27), gc_r(sc, 0x0da4),
+	    gc_r(sc, 0x1e0a), gc_r(sc, 0x1e0d), gc1_r(sc, 0x4c04),
+	    gc1_r(sc, 0x4e6e), gc1_r(sc, 0x4c49), gc1_r(sc, 0x4c43));
+	for (s = 0; s < 3 + RDNA2_GT_STEPS; s++) {
+		switch (s) {
+		case 0:
+			what = "the same doorbell again";
+			hq_kick(sc, q, false);
+			break;
+		case 1:
+			what = "RLC safe mode in and out";
+			(void)rdna2_rlc_safe_mode(sc, true);
+			(void)rdna2_rlc_safe_mode(sc, false);
+			break;
+		case 2:
+			what = "the write pointer by register";
+			grbm_select(sc, 0, 0, 0, 0);
+			gc_w(sc, CP_GFX_HQD_WPTR, q->wptr);
+			gc_w(sc, CP_GFX_HQD_WPTR_HI, 0);
+			break;
+		default:
+			what = rdna2_gating_step(sc, s - 3);
+			break;
+		}
+		if (gq_read_all(q, 10000)) {
+			device_printf(sc->dev, "gqprobe: %s: READ after: %s\n",
+			    when, what);
+			return;
+		}
+		/* A step may only help together with a new doorbell. */
+		if (s > 0) {
+			hq_kick(sc, q, false);
+			if (gq_read_all(q, 10000)) {
+				device_printf(sc->dev, "gqprobe: %s: READ after: "
+				    "%s and a new doorbell\n", when, what);
+				return;
+			}
+		}
+		device_printf(sc->dev, "gqprobe: %s: no: %s (rptr %u, HQD WPTR "
+		    "%#x)\n", when, what, hq_wb(q)[WB_RPTR / 4],
+		    gc_r(sc, CP_GFX_HQD_WPTR));
+	}
+	device_printf(sc->dev, "gqprobe: %s: NOTHING HELPED\n", when);
+}
+
 /*
  * Map the queue, empty, and start it with the clear-state preamble
  * (gfx_v10_0_kgq_init_queue, amdgpu_gfx_enable_kgq, _cp_gfx_start).
@@ -2291,6 +2376,8 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 			return (0);
 		DELAY(10);
 	}
+	if ((sc->gfxoff_test & RDNA2_GT_PROBE) != 0)
+		gq_probe(sc, q, "preamble");
 	device_printf(sc->dev, "hq: the graphics queue did not read its "
 	    "clear-state preamble (rptr %u of %u)\n", wb[WB_RPTR / 4],
 	    q->wptr);

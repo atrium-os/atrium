@@ -363,6 +363,7 @@ struct rdna2_softc {
 	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
 	bool			kiq_mute;	/* TURN_TEST_KIQ: its doorbell skipped */
 	int			gfxoff_cg;	/* clock gating with it */
+	int			gfxoff_test;	/* RDNA2_GT_*, trial only */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
 	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
@@ -621,6 +622,12 @@ int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
+#define RDNA2_GT_NO_PG		0x1	/* RLC power gating stays off */
+#define RDNA2_GT_NO_ALLOW	0x2	/* AllowGfxOff is never sent */
+#define RDNA2_GT_OLD_ORDER	0x4	/* after a reset gating first */
+#define RDNA2_GT_PROBE		0x8	/* a graphics ring not read is probed */
+#define RDNA2_GT_STEPS		4
+const char *rdna2_gating_step(struct rdna2_softc *sc, u_int step);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
 bool	rdna2_reset_owed(struct rdna2_softc *sc);
 bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);

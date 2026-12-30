@@ -251,7 +251,8 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
 		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
 	pg = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_SMU_HANDSHAKE_OFF;
-	pg = on ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
+	pg = on && (sc->gfxoff_test & RDNA2_GT_NO_PG) == 0 ?
+	    pg | RLC_PG_CNTL_GFX_PG_ENABLE :
 	    pg & ~RLC_PG_CNTL_GFX_PG_ENABLE;
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
@@ -260,6 +261,39 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 		gfx_cg(sc, false);
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
+}
+
+/* Trial: gating taken off piece by piece under a ring that is not read. hq_mtx. */
+const char *
+rdna2_gating_step(struct rdna2_softc *sc, u_int step)
+{
+	static const char *const name[RDNA2_GT_STEPS] = { "coarse clock gating "
+	    "off", "CP and RLC memory sleep off", "all clock gating off",
+	    "RLC power gating off" };
+
+	(void)rdna2_rlc_safe_mode(sc, true);
+	switch (step) {
+	case 0:
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL, gc1_r(sc, RLC_CGCG_CGLS_CTRL) &
+		    ~CGCG_CGLS_EN);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL_3D,
+		    gc1_r(sc, RLC_CGCG_CGLS_CTRL_3D) & ~CGCG_CGLS_EN);
+		break;
+	case 1:
+		gc_w(sc, CP_MEM_SLP_CNTL, gc_r(sc, CP_MEM_SLP_CNTL) & ~MEM_LS_EN);
+		gc1_w(sc, RLC_MEM_SLP_CNTL, gc1_r(sc, RLC_MEM_SLP_CNTL) &
+		    ~MEM_LS_EN);
+		break;
+	case 2:
+		gfx_cg(sc, false);
+		break;
+	case 3:
+		gc1_w(sc, RLC_PG_CNTL, gc1_r(sc, RLC_PG_CNTL) &
+		    ~RLC_PG_CNTL_GFX_PG_ENABLE);
+		break;
+	}
+	(void)rdna2_rlc_safe_mode(sc, false);
+	return (name[step]);
 }
 
 uint32_t
@@ -304,6 +338,8 @@ gfx_allow(void *arg, int pending __unused)
 	struct rdna2_softc *sc = arg;
 	uint32_t resp;
 
+	if ((sc->gfxoff_test & RDNA2_GT_NO_ALLOW) != 0)
+		return;
 	sx_xlock(&sc->gfx_sx);
 	/*
 	 * Not with a reset owed: the wake for it would ask a KIQ that may be what
@@ -434,6 +470,10 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	/* kenv hw.atrium_rdna2.gfxoff_cg=0 leaves clock gating off. */
 	sc->gfxoff_cg = 1;
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
+	sc->gfxoff_test = 0;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_test", &sc->gfxoff_test);
+	device_printf(sc->dev, "gfxoff: test %#x cg %d\n", sc->gfxoff_test,
+	    sc->gfxoff_cg);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
 	/* Made now, with GFX up: gfx_ping asks it after every wake. */

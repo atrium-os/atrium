@@ -373,7 +373,7 @@ recover_gating(struct rdna2_softc *sc)
 	bool ready = true;
 
 	sx_assert(&sc->reset_sx, SA_XLOCKED);
-	if (sc->gfx_offer) {
+	if (sc->gfx_offer && (sc->gfxoff_test & RDNA2_GT_OLD_ORDER) == 0) {
 		mtx_lock(&sc->hq_mtx);
 		owner = sc->gq_owner;
 		ready = owner != NULL && owner->live;
