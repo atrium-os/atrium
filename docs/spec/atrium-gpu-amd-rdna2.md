@@ -1074,7 +1074,12 @@ GFX up while the CP is busy, and a doorbell wakes it. The power sample
 read `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on, gave the
 values below; it is removed.) Attach sends `DisallowGfxOff` before its first GC
 access, and is refused without an answer; detach and a guest's shutdown send it
-too. While GFX may be down (`gfx_off`), GC register accesses are refused, counted
+too. Not after a clean detach, though: sent 2 ms after detach's mode-2 reset the
+SMU never answered it, nor any message after it, until a power cycle (2026-12-30).
+So detach sends it only before its reset, and attach skips it when the PSP's last
+ring command was a destroy (`rdna2_psp_ring_gone`), which only a detach with GFX
+held on sends; the next attach found GFX readable after it 120 times of 120. With
+GFX possibly down, detach leaves the ring, so that attach asks first. While GFX may be down (`gfx_off`), GC register accesses are refused, counted
 (`gfx_refused`) and logged, and the first one gives the device up, as does a hold
 the SMU does not answer. A refusal in a log is a bug to find (a path without a
 hold), not the guard working: a path that looks just before GFXOFF is allowed
