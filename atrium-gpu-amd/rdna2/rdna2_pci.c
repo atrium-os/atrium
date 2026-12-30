@@ -65,7 +65,11 @@ static char trail_op;			/* under trail_lock */
 static bus_size_t trail_off;
 static bool trail_said;
 
-/* Any context, interrupts off: no console lock, no sleep. */
+/*
+ * Any context, interrupts off: no console lock, no sleep. It does not wait
+ * for LSR.THRE, which is safe only on a virtual UART whose THR write is the
+ * transmit (Vaahana, QEMU): real hardware would drop bytes.
+ */
 static void
 trail_out(const char *s)
 {
