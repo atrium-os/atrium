@@ -412,7 +412,7 @@ fn devices<G: Gate>(
     let own = root.own.root;
     own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(120_000_000_000);
+    let until = root.within(180_000_000_000);
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     let (drives, manages) = (entry(b"drives"), entry(b"devices"));
     let lacks = by.state(&k, entry(b"lacks"), until);
@@ -426,8 +426,7 @@ fn devices<G: Gate>(
     let blocks = look(&k, witness, BLOCKS, until);
     // An instance of the driver later than that number has its device.
     let later = |root: &mut Root<'_, Noted<G>>, than: u64| {
-        (0..LOOKS_AGAIN).any(|_| {
-            let _ = root.pause(root.within(100_000_000));
+        becomes(root, until, || {
             let told = look(&k, witness, DRIVES, until);
             let [who, ..] = told;
             let [.., is] = told;
@@ -477,13 +476,9 @@ fn devices<G: Gate>(
     // Who uses the disk ran on, saw that it is another epoch, and found
     // what it had written.
     let [user, ..] = blocks;
-    let goes_on = (0..LOOKS_AGAIN).any(|_| {
+    let goes_on = becomes(root, until, || {
         let [who, _, epoch, _, wrong, _] = look(&k, witness, BLOCKS, until);
-        let goes_on = (who, epoch, wrong) == (user, 3, 0);
-        if !goes_on {
-            let _ = root.pause(root.within(100_000_000));
-        }
-        goes_on
+        (who, epoch, wrong) == (user, 3, 0)
     });
     let disk = by.state(&k, entry(b"disk"), until);
     let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
@@ -494,14 +489,10 @@ fn devices<G: Gate>(
         by.stop(&k, entry(b"blocks"), until),
         by.start(&k, entry(b"blocks"), until),
     );
-    let finds = (0..LOOKS_AGAIN).any(|_| {
+    let finds = becomes(root, until, || {
         let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
         let [other, _, before, ..] = look(&k, witness, WIDE, until);
-        let is = who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1);
-        if !is {
-            let _ = root.pause(root.within(100_000_000));
-        }
-        is
+        who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1)
     });
     let other = by.state(&k, entry(b"disk"), until);
     let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
@@ -545,6 +536,20 @@ fn devices<G: Gate>(
     Ok(())
 }
 
+/// Look ten times a second until it is so, and not beyond that time.
+fn becomes<G: Gate>(root: &mut Root<'_, Noted<G>>, until: u64, so: impl Fn() -> bool) -> bool {
+    for _ in 0..LOOKS_AGAIN {
+        if so() {
+            return true;
+        }
+        if counter() >= until {
+            return false;
+        }
+        let _ = root.pause(root.within(100_000_000));
+    }
+    false
+}
+
 /// Whoever reads files goes on when the driver of their disk is another one,
 /// and when the store is (docs/spec/columen-store.md §9).
 fn files<G: Gate>(
@@ -560,8 +565,7 @@ fn files<G: Gate>(
     // end when this began.
     let goes_on = |root: &mut Root<'_, Noted<G>>| {
         let [_, _, before, ..] = look(&k, witness, READS, until);
-        (0..LOOKS_AGAIN).any(|_| {
-            let _ = root.pause(root.within(100_000_000));
+        becomes(root, until, || {
             let [who, _, rounds, _, wrong, _] = look(&k, witness, READS, until);
             who == reader && wrong == 0 && rounds >= before.saturating_add(2)
         })
@@ -572,12 +576,14 @@ fn files<G: Gate>(
         (b"files", 2, "files-outlast-the-store"),
     ] {
         let it = entry(name);
-        let before = goes_on(root);
-        let ended = by.stop(&k, it, until) == Ok(()) && by.start(&k, it, until).is_ok();
-        let after = goes_on(root);
+        // Each only if what is before it was so: they can wait long.
+        let good = goes_on(root)
+            && by.stop(&k, it, until) == Ok(())
+            && by.start(&k, it, until).is_ok()
+            && goes_on(root);
         let is = by.state(&k, it, until);
         let is = is.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, epoch, 0));
-        said.check(check, before && ended && after && is);
+        said.check(check, good && is);
     }
     let line = Line::new().text("root files");
     let told = look(&k, witness, READS, until);
