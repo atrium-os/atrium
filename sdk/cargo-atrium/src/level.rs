@@ -27,6 +27,12 @@ pub const COOKED: &str = "assets/level";
 /// carries no such file.
 const COOKING: &str = "assets/.level.new";
 const REPLACED: &str = "assets/.level.old";
+/// Where an editor's own cook goes, of a text that is not saved: beside the
+/// levels, which stay as they are.
+pub const DRAFT: &str = "assets/.level.draft";
+const DRAFT_TEXT: &str = "assets/.level.draft.toml";
+/// The longest level, in bytes, as the cooker reads it.
+const MAX_TEXT: u64 = 4 << 20;
 
 /// The cooker: what `$LUDUS_COOK` names, else the one beside this program,
 /// else the one on `path`.
@@ -102,16 +108,17 @@ pub fn further(proj: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Cook the level `source` of a project into `to`, which is not there yet.
-/// Every level names its files from the project's folder.
-fn cook_one(proj: &Path, cooker: &Path, source: &str, to: &Path) -> Result<String, String> {
+/// Cook the level `source` of a project, which the author knows as `called`,
+/// into `to`, which is not there yet. Every level names its files from the
+/// project's folder.
+fn cook_one(proj: &Path, cooker: &Path, source: &str, called: &str, to: &Path) -> Result<String, String> {
     let run = Command::new(cooker).arg(proj.join(source)).arg(to).arg("--beside").arg(proj).output()
         .map_err(|e| format!("{}: {e}", cooker.display()))?;
     if !run.status.success() {
         let said = String::from_utf8_lossy(&run.stderr);
         return Err(match said.trim() {
-            "" => format!("{source} was not cooked: ludus-cook ended with {}", run.status),
-            said => format!("{source} was not cooked: {said}"),
+            "" => format!("{called} was not cooked: ludus-cook ended with {}", run.status),
+            said => format!("{called} was not cooked: {said}"),
         });
     }
     if !to.join("scene.ludus").is_file() {
@@ -123,14 +130,14 @@ fn cook_one(proj: &Path, cooker: &Path, source: &str, to: &Path) -> Result<Strin
 /// Cook all of a project's levels into `cooking`.
 fn cook_all(proj: &Path, cooker: &Path, cooking: &Path) -> Result<String, String> {
     let further = further(proj)?;
-    let mut said = cook_one(proj, cooker, SOURCE, cooking)?;
+    let mut said = cook_one(proj, cooker, SOURCE, SOURCE, cooking)?;
     let more = cooking.join(MORE);
     if !further.is_empty() {
         std::fs::create_dir(&more).map_err(|e| format!("{}: {e}", more.display()))?;
     }
     for name in further {
         let source = format!("{FURTHER}/{name}.toml");
-        let its = cook_one(proj, cooker, &source, &more.join(&name))?;
+        let its = cook_one(proj, cooker, &source, &source, &more.join(&name))?;
         said.push_str(&format!("\n{source}: {its}"));
     }
     Ok(said)
@@ -148,16 +155,54 @@ fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
     let said = cook_all(proj, cooker, &cooking).inspect_err(|_| {
         let _ = clear(&cooking);
     })?;
-    clear(&replaced)?;
-    if std::fs::symlink_metadata(&cooked).is_ok() {
-        std::fs::rename(&cooked, &replaced).map_err(|e| format!("{}: {e}", cooked.display()))?;
-    }
-    std::fs::rename(&cooking, &cooked).map_err(|e| format!("{}: {e}", cooked.display()))?;
-    clear(&replaced)?;
+    replace(&cooked, &cooking, &replaced)?;
     Ok(match cut_short {
         true => format!("an earlier cook of {SOURCE} was cut short; cooked it again\n{said}"),
         false => said,
     })
+}
+
+/// Put what is in `cooking` where `cooked` is, by way of `replaced`.
+fn replace(cooked: &Path, cooking: &Path, replaced: &Path) -> Result<(), String> {
+    clear(replaced)?;
+    if std::fs::symlink_metadata(cooked).is_ok() {
+        std::fs::rename(cooked, replaced).map_err(|e| format!("{}: {e}", cooked.display()))?;
+    }
+    std::fs::rename(cooking, cooked).map_err(|e| format!("{}: {e}", cooked.display()))?;
+    clear(replaced)
+}
+
+/// Cook the level that `text` is into [`DRAFT`] with `cooker`, and nothing
+/// else. When it is refused the last one there stays.
+fn draft_with(proj: &Path, cooker: &Path, text: &str) -> Result<String, String> {
+    let assets = proj.join("assets");
+    crate::icon::real_dir(&assets, true)?;
+    let _turn = turn(&assets, TURN)?;
+    let (cooking, source) = (proj.join(COOKING), proj.join(DRAFT_TEXT));
+    clear(&cooking)?;
+    clear(&source)?;
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::File::create_new(&source)?.write_all(text.as_bytes())
+    };
+    let said = write().map_err(|e| format!("{DRAFT_TEXT}: {e}")).and_then(|()| cook_one(proj, cooker, DRAFT_TEXT, "the level as it stands", &cooking));
+    clear(&source)?;
+    if said.is_err() {
+        let _ = clear(&cooking);
+    }
+    let said = said?;
+    replace(&proj.join(DRAFT), &cooking, &proj.join(REPLACED))?;
+    Ok(said)
+}
+
+/// The cooker this program uses.
+fn found() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().ok();
+    cooker(
+        std::env::var_os("LUDUS_COOK").map(PathBuf::from),
+        exe.as_deref().and_then(Path::parent),
+        &std::env::var("PATH").unwrap_or_default(),
+    )
 }
 
 /// Cook the levels of the project in `proj`, if it has a first one.
@@ -165,13 +210,31 @@ pub fn cook(proj: &Path) -> Result<Option<String>, String> {
     if !proj.join(SOURCE).is_file() {
         return Ok(None);
     }
-    let exe = std::env::current_exe().ok();
-    let cooker = cooker(
-        std::env::var_os("LUDUS_COOK").map(PathBuf::from),
-        exe.as_deref().and_then(Path::parent),
-        &std::env::var("PATH").unwrap_or_default(),
-    )?;
-    cook_with(proj, &cooker).map(Some)
+    cook_with(proj, &found()?).map(Some)
+}
+
+/// Cook one level of the project in `proj`, of the text `from` gives, which
+/// need not be saved, into [`DRAFT`].
+pub fn draft(proj: &Path, from: impl std::io::Read) -> Result<String, String> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    from.take(MAX_TEXT + 1).read_to_end(&mut text).map_err(|e| format!("the level's text: {e}"))?;
+    if text.len() as u64 > MAX_TEXT {
+        return Err("the level's text is too large".into());
+    }
+    let text = String::from_utf8(text).map_err(|_| "the level isn't UTF-8 text".to_string())?;
+    draft_with(proj, &found()?, &text)
+}
+
+/// What the project in `proj` has to build a level from: its glTF files,
+/// and what can be placed of each, in the cooker's own words.
+pub fn art(proj: &Path) -> Result<serde_json::Value, String> {
+    let cooker = found()?;
+    let run = Command::new(&cooker).arg("--art").arg(proj).output().map_err(|e| format!("{}: {e}", cooker.display()))?;
+    if !run.status.success() {
+        return Err(String::from_utf8_lossy(&run.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&run.stdout).map_err(|e| format!("{}: {e}", cooker.display()))
 }
 
 #[cfg(test)]
@@ -251,6 +314,33 @@ mod tests {
         std::fs::remove_file(d.join("levels/Bad name.toml")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.join("levels/4-d.toml")).unwrap();
         assert!(cook_with(&d, &cooker).unwrap_err().contains("4-d.toml: not a file"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_text_that_is_not_saved_cooks_beside_the_levels_and_leaves_them() {
+        let d = dir("draft");
+        let cooker = stand_in(&d);
+        std::fs::write(d.join(SOURCE), "saved").unwrap();
+        cook_with(&d, &cooker).unwrap();
+        for text in ["one", "two"] {
+            assert_eq!(draft_with(&d, &cooker, text).unwrap(), "cooked 1 models");
+            assert_eq!(std::fs::read_to_string(d.join(DRAFT).join("scene.ludus")).unwrap(), text);
+        }
+        // Refused, the last one stays; and what was in the way of its text
+        // is not written through.
+        std::fs::write(d.join("theirs"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("theirs"), d.join(DRAFT_TEXT)).unwrap();
+        let said = draft_with(&d, &cooker, "bad").unwrap_err();
+        assert!(said.starts_with("the level as it stands was not cooked: piece"), "{said}");
+        assert_eq!(std::fs::read_to_string(d.join(DRAFT).join("scene.ludus")).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(d.join("theirs")).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(d.join("assets/level/scene.ludus")).unwrap(), "saved");
+        let mut left: Vec<_> = std::fs::read_dir(d.join("assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, [".level.draft", "level"]);
+        assert_eq!(crate::icon::asset_files(&d).unwrap(), ["assets/level/assets/blob", "assets/level/scene.ludus"], "a bundle has none of it");
+        assert!(draft(&d, std::io::repeat(b'#')).unwrap_err().contains("too large"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
