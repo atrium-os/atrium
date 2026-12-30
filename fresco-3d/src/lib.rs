@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 mod emitter;
 mod input;
+mod morph;
 mod stage;
 mod render;
 pub mod shade;
@@ -19,6 +20,10 @@ pub use emitter::{
     MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
 };
 pub use input::{input_batch, Hit, Input, HIT_BYTES, INPUT, INPUT_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PLACE, PICK};
+pub use morph::{
+    cook_targets, Morph, MorphParams, Target, Targets, TargetsAssetParams, COOKED_TARGETS_HEADER, COOKED_TARGETS_MAGIC,
+    MAX_SCENE_DELTAS, MAX_TARGETS, MAX_WEIGHT, MORPH, MORPH_WEIGHT_BYTES, TARGETS_ASSET,
+};
 pub use stage::{admit as admit_stage, Stage, MAX_STAGE_BYTES, MAX_STAGE_WORK, STAGE_INTERFACE, STAGE_OWN_BYTES};
 pub use render::{frame_at, primary_at, shaded_as, shaded_at, shaded_without_levels, SurfaceInputs, HEIGHT, MAX_EXTENT, WIDTH};
 
@@ -1909,6 +1914,17 @@ impl Snapshot {
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
         let mut geometry_triangles = 0u64;
+        // Every morph is counted before the first is added up.
+        let deltas = nodes.values().map(|node| match node {
+            Node::Morph(morph) => match nodes.get(&morph.declared.targets) {
+                Some(Node::Targets(targets)) => targets.deltas(),
+                _ => 0,
+            },
+            _ => 0,
+        });
+        if deltas.fold(0usize, usize::saturating_add) > MAX_SCENE_DELTAS {
+            return Err("capacity");
+        }
         // What a model or a batch draws: its geometry, its material and
         // the material's texture, which needs a geometry with UVs.
         if nodes.values().filter(|n| matches!(n, Node::Stage(_))).count() > MAX_SCENE_STAGES {
@@ -1916,8 +1932,10 @@ impl Snapshot {
         }
         // The same, and the stage that draws the material if it has one.
         let staged = |geometry: u32, material: u32| {
-            let Some(Node::Geometry(g)) = nodes.get(&geometry) else {
-                return Err("invalid");
+            let g = match nodes.get(&geometry) {
+                Some(Node::Geometry(g)) => g.clone(),
+                Some(Node::Morph(morph)) => morphed(nodes, morph)?,
+                _ => return Err("invalid"),
             };
             let textured = |id: u32| match id {
                 0 => Ok(None),
@@ -1956,7 +1974,8 @@ impl Snapshot {
                 },
                 _ => return Err("invalid"),
             };
-            Ok((g, base_colour, textured(base_colour_texture)?, stage, finish))
+            let texture = textured(base_colour_texture)?;
+            Ok((g, base_colour, texture, stage, finish))
         };
         // What a batch or a skinned model draws: no stage draws those.
         let drawn = |geometry: u32, material: u32| match staged(geometry, material)? {
@@ -1972,14 +1991,14 @@ impl Snapshot {
                 Node::Stage(_) | Node::Staged(_) | Node::Finish(_) => continue,
                 Node::Model(model) => {
                     let (g, reflectance, texture, stage, finish) = staged(model.geometry, model.material)?;
-                    unskinned(g)?;
+                    unskinned(&g)?;
                     geometry_triangles += u64::from(g.declared.triangles);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
                     named.geometry.push(id);
                     geometry.push(GeometrySurface {
-                        geometry: g.clone(),
+                        geometry: g,
                         surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
                         world_from_mesh: Some(model.world_from_mesh),
                         texture,
@@ -2005,7 +2024,7 @@ impl Snapshot {
                     }
                     named.geometry.push(id);
                     geometry.push(GeometrySurface {
-                        geometry: g.clone(),
+                        geometry: g,
                         surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
                         world_from_mesh: Some(model.world_from_mesh),
                         texture,
@@ -2014,6 +2033,11 @@ impl Snapshot {
                         stage: None,
                         finish,
                     });
+                    continue;
+                }
+                Node::Targets(_) => continue,
+                Node::Morph(morph) => {
+                    morphed(nodes, morph)?;
                     continue;
                 }
                 Node::Pose(pose) => {
@@ -2042,7 +2066,7 @@ impl Snapshot {
                         return Err("invalid");
                     }
                     let (g, base, texture, finish) = drawn(batch.declared.geometry, batch.declared.material)?;
-                    unskinned(g)?;
+                    unskinned(&g)?;
                     geometry_triangles +=
                         u64::from(g.declared.triangles) * u64::from(batch.declared.rows);
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
@@ -2310,6 +2334,8 @@ enum Node {
     Model(ModelParams),
     Batch(Arc<Batch>),
     Pose(Arc<Pose>),
+    Targets(Arc<Targets>),
+    Morph(Arc<Morph>),
     Skinned(SkinnedParams),
     Emitter(EmitterParams),
     Stage(Arc<Stage>),
@@ -2326,6 +2352,8 @@ impl Node {
             Self::Stage(stage) => stage.charge(),
             Self::Batch(b) => b.charge().unwrap_or(usize::MAX),
             Self::Pose(p) => p.charge().unwrap_or(usize::MAX),
+            Self::Targets(t) => t.charge(),
+            Self::Morph(m) => m.charge(),
             // What a renderer holds for its particles: a row each.
             Self::Emitter(e) => 128usize.saturating_add((e.ceiling as usize).saturating_mul(BATCH_ROW_BYTES)),
             _ => 128,
@@ -2424,6 +2452,7 @@ impl Node {
                 }
                 Self::Pose(Arc::new(Pose { declared, joints: Vec::new() }))
             }
+            MORPH => Self::Morph(Arc::new(Morph::declare(decode_exact(&p.params)?)?)),
             BATCH => {
                 let declared: BatchParams = decode_exact(&p.params)?;
                 if !(1..=MAX_BATCH_ROWS).contains(&declared.rows) {
@@ -2494,6 +2523,8 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             Node::Model(m) => (MODEL, fresco_protocol::encode(m)),
             Node::Batch(b) => (BATCH, fresco_protocol::encode(&b.declared)),
             Node::Pose(p) => (POSE, fresco_protocol::encode(&p.declared)),
+            Node::Targets(t) => (TARGETS_ASSET, fresco_protocol::encode(&TargetsAssetParams { hash: t.asset })),
+            Node::Morph(m) => (MORPH, fresco_protocol::encode(&m.declared)),
             Node::Skinned(m) => (SKINNED, fresco_protocol::encode(m)),
             Node::Emitter(e) => (EMITTER, fresco_protocol::encode(e)),
         };
@@ -2520,6 +2551,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
                 (STREAM_SKIN, g.skin.iter().flatten().copied().collect()),
             ],
             Node::Pose(p) => vec![(STREAM_ROWS, p.to_wire())],
+            Node::Morph(m) => vec![(STREAM_ROWS, m.to_wire())],
             Node::Batch(b) => vec![(STREAM_ROWS, b.rows.iter().flat_map(BatchRow::to_wire).collect())],
             _ => Vec::new(),
         };
@@ -2547,6 +2579,28 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
 }
 
 type Nodes = BTreeMap<u32, Node>;
+
+/// What a scene is charged: each node, and for each morph the mesh its
+/// weights make, which is as large as the geometry it names.
+fn charged(nodes: &Nodes) -> usize {
+    let made = |node: &Node| match node {
+        Node::Morph(m) => match nodes.get(&m.declared.geometry) {
+            Some(Node::Geometry(g)) => g.charge().unwrap_or(usize::MAX),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    nodes.values().fold(0, |sum: usize, node| sum.saturating_add(node.charge()).saturating_add(made(node)))
+}
+
+/// The mesh a morph of the scene makes. What it names has to be there and
+/// fit, whether or not anything draws it.
+fn morphed(nodes: &Nodes, morph: &Morph) -> Result<Arc<Geometry>, &'static str> {
+    match (nodes.get(&morph.declared.geometry), nodes.get(&morph.declared.targets)) {
+        (Some(Node::Geometry(g)), Some(Node::Targets(t))) if g.complete() => morph.mesh(g, t),
+        _ => Err("invalid"),
+    }
+}
 
 pub struct Session {
     grant: usize,
@@ -2597,7 +2651,7 @@ impl Session {
     }
 
     pub fn used(&self) -> usize {
-        self.active.values().map(Node::charge).sum()
+        charged(&self.active)
     }
 
     pub fn invalidate(&mut self) {
@@ -2636,6 +2690,8 @@ impl Session {
                 Node::Geometry(self.asset(&p.params)?)
             } else if p.op_id == TEXTURE_ASSET {
                 Node::Texture(self.texture(&p.params)?)
+            } else if p.op_id == TARGETS_ASSET {
+                Node::Targets(self.targets(&p.params)?)
             } else if p.op_id == STAGE_ASSET {
                 Node::Stage(self.surface_stage(&p.params)?)
             } else {
@@ -2705,6 +2761,27 @@ impl Session {
         Ok(Arc::new(Texture::from_cooked(&assets.load(&hash, limit)?, hash)?))
     }
 
+    /// The targets named by a [`TARGETS_ASSET`] record, shared, read and
+    /// checked as a geometry asset is.
+    fn targets(&self, params: &[u8]) -> Result<Arc<Targets>, &'static str> {
+        let TargetsAssetParams { hash } = decode_exact(params)?;
+        let held = self
+            .edits
+            .values()
+            .filter_map(Option::as_ref)
+            .chain(self.active.values())
+            .find_map(|node| match node {
+                Node::Targets(t) if t.asset == hash => Some(t.clone()),
+                _ => None,
+            });
+        if let Some(targets) = held {
+            return Ok(targets);
+        }
+        let assets = self.assets.as_ref().ok_or("unavailable")?;
+        let limit = u64::try_from(self.grant.saturating_add(COOKED_TARGETS_HEADER)).map_err(|_| "capacity")?;
+        Ok(Arc::new(Targets::from_cooked(&assets.load(&hash, limit)?, hash)?))
+    }
+
     /// The stage named by a [`STAGE_ASSET`] record, shared, read as a
     /// texture asset is and admitted by [`admit_stage`].
     fn surface_stage(&self, params: &[u8]) -> Result<Arc<Stage>, &'static str> {
@@ -2748,6 +2825,7 @@ impl Session {
                 Some(Some(Node::Geometry(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
                 Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
                 Some(Some(Node::Pose(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
+                Some(Some(Node::Morph(staged))) => Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes),
                 _ => Err("invalid"),
             }
         })();
@@ -2757,8 +2835,8 @@ impl Session {
         result
     }
 
-    /// One [`ROWS`] record: replace rows a batch already has, or joints a
-    /// pose already has, staged in this transaction or committed. The
+    /// One [`ROWS`] record: replace rows a batch already has, joints a
+    /// pose already has or weights a morph already has, staged in this transaction or committed. The
     /// committed one is untouched until the commit; its copy is staged and
     /// charged like any edit.
     pub fn rows(&mut self, payload: &[u8]) -> Result<(), &'static str> {
@@ -2775,6 +2853,7 @@ impl Session {
                 let copy = match self.active.get(&id) {
                     Some(Node::Batch(held)) => Node::Batch(Arc::new(Batch::clone(held))),
                     Some(Node::Pose(held)) => Node::Pose(Arc::new(Pose::clone(held))),
+                    Some(Node::Morph(held)) => Node::Morph(Arc::new(held.edited())),
                     _ => return Err("invalid"),
                 };
                 self.stage(id, Some(copy))?;
@@ -2782,6 +2861,7 @@ impl Session {
             match self.edits.get_mut(&id) {
                 Some(Some(Node::Batch(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
                 Some(Some(Node::Pose(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
+                Some(Some(Node::Morph(staged))) => Arc::get_mut(staged).ok_or("invalid")?.write(first, bytes),
                 _ => Err("invalid"),
             }
         })();
@@ -2915,7 +2995,7 @@ impl Session {
             }
         }
         if candidate.len() > 260
-            || candidate.values().map(Node::charge).sum::<usize>() > self.grant
+            || charged(&candidate) > self.grant
         {
             return Err("capacity");
         }
@@ -4633,6 +4713,252 @@ mod geometry_tests {
             assert_eq!(s.commit(1, |_, _, _, _| panic!("drawn")).map(|_| ()), Err("invalid"));
             s.commit(1, |_, _, _, _| Ok(())).unwrap();
         }
+    }
+
+    /// Targets of the quad: the first carries all of it two along x and
+    /// leans its normals; the second lifts its first corner.
+    fn quad_targets() -> Vec<Target> {
+        vec![
+            Target { vertices: vec![0, 1, 2, 3], positions: vec![[2., 0., 0.]; 4], normals: vec![[0.5, 0., 0.]; 4] },
+            Target { vertices: vec![0], positions: vec![[0., 0.25, 1.]], normals: vec![[0., 1., -1.]] },
+        ]
+    }
+
+    fn weigh(s: &mut Session, first: u32, weights: &[f32]) -> Result<(), &'static str> {
+        s.rows(&[&9u32.to_le_bytes()[..], &first.to_le_bytes(), &le(weights)].concat())
+    }
+
+    #[test]
+    fn a_morph_is_its_mesh_with_each_target_added_at_its_weight() {
+        let store = Store::new("morph");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let quad = store.put(&cook_geometry(&quad_positions(), &triangles, Some(&[[0., 0., 1.]; 4]), None).unwrap());
+        let targets = store.put(&cook_targets(4, &quad_targets(), true).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights: 2 }).unwrap();
+        data(&mut s, 9, STREAM_ROWS, &le(&[0.0, 0.0])).unwrap();
+        // One is drawn from the morph, one from the geometry itself.
+        set(&mut s, 4, MODEL, ModelParams { geometry: 9, material: 3, world_from_mesh: place }).unwrap();
+        let away = [[1., 0., 0., 50.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        set(&mut s, 5, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: away }).unwrap();
+        let (left, right) = (32 * 64 + 16, 32 * 64 + 48);
+        let mut version = 0;
+        let mut look = |s: &mut Session| {
+            let mut out = None;
+            s.commit(version, |_, snapshot, graph, _| {
+                let seen = render::primary_at(snapshot, 64, 64).unwrap();
+                let [morphed, bare] = [0, 1].map(|i| snapshot.geometry[i].geometry.clone());
+                assert_eq!((&bare.positions, &bare.normals), (&quad_positions(), &vec![[0., 0., 1.]; 4]));
+                // Its meshes go by their names and its weights in 8 bytes.
+                assert!(graph.len() < 700, "{}", graph.len());
+                out = Some((morphed, bare, seen[left].is_some(), seen[right].is_some()));
+                Ok(())
+            })
+            .unwrap();
+            version += 1;
+            out.unwrap()
+        };
+        // Every weight at zero is the geometry itself.
+        let (morphed, bare, on_left, on_right) = look(&mut s);
+        assert!(Arc::ptr_eq(&morphed, &bare));
+        assert_eq!((on_left, on_right), (true, false));
+        // By hand, at three weights of the first and two of the second:
+        // x + 2a, and for the first corner y + b/4 and z + b; the normal
+        // (a/2, 0, 1), and for the first corner (a/2, b, 1 - b).
+        for (a, b, lies) in [(1.0f32, 0.0f32, (false, true)), (0.5, 0.0, (false, false)), (-0.25, 0.5, (true, false))] {
+            weigh(&mut s, 0, &[a, b]).unwrap();
+            let (morphed, _, on_left, on_right) = look(&mut s);
+            for (i, [x, y, z]) in quad_positions().into_iter().enumerate() {
+                let b = if i == 0 { b } else { 0.0 };
+                assert_eq!(morphed.positions[i], [x + 2.0 * a, y + b * 0.25, z + b], "{a} {b} {i}");
+                assert_eq!(morphed.normals[i], [a * 0.5, b, 1.0 - b], "{a} {b} {i}");
+            }
+            assert_eq!(morphed.triangles, triangles);
+            // Halfway it covers [-1, 1], neither place looked at.
+            if a != 0.5 {
+                assert_eq!((on_left, on_right), lies, "{a}");
+            }
+            // The same weights are the same mesh, whatever else moves; new
+            // ones, though equal, may be another.
+            set(&mut s, 5, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: away }).unwrap();
+            assert!(Arc::ptr_eq(&look(&mut s).0, &morphed));
+        }
+        // One weight alone; the other stays.
+        weigh(&mut s, 1, &[0.0]).unwrap();
+        assert_eq!(look(&mut s).0.positions[0], [-2.5, -2., 0.]);
+        // The mesh under it is replaced, and the morph with it.
+        let small: Vec<[f32; 3]> = quad_positions().iter().map(|p| p.map(|x| x * 0.5)).collect();
+        let small = store.put(&cook_geometry(&small, &triangles, Some(&[[0., 0., 1.]; 4]), None).unwrap());
+        set(&mut s, 6, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 5, MODEL, ModelParams { geometry: 6, material: 3, world_from_mesh: away }).unwrap();
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: small }).unwrap();
+        assert_eq!(look(&mut s).0.positions[0], [-1.5, -1., 0.]);
+        // A weight sent and taken back before a commit leaves the scene.
+        weigh(&mut s, 0, &[1.0]).unwrap();
+        s.rollback();
+        set(&mut s, 5, MODEL, ModelParams { geometry: 6, material: 3, world_from_mesh: away }).unwrap();
+        assert_eq!(look(&mut s).0.positions[0], [-1.5, -1., 0.]);
+    }
+
+    #[test]
+    fn a_pose_moves_what_a_morph_makes() {
+        let store = Store::new("morph-skin");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let skin = [[0, 1, 0, 0, 0, 255, 0, 0]; 4];
+        let quad = store.put(&cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&skin)).unwrap());
+        let up = Target { vertices: vec![1, 3], positions: vec![[0., 1., 0.]; 2], normals: vec![] };
+        let targets = store.put(&cook_targets(4, &[up], false).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 4, POSE, PoseParams { joints: 2 }).unwrap();
+        data(&mut s, 4, STREAM_ROWS, &joints(2.0)).unwrap();
+        set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights: 1 }).unwrap();
+        data(&mut s, 9, STREAM_ROWS, &le(&[0.5])).unwrap();
+        set(&mut s, 5, SKINNED, SkinnedParams { geometry: 9, material: 3, pose: 4, world_from_mesh: place }).unwrap();
+        s.commit(0, |_, snapshot, _, _| {
+            let placed = &snapshot.geometry[0];
+            let pose = &placed.pose.as_ref().unwrap().1.joints;
+            for (i, [x, y, z]) in quad_positions().into_iter().enumerate() {
+                let y = if i % 2 == 1 { y + 0.5 } else { y };
+                assert_eq!(placed.geometry.posed(i, pose), Some([x + 2.0, y, z]), "{i}");
+            }
+            Ok(())
+        })
+        .unwrap();
+        // A mesh with a skin is no more a plain model for being morphed.
+        set(&mut s, 6, MODEL, ModelParams { geometry: 9, material: 3, world_from_mesh: place }).unwrap();
+        assert_eq!(s.commit(1, |_, _, _, _| Ok(())), Err("invalid"));
+    }
+
+    #[test]
+    fn morphs_and_targets_are_refused_where_they_do_not_fit() {
+        let good = cook_targets(4, &quad_targets(), true).unwrap();
+        assert_eq!(Targets::from_cooked(&good, [7; 32]).unwrap().targets, quad_targets());
+        // Every shorter file, one with a byte over, and one word at a time
+        // set to what it may not be.
+        for n in 0..good.len() {
+            assert!(Targets::from_cooked(&good[..n], [0; 32]).is_err(), "{n} bytes");
+        }
+        assert!(Targets::from_cooked(&[&good[..], &[0]].concat(), [0; 32]).is_err());
+        let nan = f32::NAN.to_bits();
+        for (what, at, word) in [
+            ("format", 8, 2),
+            ("vertices", 12, 2),
+            ("fewer vertices than a target names", 12, 3),
+            ("no targets", 16, 0),
+            ("too many targets", 16, MAX_TARGETS + 1),
+            ("streams", 20, u32::from(HAS_UVS)),
+            ("more changes than bytes", 24, u32::MAX),
+            ("a vertex twice", 32, 0),
+            ("a vertex out of the mesh", 40, 4),
+            ("a change that is no number", 44, nan),
+            ("a change too far", 44, 1.1e6f32.to_bits()),
+            ("a normal too long", 92, 1.1e3f32.to_bits()),
+        ] {
+            let mut bad = good.clone();
+            bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(Targets::from_cooked(&bad, [0; 32]).is_err(), "{what}");
+        }
+        assert!(cook_targets(4, &[], false).is_err());
+        assert!(cook_targets(4, &quad_targets(), false).is_err());
+
+        let store = Store::new("morph-refused");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let bare = store.put(&cook_geometry(&quad_positions(), &triangles, None, None).unwrap());
+        let quad = store.put(&cook_geometry(&quad_positions(), &triangles, Some(&[[0., 0., 1.]; 4]), None).unwrap());
+        let targets = store.put(&good);
+        let fewer = Target { vertices: vec![0], positions: vec![[1.; 3]], normals: vec![] };
+        let fewer = store.put(&cook_targets(3, &[fewer.clone(), fewer], false).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let scene = |grant: usize, geometry: [u8; 32], targets: [u8; 32], weights: u32, sent: &[f32]| {
+            let mut s = Session::new(grant).unwrap();
+            s.set_assets(store.open());
+            view(&mut s);
+            set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: geometry }).unwrap();
+            set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+            set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+            set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights }).unwrap();
+            data(&mut s, 9, STREAM_ROWS, &le(sent)).unwrap();
+            set(&mut s, 4, MODEL, ModelParams { geometry: 9, material: 3, world_from_mesh: place }).unwrap();
+            s
+        };
+        let refused = |mut s: Session, what: &str| {
+            assert_eq!(s.commit(0, |_, _, _, _| panic!("{what} was drawn")), Err("invalid"), "{what}");
+        };
+        refused(scene(65_536, quad, targets, 2, &[1.0]), "a weight short");
+        refused(scene(65_536, quad, targets, 1, &[1.0]), "fewer weights than targets");
+        refused(scene(65_536, quad, targets, 3, &[1.0; 3]), "more weights than targets");
+        refused(scene(65_536, bare, targets, 2, &[1.0; 2]), "normals changed of a mesh without them");
+        refused(scene(65_536, quad, fewer, 2, &[1.0; 2]), "targets of a smaller mesh");
+        // Not drawn is refused too, and so are the wrong kinds of node.
+        for (geometry, by) in [(2, 2), (1, 1), (9, 2), (77, 2), (1, 77)] {
+            let mut s = scene(65_536, quad, targets, 2, &[1.0; 2]);
+            s.clear(4).unwrap();
+            set(&mut s, 9, MORPH, MorphParams { geometry, targets: by, weights: 2 }).unwrap();
+            data(&mut s, 9, STREAM_ROWS, &le(&[1.0; 2])).unwrap();
+            refused(s, "a morph of the wrong nodes");
+        }
+        // A surface draws no morph.
+        let mut s = scene(65_536, quad, targets, 2, &[1.0; 2]);
+        set(&mut s, 5, SURFACE, PhysicalSurfaceParams { mesh: 9, reflectance: [0.5; 3] }).unwrap();
+        refused(s, "a surface of a morph");
+        for weights in [0, MAX_TARGETS + 1] {
+            let mut s = Session::new(65_536).unwrap();
+            assert_eq!(set(&mut s, 9, MORPH, MorphParams { geometry: 1, targets: 2, weights }), Err("invalid"));
+        }
+        // Weights out of range, past the end, or in part.
+        let mut s = scene(65_536, quad, targets, 2, &[1.0; 2]);
+        s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        for (first, weights) in [(0, &[f32::NAN][..]), (0, &[16.1]), (0, &[-16.1]), (1, &[1.0; 2]), (u32::MAX, &[1.0]), (0, &[])] {
+            assert_eq!(weigh(&mut s, first, weights), Err("invalid"), "{first} {weights:?}");
+            s.rollback();
+        }
+        weigh(&mut s, 0, &[16.0, -16.0]).unwrap();
+        s.commit(1, |_, _, _, _| Ok(())).unwrap();
+
+        // The mesh it makes is charged: a grant that holds all but one byte
+        // of it refuses the commit.
+        let all = s.used();
+        let quad_bytes = 128 + 4 * 24 + 2 * 12;
+        assert_eq!(all, 2 * quad_bytes + (128 + 256 + 5 * 28) + (128 + 8) + 4 * 128);
+        scene(all, quad, targets, 2, &[1.0; 2]).commit(0, |_, _, _, _| Ok(())).unwrap();
+        let mut s = scene(all - 1, quad, targets, 2, &[1.0; 2]);
+        assert_eq!(s.commit(0, |_, _, _, _| Ok(())), Err("capacity"));
+    }
+
+    #[test]
+    fn a_scene_adds_up_no_more_changes_than_its_bound() {
+        // Sixteen times 2^18 changes are the bound; one morph more passes it.
+        let vertices = 1u32 << 11;
+        let positions = vec![[0.; 3]; vertices as usize];
+        let store = Store::new("morph-bound");
+        let geometry = store.put(&cook_geometry(&positions, &[[0, 1, 2]], None, None).unwrap());
+        let every = Target { vertices: (0..vertices).collect(), positions: vec![[0.; 3]; vertices as usize], normals: vec![] };
+        let targets = store.put(&cook_targets(vertices, &vec![every; 128], false).unwrap());
+        let mut s = Session::new(64 << 20).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: geometry }).unwrap();
+        set(&mut s, 2, TARGETS_ASSET, TargetsAssetParams { hash: targets }).unwrap();
+        let add = |s: &mut Session, id: u32| {
+            set(s, id, MORPH, MorphParams { geometry: 1, targets: 2, weights: 128 }).unwrap();
+            data(s, id, STREAM_ROWS, &le(&[0.0; 128])).unwrap();
+        };
+        (10..26).for_each(|id| add(&mut s, id));
+        s.commit(0, |_, _, _, _| Ok(())).unwrap();
+        add(&mut s, 26);
+        assert_eq!(s.commit(1, |_, _, _, _| Ok(())), Err("capacity"));
     }
 
     #[test]

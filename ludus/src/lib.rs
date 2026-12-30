@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
-//!               Simulate::Animate   clips move on, and pose their rigs
+//!               Simulate::Animate   clips move on, and pose their rigs and morphs
 //!               Simulate::Physics   one physics step
 //!               Simulate::Settle    bodies' poses written to their Transforms
 //! PostUpdate    Draw                changed Transforms, Rigs and View to scene edits, one commit
@@ -24,6 +24,7 @@ pub mod save;
 pub mod sound;
 pub mod system;
 mod level;
+mod morph;
 mod physics;
 mod values;
 
@@ -46,13 +47,14 @@ pub use bevy_math;
 pub const MAX_PICKS: u32 = 16;
 /// One thing the player did over the scene.
 pub use ludus_scene::Input as Heard;
+pub use morph::{Morph, MorphAnimator};
 pub use physics::{Body, Physics};
 pub use values::Values;
 
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Physics, Rig, Row, Simulate, Spray, Values, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Morph, MorphAnimator, Physics, Rig, Row, Simulate, Spray, Values, View};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -413,6 +415,8 @@ pub struct Link {
     pub rows: u64,
     /// Joints sent, in all.
     pub joints: u64,
+    /// Weights of morph targets sent, in all.
+    pub weights: u64,
     /// Emitters sent again, in all.
     pub sprays: u64,
     /// Looks whose numbers were sent again, in all.
@@ -455,6 +459,7 @@ fn draw(
     mut rigs: Query<(&mut Rig, &Transform), Or<(Changed<Transform>, Changed<Rig>)>>,
     mut sprays: Query<(&mut Spray, &Transform), Or<(Changed<Transform>, Changed<Spray>)>>,
     mut looks: Query<&mut Look, Changed<Look>>,
+    mut morphs: Query<&mut Morph, Changed<Morph>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -550,6 +555,23 @@ fn draw(
                 spray.sent = now;
             }
         }
+        // The weights that are not the worker's; each run of neighbours
+        // goes as one edit.
+        for mut morph in &mut morphs {
+            let now = morph.now();
+            if now == morph.sent {
+                continue;
+            }
+            let differ: Vec<u32> =
+                (0u32..).zip(now.iter().zip(&morph.sent)).filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+            for run in differ.chunk_by(|a, b| a + 1 == *b) {
+                let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+                link.scene.set_weights(morph.morph, run[0], &now[first..=last])?;
+                link.weights += run.len() as u64;
+                rows_sent = true;
+            }
+            morph.sent = now;
+        }
         // A look whose numbers are not the worker's: the numbers alone.
         // Compared by their bits, so that numbers that are none go, and
         // are refused by the worker, once.
@@ -618,7 +640,7 @@ impl Game {
         }
         app.init_resource::<Input>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
-        app.add_systems(FixedUpdate, anim::animate.in_set(Simulate::Animate));
+        app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
         app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
@@ -633,6 +655,7 @@ impl Game {
             staged: false,
             rows: 0,
             joints: 0,
+            weights: 0,
             sprays: 0,
             looks: 0,
             stages: HashMap::new(),
@@ -904,7 +927,8 @@ impl Game {
     /// A second of a drawn entity, or of one a rig poses, at `at`: a new
     /// entity in the picture with the same mesh, material and pose, whether
     /// or not the first is in it, and without a name or a body. A rig's
-    /// second has a pose of its own. The next frame commits it.
+    /// second has a pose of its own, and a morph's has its weights. The
+    /// next frame commits it.
     pub fn twin(&mut self, like: Entity, at: Transform) -> Result<Entity, ludus_scene::Error> {
         let world = self.app.world_mut();
         let away = world.get::<Away>(like);
@@ -917,16 +941,22 @@ impl Game {
             _ => None,
         });
         let (rig, look, sent) = (rig.cloned(), world.get::<Look>(like).copied(), placement(&at));
+        let mut morph = world.get::<Morph>(like).cloned();
         let mut link = world.resource_mut::<Link>();
+        if let Some(morph) = &mut morph {
+            morph.morph = link.scene.morph(morph.morph.base(), morph.morph.targets(), &morph.sent)?;
+        }
+        // What it draws: the mesh the first draws, or its own morph's.
+        let drawn = |held| morph.as_ref().map_or(held, |morph: &Morph| morph.morph.geometry());
         let entity = match (model, rig) {
             (Some(model), _) => {
-                let model = link.scene.model(model.geometry(), model.material(), sent)?;
+                let model = link.scene.model(drawn(model.geometry()), model.material(), sent)?;
                 link.staged = true;
                 world.spawn((at, Drawn { model, sent })).id()
             }
             (_, Some(mut rig)) => {
                 rig.pose = link.scene.pose(&rig.sent)?;
-                rig.model = link.scene.skinned(rig.model.geometry(), rig.model.material(), rig.pose, sent)?;
+                rig.model = link.scene.skinned(drawn(rig.model.geometry()), rig.model.material(), rig.pose, sent)?;
                 rig.placed = sent;
                 link.staged = true;
                 world.spawn((at, rig)).id()
@@ -935,6 +965,9 @@ impl Game {
         };
         if let Some(look) = look {
             world.entity_mut(entity).insert(look);
+        }
+        if let Some(morph) = morph {
+            world.entity_mut(entity).insert(morph);
         }
         Ok(entity)
     }

@@ -399,7 +399,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M4 | A first small playable game on the R9700 through our driver | Frame-time percentiles from at least three runs; Game Mode on; no GPU handle in the game jail |
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
 | M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
-| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
+| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls (design §9.43) | One fixture each; the yard's figure places its feet on the ramp |
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
@@ -4078,6 +4078,60 @@ the pictures' verdicts; the script outside still expected 48 and is put right.)
 until the next cook. Placing a new piece from art not yet in the level is typed in
 the text, and drawn after a cook. One thing is chosen at a time. Setting down
 can miss a gap narrower than a grid cell.
+
+### 9.43 M5.2: characters, second pass (design)
+
+Shankar's pick, 2026-12-30. Three steps, in this order, each with a fixture worked by
+hand. None of them needs a new shader, a new device call or a change to a backend: a
+morph is worked out on the worker's CPU before the mesh is uploaded, and the other two
+are the game's own work on the joints it already sends (§9.17).
+
+1. **Morph targets** (§9.44): a face that smiles, a chest that breathes.
+2. **Inverse kinematics** (§9.45): a limb of two bones put where it should end, and feet
+   placed on the ground they stand on.
+3. **Ragdolls** (§9.46): a rig handed to the physics, and taken back.
+
+The alternative for morphs, adding targets up in a vertex shader, was not taken: it needs
+a storage buffer of deltas read by vertex number on every backend, and the iGPU's
+compiler is the one part of the road that keeps refusing things. The CPU's cost is one pass
+over the vertices a target moves, only in frames where a weight changed.
+
+### 9.44 M5.2, step 1: morph targets (as built)
+
+**The rule.** Each position is the mesh's plus, over the targets in their order, the
+weight times the target's change; each normal likewise. A position's part stays within a
+million metres and a normal's within 1,000. A pose moves the result, as it would the mesh.
+
+**In the scene.** Two records. `TARGETS_ASSET` (0x101c) names a blob of the title's store
+(`LUDUSMOR`): for each target the vertices it moves, rising, their changes and, if the
+mesh has normals, the normals' changes. `MORPH` (0x101d) names a geometry, its targets and how
+many weights follow; the weights come and are replaced as a pose's joints are (`DATA`,
+`ROWS`). A model, a skinned model or a batch names the morph where it would name the
+geometry. 128 targets a mesh, weights up to 16 either way, and 4,194,304 changed vertices
+over all morphs of a scene, counted before the first is added up. The mesh a morph makes is
+charged to the scene's grant beside the mesh it is made from.
+
+The worker adds the targets up once for each new set of weights and hands the renderer an
+ordinary mesh; with every weight at zero that is the mesh itself. So drawing, shadows, picking and
+bounds needed no change. The renderer sends a changed mesh to the device whole, triangles too.
+
+**Cooked.** glTF's targets with their position and normal; tangents are left out and named.
+Names are the mesh's `extras.targetNames` (Blender writes them). A model starts at its
+node's weights, or else its mesh's. An animation of weights is a clip (track path 3, one number
+a key) for each part of the mesh. Two nodes of one mesh share its targets, so if one animation
+weighs them in two ways the first is kept and the other named. A body's shape is that of the mesh with
+no target added.
+
+**In a game.** A model whose mesh has targets has a `Morph`: `weights`, and `weigh("smile",
+0.7)`. A `MorphAnimator` plays the level's clips on it, with the layers and fades of an
+`Animator`. A frame sends the weights that changed, four bytes each. A weight that is no number
+is drawn as none, one out of range as the nearest in range.
+
+**Checks.** By hand at three weights of one target and two of another, with normals, the mesh replaced
+under the morph, a pose above it (`fresco-3d`). The renderer's picture and shadow after each change against the
+reference and against a renderer that never saw another shape: no pixel differs from
+the second. A morphed and bent arm against the same arm changed by hand: 0 of 57,600 pixels
+differ; with one target left out, 648 and 117. The fixture is `make-face.py`.
 
 ## 10. Where it will not work
 

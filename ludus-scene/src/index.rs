@@ -88,6 +88,15 @@ const FLAG_LIGHTS: u32 = 32;
 /// 3 numbers, u8 how many (2 to 4) and as many f64. Every number is
 /// finite. A reader from before settings refuses the flag.
 const FLAG_SETTINGS: u32 = 64;
+/// After the settings: `u32 morphs` (1 to one a geometry), then each as
+/// `u32 geometry`, its targets' hash and `u32 targets` (1 to
+/// `fresco_3d::MAX_TARGETS`), each target a u8 name length and name; then
+/// `u32 standings`, each as `u32 model` and as many weights f32 as the
+/// morph of the model's geometry has targets; then `u32 clips`, each as u8
+/// name length, name, `u32 morph` and 32-byte hash. A morph names a
+/// geometry no other does, and a standing a model no other does. A reader
+/// from before morphs refuses the flag.
+const FLAG_MORPHS: u32 = 128;
 pub const MAX_SETTINGS: usize = 1024;
 /// The longest text of a setting, in bytes.
 pub const MAX_TEXT: usize = 1024;
@@ -258,6 +267,38 @@ pub struct Sun {
     pub irradiance: [f32; 3],
 }
 
+/// The targets of a geometry: cooked (`fresco_3d::Targets`) by their hash,
+/// and a name for each, which may be empty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Morph {
+    /// An index into [`Index::geometries`]; no two morphs name the same.
+    pub geometry: u32,
+    pub targets: [u8; 32],
+    pub names: Vec<String>,
+}
+
+/// What the index holds of meshes that change shape. A model whose
+/// geometry has a morph is drawn by its weights.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Morphs {
+    pub morphs: Vec<Morph>,
+    /// The models that start at other weights than zero: an index into
+    /// [`Index::models`], and a weight for each target.
+    pub standing: Vec<(u32, Vec<f32>)>,
+    /// Animations of the weights of one morph.
+    pub clips: Vec<MorphClip>,
+}
+
+/// An animation of a morph's weights: a cooked clip (`crate::clip`) of
+/// `Path::Weight` tracks, one joint for each target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphClip {
+    pub name: String,
+    /// An index into [`Morphs::morphs`].
+    pub morph: u32,
+    pub hash: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Index {
     pub environment: [f32; 3],
@@ -278,6 +319,14 @@ pub struct Index {
     pub lights: Vec<fresco_3d::LightParams>,
     /// What the game's code reads by name, in the order of the names.
     pub settings: Vec<(String, Setting)>,
+    pub morphs: Morphs,
+}
+
+impl Index {
+    /// The morph of a geometry, and its place in [`Morphs::morphs`].
+    pub fn morph_of(&self, geometry: u32) -> Option<(u32, &Morph)> {
+        (0u32..).zip(&self.morphs.morphs).find(|(_, morph)| morph.geometry == geometry)
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -313,6 +362,14 @@ impl<'a> Reader<'a> {
             *slot = self.f32()?;
         }
         Ok(out)
+    }
+    /// Text of at most [`MAX_NAME`] bytes behind a byte of its length.
+    fn name(&mut self, too_long: &'static str, not_text: &'static str) -> Result<String, &'static str> {
+        let len = usize::from(self.u8()?);
+        if len > MAX_NAME {
+            return Err(too_long);
+        }
+        std::str::from_utf8(self.take(len)?).map(str::to_owned).map_err(|_| not_text)
     }
     fn hash(&mut self) -> Result<[u8; 32], &'static str> {
         self.take(32)?.try_into().map_err(|_| "index is cut short")
@@ -351,7 +408,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES | FLAG_ALPHAS | FLAG_LIGHTS | FLAG_SETTINGS) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES | FLAG_ALPHAS | FLAG_LIGHTS | FLAG_SETTINGS | FLAG_MORPHS) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -403,6 +460,7 @@ impl Index {
             finishes: Vec::new(),
             lights: Vec::new(),
             settings: Vec::new(),
+            morphs: Morphs::default(),
         };
         for _ in 0..geometries {
             out.geometries.push(r.hash()?);
@@ -677,6 +735,55 @@ impl Index {
                 out.settings.push((name.to_owned(), value));
             }
         }
+        if flags & FLAG_MORPHS != 0 {
+            let morphs = r.u32()?;
+            if morphs == 0 || morphs > geometries {
+                return Err("index holds morphs for geometries it lacks");
+            }
+            let mut named = std::collections::HashSet::new();
+            for _ in 0..morphs {
+                let (geometry, targets, count) = (r.u32()?, r.hash()?, r.u32()?);
+                if geometry >= geometries || !named.insert(geometry) {
+                    return Err("a morph names a geometry the index lacks, or one that has a morph");
+                }
+                if !(1..=fresco_3d::MAX_TARGETS).contains(&count) {
+                    return Err("a morph holds from 1 to 128 targets");
+                }
+                let names = (0..count)
+                    .map(|_| r.name("target name is too long", "target name is not text"))
+                    .collect::<Result<_, _>>()?;
+                out.morphs.morphs.push(Morph { geometry, targets, names });
+            }
+            // How many targets each geometry with a morph has.
+            let targets: std::collections::HashMap<u32, usize> =
+                out.morphs.morphs.iter().map(|morph| (morph.geometry, morph.names.len())).collect();
+            let standings = r.u32()?;
+            if standings > models {
+                return Err("index holds weights for models it lacks");
+            }
+            let mut named = std::collections::HashSet::new();
+            for _ in 0..standings {
+                let model = r.u32()?;
+                let held = usize::try_from(model).ok().and_then(|at| out.models.get(at));
+                let count = held.and_then(|held| targets.get(&held.geometry)).copied();
+                let Some(count) = count.filter(|_| named.insert(model)) else {
+                    return Err("weights name a model without a morph, or one that has weights");
+                };
+                let weights = (0..count).map(|_| r.f32()).collect::<Result<Vec<_>, _>>()?;
+                if weights.iter().any(|weight| weight.abs() > fresco_3d::MAX_WEIGHT) {
+                    return Err("a weight is out of range");
+                }
+                out.morphs.standing.push((model, weights));
+            }
+            for _ in 0..r.count()? {
+                let name = r.name("clip name is too long", "clip name is not text")?;
+                let morph = r.u32()?;
+                if morph >= morphs {
+                    return Err("clip names a morph the index lacks");
+                }
+                out.morphs.clips.push(MorphClip { name, morph, hash: r.hash()? });
+            }
+        }
         if !r.0.is_empty() {
             return Err("index has bytes left over");
         }
@@ -707,7 +814,8 @@ impl Index {
             | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES }
             | if self.finishes.iter().any(Finish::has_alpha) { FLAG_ALPHAS } else { 0 }
             | if self.lights.is_empty() { 0 } else { FLAG_LIGHTS }
-            | if self.settings.is_empty() { 0 } else { FLAG_SETTINGS };
+            | if self.settings.is_empty() { 0 } else { FLAG_SETTINGS }
+            | if self.morphs == Morphs::default() { 0 } else { FLAG_MORPHS };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -860,7 +968,38 @@ impl Index {
                 }
             }
         }
-        Self::decode(&out)?;
+        if flags & FLAG_MORPHS != 0 {
+            let named = |out: &mut Vec<u8>, name: &str| -> Result<(), &'static str> {
+                out.push(u8::try_from(name.len()).map_err(|_| "target name is too long")?);
+                out.extend_from_slice(name.as_bytes());
+                Ok(())
+            };
+            out.extend_from_slice(&count(self.morphs.morphs.len())?.to_le_bytes());
+            for morph in &self.morphs.morphs {
+                out.extend_from_slice(&morph.geometry.to_le_bytes());
+                out.extend_from_slice(&morph.targets);
+                out.extend_from_slice(&count(morph.names.len())?.to_le_bytes());
+                for name in &morph.names {
+                    named(&mut out, name)?;
+                }
+            }
+            out.extend_from_slice(&count(self.morphs.standing.len())?.to_le_bytes());
+            for (model, weights) in &self.morphs.standing {
+                out.extend_from_slice(&model.to_le_bytes());
+                floats(&mut out, weights);
+            }
+            out.extend_from_slice(&count(self.morphs.clips.len())?.to_le_bytes());
+            for clip in &self.morphs.clips {
+                named(&mut out, &clip.name)?;
+                out.extend_from_slice(&clip.morph.to_le_bytes());
+                out.extend_from_slice(&clip.hash);
+            }
+        }
+        // Weights carry no count of their own, so one too many would read
+        // back as something else.
+        if Self::decode(&out)? != *self {
+            return Err("index does not read back as it is");
+        }
         Ok(out)
     }
 }
@@ -891,6 +1030,7 @@ mod tests {
             finishes: Vec::new(),
             lights: Vec::new(),
             settings: Vec::new(),
+            morphs: Morphs::default(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -972,6 +1112,51 @@ mod tests {
             bad[at] = byte;
             assert!(Index::decode(&bad).unwrap_err().contains(says), "{says}");
         }
+    }
+
+    #[test]
+    fn morphs_read_back_as_written_and_none_that_does_not_fit_is_taken() {
+        let mut index = sample();
+        let plain = index.encode().unwrap();
+        index.morphs = Morphs {
+            morphs: vec![Morph { geometry: 1, targets: [7; 32], names: vec!["smile".into(), String::new()] }],
+            standing: vec![(2, vec![0.25, -1.0])],
+            clips: vec![MorphClip { name: "blink".into(), morph: 0, hash: [8; 32] }],
+        };
+        let bytes = index.encode().unwrap();
+        assert_eq!(Index::decode(&bytes).unwrap(), index);
+        assert_eq!(index.morph_of(1), Some((0, &index.morphs.morphs[0])));
+        assert_eq!(index.morph_of(0), None);
+        assert_eq!(bytes.len(), plain.len() + 4 + 40 + 6 + 1 + 4 + 12 + 4 + 6 + 4 + 32);
+        for len in plain.len()..bytes.len() {
+            assert!(Index::decode(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut unflagged = bytes.clone();
+        unflagged[28] &= !128;
+        assert_eq!(Index::decode(&unflagged), Err("index has bytes left over"));
+
+        let refused = |change: &dyn Fn(&mut Index)| {
+            let mut index = index.clone();
+            change(&mut index);
+            index.encode().unwrap_err()
+        };
+        const NAMES: &str = "a morph names a geometry the index lacks, or one that has a morph";
+        assert_eq!(refused(&|i| i.morphs.morphs[0].geometry = 2), NAMES);
+        assert_eq!(refused(&|i| i.morphs.morphs.push(i.morphs.morphs[0].clone())), NAMES);
+        assert_eq!(refused(&|i| i.morphs.morphs.clear()), "index holds morphs for geometries it lacks");
+        assert_eq!(refused(&|i| i.morphs.morphs[0].names.clear()), "a morph holds from 1 to 128 targets");
+        assert_eq!(refused(&|i| i.morphs.morphs[0].names = vec![String::new(); 129]), "a morph holds from 1 to 128 targets");
+        assert_eq!(refused(&|i| i.morphs.morphs[0].names[0] = "n".repeat(65)), "target name is too long");
+        const WEIGHTS: &str = "weights name a model without a morph, or one that has weights";
+        assert_eq!(refused(&|i| i.morphs.standing[0].0 = 0), WEIGHTS);
+        assert_eq!(refused(&|i| i.morphs.standing[0].0 = 3), WEIGHTS);
+        assert_eq!(refused(&|i| i.morphs.standing.push(i.morphs.standing[0].clone())), WEIGHTS);
+        assert_eq!(refused(&|i| i.morphs.standing[0].1[0] = 16.5), "a weight is out of range");
+        assert_eq!(refused(&|i| i.morphs.standing[0].1[0] = f32::NAN), "index holds a number out of range");
+        refused(&|i| i.morphs.standing[0].1.push(0.0));
+        refused(&|i| i.morphs.standing[0].1.truncate(1));
+        assert_eq!(refused(&|i| i.morphs.clips[0].morph = 1), "clip names a morph the index lacks");
+        assert_eq!(refused(&|i| i.morphs.clips[0].name = "n".repeat(65)), "clip name is too long");
     }
 
     fn skinned() -> Index {

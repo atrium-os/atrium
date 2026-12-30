@@ -700,6 +700,157 @@ fn animations_cook_to_clips_keyed_for_the_cooked_joints() {
     assert!(bare.clips.is_empty() && bare.skins.is_empty());
 }
 
+fn face(dir: &Path) -> PathBuf {
+    let script = format!("{}/fixtures/make-face.py", env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new("python3").arg(script).arg(dir).status().expect("python3");
+    assert!(status.success());
+    dir.join("face.gltf")
+}
+
+#[test]
+fn morph_targets_cook_to_the_vertices_they_move_with_names_weights_and_clips() {
+    use fresco_3d::Targets;
+    use ludus_scene::clip::{Clip, Mode, Path as Moves};
+    let dir = Dir::new("face");
+    let source = face(&dir.0);
+    let report = cook(&source, &dir.0.join("out"), &Options::default()).unwrap();
+    assert_eq!(report.notes, ["swell: cubic-spline keys are resampled 60 times a second, as straight runs"]);
+    let index = &report.index;
+    let blob = |hash: &[u8; 32]| {
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let blob = std::fs::read(dir.0.join("out/assets").join(name)).unwrap();
+        assert_eq!(aqueduct::cas::hash(&blob), *hash);
+        blob
+    };
+    // Three nodes draw one mesh of two parts, each with its own targets.
+    assert_eq!((index.geometries.len(), index.models.len()), (2, 6));
+    let morphs = &index.morphs.morphs;
+    assert_eq!(morphs.iter().map(|m| (m.geometry, m.names.join(" "))).collect::<Vec<_>>(), [
+        (0, "smile puff".to_owned()),
+        (1, "smile puff".to_owned())
+    ]);
+    // The mesh's weights where a node has none of its own.
+    let standing: Vec<_> = index.morphs.standing.iter().map(|(at, w)| (index.models[*at as usize].name.as_str(), w.as_slice())).collect();
+    let (rest, own) = (&[0.0, 0.25][..], &[1.0, 0.0][..]);
+    assert_eq!(standing, [("calm", rest), ("calm", rest), ("merry", own), ("merry", own), ("talker", rest), ("talker", rest)]);
+
+    let skin = Targets::from_cooked(&blob(&morphs[0].targets), morphs[0].targets).unwrap();
+    assert_eq!((skin.vertices, skin.normals, skin.targets.len()), (21 * 21, true, 2));
+    // The smile moves the six rows below -0.2 but for the middle column.
+    let smile = &skin.targets[0];
+    assert_eq!(smile.vertices.len(), 6 * 20);
+    assert!(smile.vertices.iter().all(|v| v / 21 < 6 && v % 21 != 10));
+    assert!(close(&smile.positions[0], &[0.0, 0.2, 0.0]), "{:?}", smile.positions[0]);
+    assert!(smile.normals.iter().all(|n| *n == [0.0; 3]));
+    // The puff moves all but the edge, by 0.3 in the middle; the edge's
+    // normals lean though it stays, but for its corners.
+    let puff = &skin.targets[1];
+    assert_eq!(puff.vertices.len(), 21 * 21 - 4);
+    let at = |x: u32, y: u32| puff.vertices.iter().position(|v| *v == y * 21 + x).unwrap();
+    assert!(close(&puff.positions[at(10, 10)], &[0.0, 0.0, 0.3]));
+    assert!(close(&puff.positions[at(0, 10)], &[0.0; 3]) && close(&puff.normals[at(0, 10)], &[-1.2, 0.0, 0.0]));
+    // x = 0.25, y = 0: 0.3 (1 - 1/4), and 2.4 x 0.25.
+    assert!(close(&puff.positions[at(15, 10)], &[0.0, 0.0, 0.225]) && close(&puff.normals[at(15, 10)], &[0.6, 0.0, 0.0]));
+
+    let plate = Targets::from_cooked(&blob(&morphs[1].targets), morphs[1].targets).unwrap();
+    assert_eq!((plate.vertices, plate.normals), (4, false));
+    assert_eq!((plate.targets[0].vertices.len(), plate.targets[1].vertices.as_slice()), (0, &[2, 3][..]));
+
+    // Each part has its clip of the two animations: the same bytes.
+    let clips: Vec<_> = index.morphs.clips.iter().map(|c| (c.name.as_str(), c.morph)).collect();
+    assert_eq!(clips, [("talk", 0), ("talk", 1), ("swell", 0), ("swell", 1)]);
+    assert_eq!(index.morphs.clips[0].hash, index.morphs.clips[1].hash);
+    let talk = Clip::decode(&blob(&index.morphs.clips[0].hash)).unwrap();
+    assert_eq!((talk.joints, talk.duration, talk.tracks.len()), (2, 2.0, 2));
+    let tracks: Vec<_> = talk.tracks.iter().map(|t| (t.joint, t.path, t.mode, t.values.as_slice())).collect();
+    assert_eq!(tracks, [
+        (0, Moves::Weight, Mode::Linear, &[0.0, 1.0, 0.0][..]),
+        (1, Moves::Weight, Mode::Linear, &[0.25; 3][..])
+    ]);
+    // Level ends: 5/32 of the way at a quarter of the time.
+    let swell = Clip::decode(&blob(&index.morphs.clips[2].hash)).unwrap();
+    assert_eq!((swell.tracks[1].times.len(), swell.tracks[0].at(0.3)[0]), (31, 0.0));
+    assert!((swell.tracks[1].at(0.125)[0] - 5.0 / 32.0).abs() < 5e-3);
+
+    let mut n = 0;
+    let mut attempt = |edit: &dyn Fn(&mut Value)| {
+        n += 1;
+        let at = dir.0.join(n.to_string());
+        std::fs::create_dir(&at).unwrap();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
+        edit(&mut doc);
+        std::fs::write(at.join("face.gltf"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        cook(&at.join("face.gltf"), &at.join("out"), &Options::default()).map_err(|e| e.to_string())
+    };
+    // A mesh whose targets have no names is cooked, and its models without
+    // weights of their own stand at none.
+    let plain = attempt(&|doc| {
+        doc["meshes"][0].as_object_mut().unwrap().remove("extras");
+        doc["meshes"][0].as_object_mut().unwrap().remove("weights");
+    })
+    .unwrap()
+    .index;
+    assert_eq!(plain.morphs.morphs[0].names, ["", ""]);
+    assert_eq!(plain.morphs.standing.len(), 2);
+    // Two parts alike but for their targets stay two geometries.
+    let alike = attempt(&|doc| {
+        let mut twin = doc["meshes"][0]["primitives"][0].clone();
+        twin["targets"].as_array_mut().unwrap().reverse();
+        doc["meshes"][0]["primitives"][1] = twin;
+    })
+    .unwrap()
+    .index;
+    assert_eq!(alike.geometries[0], alike.geometries[1]);
+    assert_ne!(alike.morphs.morphs[0].targets, alike.morphs.morphs[1].targets);
+    // Two nodes of one mesh, animated in two ways, are said to be.
+    let two = attempt(&|doc| {
+        let mut channel = doc["animations"][0]["channels"][0].clone();
+        channel["target"]["node"] = json!(0);
+        channel["sampler"] = json!(1);
+        let input = doc["animations"][0]["samplers"][0]["input"].clone();
+        let mut sampler = doc["animations"][0]["samplers"][0].clone();
+        sampler["input"] = input;
+        sampler["interpolation"] = json!("STEP");
+        doc["animations"][0]["samplers"].as_array_mut().unwrap().push(sampler);
+        doc["animations"][0]["channels"].as_array_mut().unwrap().push(channel);
+    })
+    .unwrap();
+    assert!(two.notes.iter().any(|note| note.contains("talk: it weighs one mesh's targets in two ways")), "{:?}", two.notes);
+    assert_eq!(two.index.morphs.clips.len(), 4);
+    // A mesh without targets is weighed by nothing.
+    let bare = attempt(&|doc| {
+        for part in 0..2 {
+            doc["meshes"][0]["primitives"][part].as_object_mut().unwrap().remove("targets");
+        }
+        doc["meshes"][0].as_object_mut().unwrap().remove("weights");
+        doc["nodes"][1].as_object_mut().unwrap().remove("weights");
+    })
+    .unwrap();
+    assert_eq!(bare.index.morphs, Default::default());
+    assert!(bare.notes[0].contains("talk: it weighs the morph targets of talker, of which none are cooked"), "{:?}", bare.notes);
+
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut Value));
+    let refused: [Edit; 5] = [
+        ("calm: it has 2 morph targets and 3 weights", &|doc| doc["meshes"][0]["weights"] = json!([0, 0, 0])),
+        ("merry: a morph target's weight is at most 16", &|doc| doc["nodes"][1]["weights"] = json!([17, 0])),
+        ("calm: the parts of its mesh have different numbers of morph targets", &|doc| {
+            doc["meshes"][0]["primitives"][1]["targets"].as_array_mut().unwrap().pop();
+        }),
+        ("calm: morph target 0 and its positions differ in length", &|doc| {
+            let other = doc["meshes"][0]["primitives"][1]["targets"][0].clone();
+            doc["meshes"][0]["primitives"][0]["targets"][0] = other;
+        }),
+        ("talk: a channel's keys and values differ in number", &|doc| {
+            let other = doc["animations"][1]["samplers"][0]["input"].clone();
+            doc["animations"][0]["samplers"][0]["input"] = other;
+        }),
+    ];
+    for (says, edit) in refused {
+        let why = attempt(edit).err().unwrap_or_default();
+        assert!(why.contains(says), "{says}: {why}");
+    }
+}
+
 /// A triangle whose material is drawn by the surface function `surface`,
 /// written beside it as `look.glsl`, with `own` as its numbers.
 fn looked(dir: &Path, surface: &str, own: Value) -> PathBuf {

@@ -226,6 +226,27 @@ fn a_skeleton_stands_where_its_piece_is_put_and_its_clips_move_it_there() {
 }
 
 #[test]
+fn two_pieces_of_one_face_share_its_targets_and_clips() {
+    let dir = Dir::new("face");
+    fixture("make-face.py", &dir.0.join("src"), &[]);
+    let made = level(
+        &dir,
+        "level",
+        "format = 1\n[[piece]]\nname = \"ann\"\nfile = \"face.gltf\"\nnode = \"talker\"\n\
+         [[piece]]\nname = \"bea\"\nfile = \"face.gltf\"\nnode = \"talker\"\nat = [2, 0, 0]\n\
+         [[piece]]\nname = \"cat\"\nfile = \"face.gltf\"\nnode = \"merry\"\nat = [4, 0, 0]\n",
+    )
+    .unwrap()
+    .index;
+    assert_eq!((made.geometries.len(), made.models.len(), made.morphs.morphs.len()), (2, 6, 2));
+    assert_eq!(made.morphs.standing.iter().map(|(at, w)| (*at, w[0])).collect::<Vec<_>>(), [
+        (0, 0.0), (1, 0.0), (2, 0.0), (3, 0.0), (4, 1.0), (5, 1.0)
+    ]);
+    let clips: Vec<_> = made.morphs.clips.iter().map(|c| (c.name.as_str(), c.morph)).collect();
+    assert_eq!(clips, [("talk", 0), ("talk", 1), ("swell", 0), ("swell", 1)]);
+}
+
+#[test]
 fn a_level_that_asks_for_what_is_not_there_is_refused_by_name() {
     let dir = Dir::new("refused");
     fixture("make-yard.py", &dir.0.join("src"), &["--figure", "--toon"]);
