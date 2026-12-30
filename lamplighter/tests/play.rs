@@ -319,9 +319,10 @@ fn whole(mut play: Play, way: Way, called: &str, kept: &str) {
     };
     let (title, asked, count, after) = levels(&play);
     assert_eq!((title.as_str(), asked), (called, None));
+    // However quick the press.
     play.game.input().press(Button::ACTION);
-    play.frames(1);
     play.game.input().release(Button::ACTION);
+    play.frames(1);
     assert_eq!(levels(&play).1, if count > 1 { after.or(Some(0)) } else { None });
     assert_eq!(play.course().state, State::Home(true), "and this one stays as it is until then");
 

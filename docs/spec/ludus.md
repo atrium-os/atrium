@@ -4378,6 +4378,10 @@ comes home and the jump goes on: the next level has another worker and the last 
 is another, and the figure walks there while the up arrow is held, though the last scene had been pressed
 and had the keys when it went.
 
+**A press between two steps.** The first run in a guest showed the jump at the gate do nothing: the key went
+down and up between two of its slow frames, and a system that asks `Input::held` never met it. A button that
+is pressed is now held for at least one simulation step, unless the player's keys are let go meanwhile.
+
 **Left out.** No picture between two levels but the last one's own; a game that wants one draws it as text.
 Artifex starts a game at its first level and not at the one on show, and makes no new level file by itself.
 

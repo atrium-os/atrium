@@ -128,6 +128,7 @@ ran "a level written as text cooks to the scene its glTF cooks to, plays the sam
     the_yard_written_as_a_level_plays_as_its_gltf_does_and_its_value_is_the_push"
 ran "the runtime simulates once its level is on show, takes input and draws by placements alone" "
     no_step_runs_before_the_level_is_on_show
+    a_press_too_quick_for_any_step_is_met_by_one_and_only_one
     a_scene_never_shown_is_not_a_lost_worker
     a_ball_falls_rests_and_is_drawn_by_placements_alone
     held_input_moves_the_ball_and_no_input_does_not

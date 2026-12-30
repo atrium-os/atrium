@@ -416,6 +416,7 @@ impl Player {
         for button in std::mem::take(&mut self.held) {
             input.release(button);
         }
+        input.forget();
         input.set_stick(Vec2::ZERO);
     }
 
@@ -884,6 +885,7 @@ mod tests {
         scene(&mut input, &[Heard::Focus { gained: true }]);
         assert_eq!(player.take(&mut input, &window(&[], Some(false))), 0);
         assert!(input.held(Button::RIGHT));
+        input.met();
         scene(&mut input, &[Heard::Key { usage: RIGHT, pressed: false, repeat: false, modifiers: 0 }]);
         player.take(&mut input, &window(&[], None));
         assert!(!input.held(Button::RIGHT));
@@ -909,7 +911,10 @@ mod tests {
             let mut happened = Happened::default();
             happened.pad(pads, &changes);
             player.take(&mut input, &happened);
-            (input.way(), input.held(Button::ACTION))
+            let now = (input.way(), input.held(Button::ACTION));
+            // A step of the game between every two looks.
+            input.met();
+            now
         };
         let changes = pads.connect(3, 0x045e, 0x028e, 16, 2, "a pad");
         assert_eq!(look(&pads, changes), (Vec2::ZERO, false));
@@ -975,6 +980,7 @@ mod tests {
         assert!(!seat.around.front.is_open() && seat.input.held(Button::AGAIN));
         seat.look(100, &Happened::default(), None);
         assert!(seat.input.held(Button::AGAIN));
+        seat.input.met();
         seat.look(161, &Happened::default(), None);
         assert!(!seat.input.held(Button::AGAIN));
         // The mouse on the last line quits.

@@ -311,6 +311,38 @@ fn no_step_runs_before_the_level_is_on_show() {
     assert_eq!((game.link().commits, game.link_mut().scene().frames().1), (commits, commits));
 }
 
+/// The steps that found the button down.
+#[derive(Resource, Default)]
+struct Downs(u32);
+
+#[test]
+fn a_press_too_quick_for_any_step_is_met_by_one_and_only_one() {
+    let store = Store::new("tap");
+    let geometry = store.put(&cube());
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    game.app.init_resource::<Downs>();
+    // In no set, so that it may run last of all.
+    game.app.add_systems(FixedUpdate, |input: Res<Input>, mut downs: ResMut<Downs>| downs.0 += u32::from(input.held(Button::ACTION)));
+    game.settle().unwrap();
+    let downs = |game: &mut Game, frames: usize| {
+        for _ in 0..frames {
+            game.frame().unwrap();
+        }
+        std::mem::take(&mut game.app.world_mut().resource_mut::<Downs>().0)
+    };
+    assert_eq!(downs(&mut game, 2), 0);
+    game.input().press(Button::ACTION);
+    game.input().release(Button::ACTION);
+    assert_eq!(downs(&mut game, 3), 1);
+    // One that is held is down in each step until it is let go.
+    game.input().press(Button::ACTION);
+    assert_eq!(downs(&mut game, 3), 3);
+    game.input().release(Button::ACTION);
+    assert_eq!(downs(&mut game, 3), 0);
+    game.quit().unwrap();
+}
+
 #[test]
 fn a_game_that_stands_still_draws_on_and_makes_up_for_none_of_it() {
     let store = Store::new("still");
