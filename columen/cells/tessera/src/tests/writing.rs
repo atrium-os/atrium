@@ -115,7 +115,9 @@ struct Platter {
     epoch: u64,
     count: u64,
     /// The blocks that a state needs which a superblock may name.
-    needed: BTreeSet<u64>,
+    needed: Blocks,
+    /// The packs that were found good.
+    good: BTreeSet<Vec<u8>>,
     /// After so many more transfers.
     fault: Option<(u64, Fault)>,
     faults: u32,
@@ -135,6 +137,7 @@ impl Paper {
             epoch: 1,
             count: 0,
             needed,
+            good: BTreeSet::new(),
             fault: None,
             faults: 0,
         })))
@@ -208,16 +211,18 @@ impl Disk for Paper {
         }
         assert_eq!((first % 8, count % 8), (0, 0));
         for block in first / 8..(first + count) / 8 {
-            assert!(!all.needed.contains(&block), "block {block} is needed");
+            assert!(!all.needed.0[block as usize], "block {block} is needed");
         }
         let bytes = all.memory[..count as usize * 512].to_vec();
         all.now = laid(&all.now, [(first, &bytes[..])].into_iter());
         if first < 16 {
             assert_eq!(count, 8, "both superblocks at once");
-            packs_are_good(&all.now, first / 8);
+            packs_are_good(&all.now, first / 8, &mut all.good);
             // The one before this may be there still, or this.
             let more = needs(&all.now);
-            all.needed.extend(more);
+            for (has, more) in all.needed.0.iter_mut().zip(more.0) {
+                *has |= more;
+            }
         }
         all.did.push(Did::Write(first, bytes));
         fault.is_none().then_some(all.epoch)
@@ -239,6 +244,19 @@ impl Disk for Paper {
     }
 }
 
+/// Some blocks of a disk.
+struct Blocks(Vec<bool>);
+
+impl Blocks {
+    fn of(picture: &Picture) -> Blocks {
+        Blocks(vec![false; picture.base.len() / BLOCK])
+    }
+
+    fn adds(&mut self, start: u64, length: u64) {
+        self.0[start as usize..(start + length) as usize].fill(true);
+    }
+}
+
 /// The entries of a node, whatever it is of: a leaf's values are what is
 /// behind its keys.
 fn node_of(block: &[u8]) -> (bool, Vec<(Vec<u8>, Vec<u8>)>) {
@@ -257,10 +275,10 @@ fn long(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// All values of a tree. Its blocks go to `blocks`.
-fn values(picture: &Picture, root: u64, blocks: &mut BTreeSet<u64>) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn values(picture: &Picture, root: u64, blocks: &mut Blocks) -> Vec<(Vec<u8>, Vec<u8>)> {
     let (mut all, mut left) = (Vec::new(), vec![root]);
     while let Some(at) = left.pop().filter(|at| *at != 0) {
-        blocks.insert(at);
+        blocks.adds(at, 1);
         let (leaf, entries) = node_of(&picture.block(at));
         if leaf {
             all.extend(entries);
@@ -273,8 +291,8 @@ fn values(picture: &Picture, root: u64, blocks: &mut BTreeSet<u64>) -> Vec<(Vec<
 
 /// Which blocks the states have that the superblocks name: found without
 /// anything of what is tested.
-fn needs(picture: &Picture) -> BTreeSet<u64> {
-    let mut all = BTreeSet::new();
+fn needs(picture: &Picture) -> Blocks {
+    let mut all = Blocks::of(picture);
     for at in 0..2 {
         let block = picture.block(at);
         let sum = u32::from_le_bytes(block[4060..4064].try_into().unwrap());
@@ -293,17 +311,17 @@ fn needs(picture: &Picture) -> BTreeSet<u64> {
         for (_, pack) in values(picture, long(&block, 96), &mut all) {
             let (start, length) = (long(&pack, 16), long(&pack, 24));
             if pack[60] & 4 == 0 {
-                all.extend(start..start + length);
+                all.adds(start, length);
                 continue;
             }
             let mut list = start;
             while list != 0 {
-                all.insert(list);
+                all.adds(list, 1);
                 let has = picture.block(list);
                 let count =
                     u32::from_le_bytes(has[off::PEL_EXTENT_COUNT..][..4].try_into().unwrap());
                 for piece in has[off::PEL_EXTENTS..].chunks(16).take(count as usize) {
-                    all.extend(long(piece, 0)..long(piece, 0) + long(piece, 8));
+                    all.adds(long(piece, 0), long(piece, 8));
                 }
                 list = long(&has, 24);
             }
@@ -314,9 +332,12 @@ fn needs(picture: &Picture) -> BTreeSet<u64> {
 
 /// Each pack that the state of this superblock has can be opened by those
 /// who look at all of it.
-fn packs_are_good(picture: &Picture, superblock: u64) {
+fn packs_are_good(picture: &Picture, superblock: u64, good: &mut BTreeSet<Vec<u8>>) {
     let root = long(&picture.block(superblock), 96);
-    for (_, pack) in values(picture, root, &mut BTreeSet::new()) {
+    for (_, pack) in values(picture, root, &mut Blocks::of(picture)) {
+        if !good.insert(pack.clone()) {
+            continue;
+        }
         let (start, length) = (long(&pack, 16), long(&pack, 24));
         if pack[60] & 4 == 0 {
             let blocks = start..start + length;
@@ -885,4 +906,176 @@ fn a_power_cut_with_the_other_hash() {
 #[test]
 fn a_power_cut_in_other_changes() {
     at_random(0x53, "blake3", 60);
+}
+
+/// A volume with one directory of this form and so many names in it.
+fn with_names(form: &'static str, count: usize) -> (Picture, Tree) {
+    let one = |n| {
+        let file = Make::File(0o644, "none 0 0".into(), vec![]);
+        (format!("name {n}").into_bytes(), file)
+    };
+    let names = Make::Directory(form, (0..count).map(one).collect());
+    let make = Make::Directory("flat", vec![(b"d".to_vec(), names)]);
+    let (mut plan, mut wanted) = (Plan::new(), Tree::new());
+    plan.put(&make, &[], &mut wanted);
+    plan.pack(1);
+    plan.index("all");
+    let base = Rc::new(plan.make("blake3"));
+    (Picture { base, over: None }, wanted)
+}
+
+/// Do many things, and look at the end alone.
+fn many_acts(
+    picture: Picture,
+    mut tree: Tree,
+    acts: impl Iterator<Item = Act>,
+) -> (Rc<RefCell<Platter>>, Tree) {
+    let disk = Paper::new(picture);
+    let mut table = Table::new();
+    let store = &mut table.open(&disk);
+    for (time, act) in (5000u64..).zip(acts) {
+        let wanted = model(&tree, &act, time);
+        let result = does(store, &disk, &act, time);
+        let expected = wanted.as_ref().map(drop).map_err(|wrong| *wrong);
+        assert_eq!(result, expected, "{act:?}");
+        tree = wanted.unwrap_or(tree);
+        disk.takes();
+    }
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &tree);
+    others_agree(&disk.0.borrow().certain, &tree);
+    (disk.0, tree)
+}
+
+/// Names come and go until there are many, and then until there is none.
+fn names_come_and_go(form: &'static str, count: usize) {
+    let random = &mut Random(0x61);
+    let (picture, tree) = with_names(form, count);
+    let mut there: Vec<Vec<u8>> = tree.keys().filter(|p| p.len() > 1).cloned().collect();
+    let mut acts = Vec::new();
+    for n in 0..1200 {
+        let grows = n < 500;
+        if there.is_empty() || random.below(10) < if grows { 8 } else { 1 } {
+            let long = if random.below(30) == 0 { 200 } else { 0 };
+            let path = format!("d/{:0>1$} of these", random.below(1 << 40), long);
+            there.push(path.clone().into_bytes());
+            acts.push(Act::Directory(path.into_bytes()));
+        } else {
+            let one = random.below(there.len() as u64) as usize;
+            acts.push(Act::Remove(there.swap_remove(one)));
+        }
+    }
+    acts.extend(there.into_iter().map(Act::Remove));
+    acts.push(Act::Remove(b"d".to_vec()));
+    acts.push(Act::Directory(b"d".to_vec()));
+    let (_, tree) = many_acts(picture, tree, acts.into_iter());
+    assert_eq!(tree.len(), 2);
+}
+
+#[test]
+fn names_come_and_go_in_a_directory_that_becomes_a_tree() {
+    names_come_and_go("flat", 3);
+}
+
+#[test]
+fn names_come_and_go_in_a_directory_of_two_levels() {
+    names_come_and_go("two", 200);
+}
+
+#[test]
+fn names_come_and_go_in_a_tree() {
+    names_come_and_go("tree", 900);
+}
+
+/// Files of more pieces than one list has, longer, shorter and with holes.
+#[test]
+fn files_of_many_lists() {
+    let random = &mut Random(0x62);
+    const LIST: u64 = 256 * 65_536;
+    let file = |how: &str, bytes| Make::File(0o644, how.into(), bytes);
+    let make = Make::Directory(
+        "flat",
+        vec![
+            (
+                b"small".to_vec(),
+                file("tree 4096 256", random.bytes(1_300_000)),
+            ),
+            (
+                b"wide".to_vec(),
+                file("list 1048576 0", random.bytes(2_500_000)),
+            ),
+        ],
+    );
+    let (mut plan, mut tree) = (Plan::new(), Tree::new());
+    plan.put(&make, &[], &mut tree);
+    plan.pack(1);
+    let base = Rc::new(plan.make("blake3"));
+    let picture = Picture { base, over: None };
+    let name = |name: &str| name.as_bytes().to_vec();
+    let mut write = |at: u64, count: usize| Edit::Write(at, random.bytes(count));
+    let keep =
+        |path: &str, from_there, all| Act::Keep(name(path), from_there, all, How::Any, false);
+    let acts = vec![
+        // From one list into the next, in one go and over again.
+        keep(
+            "new",
+            false,
+            vec![
+                write(0, 300_000),
+                Edit::Cut(LIST - 70_000),
+                write(LIST - 100_000, 200_000),
+            ],
+        ),
+        keep(
+            "new",
+            true,
+            vec![write(LIST - 5, 10), write(3, 9), write(LIST + 1, 5)],
+        ),
+        keep("new", true, vec![Edit::Cut(LIST + 1)]),
+        keep("new", true, vec![Edit::Cut(LIST), write(LIST, 1)]),
+        keep(
+            "new",
+            true,
+            vec![
+                Edit::Cut(LIST),
+                Edit::Rest,
+                Edit::Cut(100_000),
+                write(200_000, 9),
+            ],
+        ),
+        keep(
+            "new",
+            true,
+            vec![Edit::Cut(LIST + 70_000), Edit::Cut(5), Edit::Cut(LIST + 1)],
+        ),
+        keep("new", true, vec![Edit::Cut(9)]),
+        // Lists of a megabyte, as a mount may be told to make them.
+        keep(
+            "small",
+            true,
+            vec![write(1_048_570, 10), write(1_300_000, 1_000_000)],
+        ),
+        keep(
+            "small",
+            true,
+            vec![Edit::Cut(3_000_000), write(2_999_999, 9000)],
+        ),
+        keep("small", true, vec![Edit::Cut(1_048_576)]),
+        keep(
+            "small",
+            true,
+            vec![write(1_048_576, 4097), Edit::Cut(1_048_577)],
+        ),
+        // Pieces of a megabyte.
+        keep(
+            "wide",
+            true,
+            vec![write(1_048_570, 10), write(2_500_000, 1_000_000)],
+        ),
+        keep("wide", true, vec![Edit::Cut(1_500_000)]),
+        keep("wide", true, vec![Edit::Cut(0), write(10, 70_000)]),
+        Act::Move(name("wide"), name("new"), How::Any),
+    ];
+    many_acts(picture, tree, acts.into_iter());
 }
