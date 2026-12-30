@@ -1589,8 +1589,8 @@ impl Vulkan {
             // A device that masks all targets alike or none keeps them.
             _ if !self.masks_apart => Kept::All,
             (Readback::Check, _) => Kept::All,
-            (Readback::Shown, true) => Kept::Colour,
-            (Readback::Shown, false) => Kept::Shown,
+            (Readback::Shown | Readback::None, true) => Kept::Colour,
+            (Readback::Shown | Readback::None, false) => Kept::Shown,
         }
     }
 
@@ -1849,9 +1849,10 @@ impl Vulkan {
                 depth: 1,
             });
         let (device, commands) = (&self.device, self.commands);
+        let has_copies = !pipeline.shadow && self.readback != Readback::None;
         // A measurement submits a scene pass's copies by themselves, so
         // that the pass and the copies are each waited for and timed.
-        let split = self.parts.is_some() && !pipeline.shadow;
+        let split = self.parts.is_some() && has_copies;
         let mut took: [Option<std::time::Duration>; 4] = [None; 4];
         let mut began = std::time::Instant::now();
         let (queue, fence) = (self.queue, self.fence);
@@ -2260,7 +2261,7 @@ impl Vulkan {
                     .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())
                     .map_err(failed("begin commands"))?;
             }
-            if !pipeline.shadow {
+            if has_copies {
                 // A frame for a check is read as drawn, with its
                 // visibility; one only shown, as its 8-bit target alone.
                 let kept: &[(vk::Image, vk::Buffer)] = match self.readback {
@@ -2269,6 +2270,7 @@ impl Vulkan {
                         (self.visibility.image, self.visibility_out.buffer),
                     ],
                     Readback::Shown => &[(self.shown.image, self.shown_out.buffer)],
+                    Readback::None => &[],
                 };
                 for &(image, out) in kept {
                     device.cmd_copy_image_to_buffer(
@@ -2279,8 +2281,6 @@ impl Vulkan {
                         &[whole],
                     );
                 }
-            }
-            if !pipeline.shadow {
                 // The copies are there for the host's read after the fence.
                 let to_host = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -2935,7 +2935,10 @@ impl Device for Vulkan {
             Some(Readback::Shown) => {
                 return Err(Error::Invalid("the last pass kept its colour as shown bytes only"));
             }
-            Some(_) => {}
+            Some(Readback::None) => {
+                return Err(Error::Invalid("the last pass skipped host readback (Readback::None)"));
+            }
+            Some(Readback::Check) => {}
         }
         let words = self.read(self.colour_out)?;
         Ok(words
@@ -3005,6 +3008,9 @@ impl Device for Vulkan {
     }
 
     fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        if self.read_as == Some(Readback::None) {
+            return Err(Error::Invalid("the last pass skipped host readback (Readback::None)"));
+        }
         if self.read_as == Some(Readback::Shown) {
             let began = std::time::Instant::now();
             self.read_bytes(self.shown_out, out)?;

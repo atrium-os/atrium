@@ -18,6 +18,8 @@ stop_cmd=":"
 
 load_rc_config "$name"
 : ${atrium_platform_enable:="NO"}
+# The installer's stick has a read-only root and no apps: it names fewer.
+: ${atrium_platform_parts:="accounts folders jail_files resolver sound bundles screen"}
 
 _dir=/usr/local/share/atrium/platform
 
@@ -100,6 +102,8 @@ atrium_platform_sound()
 atrium_platform_screen()
 {
 	[ -c /dev/ttyv8 ] && [ -c /dev/atrium-bootfb0 ] || return 0
+	# The boot picture's moving bar would go on over the desktop until a key is pressed.
+	sysctl kern.vt.splash_anim=0 > /dev/null
 	vidcontrol -s 9 < /dev/ttyv8 || { warn "the text console stays in front"; return 1; }
 }
 
@@ -122,22 +126,22 @@ atrium_platform_bundles()
 	return $_rc
 }
 
+atrium_platform_folders()
+{
+	mtree -deU -f "$_dir/atrium-platform.mtree" -p / > /dev/null && return 0
+	# 2: what was wrong was put right.
+	[ $? -eq 2 ] || { warn "could not make the service folders"; return 1; }
+}
+
 atrium_platform_start()
 {
-	local _rc=0
+	local _part _rc=0
 	# Registered before the services' jails mount in parallel (RUNBOOK,
 	# "Jail-boot nullfs panic").
 	kldload -n nullfs || _rc=1
-	atrium_platform_accounts || _rc=1
-	mtree -deU -f "$_dir/atrium-platform.mtree" -p / > /dev/null || {
-		# 2: what was wrong was put right.
-		[ $? -eq 2 ] || { warn "could not make the service folders"; _rc=1; }
-	}
-	atrium_platform_jail_files || _rc=1
-	atrium_platform_resolver || _rc=1
-	atrium_platform_sound || _rc=1
-	atrium_platform_bundles || _rc=1
-	atrium_platform_screen || _rc=1
+	for _part in $atrium_platform_parts; do
+		"atrium_platform_$_part" || _rc=1
+	done
 	return $_rc
 }
 

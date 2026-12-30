@@ -147,8 +147,8 @@ impl Kept {
     fn for_mode(readback: Readback, showing: bool) -> Self {
         match readback {
             Readback::Check => Self::All,
-            Readback::Shown if showing => Self::Colour,
-            Readback::Shown => Self::Shown,
+            Readback::Shown | Readback::None if showing => Self::Colour,
+            Readback::Shown | Readback::None => Self::Shown,
         }
     }
 }
@@ -391,7 +391,7 @@ fn to_wire_blend(b: Blend) -> BlendMode {
 fn to_wire_readback(r: Readback) -> ReadbackMode {
     match r {
         Readback::Check => ReadbackMode::Check,
-        Readback::Shown => ReadbackMode::Shown,
+        Readback::Shown | Readback::None => ReadbackMode::Shown,
     }
 }
 
@@ -2325,7 +2325,7 @@ impl Device for NativeDevice {
             return Err(Error::Invalid("read_shown before any scene render"));
         }
         match self.read_as {
-            Some(Readback::Shown) => {
+            Some(Readback::Shown | Readback::None) => {
                 let raw = self.read_striped_rows(ReadbackKind::Shown)?;
                 out.clear();
                 out.extend_from_slice(&raw);
