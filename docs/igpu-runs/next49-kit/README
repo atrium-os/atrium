@@ -1,0 +1,6 @@
+next49: where does the first compute job after a GFXOFF wake get lost? next48 lost 101 of 120 with each register read slowed by about 1 ms (trail=3)
+and 2 of 20 without. Three guests of 7 rounds; every round does each of the 12 arms once, forwards and backwards in turn: 21 runs an arm.
+The arms are described in next.sh. Every run prints RLC_PG_CNTL and the EOP pointers found and left, for landed and lost jobs; a lost job also
+prints both hubs' fault status. A read-only answer first: next48's logs hold no VM fault report.
+Needs: capture.sh on (sudo), box with both locks, the iGPU on vfio-pci. It stops at the first odd run. It may hang the host.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 90m -- env LIMIT=5400 bash run.sh
