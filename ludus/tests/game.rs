@@ -473,7 +473,7 @@ mod through_limend {
     struct Fresco(Arc<Mutex<Seen>>);
     impl Compositor for Fresco {
         fn bind(&mut self, p: WindowToken, c: WindowToken, kind: SlotKind, rect: Option<[f32; 4]>, _z: u8) -> Result<(u32, u32), u8> {
-            assert_eq!(kind, SlotKind::Plain);
+            assert_eq!(kind, SlotKind::Under);
             self.0.lock().unwrap().binds.push((p, c, rect));
             if (p, c) == (GAME_WINDOW, WORKER_WINDOW) { Ok((GAME_UID, WORKER_UID)) } else { Err(2) }
         }
@@ -532,7 +532,7 @@ mod through_limend {
         let geometry = store.put(&cube);
         let granted = ludus::system::scene(
             &mut parent,
-            &ludus::system::Ask { window: GAME_WINDOW, assets: Some(&store.0), extent: EXTENT, scene_limit: usize::MAX },
+            &ludus::system::Ask { window: GAME_WINDOW, assets: Some(&store.0), extent: EXTENT, scene_limit: usize::MAX, under: true },
         )
         .unwrap();
         assert!(!granted.adapter.is_empty());
@@ -584,7 +584,7 @@ mod through_limend {
         assert_eq!(shown, commits);
         assert!(presented >= 1 && presented <= commits);
 
-        // limend bound the worker's window into the game's, as a plain slot.
+        // limend bound the worker's window under the game's, as it was asked to.
         let until = std::time::Instant::now() + Duration::from_secs(10);
         let mut attached = false;
         while !attached && std::time::Instant::now() < until {

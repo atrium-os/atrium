@@ -45,6 +45,9 @@ pub struct Ask<'a> {
     pub extent: (u32, u32),
     /// How many bytes of scene the game wants to hold; the worker caps it.
     pub scene_limit: usize,
+    /// The scene goes right below the window and shows where that is
+    /// transparent, so that the game can draw over it; else right above.
+    pub under: bool,
 }
 
 fn limen_err(e: limen::client::Error) -> io::Error {
@@ -71,7 +74,8 @@ fn line(mut wire: &UnixStream) -> io::Result<String> {
 
 /// Ask limend, over `parent`, for a scene in the game's window.
 pub fn scene(parent: &mut Parent, ask: &Ask<'_>) -> io::Result<Granted> {
-    let embed = parent.request_scene(ask.window, 0).map_err(limen_err)?;
+    let embed = if ask.under { parent.request_scene_under(ask.window, 0) } else { parent.request_scene(ask.window, 0) };
+    let embed = embed.map_err(limen_err)?;
     let until = Instant::now() + START;
     let wire = loop {
         let left = until.saturating_duration_since(Instant::now());

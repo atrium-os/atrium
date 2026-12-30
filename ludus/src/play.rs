@@ -13,8 +13,10 @@
 //! ```
 //!
 //! The window is ordinary app graphics from the game's own jail. The scene
-//! in it is another window, the worker's, bound into this one by limend:
-//! the game never sees its pixels, and a click there takes the keys there.
+//! is another window, the worker's, which limend binds right below this
+//! one: it shows where this one is transparent, so the game's text and menu
+//! stand over it. The game never sees its pixels, and a click there takes
+//! the keys there.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -47,13 +49,15 @@ const SCENE_LIMIT: usize = 64 << 20;
 const SMALLEST: (u32, u32) = (320, 180);
 /// The largest a scene may be asked for, a side, in points.
 const LARGEST: u32 = 4096;
-/// The margins of a window with a line of text: at the sides and below, and
-/// above, where the line is.
+/// The margins of a window whose scene lies above it: at the sides and
+/// below, and above, where a line of text has room.
 const MARGIN: u32 = 16;
 const HEADER: u32 = 40;
 /// The menu's colours: the ground, the line that is chosen, what is bright
 /// and what is not. Linear light, as Fresco takes colours.
 const PAGE: [[f32; 3]; 4] = [[0.0060, 0.0086, 0.0137], [0.0242, 0.0467, 0.0887], [0.887, 0.913, 0.930], [0.342, 0.407, 0.491]];
+/// How much of the scene the ground hides, under the page and beside it.
+const VEIL: [f32; 2] = [0.82, 0.45];
 /// The pointer's first button, as Fresco numbers them.
 const FIRST: u8 = 1;
 /// How long nobody has the keys before the game is paused, in seconds and
@@ -74,9 +78,11 @@ pub struct Opening<'a> {
     pub title: &'a str,
     /// The scene's size in points, a side at most 4,096.
     pub scene: (u32, u32),
-    /// Room above the scene for a line of text ([`Window::line`]), and a
-    /// border around it. Without, the scene fills the window.
-    pub line: bool,
+    /// The scene fills the window and lies right below it, and what
+    /// [`Window::line`] writes stands over it: it is to be asked for with
+    /// `under` ([`system::Ask`]). Without, the scene lies above the window,
+    /// with a border and the line's own room around it.
+    pub over: bool,
     /// Where to stand, with no title bar and no smaller than it opens: for
     /// a test that knows where everything is. The window manager places and
     /// frames any other window.
@@ -91,11 +97,13 @@ pub struct Window {
     token: [u8; 16],
     /// The system's font, once something was written in it.
     font: Option<u32>,
-    /// There is room for a line of text above the scene.
-    lined: bool,
+    /// The scene is right below this window, not above it.
+    over: bool,
+    /// The scene is on show, so that a window over it may be clear.
+    up: bool,
     /// The whole window, in points.
     size: (f32, f32),
-    /// What is on show beside the scene.
+    /// What this window shows of its own.
     shown: Option<Shown>,
     /// The pads that are this window's while it has the keys.
     pads: Pads,
@@ -112,8 +120,9 @@ enum Shown {
 pub struct Happened {
     /// Keys and pad buttons that went down (`true`) or up, in order.
     pub presses: Vec<(bool, Pressed)>,
-    /// Where the pointer is in the window beside the scene, in points, if
-    /// it moved, and whether its first button went down there.
+    /// Where the pointer is in the window, in points, if it moved over
+    /// something the window shows, and whether its first button went down
+    /// there. Over the scene itself it is the scene's ([`Input::pointer`]).
     pub pointer: Option<(Vec2, bool)>,
     /// The keys came to this window (`true`) or left it, if they moved.
     pub focus: Option<bool>,
@@ -140,7 +149,7 @@ impl Happened {
 impl Window {
     pub fn open(opening: &Opening<'_>) -> Result<Self, String> {
         let (w, h) = (opening.scene.0.clamp(1, LARGEST), opening.scene.1.clamp(1, LARGEST));
-        let (width, height) = if opening.line { (w + 2 * MARGIN, h + HEADER + MARGIN) } else { (w, h) };
+        let (width, height) = if opening.over { (w, h) } else { (w + 2 * MARGIN, h + HEADER + MARGIN) };
         let io = |what: &str, e: std::io::Error| format!("window: {what}: {e}");
         let mut display = Connection::connect(JAILED_FRESCO_SOCKET).map_err(|e| io("connect", e))?;
         display.set_read_timeout(Some(WAIT)).map_err(|e| io("timeout", e))?;
@@ -164,9 +173,23 @@ impl Window {
                 _ => (),
             }
         };
-        let mut window = Self { display, id, token, font: None, lined: opening.line, size, shown: None, pads: Pads::new() };
-        window.line(opening.title)?;
+        let mut window = Self { display, id, token, font: None, over: opening.over, up: false, size, shown: None, pads: Pads::new() };
+        // Over the scene nothing is written but what the game writes.
+        window.line(if opening.over { "" } else { opening.title })?;
         Ok(window)
+    }
+
+    /// The scene is on show: a window over it is clear from now on, and
+    /// until then it hides that nothing is there yet.
+    pub fn reveal(&mut self) -> Result<(), String> {
+        self.up = true;
+        self.again()
+    }
+    fn again(&mut self) -> Result<(), String> {
+        match self.shown.take() {
+            Some(shown) => self.draw(shown),
+            None => Ok(()),
+        }
     }
 
     /// What names this window to limend, for a scene to be put in it.
@@ -174,34 +197,21 @@ impl Window {
         self.token
     }
 
-    /// The scene's place in the window while the game plays, in points: x,
-    /// y, width, height.
+    /// The scene's place in the window, in points: x, y, width, height.
     fn scene_at(&self) -> [f32; 4] {
-        let (x, y, bottom) = if self.lined { (MARGIN as f32, HEADER as f32, MARGIN as f32) } else { (0.0, 0.0, 0.0) };
+        let (x, y, bottom) = if self.over { (0.0, 0.0, 0.0) } else { (MARGIN as f32, HEADER as f32, MARGIN as f32) };
         [x, y, (self.size.0 - 2.0 * x).max(1.0), (self.size.1 - y - bottom).max(1.0)]
     }
 
-    /// The scene's place in the window while the game plays, in the
-    /// window's surface pixels.
+    /// The scene's place in the window, in the window's surface pixels.
     pub fn scene_rect(&self) -> [f32; 4] {
         let k = self.display.window_scale(self.id);
         self.scene_at().map(|side| side * k)
     }
-    /// The scene's place now: beside a page if one is on show, and nowhere
-    /// if there is no room beside it.
-    fn scene_now(&self) -> Option<[f32; 4]> {
-        let Some(Shown::Page(page)) = &self.shown else { return Some(self.scene_rect()) };
-        let k = self.display.window_scale(self.id);
-        self.beside(page).scene.map(|scene| scene.map(|side| side * k))
-    }
-    fn beside(&self, page: &Page) -> menu::Layout {
-        let [_, _, w, h] = self.scene_at();
-        menu::layout(self.size, (w, h), page.lines.len())
-    }
     /// The line of the page on show that is at a place in the window.
     fn line_at(&self, at: Vec2) -> Option<usize> {
         let Some(Shown::Page(page)) = &self.shown else { return None };
-        self.beside(page).line_at(at, page.lines.len())
+        menu::layout(self.size, page.lines.len()).line_at(at, page.lines.len())
     }
 
     /// The scene's size in points.
@@ -211,9 +221,9 @@ impl Window {
         ((w.round() as u32).min(LARGEST), (h.round() as u32).min(LARGEST))
     }
 
-    /// Draw the window's own picture, with `line` above the scene where
-    /// there is room for one: the game's 2D, which is ordinary app drawing
-    /// and never the worker's. A line already on show costs nothing.
+    /// Draw the window's own picture, with `line` over the scene or above
+    /// it: the game's 2D, which is ordinary app drawing and never the
+    /// worker's. A line already on show costs nothing.
     pub fn line(&mut self, line: &str) -> Result<(), String> {
         if matches!(&self.shown, Some(Shown::Line(shown)) if shown == line) {
             return Ok(());
@@ -232,69 +242,70 @@ impl Window {
     fn draw(&mut self, what: Shown) -> Result<(), String> {
         let io = |e: std::io::Error| format!("window: draw: {e}");
         let k = self.display.window_scale(self.id);
-        let rect = |x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]| RectParams {
+        let rect = |x: f32, y: f32, w: f32, h: f32, [r, g, b]: [f32; 3], a: f32| RectParams {
             x: x * k,
             y: y * k,
             w: w * k,
             h: h * k,
-            r: rgb[0],
-            g: rgb[1],
-            b: rgb[2],
-            a: 1.0,
+            r,
+            g,
+            b,
+            a,
             radius: 0.0,
         };
         let [x, y, w, h] = self.scene_at();
-        let beside = match &what {
-            Shown::Page(page) => Some(self.beside(page)),
-            Shown::Line(_) => None,
-        };
-        if beside.is_some() || self.lined {
-            if self.font.is_none() {
+        let font = match self.font {
+            Some(font) => font,
+            // Nothing is written, so a system without the font will do.
+            None if matches!(&what, Shown::Line(line) if line.is_empty()) => 0,
+            None => {
                 let font = self.display.font_open("system-sans").map_err(io)?.font_id;
                 if font == 0 {
                     return Err("window: the system font is not available".into());
                 }
-                self.font = Some(font);
+                *self.font.insert(font)
             }
-        }
+        };
         let mut frame = self.display.frame().map_err(io)?;
-        match (&what, beside, self.font) {
-            (Shown::Page(page), Some(at), Some(font)) => {
-                let [ground, chosen, bright, dim] = PAGE;
-                let four = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
-                let text = |frame: &mut fresco_client::FrameBuilder<'_>, size: f32, x: f32, y: f32, rgb, text: &str| {
-                    // An empty run is no run.
-                    if text.is_empty() { Ok(()) } else { frame.text_run(font, size * at.size * k, x * k, y * k, four(rgb), text).map(|_| ()).map_err(io) }
-                };
-                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, ground)).map_err(io)?;
-                if let Some([x, y, w, h]) = at.scene {
-                    // What shows there until the scene does.
-                    frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
-                }
+        let text = |frame: &mut fresco_client::FrameBuilder<'_>, size: f32, x: f32, y: f32, [r, g, b]: [f32; 3], a: f32, text: &str| {
+            // An empty run is no run.
+            if text.is_empty() { Ok(()) } else { frame.text_run(font, size * k, x * k, y * k, [r, g, b, a], text).map(|_| ()).map_err(io) }
+        };
+        let [ground, chosen, bright, dim] = PAGE;
+        if self.over && !self.up {
+            frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.0; 3], 1.0)).map_err(io)?;
+        }
+        match &what {
+            Shown::Page(page) => {
+                let at = menu::layout(self.size, page.lines.len());
+                frame.rect(rect(0.0, 0.0, at.page, self.size.1, ground, VEIL[0])).map_err(io)?;
+                frame.rect(rect(at.page, 0.0, (self.size.0 - at.page).max(0.0), self.size.1, ground, VEIL[1])).map_err(io)?;
                 let left = 32.0 * at.size;
-                text(&mut frame, 30.0, left, 30.0 * at.size, bright, &page.title)?;
-                text(&mut frame, 14.0, left, 76.0 * at.size, dim, &page.about)?;
+                text(&mut frame, 30.0 * at.size, left, 30.0 * at.size, bright, 1.0, &page.title)?;
+                text(&mut frame, 14.0 * at.size, left, 76.0 * at.size, dim, 1.0, &page.about)?;
                 for (n, line) in page.lines.iter().enumerate() {
                     let top = at.first + at.high * n as f32;
                     if n == page.at {
-                        frame.rect(rect(left / 2.0, top, at.page - left, at.high * 0.9, chosen)).map_err(io)?;
+                        frame.rect(rect(left / 2.0, top, at.page - left, at.high * 0.9, chosen, 1.0)).map_err(io)?;
                     }
                     let rgb = if n == page.at { bright } else { dim };
-                    text(&mut frame, 18.0, left, top + 8.0 * at.size, rgb, &line.name)?;
-                    text(&mut frame, 18.0, at.page * 0.56, top + 8.0 * at.size, rgb, &line.value)?;
+                    let size = 18.0 * at.size;
+                    text(&mut frame, size, left, top + 8.0 * at.size, rgb, 1.0, &line.name)?;
+                    text(&mut frame, size, at.page * 0.56, top + 8.0 * at.size, rgb, 1.0, &line.value)?;
                 }
                 let foot = at.first + at.high * page.lines.len() as f32 + 14.0 * at.size;
-                text(&mut frame, 13.0, left, foot, dim, &page.foot)?;
+                text(&mut frame, 13.0 * at.size, left, foot, dim, 1.0, &page.foot)?;
             }
-            (Shown::Line(line), _, Some(font)) if self.lined => {
-                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.92, 0.94, 0.95])).map_err(io)?;
+            Shown::Line(line) if self.over => {
+                // Dark behind bright, to be read on any picture.
+                text(&mut frame, 17.0, 17.5, 13.5, [0.0; 3], 0.85, line)?;
+                text(&mut frame, 17.0, 16.0, 12.0, bright, 1.0, line)?;
+            }
+            Shown::Line(line) => {
+                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.92, 0.94, 0.95], 1.0)).map_err(io)?;
                 // A dark border one point outside the scene; the scene covers its inside.
-                frame.rect(rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.20, 0.25, 0.28])).map_err(io)?;
-                frame.text_run(font, 15.0 * k, x * k, 12.0 * k, [0.08, 0.12, 0.18, 1.0], line.as_str()).map_err(io)?;
-            }
-            // What shows until the scene does.
-            _ => {
-                frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
+                frame.rect(rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.20, 0.25, 0.28], 1.0)).map_err(io)?;
+                text(&mut frame, 15.0, x, 12.0, [0.08, 0.12, 0.18], 1.0, line)?;
             }
         }
         frame.finish().map_err(io)?;
@@ -351,9 +362,7 @@ impl Window {
         }
         out.pad(&self.pads, &pad);
         if out.resized {
-            if let Some(shown) = self.shown.take() {
-                self.draw(shown)?;
-            }
+            self.again()?;
         }
         Ok(out)
     }
@@ -529,7 +538,7 @@ pub struct Settings<'a> {
     pub title: &'a str,
     /// How large its scene opens, in points.
     pub size: (u32, u32),
-    /// A line of text above the scene: the game's [`Headline`].
+    /// A line of text over the scene: the game's [`Headline`].
     pub line: bool,
     /// The game is heard: its [`Sounds`]. It needs the `audio` capability,
     /// and plays on in silence where the system has no sound.
@@ -544,7 +553,7 @@ impl Default for Settings<'_> {
     }
 }
 
-/// The line of text above the scene, for a game's systems to write.
+/// The line of text over the scene, for a game's systems to write.
 #[derive(Resource, Default, Clone, Debug, PartialEq)]
 pub struct Headline(pub String);
 
@@ -578,7 +587,7 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     }
     let level = bundle().join(LEVEL);
     let index = index(&level)?;
-    let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, line: settings.line, at: None })?;
+    let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, over: true, at: None })?;
     // limend keeps the scene for as long as this connection lasts.
     let mut limend = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
     let granted = system::scene(
@@ -588,12 +597,13 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
             assets: Some(&level.join("assets")),
             extent: window.scene(),
             scene_limit: SCENE_LIMIT,
+            under: true,
         },
     )
     .map_err(|e| format!("scene: {e}"))?;
     let embed = granted.embed;
     let place = |window: &Window, limend: &mut Parent| {
-        limend.place(embed, window.scene_now()).map_err(|e| format!("limend: place: {e:?}"))
+        limend.place(embed, Some(window.scene_rect())).map_err(|e| format!("limend: place: {e:?}"))
     };
     place(&window, &mut limend)?;
     let mut game = Game::open(granted.scene, &index, Clock::Wall).map_err(|e| e.to_string())?;
@@ -602,6 +612,8 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     // Only in a dev build that an editor's Run started.
     let mut live = Live::from_env(&mut game);
     rules(&mut game)?;
+    game.settle()?;
+    window.reveal()?;
     // The editor that started a game follows its play: no title is in the
     // way, and looking at the editor is no reason to pause.
     let mut around = settings.menu.as_ref().map(|menu| {
@@ -612,7 +624,7 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
         Around::new(front, live.is_none())
     });
     let ticks = Clip::struck(660.0, 0.12);
-    let (mut open, mut paged) = (false, None);
+    let mut open = false;
 
     let mut mixer = None;
     if settings.sound {
@@ -682,10 +694,7 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
             None if open => window.line("")?,
             None => (),
         }
-        if opened != open || opened && paged != window.scene_now() {
-            place(&window, &mut limend)?;
-        }
-        (open, paged) = (opened, window.scene_now());
+        open = opened;
         if let Some(live) = &mut live {
             live.tell(&mut game);
         }

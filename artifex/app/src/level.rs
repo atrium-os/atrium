@@ -272,7 +272,7 @@ impl On {
         };
         let mut parent = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
         let size = extent(rect);
-        let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT };
+        let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT, under: false };
         let granted = system::scene(&mut parent, &ask).map_err(|e| format!("the scene didn't start: {e}"))?;
         let editor = Editor::open(granted.scene, &taken, level, size)?;
         Ok(On { parent, embed: granted.embed, editor, surfaces: taken.surfaces })

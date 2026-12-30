@@ -591,27 +591,18 @@ pub(crate) struct Layout {
     /// The first line's top, and how high each is.
     pub first: f32,
     pub high: f32,
-    /// Where the scene is, as x, y, width and height, if there is room.
-    pub scene: Option<[f32; 4]>,
 }
 
-/// How a page of `lines` lines and the scene share a window of `size`
-/// points. The scene keeps the shape it has when it is played, `shape`.
-pub(crate) fn layout(size: (f32, f32), shape: (f32, f32), lines: usize) -> Layout {
+/// How a page of `lines` lines stands in a window of `size` points, over
+/// the left of the scene.
+pub(crate) fn layout(size: (f32, f32), lines: usize) -> Layout {
     const HEAD: f32 = 116.0;
     const LINE: f32 = 40.0;
     const FOOT: f32 = 48.0;
-    const EDGE: f32 = 24.0;
     // A page has at most MAX_ACTIONS + 2 lines.
     let k = (size.1 / (HEAD + LINE * lines as f32 + FOOT)).min(1.0);
-    let page = (size.0 * 0.4).clamp(260.0, 420.0);
-    let room = (size.0 - page - EDGE, size.1 - 2.0 * EDGE);
-    let scene = (room.0 >= 200.0 && room.1 >= 100.0).then(|| {
-        let k = (room.0 / shape.0.max(1.0)).min(room.1 / shape.1.max(1.0));
-        let (w, h) = (shape.0 * k, shape.1 * k);
-        [page + (room.0 - w) / 2.0, (size.1 - h) / 2.0, w, h]
-    });
-    Layout { page: if scene.is_some() { page } else { size.0 }, size: k, first: HEAD * k, high: LINE * k, scene }
+    let page = (size.0 * 0.4).clamp(260.0, 420.0).min(size.0);
+    Layout { page, size: k, first: HEAD * k, high: LINE * k }
 }
 
 impl Layout {
@@ -801,24 +792,18 @@ mod tests {
     }
 
     #[test]
-    fn a_page_fits_any_window_and_the_scene_beside_it_keeps_its_shape() {
+    fn a_page_fits_any_window() {
         for size in [(320.0, 180.0), (512.0, 326.0), (800.0, 600.0), (1312.0, 776.0), (4096.0, 500.0)] {
             for lines in [3, MAX_ACTIONS + 2] {
-                let at = layout(size, (1280.0, 720.0), lines);
+                let at = layout(size, lines);
                 assert!(at.first + at.high * lines as f32 <= size.1, "{size:?} {lines}");
                 assert!(at.page <= size.0);
-                if let Some([x, y, w, h]) = at.scene {
-                    assert!(x >= at.page && y >= 0.0 && x + w <= size.0 && y + h <= size.1, "{size:?}");
-                    assert!((w / h - 16.0 / 9.0).abs() < 1e-3);
-                }
                 let middle = |n: usize| Vec2::new(30.0, at.first + at.high * (n as f32 + 0.5));
                 assert_eq!(at.line_at(middle(lines - 1), lines), Some(lines - 1));
                 assert_eq!((at.line_at(middle(lines), lines), at.line_at(Vec2::new(-1.0, at.first + 1.0), lines)), (None, None));
                 assert_eq!(at.line_at(Vec2::new(30.0, at.first - 1.0), lines), None);
             }
         }
-        assert!(layout((320.0, 180.0), (1280.0, 720.0), 3).scene.is_none());
-        assert!(layout((1312.0, 776.0), (1280.0, 720.0), 3).scene.is_some());
     }
 
     #[test]

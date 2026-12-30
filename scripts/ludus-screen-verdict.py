@@ -32,8 +32,8 @@ goes along. The last line is `lamplighter ok` or `lamplighter FAIL: why`.
     ludus-screen-verdict.py RUN_DIRECTORY menu
 
 judges screen-lamplighter{title,pause,still}.png: the game's title page and
-its pause, each beside a smaller scene with the figure in it, and the pause
-the same a while later. The last line is `menu ok` or `menu FAIL: why`.
+its pause, each over the scene, which is as large and in the same place as
+in play, and the pause the same a while later. The last line is `menu ok` or `menu FAIL: why`.
 
     ludus-screen-verdict.py RUN_DIRECTORY level
 
@@ -290,22 +290,30 @@ def menu():
     inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(title))) for x in range(max(x0, 0), min(x0 + w, len(title[0])))]
     def near(p, q):
         return max(abs(a - b) for a, b in zip(p, q)) <= 6
-    # PAGE in ludus/src/play.rs: the page's ground, and the line chosen.
-    ground, chosen = (18, 23, 31), (43, 61, 84)
+    # PAGE in ludus/src/play.rs: the line that is chosen.
+    chosen = (43, 61, 84)
+    left = [(x, y) for x, y in inside if x < x0 + w * 0.38]
+    def coat(screen):
+        there = [(x, y) for x, y in inside for r, g, b in (screen[y][x],) if r > 60 and r > 1.7 * g and r > 1.7 * b]
+        return len(there), [sum(at) / max(len(there), 1) for at in zip(*there)]
+    def light(screen):
+        return sum(sum(screen[y][x]) for x, y in left) / (3 * max(len(left), 1))
+    count, middle = coat(playing)
+    bright = light(playing)
     for name, screen in (("title", title), ("pause", pause), ("play", playing)):
-        page = sum(near(screen[y][x], ground) for x, y in inside) / len(inside)
         line = sum(near(screen[y][x], chosen) for x, y in inside)
-        # The words of the page, and nothing of the scene, are this bright.
-        words = sum(min(screen[y][x]) > 200 for x, y in inside if x < x0 + w * 0.45)
-        coat, _ = ball(screen, window)
-        print(f"{name}: page {page:.0%}, chosen line {line} pixels, words {words}, coat {coat}")
+        words = sum(min(screen[y][x]) > 200 for x, y in left)
+        seen, at = coat(screen)
+        print(f"{name}: chosen line {line} pixels, words {words}, left side {light(screen):.0f} bright, coat {seen} at {[round(v) for v in at]}")
         if name == "play":
-            if page > 0.2:
+            if line > 500:
                 return "the page is still there while the game is played"
-        elif page < 0.3 or line < 500 or words < 40:
+        elif line < 500 or words < 40 or light(screen) > 0.75 * bright:
             return f"the {name} page is not on the screen"
-        elif coat < 10:
-            return f"the scene is not beside the {name} page"
+        elif seen < 60:
+            return f"the scene is not under the {name} page"
+        elif name == "title" and max(abs(a - b) for a, b in zip(at, middle)) > 12:
+            return "the scene under the title page is not where it is played"
     moved = sum(pause[y][x] != still[y][x] for x, y in inside)
     print(f"{moved} pixels changed in the pause")
     if moved:

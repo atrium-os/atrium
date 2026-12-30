@@ -403,6 +403,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 | M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
 | M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
+| M9 | More of Lamplighter: text and menus over the scene (§9.50), then levels one after another, changed while the game runs | In a guest the title page and the pause stand over the scene at its full size; a play goes from the first level to the last in one window |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -4259,7 +4260,7 @@ lights cast no shadow. The iron of a lit lantern is so near its light that it is
 Shankar's choice, 2026-12-30: "Any game gets a title screen, pause, volume and key choices, tried out in
 Lamplighter."
 
-**Where it is drawn.** A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
+**Where it is drawn** (changed by §9.50: the menu now stands over the scene). A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
 could stand over it, but one opens only from the window that has the keys, and in a game the scene may
 have them; it also goes when the keys do. So the menu is a page at the left of the game's own window, and
 the scene is made smaller and stands beside it, in the shape it is played in (`menu::layout`). Where there
@@ -4298,6 +4299,30 @@ and 18 of 18, at 02844731c.
 
 **Left out.** Full screen and the window's size are the window manager's. No choice of picture quality, no
 page of the game's own, no second key for one action, and the names of keys are those of a US keyboard.
+
+### 9.50 M9, step 1: text and menus over the scene
+
+Shankar, 2026-12-30, of §9.49's smaller scene beside the menu: "many games draw menus over their 3d
+scenes", and to a layer a game may put over its own scene and nothing else: "yes, do it this way".
+
+**The scene goes below the window.** No second window is needed for that layer. limend binds a scene asked
+for by `REQUEST_SCENE_UNDER` with the slot kind `UNDER` (limen.md §5.1): placed, sized and clipped as any
+slot, and right below the game's window where every other slot is right above. The window is transparent
+where the game draws nothing, so there the scene shows and takes the pointer, as frescod does for any
+window; where a menu or a word is, the window does. The keys pass as they did.
+
+**Who may.** Only the role `scene` has the op, so only a game whose manifest embeds one. What such a game
+covers is a picture it describes in full itself; a sign-in, a payment, a picker or a web page is still
+right above whatever embeds it, and no window can be bound under a slot. Artifex's Level view and the yard
+ask as before and have the scene above.
+
+**In the engine.** `play` asks so for every game. The scene fills the window; the game's line is bright
+over dark letters at its top; the menu's page is a dark veil over the left of the scene and a lighter one
+over the rest, and the scene keeps its size. Until the first picture is on show the window is black, not a
+hole. `Settings`, `Menu` and `Headline` are what they were, so no game changes.
+
+**Costs.** The compositor blends the window over the scene in every frame the scene draws, and a scene
+under a window is never put on the screen without the compositor. Neither is measured on a real GPU.
 
 ## 10. Where it will not work
 

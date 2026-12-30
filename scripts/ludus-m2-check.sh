@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 40
+gate_begin ludus-m2 41
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -40,6 +40,13 @@ ok "the cooker, the worker and the game built"
 # One thread: the tests share the adapter.
 for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard lamplighter; do
     (cd "$root/$crate" && cargo test --locked --release -- --test-threads=1 2>&1) >>"$log" || {
+        grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
+        gate_abort "$crate tests failed"
+    }
+done
+# How the scene lies in the game's window is the compositor's and limend's.
+for crate in fresco-scene-server limen; do
+    (cd "$root/$crate" && cargo test --locked under 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
     }
@@ -172,13 +179,16 @@ ran "a game with a menu begins, is paused and ended from it, keeps the volume an
     a_key_taken_from_another_leaves_none_without_one
     kept_choices_that_are_none_are_not_believed
     a_stick_pushed_and_held_is_one_step_and_a_pointer_chooses_what_it_is_on
-    a_page_fits_any_window_and_the_scene_beside_it_keeps_its_shape
+    a_page_fits_any_window
     a_menu_names_only_what_a_key_does
     the_menus_keys_never_reach_the_game_nor_the_games_the_menu
     a_game_nobody_looks_at_is_paused_and_one_an_editor_follows_is_not
     the_level_stands_a_moment_behind_the_title_and_then_time_does
     what_is_held_goes_on_where_it_stopped_and_the_volume_is_over_all
     a_game_that_stands_still_draws_on_and_makes_up_for_none_of_it"
+ran "a scene asked for so lies right below its game's window, is seen and pressed where that is clear, and no other slot does" "
+    a_slot_under_its_parent_shows_and_is_pressed_only_through_it
+    a_scene_goes_under_its_window_only_when_asked_for_so"
 ran "Lamplighter opens in the editor, is played from its first lantern to its gate, its water and its restart lead back, and its best time is kept" "
     it_is_played_from_the_first_lantern_to_the_gate
     a_whole_games_level_opens_and_a_lantern_moved_in_it_is_where_it_cooks

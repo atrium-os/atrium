@@ -5,6 +5,9 @@
 pub enum SlotKind {
     /// Pinned and clipped to the parent.
     Plain,
+    /// As `Plain`, right below the parent: a scene asked for by
+    /// `REQUEST_SCENE_UNDER`.
+    Under,
     /// Pinned, plus the visibility record, `FILL` presses and the frame
     /// (arca-autofill.md §4).
     Credential,
