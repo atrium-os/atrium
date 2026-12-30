@@ -21,7 +21,7 @@ PCI=/sys/bus/pci/devices/0000:7c:00.0
 # Read only, from sysfs and the kernel log; nothing of the iGPU's own registers is read from the host.
 state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PCI/driver)); last reset lines: $(grep -a '7c:00.0' $D/kernel.log | tail -2 | sed 's/.*kernel: //' | tr '\n' ';')"; }
 . $H/health.sh
-# box kills this script at --time, which would kill a VM that holds the iGPU. So no guest starts unless its worst case still fits: up to 6 min to
+# The slot booked is --time long (box only flags an overrun, others wait for it). So no guest starts unless its worst case still fits: up to 6 min to
 # come up, 7 for the reboot, 8 for the runs, 1 to go down, and some copying.
 LIMIT=${LIMIT:-9000}; GUEST_MAX=1500
 # number, module, trail, runs, arm. The arm with the wait first: it is the one expected to pass.
