@@ -3,9 +3,11 @@
 //! ([`Runs::enter`], [`Runs::call`]).
 
 use super::*;
+use columen_abi::ports::Width;
 use columen_abi::x86_64::{CAPABILITY, INFO as HEADER, TRAP};
 use columen_abi::{Error, MessageInfo, Method, ObjectType, SlotAddr, Trap};
 use columen_core::{Hardware, Header, Mem};
+use columen_hal::ports::Kept;
 use columen_hal::registers;
 use columen_hal::x86_64::{Cpu, Setup, TopTable};
 use columen_kernel::call::{self, Went};
@@ -173,6 +175,7 @@ pub fn real() -> Real {
             interrupts: None,
             once: None,
             least: 0,
+            ports: Kept::ALWAYS,
         },
     )
     .unwrap()
@@ -207,6 +210,10 @@ impl columen_hal::x86_64::Cpu for NoCpu {
         0
     }
     fn store_register(&mut self, _: u64, _: u64, _: u64) {}
+    fn port_in(&mut self, _: u16, _: Width) -> u32 {
+        0
+    }
+    fn port_out(&mut self, _: u16, _: Width, _: u32) {}
 }
 
 pub const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
@@ -298,6 +305,9 @@ pub struct Wired {
     /// The registers of the machine's units and configuration
     /// space, on a machine that has an IOMMU.
     pub wires: Option<super::Wires>,
+    /// The accesses to I/O ports: the port, how wide, and what was
+    /// written. What is read is the port's number, twice.
+    pub ports: Vec<(u16, Width, Option<u32>)>,
 }
 
 impl Wired {
@@ -357,6 +367,18 @@ impl Cpu for Wired {
     fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
         columen_hal::devices::Raw::write64(&mut self.wires(), unit + offset, word);
     }
+    fn port_in(&mut self, port: u16, width: Width) -> u32 {
+        self.ports.push((port, width, None));
+        let all = u32::from(port) << 16 | u32::from(port);
+        match width {
+            Width::One => all & 0xff,
+            Width::Two => all & 0xffff,
+            Width::Four => all,
+        }
+    }
+    fn port_out(&mut self, port: u16, width: Width, value: u32) {
+        self.ports.push((port, width, Some(value)));
+    }
 }
 
 pub type Hw = columen_hal::x86_64::Machine<Wired>;
@@ -415,6 +437,7 @@ pub fn runs_in(
         fills: 0,
         refuses: false,
         wires: started.is_some().then(|| m.wires.clone()),
+        ports: Vec::new(),
     };
     let mut hw = Hw::new(
         cpu,
@@ -432,6 +455,7 @@ pub fn runs_in(
             interrupts,
             once: None,
             least: 0,
+            ports: b.facts.ports,
         },
     )
     .unwrap();

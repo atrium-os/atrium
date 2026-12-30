@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 279; else gate_begin columen-smoke 273; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 284; else gate_begin columen-smoke 278; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -305,7 +305,7 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     sysenter user-gs-base call-with-nested-task-flag entries-with-access-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
-    same-core-yield-wait higher-thread-takes-the-core other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own wait-deadline-passed \
+    same-core-yield-wait higher-thread-takes-the-core other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own port-read-back port-range-holds port-kept port-revoked wait-deadline-passed \
     signal-before-deadline other-core-times-out budget-ends tiny-budget-runs second-budget-goes-on other-core-budget call-answered lower-server-answers long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
     foreign-calls-reach-the-entry foreign-call-in-single-steps foreign-program-ended fault-mended fault-never-answered fault-nowhere called-by-and-for-whom fault-in-the-kernels-half-made-again fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted receive-hears-bits receive-woken-by-signal receive-unbound endpoint-deleted notification-deleted \
     last-call; do
@@ -313,6 +313,8 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
 done
 # With no IOMMU there is no group of devices, and the program is told
 # so when it asks for the first one's.
+check "the three uses of ports the kernel keeps were counted" 1 \
+    "$(has '^columen: TEST 3 accesses to ports the kernel keeps were asked for, on one core at most$')"
 check "with no IOMMU no device is given out" 1 "$(has '^COLUMEN-TEST device-attach none-to-give  *[0-9a-f][0-9a-f]*$')"
 check "and there is no device for the program to drive" 1 "$(has '^COLUMEN-TEST device-dma none-to-drive$')"
 # A thread of the program's on a second core: its time is on that

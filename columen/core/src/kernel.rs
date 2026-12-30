@@ -228,6 +228,11 @@ pub struct Boot<'a> {
     /// [`Boot::irq_control_index`]. `None` for a system in which no
     /// device's interrupt reaches anyone.
     pub irq_control: Option<Phys>,
+    /// 64 bytes for the IoPorts object: the machine's I/O ports. Its
+    /// capability, whose badge is the range of all of them, goes into
+    /// the slot [`Boot::io_ports_index`]. `None` on a machine that has
+    /// none.
+    pub io_ports: Option<Phys>,
     /// The page the kernel publishes (the rate page, kernel spec
     /// §8.1): a frame of one page of the kernel's own memory, of no
     /// untyped object, that programs map to be read and in no other
@@ -441,6 +446,15 @@ impl Boot<'_> {
         self.irq_control_index()
             .saturating_sub(u32::from(self.irq_control.is_some()))
     }
+
+    /// The index, in the root CNode, of the capability to the I/O
+    /// ports: the slot before the published page's, or that slot
+    /// where no page is published.
+    #[must_use]
+    pub fn io_ports_index(&self) -> u32 {
+        self.published_index()
+            .saturating_sub(u32::from(self.published.is_some()))
+    }
 }
 
 /// The memory of the page the kernel publishes.
@@ -487,10 +501,6 @@ pub(crate) fn has(rights: Rights, wanted: Rights) -> bool {
 
 fn without(rights: Rights, taken: Rights) -> Rights {
     Rights::from_raw(rights.raw() & !taken.raw()).unwrap_or(Rights::NONE)
-}
-
-fn badgeable(kind: ObjectType) -> bool {
-    matches!(kind, ObjectType::Endpoint | ObjectType::Notification)
 }
 
 /// What `Kernel::derivable` found: the source, and what the new
@@ -652,6 +662,7 @@ impl<M: Mem> Kernel<M> {
             None,
             None,
             None,
+            None,
         ];
         // Whether two ranges, each a power of two of bytes, are apart.
         let apart = |a: Phys, a_bits: u8, c: Phys, c_bits: u8| {
@@ -775,6 +786,7 @@ impl<M: Mem> Kernel<M> {
                 )),
                 made[4],
                 made[5],
+                made[6],
             ];
         }
         if let Some(at) = b.irq_control {
@@ -786,6 +798,17 @@ impl<M: Mem> Kernel<M> {
                 index,
                 control(at, ObjectType::IrqControl)?,
                 ObjectType::IrqControl,
+            ));
+        }
+        if let Some(at) = b.io_ports {
+            let index = b.io_ports_index();
+            if index <= BOOT_UNTYPED_INDEX {
+                return Err(bad);
+            }
+            made[6] = Some((
+                index,
+                control(at, ObjectType::IoPorts)?,
+                ObjectType::IoPorts,
             ));
         }
         // Everything named is apart from everything else named: what
@@ -803,6 +826,7 @@ impl<M: Mem> Kernel<M> {
             Some((b.untyped_base, size(b.untyped_bits))),
             b.sched_control.map(|at| (at, Some(HEADER_BYTES))),
             b.irq_control.map(|at| (at, Some(HEADER_BYTES))),
+            b.io_ports.map(|at| (at, Some(HEADER_BYTES))),
             b.published.map(|p| (p.header, Some(HEADER_BYTES))),
             b.published.map(|p| (p.page, size(PUBLISHED_BITS))),
             b.controls.map(|c| (c[0], Some(HEADER_BYTES))),
@@ -969,7 +993,7 @@ impl<M: Mem> Kernel<M> {
                 revoking: false,
                 device: None,
             },
-            0,
+            crate::ports::boot_badge(kind),
             0,
         )
     }
@@ -1855,10 +1879,10 @@ impl<M: Mem> Kernel<M> {
         let badge = match badge {
             None => old_badge,
             Some(0) => return Err(Error::BadArgument.into()),
-            Some(_) if !badgeable(cap.kind) || old_badge != 0 => {
-                return Err(Error::NotBadgeable.into())
+            Some(b) => {
+                crate::ports::may_badge(cap.kind, old_badge, b)?;
+                b
             }
-            Some(b) => b,
         };
         // The count of capabilities to one object is 32 bits. A machine
         // with room for more slots than that is refused the next one.

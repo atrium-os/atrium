@@ -26,6 +26,7 @@
     clippy::unreachable
 )]
 
+use columen_abi::ports::Width;
 use columen_abi::ObjectType;
 use columen_core::{
     ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel,
@@ -109,7 +110,9 @@ const _: () = assert!(IRQ_HEADER + HEADER_BYTES <= MEMORY2_BASE);
 /// The header and the page of what the kernel publishes, in a world
 /// that has such a page.
 const PUBLISHED_HEADER: u64 = IRQ_HEADER + HEADER_BYTES;
-const PUBLISHED_PAGE: u64 = (PUBLISHED_HEADER + HEADER_BYTES + 0xfff) & !0xfff;
+/// The IoPorts object's header, in a world that has one.
+const PORTS_HEADER: u64 = PUBLISHED_HEADER + HEADER_BYTES;
+const PUBLISHED_PAGE: u64 = (PORTS_HEADER + HEADER_BYTES + 0xfff) & !0xfff;
 const _: () = assert!(PUBLISHED_PAGE + 0x1000 <= MEMORY2_BASE);
 const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BIG_BITS) - BASE) / 8) as usize;
 
@@ -352,6 +355,8 @@ enum Op {
     SetSchedPriority(SlotRef, SlotRef, u8, u8),
     /// What the Reply object says of its caller: both questions.
     ReplyAsks(SlotRef),
+    /// Whether so many bytes may be read, or written, at a port.
+    Ports(SlotRef, (u64, u64), bool),
     /// A method whose answer is one word: among cores only.
     Ask(Asked, SlotRef),
     UnbindSched(SlotRef),
@@ -856,6 +861,7 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::Notification => ObjectType::Notification,
         Kind::Device => ObjectType::Device,
         Kind::IrqControl => ObjectType::IrqControl,
+        Kind::IoPorts => ObjectType::IoPorts,
         Kind::IrqHandler => ObjectType::IrqHandler,
     }
 }
@@ -1069,22 +1075,30 @@ impl World {
         World::boot_made(
             (untyped_bits, full, sched, devices),
             (cores, more, irq),
-            false,
+            (false, false),
         )
     }
 
     /// A world of the larger size with the control objects and the
     /// page the kernel publishes.
     fn boot_published() -> World {
-        World::boot_made((BIG_BITS, true, false, 0), (false, false, false), true)
+        let made = (false, false, false);
+        World::boot_made((BIG_BITS, true, false, 0), made, (true, false))
+    }
+
+    /// The same with the machine's I/O ports in place of the page.
+    fn boot_ports() -> World {
+        let made = (false, false, false);
+        World::boot_made((BIG_BITS, true, false, 0), made, (false, true))
     }
 
     /// With `published` the world has the page the kernel publishes,
-    /// whose capability takes the slot before the IrqControl's.
+    /// whose capability takes the slot before the IrqControl's; with
+    /// `ports` the machine's I/O ports, whose takes the one before.
     fn boot_made(
         (untyped_bits, full, sched, devices): (u8, bool, bool, usize),
         (cores, more, irq): (bool, bool, bool),
-        published: bool,
+        (published, ports): (bool, bool),
     ) -> World {
         let device = devices != 0;
         let second_bits = if sched {
@@ -1130,6 +1144,11 @@ impl World {
         } else {
             model
         };
+        let model = if ports {
+            model.with_io_ports().unwrap()
+        } else {
+            model
+        };
         let mut mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
         let template = Phys::new(KERNEL_HALF_BASE).unwrap();
         for i in 0..KERNEL_HALF_WORDS {
@@ -1156,6 +1175,7 @@ impl World {
         let boot = Boot {
             kernel_half: Some(template),
             irq_control: irq.then(|| Phys::new(IRQ_HEADER).unwrap()),
+            io_ports: ports.then(|| Phys::new(PORTS_HEADER).unwrap()),
             published: published.then(|| Published {
                 header: Phys::new(PUBLISHED_HEADER).unwrap(),
                 page: Phys::new(PUBLISHED_PAGE).unwrap(),
@@ -1190,6 +1210,7 @@ impl World {
         assert!(boot.cores.is_none_or(|c| c.words() == CORE_WORDS));
         let irq_index = boot.irq_control_index();
         let published_index = boot.published_index();
+        let ports_index = boot.io_ports_index();
         let device_indexes = [boot.device_index_of(0), boot.device_index_of(1)];
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
@@ -1316,6 +1337,9 @@ impl World {
             }
             if irq {
                 controls.push((w.model.irq_control_slot().unwrap(), irq_index));
+            }
+            if ports {
+                controls.push((w.model.io_ports_slot().unwrap(), ports_index));
             }
             for (slot, index) in controls {
                 assert_eq!(u32::from(slot.index) + 1, index);
@@ -2240,6 +2264,17 @@ impl World {
                         *most,
                     ),
                     |()| true,
+                ),
+            ),
+            Op::Ports(at, access, writes) => (
+                from_model(self.model.may_reach_ports(*at, *access, *writes), |()| true),
+                from_kernel(
+                    self.kernel
+                        .may_reach_ports(self.name(*at), *access, *writes),
+                    |(port, width)| {
+                        assert_eq!((u64::from(port), u64::from(width.raw())), *access);
+                        true
+                    },
                 ),
             ),
             Op::ReplyAsks(r) => {
@@ -3350,6 +3385,7 @@ impl World {
                     | Kind::SchedControl
                     | Kind::Device
                     | Kind::IrqControl
+                    | Kind::IoPorts
             ) {
                 // A control object is its header and nothing else; the
                 // model gives it a size only to have one.
@@ -3584,7 +3620,8 @@ impl World {
                 | Kind::ExecGrant
                 | Kind::IommuControl
                 | Kind::SchedControl
-                | Kind::IrqControl => {}
+                | Kind::IrqControl
+                | Kind::IoPorts => {}
                 Kind::IrqHandler => {
                     assert_eq!(h.slots(mem).unwrap(), 3, "{ctx}");
                     self.compare_slots(ObjId(id), h, kind, &ctx);
@@ -5087,6 +5124,13 @@ impl columen_kernel::call::Enters for Hw {
     fn answered(&self) -> u64 {
         0
     }
+    // No world whose calls come by the trap code has ports.
+    fn port_read(&mut self, _: u16, _: Width) -> Option<u32> {
+        None
+    }
+    fn port_write(&mut self, _: u16, _: Width, _: u32) -> bool {
+        false
+    }
     // As the calls the harness makes without the trap code.
     fn steps(&self) -> u32 {
         if self.steps == 0 {
@@ -5171,6 +5215,12 @@ impl columen_hal::x86_64::Cpu for Told {
     fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
         self.store_word(unit + offset, word);
     }
+    fn port_in(&mut self, _: u16, _: Width) -> u32 {
+        unreachable!("the machine under the harness is asked for no port")
+    }
+    fn port_out(&mut self, _: u16, _: Width, _: u32) {
+        unreachable!("the machine under the harness is asked for no port")
+    }
 }
 
 const UNDER_KERNEL_ROOT: u64 = 0x7fff_0000;
@@ -5223,6 +5273,7 @@ impl Under {
                         interrupts: None,
                         once: None,
                         least: 0,
+                        ports: columen_hal::ports::Kept::ALWAYS,
                     },
                 )
                 .unwrap()
@@ -7355,6 +7406,12 @@ impl World {
                 Some(control),
                 vec![Slot(sched), W(level.into()), W(most.into())],
             ),
+            Op::Ports(on, (port, width), false) => {
+                (M::IoPortsRead, Some(on), vec![W(port), W(width)])
+            }
+            Op::Ports(on, (port, width), true) => {
+                (M::IoPortsWrite, Some(on), vec![W(port), W(width), W(0)])
+            }
             Op::Ask(what, on) => {
                 let (method, word) = match what {
                     Asked::Meeting => (M::ReplyMeeting, None),
@@ -9981,6 +10038,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SendAt(..)
             | Op::SignalAt(..)
             | Op::ReplyAsks(..)
+            | Op::Ports(..)
             | Op::ReadRegisters(..)
             | Op::WriteRegisters(..)
             | Op::ReadFaults(..)
@@ -10047,6 +10105,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetPriority(..)
         | Op::SetSchedPriority(..)
         | Op::ReplyAsks(..)
+        | Op::Ports(..)
         | Op::UnbindSched(..)
         | Op::Configure(..)
         | Op::ConfigureBudget(..)
@@ -22613,11 +22672,15 @@ fn methods_by_their_traps(answers: bool) {
         }
         return;
     }
+    // The worlds of these walks have no I/O ports: the kernel's own
+    // tests reach for those by the traps.
+    let elsewhere = [M::IoPortsRead, M::IoPortsWrite];
     for method in M::ALL {
         let row = columen_abi::arguments::layout(*method);
         if row.is_some_and(|row| row.words.is_some()) {
             let made = methods.contains_key(&method.raw());
-            assert_eq!(made, !with_words.contains(method), "{method:?}");
+            let here = !with_words.contains(method) && !elsewhere.contains(method);
+            assert_eq!(made, here, "{method:?}");
         }
     }
     // Refused for what only the method itself can find wrong, a
@@ -24859,6 +24922,84 @@ fn a_published_page_is_read_and_nothing_else_in_both() {
     assert!(w.kernel.publish(&[5]).is_err());
     assert_eq!(w.kernel.published(), Ok(None));
     assert_eq!([word(&w, 0), word(&w, 1)], [4, 1]);
+}
+
+/// The machine's I/O ports (kernel spec §7.4): whatever calls hand
+/// capabilities to them on, both have the same ranges after every one,
+/// and let the same accesses be made.
+#[test]
+fn a_range_of_ports_is_narrowed_and_reached_alike_in_both() {
+    // Ports around the first, the last, and a few in the middle, so
+    // that ranges lie inside, beside and across one another.
+    fn port(rng: &mut Rng) -> u64 {
+        [0, 0x3f8, 0xfff8][rng.below(3)] + rng.below(9) as u64
+    }
+    let (mut minted, mut wider, mut reached, mut outside, mut unable) = (0, 0, 0, 0, 0);
+    for seed in 0..steps().min(400) {
+        let mut rng = Rng(0x9067 + seed);
+        let mut w = Box::new(World::boot_ports());
+        let every = w.model.io_ports_slot().unwrap();
+        let free = (0..1u16 << SLOT_COUNT_BITS)
+            .map(root)
+            .find(|r| w.model.slot_view(*r).is_ok_and(|v| v.cap.is_none()))
+            .unwrap();
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::CNode,
+            bits: 0,
+            dsts: vec![free],
+        })
+        .unwrap();
+        let cnode = object(&w, free);
+        let mut slots: Vec<SlotRef> = (0..6).map(|index| SlotRef { cnode, index }).collect();
+        slots.push(every);
+        for _ in 0..60 {
+            let (s, d) = (slots[rng.below(7)], slots[rng.below(7)]);
+            let rights = if rng.chance(70) {
+                Rights::ALL
+            } else {
+                Rights::from_bits(rng.below(16) as u8)
+            };
+            let op = match rng.below(20) {
+                0 | 1 => Op::Copy(s, d, rights),
+                2 | 3 => Op::CopyOwner(s, d, rights),
+                4..=9 => {
+                    let count = match rng.below(9) {
+                        0 => 1 << 16,
+                        n => n as u64,
+                    };
+                    let odd = u64::from(rng.chance(3)) << 40;
+                    Op::Mint(s, d, rights, port(&mut rng) | count << 16 | odd)
+                }
+                10 | 11 => Op::Move(s, d),
+                12 | 13 if s != every => Op::Delete(s, 9),
+                12 | 13 => Op::Revoke(s, 9),
+                _ => {
+                    let access = (port(&mut rng), [1, 1, 2, 4, 3][rng.below(5)]);
+                    Op::Ports(s, access, rng.chance(50))
+                }
+            };
+            let answer = w.apply(&op);
+            match (&op, answer) {
+                (Op::Mint(..), Ok(_)) => minted += 1,
+                (Op::Mint(..), Err("BadArgument")) => wider += 1,
+                (Op::Ports(..), Ok(_)) => reached += 1,
+                (Op::Ports(..), Err("BadArgument")) => outside += 1,
+                (Op::Ports(..), Err("NoRights")) => unable += 1,
+                _ => {}
+            }
+        }
+    }
+    println!("{minted} minted, {wider} wider; {reached} reached, {outside} outside, {unable} without the right");
+    for (n, least) in [
+        (minted, 300),
+        (wider, 300),
+        (reached, 300),
+        (outside, 300),
+        (unable, 50),
+    ] {
+        assert!(n >= least, "{n} of {least}");
+    }
 }
 
 /// A thread's message buffer (kernel spec §6.1.3) by hand: set, set

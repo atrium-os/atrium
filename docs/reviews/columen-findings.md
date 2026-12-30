@@ -7629,3 +7629,17 @@ budget is counted from the entry, the way out took longer than the budget, and t
 - **Timer interrupts that looked early (Low, by the first version that was on main, b1b83a938).** The timer was set for the least time ahead while its interrupt for the same end already waited, and came twice; the second met the next, later count and was counted as early. It ended nothing, but 12 to 37 of them in the cells' boot test
   hid what the count is for, a timer at a wrong rate. One interrupt does for both now (`a_timer_is_not_set_again_for_a_moment_ahead_where_its_interrupt_waits`); two boots, on two versions of the emulator, have none. The reviewer (2026-12-29) sees no way to lose the one interrupt on a processor and asks that a host which takes it back is noticed: the request bit is read again after the timer is written nought, and when a core leaves with one waiting (`a_timer_interrupt_that_a_host_takes_back_is_asked_for_again`); the sweeping kernel stops at an entry where it is neither waiting nor being served. Accepted (2026-12-29); its last ask, a count of them in every kernel, is `Machine::taken_back`, and a test boot prints the most of one core.
 - **The reviewer (2026-12-29) accepted C-B-16** and asked for the lost turns to be counted in every boot. Tried by comparing where a program is at the timer with where its turn began: 100 of 466 turns, nearly all of them loops that are back where they were. That says nothing, so it is not kept. The boot case knows exactly: 0 to 4 turns lost of 96 in seven boots on the software machine, where the code as it was loses 80 or 81 in each of three.
+
+### I/O ports for drivers (reviewed as a design 2026-12-30, built the same day)
+
+Asked for by the cells thread, for the serial console's driver and the device manager. Kernel spec §7.4, core spec §4za, hal spec §10zn. The reviewer found no High in the note. What it asked for:
+
+- **A range in the badge is accepted** if every call that makes a capability passes the comparison: there is one place that sets a badge, and a model test goes through each call.
+- **The list of kept ports is asked about every byte** of an access, and is longer than the note's: the NMI bit's port, the port beside the old timer, the timer, the firmware-call ports, the board's configuration. All in.
+- **The device manager** hands out ranges from its own list and leaves I/O decoding off in every PCI function: said in the spec, to be built with it.
+- **A refused kept port** has the error of a port outside the range, and the kernel counts it.
+- **C-IO-1 (Medium): an access to 0x60 or 0x64 can be long on a real board**, where the firmware emulates a keyboard controller for a USB keyboard. The access stays under the lock: the chipset sends that interrupt to every core and the firmware keeps them until it is done, so letting the lock go
+  first frees nobody. The order of drivers takes the emulation away (the USB controller is taken over from the firmware first). **Open:** the measurement of one such read on the board, with the first boot there.
+- **Found while building:** with this change the image's state shared by the cores outgrew its pages by a few bytes of its lock's, which the build's own check did not count: that kernel would have stopped at every boot. It has a page more, and the check counts the lock.
+
+**§7.5, who hears of a refused access,** is reviewed as a design too: the notification goes with the group's Device, not with the DMA domain; an event from before the Device was issued is told to nobody. Not built.

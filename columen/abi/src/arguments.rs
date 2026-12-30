@@ -326,6 +326,10 @@ pub const LAYOUTS: &[Layout] = &[
         &[Slot(Use), SlotOrNone(Use)],
     ),
     row(Method::SchedControlSetNumber, Use, &[Slot(Use), Value]),
+    // The port; how many bytes.
+    row(Method::IoPortsRead, Use, &[Value, Value]),
+    // The port; how many bytes; what is written.
+    row(Method::IoPortsWrite, Use, &[Value, Value, Value]),
 ];
 
 /// How `method` is called.

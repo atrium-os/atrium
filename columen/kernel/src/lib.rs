@@ -27,6 +27,7 @@ use columen_hal::ioapic;
 use columen_hal::legacy;
 use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
+use columen_hal::ports::Kept;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
 use columen_hal::syscall;
 use columen_hal::time;
@@ -658,6 +659,8 @@ pub struct Told {
     pub controls: [u32; 4],
     /// The slot of the rate page's capability, where there is one.
     pub rate: Option<u32>,
+    /// The slot of the capability to the I/O ports.
+    pub io_ports: u32,
     /// The ranges of registers of devices, each with the slot of its
     /// untyped object.
     pub devices: [told::Device; handed::MOST_RANGES],
@@ -730,6 +733,9 @@ pub struct Facts {
     /// counts of the time counter
     /// ([`columen_hal::x86_64::Setup::least`]).
     pub least: u64,
+    /// The I/O ports the kernel keeps for itself: those of every
+    /// machine and those the firmware's tables name.
+    pub ports: Kept,
     /// The page with the state those registers start in.
     pub first_state: u64,
     /// The pages set aside for a test image, if it asked:
@@ -1099,13 +1105,16 @@ pub fn boot<P: Platform>(
             None => None,
         };
         // The fixed description table last: it names a timer by
-        // its port, and is read through the same reader, with the
+        // its port and the ports the kernel keeps, and is read through the same reader, with the
         // registers named above closed to it.
-        let power = match root.table(firmware, b"FACP")? {
-            Some(t) => acpi::PowerTimer::read(firmware, &t)?,
-            None => None,
+        let (power, ports) = match root.table(firmware, b"FACP")? {
+            Some(t) => (
+                acpi::PowerTimer::read(firmware, &t)?,
+                Kept::read(firmware, &t)?,
+            ),
+            None => (None, Kept::ALWAYS),
         };
-        Ok((processors, config, iommus, power))
+        Ok((processors, config, iommus, (power, ports)))
     })();
     let mut window = window.into_inner();
     // Read or refused, nothing stays mapped there.
@@ -1120,7 +1129,7 @@ pub fn boot<P: Platform>(
             window.pages()
         );
     }
-    let (processors, config, iommus, power) = found.map_err(|e| {
+    let (processors, config, iommus, (power, ports)) = found.map_err(|e| {
         say!("columen: STOP firmware tables refused: {e:?}");
         stop_firmware(e)
     })?;
@@ -1946,7 +1955,7 @@ pub fn boot<P: Platform>(
         // After the headers of the blocks, before those of the
         // device ranges.
         irq_control: Some(header(MOST_BLOCKS.saturating_add(5))?),
-        // The header after it: the two before those of the device
+        // The header after it: the three before those of the device
         // ranges are nobody else's.
         published: match rate_page {
             None => None,
@@ -1955,6 +1964,8 @@ pub fn boot<P: Platform>(
                 page,
             }),
         },
+        // And the last of those.
+        io_ports: Some(header(MOST_BLOCKS.saturating_add(7))?),
         groups: group_base.map(|base| Groups {
             base,
             count: places,
@@ -1981,13 +1992,14 @@ pub fn boot<P: Platform>(
         task,
         // The ranges of device memory after the first take the slots
         // downwards from the one before the SchedControl's, and the
-        // IrqControl the one below them.
+        // IrqControl the one below them, then the published page and
+        // the I/O ports.
         free_slots: (
             boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Stopped::NoMemory)?),
-            boot.published
-                .map_or(boot.irq_control_index(), |_| boot.published_index()),
+            boot.io_ports_index(),
         ),
         rate: boot.published.map(|_| boot.published_index()),
+        io_ports: boot.io_ports_index(),
         controls: [
             boot.sched_control_index(),
             boot.iommu_control_index(),
@@ -2158,6 +2170,7 @@ pub fn boot<P: Platform>(
         barrier,
         once,
         least,
+        ports,
         first_state: room.first_state,
         spare: room.spare,
         time: time_hz.map(|hz| (hz, said.is_none())),

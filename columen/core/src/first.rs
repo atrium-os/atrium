@@ -328,6 +328,7 @@ mod tests {
             cores: None,
             kernel_half: None,
             irq_control: None,
+            io_ports: None,
             published: Some(crate::Published {
                 header: at(0x2_08c0),
                 page: at(0x2_1000),

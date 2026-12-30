@@ -29,7 +29,9 @@
 use crate::amdvi;
 use crate::descriptors::Frame;
 use crate::iommu;
+use crate::ports::Kept;
 use crate::registers::{self, Registers};
+use columen_abi::ports::Width;
 use columen_core::{
     Answered, GroupSet, Hardware, Header, Mem, Phys, MAX_CORES, MOST_GROUPS, THREAD_EXTENDED,
 };
@@ -141,6 +143,11 @@ pub trait Cpu {
     fn load_register(&self, unit: u64, offset: u64) -> u64;
     /// Write one; nothing for an offset that is no register's.
     fn store_register(&mut self, unit: u64, offset: u64, word: u64);
+    /// Read this many bytes at an I/O port (`in`). The machine asks
+    /// only for ports the kernel does not keep.
+    fn port_in(&mut self, port: u16, width: Width) -> u32;
+    /// Write them (`out`), likewise: the low bytes of `value`.
+    fn port_out(&mut self, port: u16, width: Width, value: u32);
 }
 
 /// A processor's memory and registers as an IOMMU is driven through
@@ -262,6 +269,8 @@ pub struct Setup<'a> {
     /// that write to the program's first instruction
     /// ([`Machine::leaves`]).
     pub least: u64,
+    /// The I/O ports the kernel keeps for itself.
+    pub ports: Kept,
 }
 
 /// What a core's timer is set for.
@@ -318,6 +327,9 @@ pub struct Machine<C> {
     timer: Timer,
     /// See [`Self::taken_back`].
     taken_back: u64,
+    ports: Kept,
+    /// See [`Self::kept_asked`].
+    kept_asked: u64,
     /// What is added to the processor's count of time to make the
     /// kernel's: nought until the counter has begun again below
     /// what the kernel had counted (kernel design §8.1; review
@@ -391,6 +403,8 @@ impl<C: Cpu> Machine<C> {
             least: setup.least,
             timer: Timer::Off,
             taken_back: 0,
+            ports: setup.ports,
+            kept_asked: 0,
             offset: 0,
             adjust: None,
             broken: None,
@@ -415,6 +429,39 @@ impl<C: Cpu> Machine<C> {
     #[must_use]
     pub const fn taken_back(&self) -> u64 {
         self.taken_back
+    }
+
+    /// Read `width` bytes at the I/O port `port` and those after it,
+    /// or nothing where the kernel keeps one of them for itself. Made
+    /// only for a capability whose range they are all in, with the
+    /// kernel's lock held, so that none is still to come when a revoke
+    /// of that capability has returned.
+    pub fn port_read(&mut self, port: u16, width: Width) -> Option<u32> {
+        self.reachable(port, width)
+            .then(|| self.cpu.port_in(port, width))
+    }
+
+    /// Write them, likewise; `false` where one is kept.
+    pub fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool {
+        let reachable = self.reachable(port, width);
+        if reachable {
+            self.cpu.port_out(port, width, value);
+        }
+        reachable
+    }
+
+    fn reachable(&mut self, port: u16, width: Width) -> bool {
+        let kept = self.ports.touches(port, width);
+        self.kept_asked = self.kept_asked.saturating_add(u64::from(kept));
+        !kept
+    }
+
+    /// How often a program asked, on this core, for a port the kernel
+    /// keeps, through a capability whose range it is in: whoever hands
+    /// out ranges gave one that was too wide.
+    #[must_use]
+    pub const fn kept_asked(&self) -> u64 {
+        self.kept_asked
     }
 
     /// The processor, for the tests to look at.
@@ -1383,6 +1430,8 @@ mod tests {
         Restore(u64, u64),
         Fill,
         Store(u64, u64),
+        In(u16, Width),
+        Out(u16, Width, u32),
     }
 
     /// A processor that writes down what it is told, with memory that
@@ -1452,6 +1501,13 @@ mod tests {
         fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
             self.store_word(unit + offset, word);
         }
+        fn port_in(&mut self, port: u16, width: Width) -> u32 {
+            self.did.push(Did::In(port, width));
+            0x5a00 | u32::from(width.raw())
+        }
+        fn port_out(&mut self, port: u16, width: Width, value: u32) {
+            self.did.push(Did::Out(port, width, value));
+        }
     }
 
     const KERNEL_ROOT: u64 = 0x7000_0000;
@@ -1486,6 +1542,7 @@ mod tests {
                 interrupts: None,
                 once: None,
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap()
@@ -1512,6 +1569,7 @@ mod tests {
             cores: None,
             kernel_half: None,
             irq_control: None,
+            io_ports: None,
             published: None,
             groups: None,
             owned: &[],
@@ -1614,6 +1672,7 @@ mod tests {
                 interrupts: None,
                 once: None,
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap();
@@ -1664,6 +1723,7 @@ mod tests {
                     interrupts: None,
                     once: None,
                     least: 0,
+                    ports: Kept::ALWAYS,
                 },
             )
             .unwrap();
@@ -1757,6 +1817,7 @@ mod tests {
             interrupts: None,
             once: None,
             least: 0,
+            ports: Kept::ALWAYS,
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
         assert!(made(setup(2, &IDS, KERNEL_ROOT)));
@@ -1774,6 +1835,7 @@ mod tests {
             interrupts: None,
             once: None,
             least: 0,
+            ports: Kept::ALWAYS,
             ..setup(0, &IDS, KERNEL_ROOT)
         };
         assert!(Machine::new(Recorder::default(), &with(8)).is_some());
@@ -1892,6 +1954,7 @@ mod tests {
                 interrupts: None,
                 once: Some(rate),
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap();
@@ -1999,6 +2062,26 @@ mod tests {
             m.leaves();
             assert_eq!(took(&mut m), [], "{asked}");
         }
+    }
+
+    #[test]
+    fn a_port_is_reached_unless_the_kernel_keeps_it() {
+        let mut m = machine(1, &[]);
+        assert_eq!(m.port_read(0x3f8, Width::One), Some(0x5a01));
+        assert!(m.port_write(0x64, Width::Two, 0x1234));
+        let reached = [
+            Did::In(0x3f8, Width::One),
+            Did::Out(0x64, Width::Two, 0x1234),
+        ];
+        assert_eq!(took(&mut m), reached);
+        assert_eq!(m.kept_asked(), 0);
+        // Kept ones are not touched, and that they were asked for is
+        // counted; the last byte's port is asked about too.
+        assert_eq!(m.port_read(0xcf5, Width::Four), None);
+        assert!(!m.port_write(0xcf9, Width::One, 6));
+        assert!(!m.port_write(0xffff, Width::Two, 0));
+        assert_eq!(took(&mut m), []);
+        assert_eq!(m.kept_asked(), 3);
     }
 
     /// An interrupt that waited and is gone is noticed: at once, where

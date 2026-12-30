@@ -87,6 +87,7 @@ mod joined;
 mod lend;
 mod notify;
 mod ops;
+mod ports;
 mod ready;
 mod second;
 mod state;
@@ -108,6 +109,7 @@ pub use joined::{
 pub use joined::{MOST_STOOD_DOWN, RECORD_FULL, RECORD_ROOM, TLB_SIZE};
 pub use lend::MAX_LEND_DEPTH;
 pub use notify::{Signalled, Waited};
+pub use ports::EVERY_PORT;
 pub use ready::MOST_PASSED;
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,

@@ -138,6 +138,9 @@ numbered! {
         /// There is none where the kernel does not know how often
         /// the time counter counts.
         Rate = 16, "rate page";
+        /// The capability to every I/O port ([`crate::ports`]). There
+        /// is none on a machine without ports.
+        IoPorts = 17, "I/O ports";
     }
 }
 

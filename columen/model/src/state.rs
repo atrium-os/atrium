@@ -131,6 +131,9 @@ pub enum Kind {
     /// The right to make interrupt handlers. A control object, like
     /// `ExecGrant` (review finding C14-1).
     IrqControl,
+    /// The machine's I/O ports. A control object, like `ExecGrant`; the
+    /// badge of a capability to it is a range of them (`ports.rs`).
+    IoPorts,
     /// One interrupt of one group of devices, delivered to a
     /// notification. Made only by `IrqControl.IssueHandler`, from the
     /// caller's memory.
@@ -170,7 +173,8 @@ impl Kind {
             | Kind::IommuControl
             | Kind::SchedControl
             | Kind::Device
-            | Kind::IrqControl => Some(EXEC_GRANT_BITS),
+            | Kind::IrqControl
+            | Kind::IoPorts => Some(EXEC_GRANT_BITS),
             Kind::IrqHandler => Some(IRQ_HANDLER_BITS),
             Kind::Thread => Some(THREAD_BITS),
             Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
@@ -189,12 +193,13 @@ impl Kind {
                 | Kind::SchedControl
                 | Kind::Device
                 | Kind::IrqControl
+                | Kind::IoPorts
         )
     }
 
     /// Whether capabilities to this kind may carry a badge.
     pub const fn badgeable(self) -> bool {
-        matches!(self, Kind::Endpoint | Kind::Notification)
+        matches!(self, Kind::Endpoint | Kind::Notification | Kind::IoPorts)
     }
 }
 

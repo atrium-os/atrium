@@ -1951,6 +1951,21 @@ With all three, three minutes on the machine (29 December 2026, the seventh seed
 
 **What neither does:** devices and DMA. They come with the device manager.
 
+## 4za. A range of I/O ports (2026-12-30; kernel spec §7.4)
+
+`core/src/ports.rs`. The object is a header like the other control objects' (`Boot::io_ports`), with the slot below the published page's
+(`Boot::io_ports_index`). What is new is its badge: the one the kernel reads, and the one that can be set again.
+
+- **Where a badge is set.** `derivable` is the one place where a capability gets a badge, for `Copy`, `CopyOwner`, `Mint`, the capabilities of a message and the copies the kernel keeps in a
+  thread or a handler. It asks `may_badge`: for ports, both badges must be ranges and the new one inside the old; for an endpoint or a notification the old one must be nought; nothing else has a
+  badge. `Move` carries the badge with the slot.
+- **What an access asks** (`may_reach_ports`): the kind, the right (read or write), the width, and every port touched inside the range. The sum of port and width is made in 32 bits and one past the last
+  port is refused, so nothing wraps.
+- **The model** (`model/src/ports.rs`) reads and compares ranges by its own code. Its invariant is that every capability to the ports has a range and that a capability's range is
+  inside that of the one it was made from; it is asked after every step. The sweep asks the same of the kernel's own slots (`badge_stands`, `badge_follows`).
+- **Tests.** `no_call_that_makes_a_capability_widens_a_range` tries each call that makes one (the reviewer's request); the walk `a_range_of_ports_is_narrowed_and_reached_alike_in_both` makes about 24,000 calls
+  on ranges beside, across and inside one another at the first port, the last and in between.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

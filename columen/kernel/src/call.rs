@@ -14,6 +14,7 @@
 
 use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
+use columen_abi::ports::Width;
 use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{
@@ -55,6 +56,11 @@ pub trait Enters: Hardware {
     /// The newest record number every IOMMU has answered
     /// ([`Machine::answered`]).
     fn answered(&self) -> u64;
+    /// Read these I/O ports, or nothing where the kernel keeps one of
+    /// them ([`Machine::port_read`]).
+    fn port_read(&mut self, port: u16, width: Width) -> Option<u32>;
+    /// Write them; `false` where one is kept ([`Machine::port_write`]).
+    fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool;
     /// How many steps one entry gives a message call or a fault's
     /// report before it answers `Preempted`. A machine gives the
     /// kernel's own count; a test's hardware may give fewer, so that
@@ -101,6 +107,12 @@ impl<C: Cpu> Enters for Machine<C> {
                 .position(|w| *w == why)
                 .map_or(columen_hal::x86_64::WAYS, |n| n.saturating_add(2)),
         });
+    }
+    fn port_read(&mut self, port: u16, width: Width) -> Option<u32> {
+        Machine::port_read(self, port, width)
+    }
+    fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool {
+        Machine::port_write(self, port, width, value)
     }
 }
 
@@ -528,7 +540,7 @@ fn retype<M: Mem>(
 /// proper, and are made from here with nothing else on the stack:
 /// every other method is made by a function of its own, whose frame
 /// is then no part of theirs (design H3-1).
-fn invoke<M: Mem, H: Hardware>(
+fn invoke<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     root: Header,
@@ -563,7 +575,7 @@ fn invoke<M: Mem, H: Hardware>(
 
 /// The methods [`invoke`] does not make itself.
 #[inline(never)]
-fn invoke_other<M: Mem, H: Hardware>(
+fn invoke_other<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     root: Header,
@@ -767,6 +779,23 @@ fn invoke_other<M: Mem, H: Hardware>(
         Method::ReplyLost => {
             *word = Some(k.reply_lost(on)?);
             Ok(Progress::Done)
+        }
+        // One access, made here, with the lock held: none is still to
+        // come through a capability a revoke has taken away. A port
+        // the kernel keeps is refused as one outside the range is.
+        Method::IoPortsRead => {
+            let (port, width) = k.may_reach_ports(on, (m.value(0)?, m.value(1)?), false)?;
+            let read = hw.port_read(port, width).ok_or(Error::BadArgument)?;
+            *word = Some(read.into());
+            Ok(Progress::Done)
+        }
+        Method::IoPortsWrite => {
+            let (port, width) = k.may_reach_ports(on, (m.value(0)?, m.value(1)?), true)?;
+            let value = width.fits(m.value(2)?).ok_or(Error::BadArgument)?;
+            match hw.port_write(port, width, value) {
+                true => Ok(Progress::Done),
+                false => Err(Error::BadArgument.into()),
+            }
         }
         // Made by `invoke` itself and never handed on to here: a
         // slip in that is the kernel's own, and stops it, where a

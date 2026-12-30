@@ -34,8 +34,8 @@ use columen_abi::boot::{Info, Processor, What};
 use columen_abi::FOREVER;
 use columen_rt::arch::x86_64::{counter, Seed};
 use columen_rt::cap::{
-    CNode, Cap, Endpoint, ExecGrant, Frame, IommuControl, IrqControl, Kernel, Reply, Sched,
-    Space as SpaceKind, Thread,
+    CNode, Cap, Endpoint, ExecGrant, Frame, IoPorts, IommuControl, IrqControl, Kernel, Reply,
+    Sched, Space as SpaceKind, Thread,
 };
 use columen_rt::clock::Clock;
 use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Nobody, Report};
@@ -128,6 +128,8 @@ pub struct Own {
     pub iommu: Cap<IommuControl>,
     /// The right to give interrupts.
     pub irq: Cap<IrqControl>,
+    /// Every I/O port, on a machine that has any.
+    pub ports: Option<Cap<IoPorts>>,
     /// The page its traps are made from, which it shares with every
     /// cell it starts.
     pub trap_page: Cap<Frame>,
@@ -223,6 +225,7 @@ impl<'a, G: Gate> Root<'a, G> {
             exec: Cap::at(slot(What::ExecGrant)?),
             iommu: Cap::at(slot(What::IommuControl)?),
             irq: Cap::at(slot(What::IrqControl)?),
+            ports: boot.slot(What::IoPorts).map(Cap::at),
             trap_page: Cap::at(slot(What::TrapPage)?),
             core: boot.info().header().boot_core,
         };

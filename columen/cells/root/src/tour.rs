@@ -13,6 +13,7 @@ use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS}
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
+use columen_abi::ports::{Ports, Width};
 use columen_abi::{
     Access, Error as Status, Fault, Method, ObjectType, Rights, SlotAddr, Transfer, Trap, FOREVER,
     NO_WAIT,
@@ -24,8 +25,8 @@ use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
 use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, Kernel, Notification, PageTable,
-    Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
+    CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, IoPorts, Kernel, Notification,
+    PageTable, Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
@@ -186,6 +187,10 @@ pub fn run<G: Gate>(
     if let Err(e) = tour(root, &mut said, device) {
         said.why(&e);
         said.check("tour", false);
+    }
+    if let Err(e) = ports(root, &mut said) {
+        said.why(&e);
+        said.check("port-range", false);
     }
     // Everything the tour made was made from its own memory.
     let k = root.k;
@@ -3040,6 +3045,43 @@ fn tour<G: Gate>(
         devices(root, said, (block, &memory, &mut slots), (group, bell))?;
     }
     Ok(())
+}
+
+/// The machine's I/O ports, of which a driver is given a few: the one
+/// port here is the first serial line's for whatever a program likes to
+/// keep in it, which nothing else reads.
+fn ports<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+) -> Result<(), Error> {
+    const SCRATCH: u16 = 0x3ff;
+    let Some(every) = root.own.ports else {
+        return Ok(());
+    };
+    let k = root.k;
+    let (slot, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let one = Ports::new(SCRATCH, 1).ok_or(Error::NoSlot)?;
+    let both = Rights::READ.union(Rights::WRITE);
+    let table = root.own.root;
+    let minted = table.mint(&k, every.slot(), slot, both, one.raw());
+    if said.done("port-range", minted).is_none() {
+        return Ok(());
+    }
+    let range: Cap<IoPorts> = Cap::at(at);
+    let mut kept = true;
+    for byte in [0x5a, 0xa5] {
+        range.write(&k, SCRATCH, Width::One, byte)?;
+        kept &= range.read(&k, SCRATCH, Width::One)? == byte;
+    }
+    said.check("port-read-back", kept);
+    said.check(
+        "port-outside",
+        refused(
+            &range.read(&k, SCRATCH - 1, Width::One),
+            Status::BadArgument,
+        ) && refused(&range.read(&k, SCRATCH, Width::Two), Status::BadArgument),
+    );
+    remove(&k, || table.delete(&k, slot))
 }
 
 /// Domains, devices and interrupts, as far as they go without
