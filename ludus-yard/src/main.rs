@@ -470,10 +470,7 @@ fn run() -> Result<(), String> {
     let waver = game.named("waver").filter(|e| game.app.world().get::<Rig>(*e).is_some());
     if let Some(waver) = waver {
         let assets = bundle.join("assets");
-        let clips = ludus::anim::Clips::load(&index, |hash| {
-            let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-            read(&assets.join(name))
-        })?;
+        let clips = ludus::anim::Clips::of_level(&index, &assets)?;
         let wave = game.app.world().get::<Rig>(waver).and_then(|rig| clips.get(rig, "wave"));
         let wave = wave.ok_or("the level has a waver and no clip `wave` for it")?;
         let mut animator = Animator::default();

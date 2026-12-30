@@ -32,6 +32,21 @@ use crate::Rig;
 /// At most this many clips blend on one rig.
 pub const MAX_LAYERS: usize = 8;
 
+/// The most bytes all the clips of a level may have.
+const MAX_CLIPS: u64 = 256 << 20;
+
+/// The bytes of a file, if there are no more than `left`, which they are
+/// taken from.
+fn read_within(path: &std::path::Path, left: &mut u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let say = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).map_err(say)?.take(left.saturating_add(1)).read_to_end(&mut bytes).map_err(say)?;
+    let had = u64::try_from(bytes.len()).ok().and_then(|length| left.checked_sub(length));
+    *left = had.ok_or_else(|| format!("{}: the level's movements are too large", path.display()))?;
+    Ok(bytes)
+}
+
 /// A level's clips, by name and the skin they move.
 #[derive(Resource, Default, Clone, Debug)]
 pub struct Clips {
@@ -83,6 +98,15 @@ impl Clips {
             }
         }
         Ok(Self { by_name, of_morphs })
+    }
+
+    /// The clips of a cooked level, from its directory of assets.
+    pub fn of_level(index: &Index, assets: &std::path::Path) -> Result<Self, String> {
+        let mut left = MAX_CLIPS;
+        Self::load(index, |hash| {
+            let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            read_within(&assets.join(name), &mut left)
+        })
     }
 
     /// The clip called `name` that weighs the targets of `morph`.
@@ -298,6 +322,20 @@ mod tests {
     use super::*;
     use ludus_scene::clip::Mode;
     use ludus_scene::index::Joint;
+
+    #[test]
+    fn a_levels_clips_are_bounded_together() {
+        let path = std::env::temp_dir().join(format!("ludus-clips-{}", std::process::id()));
+        std::fs::write(&path, [7; 40]).unwrap();
+        let mut left = 100;
+        assert_eq!(read_within(&path, &mut left).map(|bytes| bytes.len()), Ok(40));
+        assert!(read_within(&path, &mut left).is_ok() && left == 20);
+        assert!(read_within(&path, &mut left).is_err());
+        left = 40;
+        assert!(read_within(&path, &mut left).is_ok() && left == 0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_within(&path, &mut left).is_err());
+    }
 
     const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
 

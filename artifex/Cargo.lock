@@ -1395,6 +1395,7 @@ dependencies = [
  "limen",
  "ludus-scene",
  "lyra-protocol",
+ "pergola-gamepad",
  "rapier3d",
 ]
 
@@ -1701,6 +1702,10 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
 ]
+
+[[package]]
+name = "pergola-gamepad"
+version = "0.1.0"
 
 [[package]]
 name = "pico-args"

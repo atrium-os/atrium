@@ -1486,6 +1486,26 @@ fn a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them() {
     game.quit().unwrap();
     let expected = seen.recv_timeout(Duration::from_secs(60)).unwrap();
 
+    // A level's lights that the game changes: put out they are none, and
+    // a change goes once.
+    let (scene, seen) = coloured(&store);
+    let mut index = level(geometry);
+    index.lights = vec![lamp.clone(), torch.clone()];
+    let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+    for step in 1..STEPS {
+        if step == 20 {
+            let world = game.app.world_mut();
+            for mut shine in world.query::<&mut ludus::Shine>().iter_mut(world) {
+                shine.light.power = [0.0; 3];
+            }
+        }
+        game.frame().unwrap();
+    }
+    game.frame().unwrap();
+    game.quit().unwrap();
+    let out = seen.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(differ(&out, &dark), 0, "lights put out still shine");
+
     let (touched, wrong) = (differ(&lit, &dark), differ(&lit, &expected));
     // More lights in one place than a cell keeps: the game can ask how
     // many its picture lacks.
