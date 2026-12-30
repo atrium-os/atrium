@@ -63,7 +63,7 @@ pub use cores::{
 };
 pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
-pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED};
+pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED, NO_VECTOR, REFUSED};
 pub use kernel::{
     Boot, DeviceMemory, GroupSet, Groups, Kernel, MoreMemory, Owned, Progress, Published,
     SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, IRQ_HANDLER_BITS,

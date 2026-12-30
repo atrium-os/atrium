@@ -1578,7 +1578,8 @@ pub fn boot<P: Platform>(
                 .saturating_mul(iommu::UNIT_MEMORY)
                 .saturating_add(iommu::FUNCTION_MEMORY)
                 .saturating_add(iommu::WATCH_MEMORY)
-                .saturating_add(iommu::INTERRUPT_MEMORY);
+                .saturating_add(iommu::INTERRUPT_MEMORY)
+                .saturating_add(iommu::NOTED_MEMORY);
             let Some(memory) = free.take(bytes, PAGE) else {
                 say!("columen: STOP not enough free memory for the IOMMUs' tables");
                 return Err(Stopped::NoMemory);
@@ -1586,7 +1587,14 @@ pub fn boot<P: Platform>(
             note(memory, bytes / PAGE, Why::Iommu);
             let mut reach = devices::Reach::new(p.devices(), driven);
             let mut through = words.clone();
-            match iommu::start(&mut through, &mut reach, config.as_ref(), found, memory) {
+            match iommu::start(
+                &mut through,
+                &mut reach,
+                config.as_ref(),
+                found,
+                memory,
+                own_id,
+            ) {
                 Ok(started) => {
                     say!(
                         "columen: {units} iommus on, every device blocked; {} were on and went off first; answered at look {}",
@@ -1598,6 +1606,12 @@ pub fn boot<P: Platform>(
                         started.functions,
                         started.groups
                     );
+                    if started.silent != 0 {
+                        say!(
+                            "columen: {} iommus cannot say by an interrupt that they refused something",
+                            started.silent
+                        );
+                    }
                     // Loud: on a machine whose firmware asks memory
                     // mapped as it is for every device, or whose
                     // groups' paths cannot be read again at `Attach`

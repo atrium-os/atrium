@@ -45,7 +45,7 @@ use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_COD
 use columen_hal::legacy;
 use columen_hal::syscall;
 use columen_hal::uart::Log;
-use columen_hal::x86_64::{handler_vector, SERVE_VECTOR, TIMER_VECTOR};
+use columen_hal::x86_64::{outside_vector, SERVE_VECTOR, TIMER_VECTOR};
 
 /// What the processor's own registers said when the entry was made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -288,12 +288,12 @@ pub fn trap(
     if waiting && frame.vector == u64::from(apic::SPURIOUS_VECTOR) {
         return Trapped::Return;
     }
-    // A device's interrupt, at a vector for handlers: the core goes
+    // A device's interrupt, at a vector for handlers, or the IOMMUs' own: the core goes
     // back to where it waited, which goes on to take the kernel's
     // lock and asks the interrupt controller what is in service
     // (`columen_hal::x86_64::Machine::in_service`). The controller is
     // not told here that the interrupt was handled: it is not, yet.
-    if waiting && handler_vector(frame.vector).is_some() {
+    if waiting && outside_vector(frame.vector).is_some() {
         return Trapped::Return;
     }
     // The core's timer, likewise: where it waited the core asks the

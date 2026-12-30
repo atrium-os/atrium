@@ -5044,6 +5044,23 @@ Kernel spec §7.4. The range is the kernel proper's (core spec §4za); which por
   after the owner's revoke, nothing (`port-read-back`, `port-range-holds`, `port-kept`, `port-revoked`).
 - **Not run on a real board, nor yet under KVM.** What an access costs there is to be measured with the others.
 
+### 10zo. As built (the refused access is told, 2026-12-30)
+
+Kernel spec §7.5; this replaces two sentences of "The unit's log (H5-10), as built": the control register is now 0x100d (on, commands, log, the log's interrupt).
+
+- **The entry says whether the log says it.** Bit 98 of an entry of the device table (`entry::QUIET`, bit 34 of its second word) holds back the events of that device. `blocked()` and `translating()` set it;
+  `iommu::tell` rewrites the one word for a group's functions and has the unit read the entry again. Where a group moves to another domain the bit goes with it (`device_set`).
+- **What is noted.** Each group has 32 bytes after the interrupt tables (`Noted`: whether somebody hears, whether there is news, how many, the last one's function, direction and address, and
+  the address that goes with the last answer). `iommu::events` notes while it reads: the function's number leads to the group by the kernel's own list, never by an index a device chose.
+- **The unit's interrupt.** The message goes into the message capability of the unit's own PCI function: the boot core, vector 0xb0, one message (`Reach::set_message`), before the unit is on. It does not pass through the unit's own tables.
+  **The function must be allowed to write memory** (the command register's bus master bit): without it no message is sent and nothing says so. The first boot waited for ever for that reason, and a board's firmware need not have set the bit either.
+- **On the interrupt** the mark in the status register is taken away first and the logs are read after, to the end they had then: what is logged in between sends another. All 256 events of a unit at most, in one hold: 512 loads from ordinary memory
+  and about as many register accesses as units.
+- **A new holder** (`listen`): the logs are read to the end, then the group's words begin at nought, then the bit is cleared.
+- **The boot test** drives it with the emulator's `edu`: the write that no longer arrives wakes the program that waits; the answer has the function, the direction and the page; five that nobody answers for leave the source off, and a sixth is not even counted; after `Ack` the next is told;
+  then a write is refused, the handler and the Device are deleted, another write is refused, the group is issued again and its new handler hears of neither, and hears of the next.
+- **Not run under KVM nor on a board yet.**
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

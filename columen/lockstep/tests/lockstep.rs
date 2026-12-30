@@ -4771,6 +4771,8 @@ struct Hw {
     /// to. And what the IOMMU has read of them and remembers.
     irq_table: HashMap<(u16, u8), (u8, u8)>,
     irq_read: HashMap<(u16, u8), (u8, u8)>,
+    /// The groups whose refused accesses the IOMMU is to say.
+    hears: std::collections::BTreeSet<u16>,
     /// The interrupts on their way to each core, a bit a vector.
     flying: [u8; CORES],
     irq_sets: u64,
@@ -5131,6 +5133,16 @@ impl columen_kernel::call::Enters for Hw {
     fn port_write(&mut self, _: u16, _: Width, _: u32) -> bool {
         false
     }
+    // Nor do the IOMMU's logs: the harness says what they hold.
+    fn units_spoke(&mut self) -> columen_core::GroupSet {
+        columen_core::GroupSet::default()
+    }
+    fn refusals(&mut self, _: u16) -> u64 {
+        0
+    }
+    fn refused_address(&mut self, _: u16) -> u64 {
+        0
+    }
     // As the calls the harness makes without the trap code.
     fn steps(&self) -> u32 {
         if self.steps == 0 {
@@ -5378,6 +5390,15 @@ fn load(tlb: &mut [Option<Held>; 2], h: Held) {
 impl Hw {
     fn irq_set(&mut self, irq: &columen_core::Irq, on: bool) {
         self.irq_sets += 1;
+        if irq.of_refusals() {
+            assert_eq!((irq.count, irq.core), (1, 0));
+            assert_eq!(irq.vector, columen_core::NO_VECTOR);
+            match on {
+                true => self.hears.insert(irq.group),
+                false => self.hears.remove(&irq.group),
+            };
+            return;
+        }
         assert!(usize::from(irq.core) < CORES && irq.vector < VECTORS);
         for index in irq.index..irq.index + irq.count {
             if on {
@@ -5390,7 +5411,7 @@ impl Hw {
     }
 
     fn irq_forget(&mut self, irq: &columen_core::Irq) {
-        if !self.plant_interrupts_kept {
+        if !irq.of_refusals() && !self.plant_interrupts_kept {
             self.pending
                 .push(DeviceCommand::Interrupts(irq.group, irq.index, irq.count));
         }
@@ -5702,6 +5723,41 @@ impl Hardware for Hw {
     }
 }
 
+/// What became of interrupts that arrived.
+#[derive(Default, Debug)]
+struct Arrivals {
+    nobodys: u64,
+    unbound: u64,
+    counted: u64,
+    stormed: u64,
+    delivered: u64,
+    woke: u64,
+}
+
+impl Arrivals {
+    fn count(&mut self, arrived: columen_core::Arrived) {
+        match arrived {
+            columen_core::Arrived::Nobodys => self.nobodys += 1,
+            columen_core::Arrived::Unbound => self.unbound += 1,
+            columen_core::Arrived::Counted(_) => self.counted += 1,
+            columen_core::Arrived::Stormed(_) => self.stormed += 1,
+            columen_core::Arrived::Delivered(_, how) => {
+                self.delivered += 1;
+                self.woke += u64::from(matches!(how, columen_core::Signalled::Woke(_)));
+            }
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.nobodys += other.nobodys;
+        self.unbound += other.unbound;
+        self.counted += other.counted;
+        self.stormed += other.stormed;
+        self.delivered += other.delivered;
+        self.woke += other.woke;
+    }
+}
+
 /// What the run with cores saw.
 #[derive(Default, Debug)]
 struct CoreSeen {
@@ -5768,13 +5824,10 @@ struct CoreSeen {
     fired: u64,
     fire_refused: u64,
     fired_stale: u64,
-    arrived_nobodys: u64,
-    arrived_unbound: u64,
-    arrived_counted: u64,
-    arrived_stormed: u64,
-    arrived_delivered: u64,
-    arrived_woke: u64,
+    arrivals: Arrivals,
     arrived_idle: u64,
+    /// The same of what the IOMMU refused.
+    refusals: Arrivals,
     /// Time: timers that fired, those that ended a wait, that ended
     /// as many as one look may, that found nothing, that ended a
     /// halt; and cores that heard they were to set theirs again,
@@ -8744,6 +8797,11 @@ impl World {
         // for those that deliver; and what the IOMMU remembers of an
         // entry that says otherwise now, it has been told to forget.
         for group in 0..GROUPS as u16 {
+            assert_eq!(
+                hw.hears.contains(&group),
+                j.caps().handler_for(group, columen_core::REFUSED).is_some(),
+                "whether group {group}'s refusals are said: {ctx}"
+            );
             for index in 0..columen_core::IRQ_ENTRIES {
                 let wanted = j
                     .caps()
@@ -9134,19 +9192,39 @@ impl World {
             .kernel
             .arrive(core as u32, vector, &mut cored.hw)
             .unwrap();
-        let seen = &mut cored.seen;
-        match arrived {
-            columen_core::Arrived::Nobodys => seen.arrived_nobodys += 1,
-            columen_core::Arrived::Unbound => seen.arrived_unbound += 1,
-            columen_core::Arrived::Counted(_) => seen.arrived_counted += 1,
-            columen_core::Arrived::Stormed(_) => seen.arrived_stormed += 1,
-            columen_core::Arrived::Delivered(_, how) => {
-                seen.arrived_delivered += 1;
-                seen.arrived_woke += u64::from(matches!(how, columen_core::Signalled::Woke(_)));
-            }
-        }
+        cored.seen.arrivals.count(arrived);
         cored.say(format!("core {core} takes vector {vector}: {arrived:?}"));
         self.after_step(&format!("core {core} took vector {vector}"));
+        true
+    }
+
+    /// The IOMMU's own interrupt at a core: it has refused accesses of
+    /// these groups. Whether the core took it.
+    fn refused(&mut self, core: usize, groups: u64) -> bool {
+        self.serve_before(core);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let idle = cored.joined.is_idle(core);
+        match cored.joined.step(JoinStep::Refused { core, groups }) {
+            Ok(JoinOutcome::Stepped) => {}
+            Err(JoinError::NotEnabled) => return false,
+            other => panic!("{other:?} from the IOMMU's interrupt"),
+        }
+        if idle {
+            cored.seen.woken += u64::from(cored.hw.told[core]);
+            cored.hw.told[core] = false;
+        }
+        let mut set = columen_core::GroupSet::default();
+        set[0] = groups;
+        let seen = &mut cored.seen.refusals;
+        let mut each = Vec::new();
+        self.kernel
+            .refused(core as u32, &set, &mut cored.hw, |group, arrived| {
+                seen.count(arrived);
+                each.push((group, arrived));
+            })
+            .unwrap();
+        cored.say(format!("core {core} hears of refusals: {each:?}"));
+        self.after_step(&format!("core {core} heard of refusals {groups:#b}"));
         true
     }
 
@@ -19010,7 +19088,15 @@ fn irq_world() -> (Box<World>, ObjId, ObjId) {
 fn irq_op(w: &World, rng: &mut Rng) -> Op {
     let handler = slot_of(w, rng, Kind::IrqHandler);
     match rng.below(22) {
-        0..=5 => Op::IssueHandler {
+        5 => Op::IssueHandler {
+            control: slot_of(w, rng, Kind::IrqControl),
+            untyped: untyped_slot(w, rng),
+            device: slot_of(w, rng, Kind::Device),
+            span: (columen_core::REFUSED, 1 + u8::from(rng.chance(5))),
+            core: u8::from(rng.chance(5)),
+            dst: empty_slot(w, rng),
+        },
+        0..=4 => Op::IssueHandler {
             control: if rng.chance(90) {
                 slot_of(w, rng, Kind::IrqControl)
             } else {
@@ -19098,6 +19184,7 @@ fn irq_step(w: &mut World, rng: &mut Rng) {
             let bound: Vec<(u16, u8, u8)> = (0..OBJS as u16)
                 .filter_map(|id| w.model.irq_of(ObjId(id)))
                 .map(|i| (i.group, i.index, i.count))
+                .filter(|(_, index, _)| *index != columen_core::REFUSED)
                 .collect();
             let (group, index) = match rng.pick(&bound) {
                 Some((g, i, n)) if rng.chance(85) => (g, i + rng.below(usize::from(n)) as u8),
@@ -19105,7 +19192,18 @@ fn irq_step(w: &mut World, rng: &mut Rng) {
             };
             w.fire(group, index);
         }
-        45..=54 => {
+        45..=49 => {
+            // Any groups at once, those there is no such group for
+            // among them.
+            let hearing = w.cored().hw.hears.iter().fold(0, |all, g| all | 1 << g);
+            let groups = match hearing {
+                0 => 1 + rng.below((1 << (GROUPS + 1)) - 1) as u64,
+                _ if rng.chance(30) => 1 + rng.below((1 << (GROUPS + 1)) - 1) as u64,
+                _ => hearing,
+            };
+            w.refused(core, groups);
+        }
+        50..=54 => {
             let mut read: Vec<(u16, u8)> = w.cored().hw.irq_read.keys().copied().collect();
             read.sort_unstable();
             if let Some((group, index)) = rng.pick(&read) {
@@ -19160,11 +19258,12 @@ fn interrupts_reach_their_handlers_alike_in_both() {
         total.fired += s.fired;
         total.fire_refused += s.fire_refused;
         total.fired_stale += s.fired_stale;
-        total.arrived_nobodys += s.arrived_nobodys;
-        total.arrived_unbound += s.arrived_unbound;
-        total.arrived_counted += s.arrived_counted;
-        total.arrived_stormed += s.arrived_stormed;
-        total.arrived_delivered += s.arrived_delivered;
+        total.arrivals.nobodys += s.arrivals.nobodys;
+        total.arrivals.unbound += s.arrivals.unbound;
+        total.arrivals.counted += s.arrivals.counted;
+        total.arrivals.stormed += s.arrivals.stormed;
+        total.arrivals.delivered += s.arrivals.delivered;
+        total.refusals.add(&s.refusals);
         total.handlers_made += s.handlers_made;
         total.handlers_unbound += s.handlers_unbound;
         total.acks_after_storm += s.acks_after_storm;
@@ -19178,9 +19277,12 @@ fn interrupts_reach_their_handlers_alike_in_both() {
     println!("{total:?} table writes {sets}");
     if only.is_none() {
         assert!(total.fired > worlds && total.fire_refused > 0 && total.fired_stale > 0);
-        assert!(total.arrived_delivered > worlds && total.arrived_counted > 0);
-        assert!(total.arrived_stormed > 0 && total.acks_after_storm > 0);
-        assert!(total.arrived_nobodys > 0 && total.arrived_unbound > 0);
+        assert!(total.arrivals.delivered > worlds && total.arrivals.counted > 0);
+        assert!(total.arrivals.stormed > 0 && total.acks_after_storm > 0);
+        assert!(total.arrivals.nobodys > 0 && total.arrivals.unbound > 0);
+        let r = &total.refusals;
+        assert!(r.delivered > 0 && r.woke == 0 && r.counted > 0 && r.stormed > 0);
+        assert!(r.nobodys > 0 && r.unbound > 0, "{r:?}");
         assert!(total.handlers_made > 0 && total.handlers_unbound > 0);
         assert!(
             total.busy.get("IssueHandler").copied().unwrap_or(0) > 0,
@@ -19189,6 +19291,58 @@ fn interrupts_reach_their_handlers_alike_in_both() {
         );
         assert!(sets > 0);
     }
+}
+
+/// A handler for what the IOMMU refuses a group is one a group, on
+/// core 0, with no vector of a core's; one interrupt of the IOMMU's
+/// tells every handler of the groups it names, and one that has lost
+/// the Device or was made after it hears of nothing it did not wait
+/// for.
+#[test]
+fn what_the_iommu_refuses_is_told_to_each_groups_handler_alike_in_both() {
+    let (mut w, first, second) = irq_world();
+    let (device, bell) = (slot(first, 0), slot(first, 1));
+    let control = w.model.irq_control_slot().unwrap();
+    let hears = |device, dst| Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device,
+        span: (columen_core::REFUSED, 1),
+        core: 0,
+        dst,
+    };
+    let handler = slot(second, 0);
+    assert_eq!(by(&mut w, 0, hears(device, handler)), JoinOutcome::Done);
+    assert!(w.refused(0, 1));
+    assert_eq!(w.cored().seen.refusals.unbound, 1);
+    assert_eq!(
+        by(&mut w, 0, Op::SetNotification(handler, bell)),
+        JoinOutcome::Done
+    );
+    let other = slot(second, 1);
+    let issue = Op::IssueDevice(S::iommu_control_slot(), 1, other);
+    assert_eq!(by(&mut w, 0, issue), JoinOutcome::Done);
+    let others = slot(second, 2);
+    assert_eq!(by(&mut w, 0, hears(other, others)), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 0, Op::SetNotification(others, bell)),
+        JoinOutcome::Done
+    );
+    // Both groups by one interrupt, and only the second by another.
+    assert!(w.refused(0, 0b11));
+    assert_eq!(w.cored().seen.refusals.delivered, 2);
+    assert!(w.refused(1, 0b10));
+    assert_eq!(w.cored().seen.refusals.counted, 1);
+    // The Device goes: the first group's handler hears no more, and
+    // that before any other party has answered.
+    let gone = by(&mut w, 0, Op::Revoke(device, 100));
+    assert_eq!(gone, JoinOutcome::Waiting);
+    assert!(w.refused(1, 0b11));
+    assert_eq!(w.cored().seen.refusals.nobodys, 1);
+    assert_eq!(w.cored().seen.refusals.counted, 2);
+    assert!(w.refused(1, 0b10));
+    assert_eq!(w.cored().seen.refusals.stormed, 1);
+    assert!(w.cored().hw.hears.is_empty());
 }
 
 /// A handler that loses its device's capability is bound to nothing
@@ -19205,7 +19359,7 @@ fn an_unbound_handler_keeps_its_entry_and_its_vector_until_all_have_answered() {
     assert!(w.fire(0, 0));
     assert!(w.arrive(1, 0));
     assert_eq!(w.model.bits_of(bell_object), 1);
-    assert_eq!(w.cored().seen.arrived_delivered, 1);
+    assert_eq!(w.cored().seen.arrivals.delivered, 1);
     // Whoever issued the Device capability takes back what was made
     // from it: the handler's copy.
     assert_eq!(by(&mut w, 0, Op::Revoke(device, 100)), JoinOutcome::Waiting);
@@ -19214,7 +19368,7 @@ fn an_unbound_handler_keeps_its_entry_and_its_vector_until_all_have_answered() {
     assert!(!w.fire(0, 0));
     assert!(w.cached_fire(0, 0));
     assert!(w.arrive(1, 0));
-    assert_eq!(w.cored().seen.arrived_unbound, 1);
+    assert_eq!(w.cored().seen.arrivals.unbound, 1);
     let again = |dst| Op::IssueHandler {
         control,
         untyped: S::BOOT_UNTYPED_SLOT,
@@ -19300,9 +19454,9 @@ fn unanswered_arrivals_switch_a_handlers_entries_off_until_ack() {
     let seen = &w.cored().seen;
     assert_eq!(
         (
-            seen.arrived_delivered,
-            seen.arrived_counted,
-            seen.arrived_stormed
+            seen.arrivals.delivered,
+            seen.arrivals.counted,
+            seen.arrivals.stormed
         ),
         (1, u64::from(columen_core::MOST_UNANSWERED) - 1, 1)
     );
@@ -19320,7 +19474,7 @@ fn unanswered_arrivals_switch_a_handlers_entries_off_until_ack() {
     assert_eq!(w.model.irq_state(h), Some((false, 0, false)));
     assert!(w.fire(0, 0));
     assert!(w.arrive(1, 0));
-    assert_eq!(w.cored().seen.arrived_delivered, 2);
+    assert_eq!(w.cored().seen.arrivals.delivered, 2);
 }
 
 /// A driver's thread waits at its notification and its core halts
@@ -19365,7 +19519,7 @@ fn an_interrupt_wakes_the_thread_that_waits_for_it() {
     assert!(w.halt(1));
     assert!(w.fire(0, 0));
     assert!(w.arrive(1, 0));
-    assert_eq!(w.cored().seen.arrived_woke, 1);
+    assert_eq!(w.cored().seen.arrivals.woke, 1);
     assert_eq!(w.cored().hw.wakes, 1);
     assert!(w.serve(0));
     assert_eq!(runs(&w, 0), Some(headers[0]));
@@ -19376,7 +19530,7 @@ fn an_interrupt_wakes_the_thread_that_waits_for_it() {
     assert!(w.halt(0));
     assert!(w.fire(0, 1));
     assert!(w.arrive(0, 0));
-    assert_eq!(w.cored().seen.arrived_woke, 2);
+    assert_eq!(w.cored().seen.arrivals.woke, 2);
     assert_eq!(w.cored().seen.arrived_idle, 2);
     assert_eq!(w.cored().hw.wakes, 1);
     assert_eq!(runs(&w, 0), Some(headers[0]));
@@ -19461,19 +19615,19 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
         }
         w.settle();
         let s = &w.cored().seen;
-        total.arrived_delivered += s.arrived_delivered;
-        total.arrived_woke += s.arrived_woke;
+        total.arrivals.delivered += s.arrivals.delivered;
+        total.arrivals.woke += s.arrivals.woke;
         total.arrived_idle += s.arrived_idle;
-        total.arrived_counted += s.arrived_counted;
+        total.arrivals.counted += s.arrivals.counted;
         total.halted += s.halted;
         total.woken += s.woken;
     }
     println!("{total:?}");
     if only.is_none() {
-        assert!(total.arrived_delivered > worlds && total.arrived_idle > 0);
+        assert!(total.arrivals.delivered > worlds && total.arrived_idle > 0);
         assert!(total.halted > 0 && total.woken > 0);
         if steps() >= 400_000 {
-            assert!(total.arrived_woke > 0, "{total:?}");
+            assert!(total.arrivals.woke > 0, "{total:?}");
         }
     }
     ran_together(200);
@@ -22672,9 +22826,14 @@ fn methods_by_their_traps(answers: bool) {
         }
         return;
     }
-    // The worlds of these walks have no I/O ports: the kernel's own
-    // tests reach for those by the traps.
-    let elsewhere = [M::IoPortsRead, M::IoPortsWrite];
+    // The worlds of these walks have no I/O ports, and their IOMMU no
+    // log: the kernel's own tests reach for those by the traps.
+    let elsewhere = [
+        M::IoPortsRead,
+        M::IoPortsWrite,
+        M::DeviceRefused,
+        M::DeviceRefusedAddress,
+    ];
     for method in M::ALL {
         let row = columen_abi::arguments::layout(*method);
         if row.is_some_and(|row| row.words.is_some()) {
@@ -24731,13 +24890,13 @@ fn a_device_revoked_with_many_handlers_unbinds_them_a_record_at_a_time() {
     }
     // The interrupts that were on their way arrive at nobody's vector
     // or an unbound handler, never at the notification again.
-    let before = w.cored().seen.arrived_delivered;
+    let before = w.cored().seen.arrivals.delivered;
     for core in 0..CORES {
         for vector in 0..VECTORS {
             w.arrive(core, vector);
         }
     }
-    assert_eq!(w.cored().seen.arrived_delivered, before);
+    assert_eq!(w.cored().seen.arrivals.delivered, before);
 }
 
 /// The handler's copy as the last capability to its Device: whoever
@@ -24765,7 +24924,7 @@ fn a_handlers_copy_that_is_the_last_capability_takes_the_device_with_it() {
     assert!(w.settle_one(0).unwrap());
     assert_eq!(by(&mut w, 1, again), JoinOutcome::Done);
     assert!(w.arrive(1, 0));
-    assert_eq!(w.cored().seen.arrived_delivered, 0);
+    assert_eq!(w.cored().seen.arrivals.delivered, 0);
 }
 
 /// The page the kernel publishes (review finding C-T-10): in the

@@ -61,7 +61,7 @@ wait-is-over a-copy-owns-nothing revoke revoked delete deleted
 send-to-nobody reply-holds-nobody thread-space thread-root
 thread-listens reserve-needs-time thread-reserve nobody-ran-on-it levels-up-to-the-most a-second-time time-has-a-number thread-registers thread-registers-read
 thread-had-no-fault grant-bind interrupt-time domain-made
-device-issued domain-table device-attached device-detached
+device-issued domain-table device-attached device-detached device-refused device-refused-address
 handler-issued handler-bell handler-ack port-range port-read-back port-outside tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)

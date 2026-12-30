@@ -2820,7 +2820,7 @@ mod first_cell {
             (0, root(bell), Error::WrongKind),
             (1, root(bell), Error::WrongKind),
             (1, root(handler), Error::EmptySlot),
-            (2, 64, Error::BadArgument),
+            (2, 65, Error::BadArgument),
             (2, 1 << 8, Error::BadArgument),
             (3, 0, Error::BadArgument),
             (3, 3, Error::BadArgument),
@@ -3038,6 +3038,188 @@ mod first_cell {
             w.b.kernel.vector_names(0, 0),
             Ok(None),
             "the core names the handler no more"
+        );
+        assert_eq!(w.hw.broken(), None);
+    }
+
+    /// Kernel spec §7.5 by the calls a program makes: a handler for what
+    /// the unit refuses a group is issued with the group's Device like
+    /// one for an interrupt, and takes no vector. The entry of the
+    /// group's function lets the log say it only while the handler
+    /// hears; the unit's own interrupt signals it; after the third
+    /// unanswered the entry is quiet until `Ack`; the Device says how
+    /// many, whose, where. After the revoke nothing is anybody's, and
+    /// what was logged for the last holder is not told to the next.
+    #[test]
+    fn a_refused_access_is_told_to_the_groups_supervisor_by_the_traps() {
+        use columen_abi::x86_64::WORDS;
+        use columen_core::{IRQ_ENTRIES, MOST_UNANSWERED, NO_VECTOR};
+        use columen_hal::amdvi;
+        const QUIET: u64 = 1 << 34;
+        let mut w = runs_with_an_iommu();
+        let (domain, device, number) = with_a_device(&mut w);
+        let untyped = w.cell.from;
+        let [control, iommu] = [w.b.told.controls[3], w.b.told.controls[1]];
+        let [handler, bell, spare] = w.free(3)[..] else {
+            panic!()
+        };
+        let kind = u64::from(ObjectType::Notification.raw());
+        let made = w.call(untyped, Method::UntypedRetype, &[kind, 0, root(bell)]);
+        assert_eq!(made, 0);
+        let started = w.b.facts.started.unwrap();
+        assert_eq!(started.silent, 0);
+        let unit = started.units().next().unwrap();
+        let quiet = |w: &Runs| entry_of(w, number)[1] & QUIET != 0;
+        // The unit refuses the function an access and says so; its own
+        // interrupt comes to this core.
+        let logs = |w: &Runs, id: u16, flags: u64, address: u64| {
+            let tail = super::IOMMU_UNIT + amdvi::register::EVENT_TAIL;
+            let at = w.m.wires.model.borrow().registers.get(&tail).copied();
+            let at = at.unwrap_or(0);
+            let mut memory = w.m.memory.clone();
+            let first = 2 << 60 | flags << 48 | u64::from(id);
+            memory.store(unit.events + at, first);
+            memory.store(unit.events + at + 8, address);
+            let mut model = w.m.wires.model.borrow_mut();
+            model.registers.insert(tail, (at + 16) % 4096);
+        };
+        let interrupts = |w: &mut Runs| {
+            let before = w.hw.cpu().msrs.len();
+            let vector = columen_hal::x86_64::UNITS_VECTOR;
+            let (went, _) = w.enter(Entry::Interrupt(vector), ENTRY, &[], |_| panic!());
+            assert_eq!(went, Went::Back);
+            let end = [(columen_hal::apic::msr::END, 0)];
+            assert_eq!(w.hw.cpu().msrs[before..], end);
+        };
+        let waits = |w: &mut Runs| {
+            let set = [
+                (TRAP, Trap::Wait.raw()),
+                (CAPABILITY, root(bell)),
+                (TIMEOUT, 0),
+            ];
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            let r = r.unwrap();
+            [TRAP, CAPABILITY].map(|which| r.general[usize::from(which.raw())])
+        };
+        let says = |w: &mut Runs, method: Method| {
+            let info = MessageInfo::new(method.raw(), 0, 0).unwrap();
+            let set = [
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, root(device)),
+                (HEADER, info.raw()),
+            ];
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            let r = r.unwrap();
+            assert_eq!(r.general[usize::from(TRAP.raw())], 0);
+            r.general[usize::from(WORDS[0].raw())]
+        };
+        let asks = |w: &mut Runs| {
+            let first = says(w, Method::DeviceRefused);
+            [first, says(w, Method::DeviceRefusedAddress)]
+        };
+        let state = |w: &Runs| {
+            let h = cap(&w.b, handler).unwrap().object;
+            let s = h.irq_state(w.b.kernel.mem()).unwrap();
+            (s.pending, s.arrivals, s.stormed)
+        };
+        let nothing = error(Error::NotReady);
+
+        // Nobody hears: quiet, and what is in the log all the same is
+        // told to nobody and answered to nobody.
+        assert!(quiet(&w));
+        logs(&w, number, 0, 0x1000);
+        interrupts(&mut w);
+        assert_eq!(asks(&mut w), [0, 0]);
+        let issue = |w: &mut Runs, core: u64, dst: u32| {
+            let index = u64::from(IRQ_ENTRIES);
+            let words = [root(untyped), root(device), index, 1, core, root(dst)];
+            w.call(control, Method::IrqControlIssueHandler, &words)
+        };
+        assert_eq!(issue(&mut w, 1, handler), error(Error::BadArgument));
+        assert_eq!(issue(&mut w, 0, handler), 0);
+        assert_eq!(issue(&mut w, 0, spare), error(Error::AlreadyBound));
+        let irq = cap(&w.b, handler).unwrap().object;
+        let irq = irq.irq(w.b.kernel.mem()).unwrap().unwrap();
+        assert_eq!((irq.group, irq.vector), (0, NO_VECTOR));
+        assert_eq!(w.b.kernel.vector_names(0, 0), Ok(None));
+        assert!(quiet(&w));
+        logs(&w, number, 0, 0x2000);
+        let bind = |w: &mut Runs| {
+            let method = Method::IrqHandlerSetNotification;
+            w.call(handler, method, &[root(bell)])
+        };
+        assert_eq!(bind(&mut w), 0);
+        assert!(!quiet(&w));
+        // Where the group stands changes nothing of it.
+        let attached = w.call(domain, Method::DmaDomainAttach, &[root(device)]);
+        assert_eq!(attached, 0);
+        assert!(!quiet(&w));
+        interrupts(&mut w);
+        assert_eq!(waits(&mut w)[0], nothing);
+        assert_eq!(asks(&mut w), [0, 0]);
+
+        // Refused, told, answered: a write, and how it is said.
+        logs(&w, number, 1 << 5, 0x1234_5008);
+        interrupts(&mut w);
+        assert_eq!(state(&w), (true, 0, false));
+        assert_eq!(waits(&mut w), [0, 1]);
+        let write = 1 | u64::from(number) << 32 | 1 << 48;
+        assert_eq!(asks(&mut w), [write, 0x1234_5008]);
+        assert_eq!(asks(&mut w), [0, 0]);
+        // Three more that nobody answers, and the entry is quiet.
+        for n in 1..=MOST_UNANSWERED {
+            assert!(!quiet(&w));
+            logs(&w, number, 0, 0x3000);
+            interrupts(&mut w);
+            assert_eq!(state(&w), (true, n, n == MOST_UNANSWERED));
+        }
+        assert!(quiet(&w));
+        assert_eq!(waits(&mut w)[0], nothing);
+        assert_eq!(asks(&mut w)[0] & 0xffff_ffff, 3);
+        assert_eq!(w.call(handler, Method::IrqHandlerAck, &[]), 0);
+        assert!(!quiet(&w));
+        logs(&w, number, 0, 0x4000);
+        interrupts(&mut w);
+        assert_eq!(waits(&mut w), [0, 1]);
+        // What it costs the kernel is the core's and no handler's.
+        let core = w.b.kernel.interrupts_spent(0).unwrap();
+        STEP.with(|step| step.set(7));
+        interrupts(&mut w);
+        STEP.with(|step| step.set(0));
+        assert!(w.b.kernel.interrupts_spent(0).unwrap() > core);
+
+        // The Device goes back and is issued again: what was logged
+        // for the one before is told to neither.
+        logs(&w, number, 0, 0x5000);
+        let cnode = columen_core::ROOT_CNODE_INDEX;
+        let gone = w.call(cnode, Method::CNodeDelete, &[u64::from(handler)]);
+        assert_eq!(gone, 0);
+        assert!(quiet(&w));
+        let gone = w.call(cnode, Method::CNodeDelete, &[u64::from(device)]);
+        assert_eq!(gone, 0);
+        logs(&w, number, 0, 0x6000);
+        let again = [0, root(device)];
+        let issued = w.call(iommu, Method::IommuControlIssueDevice, &again);
+        assert_eq!(issued, 0);
+        assert_eq!(issue(&mut w, 0, handler), 0);
+        assert_eq!(bind(&mut w), 0);
+        interrupts(&mut w);
+        assert_eq!(waits(&mut w)[0], nothing);
+        assert_eq!(asks(&mut w), [0, 0]);
+        logs(&w, number, 0, 0x7000);
+        interrupts(&mut w);
+        assert_eq!(waits(&mut w), [0, 1]);
+        assert_eq!(asks(&mut w), [1 | u64::from(number) << 32, 0x7000]);
+        // The question needs the write right.
+        let [reads] = w.free(1)[..] else { panic!() };
+        let rights = u64::from(columen_abi::Rights::READ.raw());
+        let words = [root(device), u64::from(reads), rights];
+        assert_eq!(w.call(cnode, Method::CNodeCopy, &words), 0);
+        assert_eq!(
+            w.call(reads, Method::DeviceRefused, &[]),
+            error(Error::NoRights)
         );
         assert_eq!(w.hw.broken(), None);
     }
@@ -9532,7 +9714,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
             (0x2008, 0),
             (0x20, 0),
             (0x28, 0),
-            (0x18, 0x1005),
+            (0x18, 0x100d),
             (0x2008, 16),
             (0x2008, 32),
             // The three functions' interrupts are looked up: for each
@@ -9593,8 +9775,8 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     // every device blocked, and then only to read how large a
     // function's ranges of registers are: its command register
     // (decoding off, and back) and its base address registers, each
-    // left as it was. Nothing of the unit's own function is written,
-    // ever.
+    // left as it was. Of the unit's own function its message is
+    // written, before the unit is on, and nothing else ever.
     let on = unit_writes
         .iter()
         .find(|w| (w.1, w.2 & 1) == (0x18, 1))
@@ -9606,10 +9788,24 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         .filter(|(_, a)| a.0 == 'w' && a.2 != 8 && !m.wires.of_pins(a))
         .collect();
     assert!(!config_writes.is_empty());
+    // One message, to the boot core at the vector for it, from a
+    // function that may write memory.
+    assert_eq!(m.wires.get(IOMMU_ECAM + 0x2004, 2) & 4, 4);
+    let message = IOMMU_ECAM + 0x2000 + UNIT_MESSAGE;
+    let to = 0xfee0_0000 | u64::from(m.apic) << 12;
+    let reads = |at: u64, n: u8| m.wires.get(message + at, n);
+    assert_eq!(
+        [reads(2, 2), reads(4, 4), reads(8, 4), reads(12, 2)],
+        [0x81, to, 0, 0xb0]
+    );
     for (i, a) in &config_writes {
         let (page, offset) = (a.1 & !0xfff, a.1 & 0xfff);
+        if page == IOMMU_ECAM + 0x2000 {
+            assert!(*i < on, "{a:x?} after the unit was on");
+            assert!(offset == 4 || (UNIT_MESSAGE + 2..UNIT_MESSAGE + 14).contains(&offset));
+            continue;
+        }
         assert!(*i > on, "{a:x?} before the unit was on");
-        assert_ne!(page, IOMMU_ECAM + 0x2000, "{a:x?}");
         assert!(offset == 4 || (0x10..0x28).contains(&offset), "{a:x?}");
     }
     {
@@ -9638,6 +9834,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
                 + columen_kernel::iommu::FUNCTION_MEMORY
                 + columen_kernel::iommu::WATCH_MEMORY
                 + columen_kernel::iommu::INTERRUPT_MEMORY
+                + columen_kernel::iommu::NOTED_MEMORY
         )
     );
     // What is kept of the functions, after the unit's memory: every
@@ -9764,7 +9961,12 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
         "{log}"
     );
     // A byte nobody set reads as all ones, before and after.
+    // (The unit's own message is set, and is looked at elsewhere.)
+    let message = IOMMU_ECAM + 0x2000 + UNIT_MESSAGE;
     for (at, byte) in &m.wires.model.borrow().config {
+        if (message + 2..message + 16).contains(at) || *at == IOMMU_ECAM + 0x2004 {
+            continue;
+        }
         assert_eq!(*byte, *before.get(at).unwrap_or(&0xff), "{at:#x}");
     }
 
@@ -10367,7 +10569,7 @@ fn an_iommu_that_cannot_be_relied_on_stops_the_boot() {
     // A function no unit stands before; by then the unit is on.
     let mut m = machine_with_iommus(&[ivhd(IOMMU_UNIT, 2, (0, 0x0f))]);
     assert_eq!(stopped(&mut m), Why::Coverage(Table::Uncovered(0, 0x10)));
-    assert!(unit_writes(&m).contains(&(0x18, 0x1005)));
+    assert!(unit_writes(&m).contains(&(0x18, 0x100d)));
 
     // A unit the firmware's table left out.
     let mut m = one_iommu();
