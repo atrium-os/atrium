@@ -1,0 +1,24 @@
+18:17:55.975 guest 1: mod-wake.ko trail 1, lost x 1: start
+18:18:25.896 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:18:25.901 guest 1: up; copying
+18:18:26.692 guest 1: reboot into the atrium kernel
+18:18:56.121 guest 1: trail path ok: @s 16531106 cpu2 load 1 0
+18:18:56.127 guest 1: the run
+ARM lost: lost 1 of 1 jobs, 1 attaches, odd 1, slowest ping 0 us
+18:18:58.359 guest 1: rc 0; REPORT mod-wake.ko lost: 1 runs, bad 1
+18:18:58.368 guest 1: trail lines: smu> 5 psp> 15 doorbell 6 
+18:19:05.541 down; iGPU driver: vfio-pci
+18:19:05.566 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:19:05.579 host healthy after guest 1
+18:19:05.584 guest 2: mod-wake.ko trail 1, all x 7: start
+18:19:34.176 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:19:34.180 guest 2: up; copying
+18:19:34.954 guest 2: reboot into the atrium kernel
+18:20:01.358 guest 2: trail path ok: @s 13790673 cpu0 load 1 0
+18:20:01.363 guest 2: the run
+ARM ctl3: lost 0 of 1 jobs, 1 attaches, odd 0, slowest ping 0 us
+ARM ping3: lost 0 of 1 jobs, 1 attaches, odd 1, slowest ping 0 us
+18:21:04.651 guest 2: rc 1; REPORT mod-wake.ko all: 2 runs, bad 1
+18:21:04.663 guest 2: trail lines: smu> 8 psp> 16 doorbell 6 reads 5 
+18:21:11.848 down; iGPU driver: vfio-pci
+18:21:11.856 guest 2: stopped here, to look first

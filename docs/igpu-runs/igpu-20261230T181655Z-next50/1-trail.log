@@ -1,0 +1,108 @@
+@s 16531106 cpu2 load 1 0
+@s 16710922 cpu2 load 1 0
+@s 16718337 cpu2 attach 0 0
+@s 16743135 cpu2 smu> 17 0
+@s 16748199 cpu2 smu< 17 1
+@s 16768159 cpu2 psp ring destroy 0 0
+@s 16814460 cpu2 psp> 20 1
+@s 16816509 cpu2 psp< 20 0
+@s 16819395 cpu2 psp> 5 2
+@s 16821202 cpu2 psp< 5 0
+@s 16826349 cpu2 psp> 6 3
+@s 16828744 cpu2 psp< 6 0
+@s 16836778 cpu2 psp> 6 4
+@s 16840761 cpu2 psp< 6 0
+@s 16848774 cpu2 psp> 6 5
+@s 16852753 cpu2 psp< 6 0
+@s 16861052 cpu2 psp> 6 6
+@s 16865024 cpu2 psp< 6 0
+@s 16872907 cpu3 psp> 6 7
+@s 16876916 cpu3 psp< 6 0
+@s 16885145 cpu3 psp> 6 8
+@s 16889137 cpu3 psp< 6 0
+@s 16894490 cpu3 psp> 6 9
+@s 16896660 cpu3 psp< 6 0
+@s 16901657 cpu3 psp> 6 a
+@s 16903811 cpu3 psp< 6 0
+@s 16909146 cpu3 psp> 6 b
+@s 16911368 cpu3 psp< 6 0
+@s 16917062 cpu3 psp> 6 c
+@s 16919467 cpu3 psp< 6 0
+@s 16925424 cpu3 psp> 6 d
+@s 16927825 cpu3 psp< 6 0
+@s 16933188 cpu3 psp> 6 e
+@s 16935385 cpu3 psp< 6 0
+@s 16938951 cpu3 psp> 21 f
+@s 16939950 cpu3 psp< 21 0
+@s 17084464 cpu3 mm hub flushed 0 0
+@s 17097931 cpu3 mm hub flushed 0 0
+@s 17098518 cpu3 mm hub flushed 0 0
+@s 17099116 cpu3 pages ready 0 0
+@s 17099781 cpu3 mm hub flushed 0 0
+@s 17102907 cpu3 program pipe.queue 0 0
+@s 17103893 cpu3 pages ready 10 0
+@s 17104493 cpu3 mm hub flushed 0 0
+@s 17105083 cpu3 doorbell 6 f
+@s 17105701 cpu3 doorbell 116 3bd
+@s 17106327 cpu3 doorbell 116 3ca
+@s 17113828 cpu3 doorbell 6 1d
+@s 17122650 cpu3 pages ready 4 0
+@s 17123245 cpu3 mm hub flushed 0 0
+@s 17123868 cpu3 program pipe.queue 1 0
+@s 17126414 cpu3 pages ready 8 0
+@s 17127028 cpu3 mm hub flushed 0 0
+@s 17127653 cpu3 program pipe.queue 2 0
+@s 17130196 cpu3 pages ready c 0
+@s 17130852 cpu3 mm hub flushed 0 0
+@s 17131470 cpu3 program pipe.queue 3 0
+@s 17134087 cpu3 pages ready 1 0
+@s 17134734 cpu3 mm hub flushed 0 0
+@s 17135324 cpu3 program pipe.queue 0 1
+@s 17137799 cpu3 pages ready 5 0
+@s 17138356 cpu3 mm hub flushed 0 0
+@s 17138936 cpu3 program pipe.queue 1 1
+@s 17141329 cpu3 pages ready 9 0
+@s 17141902 cpu3 mm hub flushed 0 0
+@s 17142480 cpu3 program pipe.queue 2 1
+@s 17144874 cpu3 pages ready d 0
+@s 17145439 cpu3 mm hub flushed 0 0
+@s 17146015 cpu3 program pipe.queue 3 1
+@s 17148430 cpu3 pages ready 2 0
+@s 17148996 cpu3 mm hub flushed 0 0
+@s 17149570 cpu3 program pipe.queue 0 2
+@s 17151974 cpu3 pages ready 6 0
+@s 17152534 cpu3 mm hub flushed 0 0
+@s 17153113 cpu3 program pipe.queue 1 2
+@s 17155534 cpu3 pages ready a 0
+@s 17156100 cpu3 mm hub flushed 0 0
+@s 17156676 cpu3 program pipe.queue 2 2
+@s 17159097 cpu3 pages ready e 0
+@s 17159667 cpu3 mm hub flushed 0 0
+@s 17160246 cpu3 program pipe.queue 3 2
+@s 17162632 cpu3 pages ready 3 0
+@s 17163188 cpu3 mm hub flushed 0 0
+@s 17163767 cpu3 program pipe.queue 0 3
+@s 17166197 cpu3 pages ready 7 0
+@s 17166799 cpu3 mm hub flushed 0 0
+@s 17167456 cpu3 program pipe.queue 1 3
+@s 17169887 cpu3 pages ready b 0
+@s 17170446 cpu3 mm hub flushed 0 0
+@s 17171028 cpu3 program pipe.queue 2 3
+@s 17173450 cpu3 pages ready f 0
+@s 17174019 cpu3 mm hub flushed 0 0
+@s 17174591 cpu3 program pipe.queue 3 3
+@s 17178789 cpu3 mm hub flushed 0 0
+@s 17179373 cpu3 pages ready 4 0
+@s 17179937 cpu3 mm hub flushed 0 0
+@s 17180508 cpu3 program pipe.queue 1 0
+@s 17181473 cpu3 doorbell e 24
+@s 17188116 cpu3 smu> 10 0
+@s 17198293 cpu3 smu< 10 1
+@s 17198830 cpu3 smu> 10 1
+@s 17208321 cpu3 smu< 10 1
+@s 17314063 cpu2 smu> 16 0
+@s 17318323 cpu2 smu< 16 1
+@s 18331386 cpu1 smu> 17 0
+@s 18348565 cpu1 smu< 17 1
+@s 18349161 cpu1 doorbell 6 27
+@s 18458948 cpu1 pinged us 1acc7 3c
