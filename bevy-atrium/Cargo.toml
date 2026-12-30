@@ -19,3 +19,7 @@ fresco-3d = { path = "../fresco-3d" }
 ludus-render = { path = "../ludus-render" }
 sha2 = "0.10"
 wgpu-types = "30"
+
+[dev-dependencies]
+aqueduct = { path = "../aqueduct" }
+fresco-protocol = { path = "../fresco-protocol" }

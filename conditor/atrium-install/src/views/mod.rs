@@ -22,6 +22,8 @@ use crate::state::{HostAction, WizardState, WizardStep};
 pub const WIZARD_RAIL_W: f32 = 188.0;
 /// Action footer height (`52 px`).
 pub const FOOTER_H: f32 = 52.0;
+/// What frescod keeps for its own marks at the top of a screen without a bar, in points.
+pub const COMPOSITOR_STRIP_H: f32 = 24.0;
 /// Outer corner radius of the elevated Romanesque stone wizard card (`12 px`).
 pub const CARD_RADIUS: f32 = 12.0;
 /// Maximum readable content column width inside the scrollable right pane.
@@ -221,9 +223,10 @@ impl WizardView {
         } else {
             let margin = if vh <= 720.0 { 10.0 } else { 14.0 };
             let cw = (vw - 2.0 * margin).clamp(320.0, 1220.0);
-            let ch = (vh - 2.0 * margin).clamp(240.0, 740.0);
+            // Without a desktop's bar, frescod keeps the top of the screen for itself.
+            let ch = (vh - COMPOSITOR_STRIP_H - 2.0 * margin).clamp(240.0, 740.0);
             let cx = ((vw - cw) * 0.5).floor();
-            let cy = ((vh - ch) * 0.5).floor();
+            let cy = ((vh - ch) * 0.5).floor().max(COMPOSITOR_STRIP_H + margin);
             (Rect::new(cx, cy, cw, ch), CARD_RADIUS)
         }
     }
@@ -249,6 +252,7 @@ impl WizardView {
 
         // Left footer actions
         match step {
+            WizardStep::Welcome if self.state.installer_only.get() => {}
             WizardStep::Welcome => {
                 let st_live = self.state.clone();
                 let try_w = 136.0;
@@ -339,6 +343,7 @@ impl WizardView {
                     _ => {}
                 }
             }
+            WizardStep::Complete if self.state.installer_only.get() => {}
             WizardStep::Complete => {
                 let st_live = self.state.clone();
                 let live_w = 178.0;
@@ -399,11 +404,13 @@ impl WizardView {
             }
             WizardStep::Installing => {
                 let ist = self.state.install_state.get_cloned();
-                if matches!(
-                    ist,
-                    conditor_proto::InstallState::Failed(_)
-                        | conditor_proto::InstallState::Cancelled
-                ) {
+                if !self.state.installer_only.get()
+                    && matches!(
+                        ist,
+                        conditor_proto::InstallState::Failed(_)
+                            | conditor_proto::InstallState::Cancelled
+                    )
+                {
                     let live_w = 166.0;
                     let st_exit = self.state.clone();
                     Button::secondary("Continue in Live Session")
@@ -580,13 +587,18 @@ impl View for WizardView {
 
         let st_power = self.state.clone();
         let power_enabled = !self.state.rail_state.is_locked();
+        let only = self.state.installer_only.get();
         header = header.right_action(
             QuickAction::new(
                 "Power",
                 phosphor::POWER,
-                "Exit to live session",
+                if only { "Restart the computer" } else { "Exit to live session" },
                 move || {
-                    st_power.push_action(HostAction::ContinueLiveSession);
+                    if only {
+                        st_power.request_reboot(true);
+                    } else {
+                        st_power.push_action(HostAction::ContinueLiveSession);
+                    }
                 },
             )
             .enabled(power_enabled),

@@ -66,8 +66,11 @@ pub fn update_interactive_camera(
     mut q: Query<(&mut BenchCamera, &mut Transform)>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
-        crate::metrics::emit_report(&cfg, &stats, &mut metrics);
-        exit.write(bevy::app::AppExit::Success);
+        if crate::metrics::emit_report(&cfg, &stats, &mut metrics).is_err() {
+            exit.write(bevy::app::AppExit::from_code(1));
+        } else {
+            exit.write(bevy::app::AppExit::Success);
+        }
         return;
     }
 

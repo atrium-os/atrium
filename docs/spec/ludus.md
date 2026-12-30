@@ -4244,6 +4244,11 @@ fifth, the time is kept and R brings back the start. The water, twice, a held ju
 under water, three damaged best times. The level opens in the editor, and a lantern moved there is drawn
 where the level cooked again has it.
 
+In a guest (`cloud-vm.sh test ludus-sound`, 2026-12-30, in the cloud, an emulated processor and no GPU):
+57 checks of the jails and 17 of the run, all passed. Lamplighter is Run from its workspace, it and its
+worker are in jails of their own, the figure is on the screen and walks on while the up key is held, and
+its steps reach the sound device. It has not run on a real GPU.
+
 **Left out.** No menu, no pause (§9.8's window has none). The level was written as text and not
 placed by hand in the Level view. The figure does not hold the pole with its hand when limp. Lanterns'
 lights cast no shadow. The iron of a lit lantern is so near its light that it is drawn white.

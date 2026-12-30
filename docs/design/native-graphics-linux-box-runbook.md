@@ -248,9 +248,10 @@ done
 ```
 
 Copy JSON reports + PPMs back to `$EVID/atrium-bevy-rdna2/` and record:
-- Adapter string (`atrium-native-gfx1036`), `compiles = 0` (AOT hit), median / p95 / p99 frame times, and peak RSS vs. Track 1 Linux `wgpu` RADV numbers.
+- Adapter string (`atrium-native-gfx1036`), `compiles = 0` (AOT hit), `per_frame_readback = false` (`cpu_parts_us.read.count == 0`, with `--dump-ppm` captured once on demand after the timed loop), `gpu_parts_us` (`shadow`, `depth_prepass`, `scene_colour`, `show`), median / p95 / p99 frame times, and peak RSS vs. Track 1 Linux `wgpu` RADV numbers.
+- Optionally pass `--present` (or `--fresco-socket <PATH>`, mutually exclusive with `--headless`) when `frescod` is running in the Atrium guest to render live into a decorated double-buffered sealed-`memfd` SHM desktop window and record `present_hand_over_us`.
 - Visually inspect the `low`/`med`/`high` PPMs (or verify pixel stats + linear PBR lighting parity vs. Linux `desktop`).
-- **Step 1.4 Decision Check (D3):** Also run an A/B depth pre-pass timing check (`--preset high` / `extreme`) to measure hidden-fragment share on dense multi-layer overdraw and determine whether Step 1.4 visibility buffer crosses the `>= 25%` threshold on heavy scenes.
+- **Step 1.4 Decision Check (D3):** Also run an A/B depth pre-pass timing check (`--preset high --depth-prepass off` vs. `on`) to measure pure GPU `scene_colour` vs. `depth_prepass + scene_colour` via `gpu_parts_us` without readback noise.
 
 **Shutdown & cleanup:** Stop the disposable VM cleanly with `scripts/vshutdown` and remove its temporary `.raw` disk with `scripts/disposable-vm-cleanup.py` once evidence is copied off.
 

@@ -160,6 +160,98 @@ impl Display {
         Ok((Self { conn, window, frame: (width, height), extent, points, input: Queue::default(), hidden: false, more: true, gone: None, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
     }
 
+    /// Open a decorated top-level window on `stream` (a `frescod` Unix socket)
+    /// for direct SHM presentation of rendered frames.
+    pub fn open_toplevel(stream: UnixStream, width: u32, height: u32, title: &str) -> io::Result<Self> {
+        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+            return Err(invalid("frame extent"));
+        }
+        stream.set_read_timeout(Some(WAIT))?;
+        stream.set_write_timeout(Some(WAIT))?;
+        let mut conn = Connection::wrap(stream)?;
+        let safe_title: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect();
+        let title = if safe_title.is_empty() {
+            "Atrium 3D".to_string()
+        } else {
+            safe_title
+        };
+        let window = conn.window_create(
+            width,
+            height,
+            title,
+            WindowHints {
+                embed_pending: false,
+                server_decorations: Some(true),
+                ..Default::default()
+            },
+        )?;
+        if window == 0 {
+            return Err(invalid("the compositor gave no window"));
+        }
+        let scale = conn.window_scale(window);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(invalid("the compositor gave an impossible window scale"));
+        }
+        let scale_side = |side: u32| -> io::Result<u32> {
+            let scaled = (f64::from(side) * f64::from(scale)).round();
+            if !scaled.is_finite() || scaled < 1.0 || scaled > f64::from(MAX_SIDE) {
+                return Err(invalid("the compositor gave an impossible window extent"));
+            }
+            Ok(scaled as u32)
+        };
+        let extent = (scale_side(width)?, scale_side(height)?);
+        // Sizes are at most MAX_SIDE, exact in an f32.
+        let points = (width as f32, height as f32);
+        if !possible(extent, points) {
+            return Err(invalid("the compositor gave an impossible window extent"));
+        }
+        conn.set_read_timeout(Some(WAIT))?;
+        Ok(Self {
+            conn,
+            window,
+            frame: (width, height),
+            extent,
+            points,
+            input: Queue::default(),
+            hidden: false,
+            more: true,
+            gone: None,
+            installed: false,
+            way: Way::Untried,
+            patience: WAIT,
+            bytes: Vec::new(),
+            parts: Default::default(),
+        })
+    }
+
+    /// Connect to a `frescod` socket at `path` and open a top-level SHM window.
+    pub fn connect_toplevel(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        title: &str,
+    ) -> io::Result<Self> {
+        let stream = UnixStream::connect(path)?;
+        Self::open_toplevel(stream, width, height, title)
+    }
+
+    /// Connect to the default Atrium `frescod` socket (`$FRESCO_SOCKET`, then
+    /// `/atrium/sockets/fresco/fresco.sock`, then `/tmp/frescod.sock`) and open
+    /// a top-level SHM window.
+    pub fn open_default_toplevel(width: u32, height: u32, title: &str) -> io::Result<Self> {
+        let path = fresco_client::default_socket_path();
+        Self::connect_toplevel(&path, width, height, title)
+    }
+
+    /// Compositor window ID assigned to this display.
+    pub fn window_id(&self) -> u32 {
+        self.window
+    }
+
     fn texture_node(&mut self) -> io::Result<()> {
         // Sizes are at most MAX_SIDE, exact in an f32.
         let (w, h) = (self.extent.0 as f32, self.extent.1 as f32);
@@ -695,6 +787,227 @@ mod tests {
         for gives in [Gives::Twice, Gives::AnotherNumber, Gives::AnotherSlot] {
             let (_, _, ended) = shared(gives, 9);
             assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    fn toplevel_window_presents_frames_over_shared_memory_and_sanitizes_title() {
+        use aqueduct::{flag, CLASS_DISPLAY};
+        use fresco_protocol::{
+            control::*, decode, encode as wire, DisplayInfoResponse, SlotReleasedEvent,
+            WindowCreatePayload, WindowCreateReply,
+        };
+        use std::os::unix::fs::FileExt;
+        const W: u32 = 32;
+        const H: u32 = 24;
+        let texels = (W * H * 4) as usize;
+        let (client, server) = UnixStream::pair().unwrap();
+        let compositor = std::thread::spawn(move || {
+            server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut c = aqueduct::Connection::wrap(server).unwrap();
+            let create = c.recv_message().unwrap();
+            assert_eq!(create.op, OP_WINDOW_CREATE);
+            let req: WindowCreatePayload = decode(&create.payload).unwrap();
+            assert!(!req.hints.embed_pending);
+            assert_eq!(req.hints.server_decorations, Some(true));
+            assert_eq!(req.title, "BevyAtrium");
+            let id = 42;
+            let reply = wire(&WindowCreateReply { window_id: id, scale_milli: 1000 }).unwrap();
+            c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply).unwrap();
+
+            let mut seen = Vec::new();
+            let mut held: Option<(std::fs::File, SlotSetShmPayload)> = None;
+            let read_first = |file: &std::fs::File| -> u8 {
+                let mut bytes = vec![0; texels];
+                file.read_exact_at(&mut bytes, 0).unwrap();
+                bytes[0]
+            };
+            while let Ok(m) = c.recv_message() {
+                match m.op {
+                    OP_SCENE_FRAME_BEGIN | OP_SCENE_FRAME_END | OP_SCENE_NODE_SET | OP_WINDOW_PRESENT => (),
+                    OP_SLOT_SET_SHM => {
+                        let p: SlotSetShmPayload = decode(&m.payload).unwrap();
+                        assert_eq!((p.slot_id, p.byte_len), (SLOT, texels as u64));
+                        let file = std::fs::File::from(c.take_fds(1).unwrap().remove(0));
+                        let release = if seen.is_empty() {
+                            seen.push(read_first(&file));
+                            Some(p)
+                        } else if let Some((old, prev)) = held.replace((file, p)) {
+                            seen.push(read_first(&old));
+                            Some(prev)
+                        } else {
+                            None
+                        };
+                        if let Some(rel_p) = release {
+                            let rel = SlotReleasedEvent {
+                                window_id: id,
+                                slot_id: rel_p.slot_id,
+                                buffer_index: rel_p.buffer_index,
+                                seq: rel_p.seq,
+                            };
+                            let _ = c.send_message(
+                                CLASS_DISPLAY,
+                                EV_SLOT_RELEASED,
+                                flag::ASYNC_EVENT,
+                                &wire(&rel).unwrap(),
+                            );
+                        }
+                    }
+                    OP_DISPLAY_INFO => {
+                        let info = DisplayInfoResponse {
+                            width: 800,
+                            height: 600,
+                            reserved_top: 24,
+                            refresh_mhz: 60000,
+                            scale_milli: 1000,
+                        };
+                        c.send_message(CLASS_DISPLAY, OP_DISPLAY_INFO, flag::IS_RESPONSE, &wire(&info).unwrap()).unwrap();
+                    }
+                    other => panic!("unexpected op {other:#x}"),
+                }
+            }
+            if let Some((file, _)) = held {
+                seen.push(read_first(&file));
+            }
+            seen
+        });
+        let mut display = Display::open_toplevel(client, W, H, "Bevy\x00\nAtrium").unwrap();
+        assert_eq!(display.window_id(), 42);
+        assert_eq!(display.extent, (W, H));
+        for v in [7u8, 19, 42, 99] {
+            display.present_shown(&vec![v; texels]).unwrap();
+            assert!(display.shares());
+        }
+        drop(display);
+        let seen = compositor.join().unwrap();
+        assert_eq!(seen, vec![7, 19, 42, 99]);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    fn toplevel_window_applies_hidpi_scale_fails_closed_on_bad_reply_and_reports_close() {
+        use aqueduct::{flag, CLASS_DISPLAY};
+        use fresco_protocol::{
+            control::*, decode, encode as wire, DisplayInfoResponse, SlotReleasedEvent,
+            WindowCloseRequestedEvent, WindowCreateReply,
+        };
+        const W: u32 = 32;
+        const H: u32 = 24;
+        let texels = (W * H * 4) as usize;
+
+        // 1. Out-of-bounds extents are rejected before contacting the compositor.
+        for (bw, bh) in [(0, H), (W, 0), (MAX_SIDE + 1, H), (W, MAX_SIDE + 1)] {
+            let (client, _server) = UnixStream::pair().unwrap();
+            let err = Display::open_toplevel(client, bw, bh, "Bad")
+                .err()
+                .expect("out-of-bounds extent must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // 2. window_id == 0 from compositor is refused fail-closed.
+        {
+            let (client, server) = UnixStream::pair().unwrap();
+            let t = std::thread::spawn(move || {
+                let mut c = aqueduct::Connection::wrap(server).unwrap();
+                let _ = c.recv_message().unwrap();
+                let reply = wire(&WindowCreateReply { window_id: 0, scale_milli: 1000 }).unwrap();
+                c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply).unwrap();
+            });
+            let err = Display::open_toplevel(client, W, H, "Zero")
+                .err()
+                .expect("window_id == 0 must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            t.join().unwrap();
+        }
+
+        // 3. HiDPI scale pushing device extent past MAX_SIDE is refused fail-closed.
+        {
+            let (client, server) = UnixStream::pair().unwrap();
+            let t = std::thread::spawn(move || {
+                let mut c = aqueduct::Connection::wrap(server).unwrap();
+                let _ = c.recv_message().unwrap();
+                let reply = wire(&WindowCreateReply { window_id: 9, scale_milli: 2000 }).unwrap();
+                c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply).unwrap();
+            });
+            let err = Display::open_toplevel(client, MAX_SIDE, H, "Huge")
+                .err()
+                .expect("excessive HiDPI extent must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            t.join().unwrap();
+        }
+
+        // 4. HiDPI 2x (scale_milli=2000) sets device extent to (2*W, 2*H) and CloseRequested returns ConnectionAborted.
+        {
+            let (client, server) = UnixStream::pair().unwrap();
+            let t = std::thread::spawn(move || {
+                server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut c = aqueduct::Connection::wrap(server).unwrap();
+                let _ = c.recv_message().unwrap();
+                let id = 77;
+                let reply = wire(&WindowCreateReply { window_id: id, scale_milli: 2000 }).unwrap();
+                c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply).unwrap();
+                let mut presents = 0u32;
+                while let Ok(m) = c.recv_message() {
+                    match m.op {
+                        OP_SCENE_FRAME_BEGIN | OP_SCENE_FRAME_END | OP_SCENE_NODE_SET => (),
+                        OP_SLOT_SET_SHM => {
+                            let p: SlotSetShmPayload = decode(&m.payload).unwrap();
+                            let _ = c.take_fds(1).unwrap();
+                            let rel = SlotReleasedEvent {
+                                window_id: id,
+                                slot_id: p.slot_id,
+                                buffer_index: p.buffer_index,
+                                seq: p.seq,
+                            };
+                            let _ = c.send_message(CLASS_DISPLAY, EV_SLOT_RELEASED, flag::ASYNC_EVENT, &wire(&rel).unwrap());
+                        }
+                        OP_DISPLAY_INFO => {
+                            let info = DisplayInfoResponse {
+                                width: 1600,
+                                height: 1200,
+                                reserved_top: 24,
+                                refresh_mhz: 60000,
+                                scale_milli: 2000,
+                            };
+                            let _ = c.send_message(CLASS_DISPLAY, OP_DISPLAY_INFO, flag::IS_RESPONSE, &wire(&info).unwrap());
+                        }
+                        OP_WINDOW_PRESENT => {
+                            presents += 1;
+                            if presents == 2 {
+                                let close = WindowCloseRequestedEvent { window_id: id };
+                                let _ = c.send_message(CLASS_DISPLAY, EV_WINDOW_CLOSE_REQUESTED, flag::ASYNC_EVENT, &wire(&close).unwrap());
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+            });
+            let mut display = Display::open_toplevel(client, W, H, "HiDPI").unwrap();
+            assert_eq!(display.window_id(), 77);
+            assert_eq!(display.extent, (W * 2, H * 2));
+            assert_eq!(display.points, (W as f32, H as f32));
+            // First present negotiates SHM and succeeds cleanly.
+            display.present_shown(&vec![5u8; texels]).unwrap();
+            assert!(display.shares());
+            // Second present triggers CloseRequested, which must surface as ConnectionAborted.
+            let mut closed = false;
+            for _ in 0..8 {
+                match display.present_shown(&vec![6u8; texels]) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(()) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("unexpected error waiting for close: {e}"),
+                }
+            }
+            assert!(closed, "CloseRequested must produce ConnectionAborted");
+            drop(display);
+            t.join().unwrap();
         }
     }
 }
