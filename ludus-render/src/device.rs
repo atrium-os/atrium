@@ -382,6 +382,19 @@ pub enum Readback {
     Check,
     /// Only the frame as it is shown, 8 bits a channel.
     Shown,
+    /// Render the shown target (identical pipelines and show pass as [`Self::Shown`])
+    /// without transferring pixels back to the host every frame. Callers on
+    /// devices that retain the last shown surface (`NativeDevice`) may still
+    /// fetch it on demand via `Renderer::read_shown_last`.
+    None,
+}
+
+impl Readback {
+    /// True when the renderer targets the 8-bit display-referred shown surface
+    /// (whether or not pixels are read back on every frame).
+    pub const fn is_shown_target(self) -> bool {
+        matches!(self, Self::Shown | Self::None)
+    }
 }
 
 /// Hardware GPU timestamp counter metadata reported by a [`Device`].

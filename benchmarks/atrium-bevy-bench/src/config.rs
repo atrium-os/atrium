@@ -149,6 +149,8 @@ pub struct BenchConfig {
     pub shadow_side: u32,
     pub quality_auto: bool,
     pub depth_prepass: bool,
+    pub present: bool,
+    pub fresco_socket: Option<PathBuf>,
 }
 
 impl Default for BenchConfig {
@@ -171,6 +173,8 @@ impl Default for BenchConfig {
             shadow_side: 512,
             quality_auto: false,
             depth_prepass: true,
+            present: false,
+            fresco_socket: None,
         }
     }
 }
@@ -190,6 +194,8 @@ pub fn usage() -> &'static str {
        --shaders <DIR>                 Ludus SPIR-V shader directory for atrium-native\n\
        --quality auto|fixed            Enable/disable §5 DRS in atrium-native (default: fixed)\n\
        --depth-prepass on|off          Enable/disable depth pre-pass in atrium-native (default: on)\n\
+       --present                       Present live frames to an Atrium frescod SHM window (atrium-native)\n\
+       --fresco-socket <PATH>          Explicit frescod Unix socket path (implies --present)\n\
        --gltf <PATH>                   Optional external glTF/GLB stress scene\n\
        --headless                      Run without a display window (offscreen target / ECS)\n\
        --json <PATH>                   Write JSON benchmark summary to PATH\n\
@@ -318,6 +324,17 @@ where
                     }
                 };
             }
+            "--present" => {
+                cfg.present = true;
+            }
+            "--fresco-socket" => {
+                let p = PathBuf::from(next_val("--fresco-socket")?);
+                if p.as_os_str().is_empty() {
+                    return Err("--fresco-socket path must not be empty".into());
+                }
+                cfg.present = true;
+                cfg.fresco_socket = Some(p);
+            }
             "--gltf" => {
                 let p = PathBuf::from(next_val("--gltf")?);
                 if p.as_os_str().is_empty() {
@@ -348,6 +365,9 @@ where
         }
     }
 
+    if cfg.headless && cfg.present {
+        return Err("--headless and --present/--fresco-socket are mutually exclusive".into());
+    }
     cfg.lights = lights_override.unwrap_or_else(|| cfg.preset.default_lights());
     cfg.occluder_layers = layers_override.unwrap_or_else(|| cfg.preset.default_occluder_layers());
     if cfg.headless && !frames_explicit {
@@ -396,6 +416,8 @@ mod tests {
             "256",
             "--quality",
             "auto",
+            "--depth-prepass",
+            "off",
             "--dump-ppm",
             "/tmp/out.ppm",
             "--headless",
@@ -412,8 +434,22 @@ mod tests {
         assert_eq!(cfg.occluder_layers, 8);
         assert_eq!(cfg.shadow_side, 256);
         assert!(cfg.quality_auto);
+        assert!(!cfg.depth_prepass);
+        assert!(!cfg.present);
         assert_eq!(cfg.dump_ppm, Some(PathBuf::from("/tmp/out.ppm")));
         assert!(cfg.headless);
+
+        let ParseOutcome::Config(pres) = parse_args([
+            "--fresco-socket",
+            "/tmp/frescod.sock",
+            "--frames",
+            "10",
+        ])
+        .unwrap() else {
+            panic!("expected Config");
+        };
+        assert!(pres.present);
+        assert_eq!(pres.fresco_socket, Some(PathBuf::from("/tmp/frescod.sock")));
     }
 
     #[test]
@@ -425,6 +461,9 @@ mod tests {
         assert!(parse_args(["--occluder-layers", "0"]).is_err());
         assert!(parse_args(["--shadow-side", "32"]).is_err());
         assert!(parse_args(["--quality", "bogus"]).is_err());
+        assert!(parse_args(["--depth-prepass", "maybe"]).is_err());
+        assert!(parse_args(["--headless", "--present"]).is_err());
+        assert!(parse_args(["--fresco-socket", ""]).is_err());
         assert!(parse_args(["--headless", "--frames", "0"]).is_err());
         assert!(parse_args(["--unknown-flag"]).is_err());
     }

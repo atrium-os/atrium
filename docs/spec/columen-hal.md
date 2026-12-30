@@ -5068,7 +5068,7 @@ Kernel spec §7.5; this replaces two sentences of "The unit's log (H5-10), as bu
   then a write is refused, the handler and the Device are deleted, another write is refused, the group is issued again and its new handler hears of neither, and hears of the next.
   Before that the device interrupts as fast as it can, without end, at a unit that refuses each: the program that hears the group is signalled with the mark alone, stops the device, and asks until the unit may interrupt again and nothing is left.
   A second device, in a group of its own, is refused a write meanwhile: its holder is signalled with the mark too, and finds that write by asking while the storm goes on (C-RF-5). (Until 2026-12-30 this storm sent nothing, its device's message interrupt being off; the smoke counts its messages now.)
-- **Under KVM** (828df6a11, 2026-12-30): the smoke three times, 280 of 280 each, both `device-refused` lines among them, but not yet with an endless storm that sends anything, nor with the second device. Not on a board yet.
+- **Under KVM** (828df6a11, 2026-12-30): the smoke three times, 280 of 280 each, both `device-refused` lines among them. With an endless storm that sends, and the second device (8c8c1d1b9, the same day): 283 of 283 three times, and twenty short boots with and without that storm, whose longest holds and latest ends do not differ by it (the findings register, C-RF-4). Not on a board yet.
 
 ## 11. How it is checked
 

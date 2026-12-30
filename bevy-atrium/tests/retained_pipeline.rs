@@ -12,10 +12,11 @@ use bevy::math::{Affine3A, Mat3};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy_atrium::{
-    affine_to_rows, camera_from_affine, camera_from_transform, extract_snapshot, mesh_to_geometry,
-    texture_from_image, transform_to_rows, write_rgba8_ppm, AtriumAlpha, AtriumFrameStats,
-    AtriumMaterial, AtriumNativeConfig, AtriumNativePlugin, AtriumRenderSet, AtriumTransport,
-    QualityBias, RetainedAssetCache, TargetBudget, ThermalTier,
+    affine_to_rows, camera_from_affine, camera_from_transform, capture_last_frame,
+    extract_snapshot, mesh_to_geometry, refresh_timing_stats, texture_from_image,
+    transform_to_rows, write_rgba8_ppm, AtriumAlpha, AtriumFrameStats, AtriumMaterial,
+    AtriumNativeConfig, AtriumNativePlugin, AtriumRenderSet, AtriumTransport, QualityBias,
+    RetainedAssetCache, TargetBudget, ThermalTier,
 };
 use wgpu_types::{Extent3d, TextureDimension, TextureFormat};
 
@@ -615,4 +616,307 @@ fn live_bevy_scene_renders_through_native_executor_with_pbr_cutout_lights_and_dr
     let header = b"P6\n64 48\n255\n";
     assert!(ppm.starts_with(header));
     assert_eq!(ppm.len(), header.len() + 64 * 48 * 3);
+}
+
+#[test]
+fn readback_free_benchmark_mode_skips_per_frame_copy_and_captures_on_demand() {
+    let tc = build_toolchain();
+
+    let mut cfg = AtriumNativeConfig::new(48, 36, &tc.shaders_dir);
+    cfg.shadow_side = 64;
+    cfg.keep_last_frame = false; // Enables Readback::None during timed frames.
+    cfg.time_parts = true;
+    cfg.transport = AtriumTransport::SpawnCpu {
+        executor_bin: Some(tc.executor_bin.clone()),
+        compiler_bin: Some(tc.compiler_bin.clone()),
+        aot_path: Some(tc.aot_path.clone()),
+        target: Some(ShaderTarget::Gfx1036),
+        cache_dir: None,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        bevy::mesh::MeshPlugin,
+        AtriumNativePlugin::new(cfg),
+    ));
+
+    let cube_h = {
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        meshes.add(Cuboid::new(1.5, 1.5, 1.5))
+    };
+    app.world_mut().spawn((
+        DirectionalLight {
+            illuminance: 15_000.0,
+            ..default()
+        },
+        Transform::from_xyz(4.0, 6.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    app.world_mut().spawn((
+        Mesh3d(cube_h),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        AtriumMaterial::pbr(AtriumMaterial::srgba_to_linear([0.9, 0.35, 0.2, 1.0]), 0.2, 0.4),
+    ));
+    app.world_mut().spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 0.8, 3.2).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    // Fail-closed: capturing before any frame has rendered must return Err.
+    assert!(
+        capture_last_frame(app.world_mut()).is_err(),
+        "capture_last_frame must fail closed before any frame renders"
+    );
+
+    for _ in 0..3 {
+        app.update();
+    }
+
+    refresh_timing_stats(app.world_mut());
+    let stats = app.world().resource::<AtriumFrameStats>().clone();
+    assert_eq!(stats.last_error, None);
+    assert_eq!(stats.frames_rendered, 3);
+    assert!(
+        stats.last_shown_rgba.is_none(),
+        "Readback::None must not populate last_shown_rgba during timed frames"
+    );
+    let cpu_parts = stats.cpu_parts.expect("time_parts must populate cpu_parts");
+    assert_eq!(cpu_parts[1].0, 3, "expected 3 timed scene passes, got {:?}", cpu_parts);
+    assert_eq!(
+        cpu_parts[3].0, 0,
+        "expected 0 per-frame readbacks before capture_last_frame, got {:?}",
+        cpu_parts
+    );
+
+    // On-demand final-frame capture fetches the already-rendered frame without re-rendering.
+    let captured = capture_last_frame(app.world_mut()).expect("on-demand capture_last_frame");
+    assert_eq!(captured.len(), 48 * 36 * 4);
+    let distinct: HashSet<[u8; 3]> = captured
+        .chunks_exact(4)
+        .map(|px| [px[0], px[1], px[2]])
+        .collect();
+    assert!(
+        distinct.len() >= 4,
+        "captured frame must contain shaded pixels, only {} distinct RGB",
+        distinct.len()
+    );
+    let lit = captured
+        .chunks_exact(4)
+        .filter(|px| (px[0] | px[1] | px[2]) != 0)
+        .count();
+    assert!(lit > 48 * 36 / 2, "captured frame must be lit, got {lit}");
+    // Positive control: the single on-demand capture increments cpu_parts[3] (read) from 0 to 1.
+    refresh_timing_stats(app.world_mut());
+    let after = app
+        .world()
+        .resource::<AtriumFrameStats>()
+        .cpu_parts
+        .expect("cpu_parts after capture");
+    assert_eq!(
+        after[3].0, 1,
+        "expected exactly 1 readback after on-demand capture_last_frame, got {:?}",
+        after
+    );
+
+    // Move camera and render frame 4: previously cached last_shown_rgba must be invalidated
+    // so a subsequent capture_last_frame fetches fresh frame 4 instead of stale frame 3.
+    {
+        let mut cam_q = app.world_mut().query_filtered::<&mut Transform, With<Camera3d>>();
+        for mut tf in cam_q.iter_mut(app.world_mut()) {
+            *tf = Transform::from_xyz(3.2, 2.0, -1.5).looking_at(Vec3::ZERO, Vec3::Y);
+        }
+    }
+    app.update();
+    assert!(
+        app.world()
+            .resource::<AtriumFrameStats>()
+            .last_shown_rgba
+            .is_none(),
+        "rendering a new frame with keep_last_frame=false must invalidate prior on-demand capture"
+    );
+    let captured_next = capture_last_frame(app.world_mut()).expect("second on-demand capture");
+    assert_ne!(
+        captured_next, captured,
+        "second capture_last_frame after camera move must not return stale pixels"
+    );
+    refresh_timing_stats(app.world_mut());
+    let after2 = app
+        .world()
+        .resource::<AtriumFrameStats>()
+        .cpu_parts
+        .expect("cpu_parts after second capture");
+    assert_eq!(after2[3].0, 2, "expected 2 total on-demand readbacks, got {:?}", after2);
+}
+
+#[test]
+#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+fn frescod_socket_present_delivers_shm_frames_and_preserves_hand_over_on_close() {
+    use aqueduct::{flag, CLASS_DISPLAY};
+    use fresco_protocol::{
+        control::*, decode, encode as wire, DisplayInfoResponse, SlotReleasedEvent,
+        SlotSetShmPayload, WindowCloseRequestedEvent, WindowCreateReply,
+    };
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let tc = build_toolchain();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "bevy-atrium-fresco-present-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let sock_path = tmp_dir.join("frescod.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock frescod socket");
+
+    let compositor = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut c = aqueduct::Connection::wrap(stream).expect("wrap conn");
+        let create = c.recv_message().expect("window create");
+        assert_eq!(create.op, OP_WINDOW_CREATE);
+        let id = 11u32;
+        let reply = wire(&WindowCreateReply {
+            window_id: id,
+            scale_milli: 1000,
+        })
+        .unwrap();
+        c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply)
+            .unwrap();
+        let mut shm_frames = 0usize;
+        while let Ok(m) = c.recv_message() {
+            match m.op {
+                OP_SCENE_FRAME_BEGIN | OP_SCENE_FRAME_END | OP_SCENE_NODE_SET => (),
+                OP_SLOT_SET_SHM => {
+                    let p: SlotSetShmPayload = decode(&m.payload).unwrap();
+                    let _ = c.take_fds(1).unwrap();
+                    shm_frames += 1;
+                    let rel = SlotReleasedEvent {
+                        window_id: id,
+                        slot_id: p.slot_id,
+                        buffer_index: p.buffer_index,
+                        seq: p.seq,
+                    };
+                    let _ = c.send_message(
+                        CLASS_DISPLAY,
+                        EV_SLOT_RELEASED,
+                        flag::ASYNC_EVENT,
+                        &wire(&rel).unwrap(),
+                    );
+                }
+                OP_DISPLAY_INFO => {
+                    let info = DisplayInfoResponse {
+                        width: 640,
+                        height: 480,
+                        reserved_top: 24,
+                        refresh_mhz: 60000,
+                        scale_milli: 1000,
+                    };
+                    let _ = c.send_message(
+                        CLASS_DISPLAY,
+                        OP_DISPLAY_INFO,
+                        flag::IS_RESPONSE,
+                        &wire(&info).unwrap(),
+                    );
+                }
+                OP_WINDOW_PRESENT => {
+                    if shm_frames >= 3 {
+                        let close = WindowCloseRequestedEvent { window_id: id };
+                        let _ = c.send_message(
+                            CLASS_DISPLAY,
+                            EV_WINDOW_CLOSE_REQUESTED,
+                            flag::ASYNC_EVENT,
+                            &wire(&close).unwrap(),
+                        );
+                    }
+                }
+                _ => (),
+            }
+        }
+        shm_frames
+    });
+
+    let mut cfg = AtriumNativeConfig::new(48, 36, &tc.shaders_dir);
+    cfg.transport = AtriumTransport::SpawnCpu {
+        executor_bin: Some(tc.executor_bin.clone()),
+        compiler_bin: Some(tc.compiler_bin.clone()),
+        aot_path: Some(tc.aot_path.clone()),
+        target: Some(ShaderTarget::Gfx1036),
+        cache_dir: None,
+    };
+    cfg.shadow_side = 64;
+    cfg.keep_last_frame = false;
+    cfg.time_parts = true;
+    cfg.present = bevy_atrium::AtriumPresentTarget::FrescoSocket {
+        socket_path: sock_path.clone(),
+        title: "Bevy SHM E2E".to_string(),
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        bevy::mesh::MeshPlugin,
+        AtriumNativePlugin::new(cfg),
+    ));
+
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+    app.world_mut().spawn((
+        Mesh3d(mesh),
+        AtriumMaterial::pbr([0.2, 0.7, 0.4, 1.0], 0.0, 0.5),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+    ));
+    app.world_mut().spawn((
+        DirectionalLight {
+            illuminance: 20_000.0,
+            ..default()
+        },
+        Transform::from_xyz(2.0, 4.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    app.world_mut().spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 0.8, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    for _ in 0..8 {
+        app.update();
+        if app.world().resource::<AtriumFrameStats>().window_closed {
+            break;
+        }
+    }
+
+    // Even after WindowClose dropped the live Display handle, refresh_timing_stats must
+    // preserve the recorded SHM present_hand_over histogram instead of clearing it to None.
+    refresh_timing_stats(app.world_mut());
+    let stats = app.world().resource::<AtriumFrameStats>().clone();
+    assert_eq!(stats.last_error, None);
+    assert!(stats.window_closed, "expected WindowClose to set window_closed=true");
+    assert!(stats.frames_presented >= 3, "expected >=3 presented frames, got {}", stats.frames_presented);
+    assert!(stats.present_shared_memory, "expected SHM presentation");
+    let (ho_count, _) = stats
+        .present_hand_over
+        .expect("present_hand_over must be preserved after window close");
+    assert!(
+        ho_count >= 2,
+        "expected >=2 hand-over samples preserved after close, got {ho_count}"
+    );
+    assert!(
+        app.should_exit().is_some(),
+        "WindowClose must emit AppExit::Success"
+    );
+
+    drop(app);
+    let shm_frames = compositor.join().expect("join mock compositor");
+    assert!(shm_frames >= 3, "compositor should receive >=3 SHM frames, got {shm_frames}");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
