@@ -1,0 +1,14 @@
+next73: does GFXOFF without RLC power gating (kenv pg_never) keep every job, and does GFXOFF save power at idle at all? The driver is next72's, byte for byte (mod-vgq.ko,
+rdna2-gfxoff-default 97f075343); si-leftover is 16e39d0fe. Kernel ATRIUM. Two guests, about 1 h 30 min: never (about 20 min; a failed check ends the run), then power (about 65 min).
+THE MACHINE MUST BE LEFT ALONE for the power guest. run.sh does not start a guest when more than 0.4 of a core is in use over a minute (it tries for 10 min), and ends the
+power guest before its next arm when more than half of the last 10 min was busy.
+Before: sudo bash powerlog.sh > power.log   in this folder, left running (it ends by itself after 3 h; it only reads the RAPL counters). run.sh refuses to start without it.
+Start: /data/booking/box run --who atrium-igpu --mem 14 -q alone --gpu --time 2h45m -- bash run.sh
+Decided before the run: never, at the top of never.sh. Power:
+ - Figure: package less cores. next72 showed that it sees this GPU (+13.8 to +14.2 W under a load, 3 of 3), so no load is run again.
+ - Three settings, a fresh attach an arm, 150 s, the first 30 s dropped: a gfxoff 0, b as shipped, c gating never armed; 7 rounds in turning order.
+ - A 10 s window is quiet if the cores took under 0.12 W, the host used at most 0.5 core outside the guest, and no one program over 0.25 core. A loud window takes its two neighbours with it.
+ - An arm counts with 3 quiet windows or more. A setting needs 30 in all, and a comparison 5 rounds in which both arms count; otherwise TOO FEW QUIET WINDOWS, which is not a result.
+ - A setting SAVES if its median is at least 0.5 W under a's in every round that counts. If neither does: the default stays off.
+ - Busier windows are reported by the cores' watts and never pooled with the quiet ones.
+ - The guest's clock is measured against the host's before and after; a drift over 2 s voids the verdict.
