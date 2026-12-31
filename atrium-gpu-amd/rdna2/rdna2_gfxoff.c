@@ -373,7 +373,8 @@ gfx_ping_allow(struct rdna2_softc *sc)
 	if (err == ETIMEDOUT) {
 		sc->allow_ping_fails++;
 		rdna2_hq_kiq_bad(sc);
-	}
+	} else		/* no KIQ to ask now, or its ring is full */
+		sc->allow_ping_skips++;
 	/* Asked again: a put may not come. */
 	taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task, hz);
 	return (false);

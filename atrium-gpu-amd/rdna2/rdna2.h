@@ -380,6 +380,7 @@ struct rdna2_softc {
 	u_int			allow_pings;	/* the KIQ answered before one */
 	sbintime_t		allowed_at;	/* the last allow; gfx_sx */
 	u_int			gfxoff_ms;	/* from allows to wakes, summed */
+	u_int			allow_ping_skips;	/* it could not be asked */
 	u_int			allow_ping_fails;	/* or not: a reset owed */
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
 	/*

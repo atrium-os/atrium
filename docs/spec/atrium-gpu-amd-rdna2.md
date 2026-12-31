@@ -1125,7 +1125,7 @@ below 0.22 %, 95 %); the slowest ping took 80 us, the slowest map 10.1 ms.
 
 Before each allow the KIQ is asked too (`gfx_ping_allow`), so that one that hung
 unnoticed is found while GFX is still up. With no answer in 100 ms there is no allow,
-`allow_ping_fails` counts it, and a GPU reset is owed that no one is charged for; the
+`allow_ping_fails` counts it (`allow_ping_skips`: it could not be asked), and a GPU reset is owed that no one is charged for; the
 allow is asked for again each second and goes out once that reset is done. Before, the
 next wake's ping was lost and the device with it. `turns_test` 0x20000 makes the KIQ
 silent from an allow until the reset. sysctls `allow_pings`, and `gfxoff_ms`: how long

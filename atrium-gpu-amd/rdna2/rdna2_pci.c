@@ -1041,6 +1041,10 @@ rdna2_attach(device_t dev)
 	    "ms GFXOFF was allowed, up to the last wake (not proof it was off)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_ping_skips", CTLFLAG_RD, &sc->allow_ping_skips, 0,
+	    "times it could not be asked (tried again each second)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0,
 	    "times RLC power gating was set before GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

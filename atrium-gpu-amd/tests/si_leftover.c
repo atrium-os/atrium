@@ -197,6 +197,32 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
  */
 static const uint32_t left_timed[] = { 0xb00405dcu, 0xbf8e007fu, 0x80848104u,
     0xbf078004u, 0xbf85fffcu, 0xbf810000u };
+#define LOAD_OFF	10240u
+/*
+ * A steady load for the vector units, about 30 ms with 16 workgroups:
+ * s_movk_i32 s4, 32000; v_mov_b32 v1..v8, constants near 1.0; L: 64
+ * v_fmac_f32; s_sub_u32 s4, s4, 1; s_cmp_lg_u32 s4, 0; s_cbranch_scc1 L;
+ * s_endpgm. (clang -mcpu=gfx1036)
+ */
+static const uint32_t left_load[] = {
+	0xb0047d00u, 0x7e0202ffu, 0x3f801357u, 0x7e0402ffu, 0x3f8026aeu,
+	0x7e0602ffu, 0x3f803a05u, 0x7e0802ffu, 0x3f804d5cu, 0x7e0a02ffu,
+	0x3f8060b3u, 0x7e0c02ffu, 0x3f80740au, 0x7e0e02ffu, 0x3f808761u,
+	0x7e1002ffu, 0x3f809ab8u, 0x56020d04u, 0x56040f05u, 0x56061106u,
+	0x56080307u, 0x560a0508u, 0x560c0701u, 0x560e0902u, 0x56100b03u,
+	0x56020d04u, 0x56040f05u, 0x56061106u, 0x56080307u, 0x560a0508u,
+	0x560c0701u, 0x560e0902u, 0x56100b03u, 0x56020d04u, 0x56040f05u,
+	0x56061106u, 0x56080307u, 0x560a0508u, 0x560c0701u, 0x560e0902u,
+	0x56100b03u, 0x56020d04u, 0x56040f05u, 0x56061106u, 0x56080307u,
+	0x560a0508u, 0x560c0701u, 0x560e0902u, 0x56100b03u, 0x56020d04u,
+	0x56040f05u, 0x56061106u, 0x56080307u, 0x560a0508u, 0x560c0701u,
+	0x560e0902u, 0x56100b03u, 0x56020d04u, 0x56040f05u, 0x56061106u,
+	0x56080307u, 0x560a0508u, 0x560c0701u, 0x560e0902u, 0x56100b03u,
+	0x56020d04u, 0x56040f05u, 0x56061106u, 0x56080307u, 0x560a0508u,
+	0x560c0701u, 0x560e0902u, 0x56100b03u, 0x56020d04u, 0x56040f05u,
+	0x56061106u, 0x56080307u, 0x560a0508u, 0x560c0701u, 0x560e0902u,
+	0x56100b03u, 0x80848104u, 0xbf078004u, 0xbf85ffbdu, 0xbf810000u,
+};
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -5905,6 +5931,48 @@ gfx_pace(void)
 }
 
 /*
+ * gpuload: the vector units busy for SI_LOAD_S (60) seconds, two jobs in flight
+ * and the CPU asleep: what a power reading must see.
+ */
+static void
+gpu_load(void)
+{
+	static const struct kind loadk = { "load", left_load, left_load,
+	    sizeof(left_load), sizeof(left_load), LOAD_OFF, LOAD_OFF,
+	    RSRC1(2, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
+	int s = env_int("SI_LOAD_S", 60), i, e = 0, jobs = 0;
+	struct timespec t0;
+	struct cl c[2];
+
+	K = &loadk;
+	nwg = 16;
+	cl_none(&c[0]);
+	cl_none(&c[1]);
+	for (i = 0; i < 2 && e == 0; i++)
+		if (cl_open(&c[i], fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+		    bo_xfer(c[i].dev, c[i].code, __DECONST(void *, left_load),
+		    sizeof(left_load), LOAD_OFF, 1) != 0)
+			e = errno != 0 ? errno : EINVAL;
+	for (i = 0; i < 2 && e == 0; i++)
+		e = cl_pass(&c[i], 1, 0, 0);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (i = 0; e == 0 && us_since(&t0) < s * 1e6; i ^= 1) {
+		if ((e = cl_wait(&c[i], 5000)) == 0) {
+			jobs++;
+			e = cl_pass(&c[i], 1, 0, 0);
+		}
+	}
+	for (i = 0; i < 2 && e == 0; i++)
+		e = cl_wait(&c[i], 5000);
+	printf("RESULT: gpuload: %d jobs in %.1f s, %.1f ms each (%d)\n", jobs,
+	    us_since(&t0) / 1e6, jobs > 0 ? us_since(&t0) / 1e3 / jobs : 0, e);
+	cl_close(&c[0]);
+	cl_close(&c[1]);
+	check(e == 0 && jobs > 0, "gpuload: every job ran", NULL);
+	gate("gpuload", e == 0 && jobs > 0);
+}
+
+/*
  * wakenew: (kenv gfxoff 1) graphics queues made while GFX is off, so that making
  * one is what wakes GFX, its first job at once, 100 and 150 us after: SI_WN (30)
  * of each. Then queues made, used once and closed back to back: SI_WN_TIGHT
@@ -6890,6 +6958,8 @@ gfx_turn_modes(const char *mode)
 		turn_dummy();
 	else if (strcmp(mode, "drawexcl") == 0)
 		draw_excl();
+	else if (strcmp(mode, "gpuload") == 0)
+		gpu_load();
 	else if (strcmp(mode, "gfxpace") == 0)
 		gfx_pace();
 	else if (strcmp(mode, "wakenew") == 0)
