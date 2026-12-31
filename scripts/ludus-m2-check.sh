@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 43
+gate_begin ludus-m2 46
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -46,7 +46,7 @@ for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard lamp
 done
 # How the scene lies in the game's window is the compositor's and limend's.
 for crate in fresco-scene-server limen; do
-    (cd "$root/$crate" && cargo test --locked under 2>&1) >>"$log" || {
+    (cd "$root/$crate" && cargo test --locked -- under the_focus_of 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
     }
@@ -99,6 +99,25 @@ ran "a thing dragged by its handles is drawn where its level cooked again has it
     a_size_grows_from_the_things_own_origin_and_never_to_nothing
     a_handle_that_points_at_the_eye_is_not_taken_and_a_miss_takes_none
     a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as_it_was"
+ran "several things of a level are chosen and changed as one, and as their cook shows them" "
+    many_are_changed_as_one_and_all_or_none
+    what_is_carried_keeps_its_place_in_the_whole
+    several_are_chosen_moved_turned_sized_copied_set_down_and_removed_as_one"
+ran "a level is built of the project's art, and is shown before it is saved" "
+    every_node_a_project_is_said_to_have_cooks_as_a_piece_as_large_as_it_says
+    what_is_listed_is_what_a_level_can_name
+    a_figure_is_one_piece_and_its_parts_are_none
+    a_new_piece_goes_where_one_looks_and_stands_on_what_is_there
+    a_text_that_is_not_saved_cooks_beside_the_levels_and_leaves_them
+    levels_are_made_and_built_of_the_projects_art_and_shown_before_they_are_saved
+    the_art_a_workspace_tells_of_is_bounded_and_a_piece_of_it_gets_a_plain_name_and_its_own_place"
+ran "a new level is a new file, and a Run begins with the level on show" "
+    what_is_new_reads_as_it_was_meant
+    a_new_level_is_a_new_file_and_nothing_is_written_over_or_through
+    a_new_level_is_named_and_a_piece_is_picked_from_the_art_in_the_level_view
+    an_editor_says_where_the_game_begins_or_is_not_waited_for
+    the_focus_of_a_window_that_goes_falls_to_no_slots_child
+    the_focus_of_a_window_that_goes_falls_to_no_hidden_one"
 ran "a running game that is followed is seen in the editor as it plays, and the level stands again once it is left" \
     "a_followed_game_is_seen_as_it_plays_and_the_level_stands_again_once_it_is_left"
 ran "a cooked level is taken out of a workspace by its hashes, and no link, pipe or excess" \

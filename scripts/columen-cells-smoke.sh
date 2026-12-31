@@ -10,14 +10,17 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (400; the
-#                          software machine takes about 100)
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (800; the
+#                          software machine takes about 400)
 #   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
 #                          whole state (2000)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
 #                          time (1; nine before a push)
 #   COLUMEN_CELLS_LOG      where the serial port's lines go
+#   COLUMEN_CELLS_KEEP     a directory for the test image, the maker of the
+#                          volume and its checker (columen-cells-cuts.sh)
+#   TESSERA_FSCK           Atrium's checker of volumes (else it is built)
 #
 # The kernel and the loader are the tree's, unchanged: a test image's
 # kernel, the only one with a way for a program to say a line, and
@@ -48,11 +51,11 @@ cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-
 goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
 who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share who-breaks-off-pays-for-it
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
-supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell a-driver-has-its-device a-disk-is-read-and-written files-are-read a-cell-says-at-whose-work-it-is
+supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell a-driver-has-its-device a-disk-is-read-and-written files-are-read files-are-changed a-cell-says-at-whose-work-it-is
 a-manager-is-told-what-there-is a-manager-is-told-who-was-cut-off a-manager-is-told-what-happened who-is-stopped-stays-down who-is-started-runs-anew who-asks-without-a-pause-waits
 last-words-are-kept a-damaged-file-is-in-the-log who-says-too-much-pushes-out-its-own who-says-may-not-read log-starts-again
 a-device-that-is-not-there-is-said a-device-goes-to-the-next-driver drivers-start-again-with-who-manages a-device-is-no-other-entrys a-disk-goes-on-in-another-epoch what-two-share-outlives-both files-outlast-their-disks-driver files-outlast-the-store a-device-that-strays-is-told-of
-supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again device-again disk-again files-again no-number-twice all-it-started-is-ended
+supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again device-again disk-again files-again changes-again no-number-twice all-it-started-is-ended
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
@@ -219,8 +222,33 @@ check "each loader holds this kernel and its root task" 4 "$held"
 
 # A volume of files, by the C code that Atrium writes them with.
 sh "$SOURCE/tessera/volume/build.sh" "$RUN/volume-maker" && \
-    python3 "$ROOT/scripts/columen-cells-volume.py" "$RUN/volume-maker" "$RUN/volume" \
+    python3 "$ROOT/scripts/columen-cells-volume.py" make "$RUN/volume-maker" "$RUN/volume" \
     || gate_abort "the volume of files was not made"
+# And Atrium's own checker, for what the cells leave there.
+if [ -z "${TESSERA_FSCK:-}" ]; then
+    cargo build --quiet --release --manifest-path "$ROOT/atrium-tessera/rs/tessera-tools/Cargo.toml" --bin tessera-fsck >&2 \
+        || gate_abort "the checker of volumes did not build"
+    TESSERA_FSCK="$CARGO_TARGET_DIR/release/tessera-fsck"
+fi
+[ -x "$TESSERA_FSCK" ] || gate_abort "no checker of volumes at $TESSERA_FSCK"
+if [ -n "${COLUMEN_CELLS_KEEP:-}" ]; then
+    mkdir -p "$COLUMEN_CELLS_KEEP"
+    cp "$RUN/test.efi" "$RUN/volume-maker" "$TESSERA_FSCK" "$COLUMEN_CELLS_KEEP/"
+fi
+# Whether the volume of a boot is whole and as its cells say: all the rounds
+# of changes that the changer had an answer for are there, and nothing else is
+# other than it was made.
+kept() { # log
+    told=$(sed -n 's/^COLUMEN-TEST root changed \([0-9a-f]*\)$/\1/p' "$1" | tail -1)
+    there=$(python3 "$ROOT/scripts/columen-cells-volume.py" look "$RUN/volume-maker" "$1.volume" "$TESSERA_FSCK" 2>&1) \
+        || { echo "$there"; return; }
+    rounds=$(echo "$there" | sed -n 's/^good after \([0-9]*\) rounds$/\1/p')
+    if [ -n "$told" ] && [ -n "$rounds" ] && [ $((0x$told)) -gt 0 ] && [ "$rounds" -ge $((0x$told)) ]; then
+        echo whole
+    else
+        echo "told of ${told:-none}, $there"
+    fi
+}
 
 # Boot a loader for so many seconds at most; the serial port's lines
 # go to a file, the way the run ended beside it, and beside that two disks
@@ -263,7 +291,7 @@ LINES
     echo "$whole"
 }
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-400}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-800}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -296,8 +324,7 @@ fi
 # epochs, and the last; and every other as it was made.
 check "on the disk is what was written, and nothing else" "written 100-102,201-203,2047; neither none; 0 bytes more" \
     "$(python3 "$ROOT/scripts/columen-cells-disk.py" look "$RUN/test.log.disk")"
-check "nobody wrote to the volume of files" same \
-    "$(cmp -s "$RUN/volume" "$RUN/test.log.volume" && echo same || echo other)"
+check "the volume of files is good, with every change that was answered and no other" whole "$(kept "$RUN/test.log")"
 check "what the short path takes for granted was so at every call" 1 \
     "$(grep -a -c "^columen: TEST short path: no: the kernel's own 0\$" "$LOG" || true)"
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
@@ -312,11 +339,12 @@ strayed=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-400}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-800}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
         && python3 "$ROOT/scripts/columen-cells-disk.py" look "$RUN/test.log.disk" | grep -q '^written 100-102,201-203,2047; neither none;' \
+        && [ "$(kept "$RUN/test.log")" = whole ] \
         && [ "$(cat "$RUN/test.log.code")" = 33 ]; then clean=$((clean + 1)); fi
     if [ "$paced" -gt 2 ]; then again=$((again + 1)); fi
     if ! grep -a -q '^COLUMEN-TEST root chosen strays 0$' "$RUN/test.log"; then strayed=$((strayed + 1)); fi

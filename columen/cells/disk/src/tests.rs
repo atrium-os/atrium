@@ -534,6 +534,7 @@ fn begin_with(
     }
     let (device, queue, is) = begun?;
     let disk = Disk {
+        refused: false,
         device,
         requests: Requests::new(queue, buffers, shared),
         is,
@@ -731,10 +732,18 @@ fn a_device_that_says_what_can_not_be_is_broken() {
             // Nobody waits for one that says that it is lost.
             let hints = if way == Way::Silent { 10 } else { 1 };
             assert_eq!(model.borrow().hints, hints);
-            // After one that only failed it goes on.
+            // After one that only failed it goes on. But no flush is good
+            // any more after one that wasn't, whatever the device says.
             if wrong == Wrong::Failed {
                 model.borrow_mut().way = Way::Right;
-                assert_eq!(disk.does(what, 7, Data::Here(&mut words)), Ok(()));
+                let mut words = vec![0; 2 * SECTOR_WORDS];
+                for now in [what, Do::Read, Do::Write, Do::Flush] {
+                    let count = if now == Do::Flush { 0 } else { words.len() };
+                    let is = disk.does(now, 7, Data::Here(&mut words[..count]));
+                    let bad = (what, now) == (Do::Flush, Do::Flush);
+                    let wanted = if bad { Err(Wrong::Failed) } else { Ok(()) };
+                    assert_eq!(is, wanted, "{now:?} after {what:?}");
+                }
             }
         }
     }

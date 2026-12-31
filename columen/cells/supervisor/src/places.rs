@@ -6,6 +6,9 @@
 /// See [`PLACES`]: that of the boot test's.
 pub const TRIAL: usize = 0;
 
+/// Likewise, where the boot test changes files.
+pub const TRIAL_CHANGES: usize = 1;
+
 /// The paths from the volume's root. A row that is there stays: no number
 /// is to stand for another directory in the next version.
-pub const PLACES: &[&[u8]] = &[b"trial/own"];
+pub const PLACES: &[&[u8]] = &[b"trial/own", b"trial/changes"];

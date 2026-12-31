@@ -55,7 +55,10 @@ turn_acct(const struct rdna2_hq *q)
 	return (1ull << 61 | q->owner >> 32);
 }
 
-/* The i'th live client queue, or NULL. */
+/*
+ * The i'th live client queue, or NULL: hardware queues, then virtual ones. The
+ * ring those run on is no owner's (not held).
+ */
 static struct rdna2_hq *
 turn_q(struct rdna2_softc *sc, u_int i)
 {
@@ -303,16 +306,14 @@ rdna2_turn_release(struct rdna2_softc *sc, const struct rdna2_hq *q)
 }
 
 /*
- * Must this kill of `q`'s waves be charged at once, not as one of the free
- * ones? When the hang check found it with others waiting, or their work was
- * on the hardware with it (which turns prevent). A kill at the turn's limit
- * is not: the job may only be slow. hq_mtx.
+ * Is another account's work on the hardware with `q`'s? Asked just before the
+ * kill, never after: once q's job is gone the next account's may be written
+ * before the kill is counted. hq_mtx.
  */
 bool
-rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q)
+rdna2_turn_beside(struct rdna2_softc *sc, const struct rdna2_hq *q)
 {
 	struct rdna2_hq *o;
-	bool foreign = false;
 	u_int i;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
@@ -321,10 +322,26 @@ rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	for (i = 0; i < nitems(sc->hq_live); i++)
 		if ((o = turn_q(sc, i)) != NULL &&
 		    !turn_is(o, q->owner_kind, q->owner) && rdna2_hq_busy(o))
-			foreign = true;
-	if (foreign)
+			return (true);
+	return (false);
+}
+
+/*
+ * Must this kill of `q`'s waves be charged at once, not as one of the free
+ * ones? When the hang check found it with others waiting, or their work was
+ * on the hardware with it (which turns prevent). A kill at the turn's limit
+ * is not: the job may only be slow. hq_mtx.
+ */
+bool
+rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q,
+    bool beside)
+{
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (!sc->turns)
+		return (false);
+	if (beside)
 		sc->turn_foreign++;
-	return (foreign || q->hung);
+	return (beside || q->hung);
 }
 
 /*
@@ -450,7 +467,7 @@ rdna2_turn_run(struct rdna2_softc *sc)
 	rdna2_gfx_get(sc);
 	mtx_lock(&sc->hq_mtx);
 	/* Each round writes or drops a job, or cleans for the next round's. */
-	for (n = 0; n < 2 * RDNA2_HQ_SLOTS * RDNA2_WAIT_N; n++) {
+	for (n = 0; n < 2 * RDNA2_HQ_ALL * RDNA2_WAIT_N; n++) {
 		if (turn_shut(sc))
 			break;
 		turn_look(sc, &v);
@@ -496,6 +513,8 @@ rdna2_turn_run(struct rdna2_softc *sc)
 			sc->turn_kind = kind;
 			sc->turn_owner = owner;
 			sc->turn_valid = true;
+			/* Its first graphics job gets the switch sequence. */
+			sc->gq_valid = false;
 			sc->turn_handovers++;
 			sc->turn_us_last = (u_int)(t0 / SBT_1US);
 			if (sc->turn_us_last > sc->turn_us_max)

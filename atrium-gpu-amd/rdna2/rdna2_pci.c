@@ -465,6 +465,42 @@ priv_uint_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/* CP_ME_CNTL as it reads now. Root. */
+static int
+me_cntl_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = rdna2_me_cntl(sc);
+	rdna2_gfx_put(sc);
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
+/* RLC_PG_CNTL as it reads now: bit 0 set, the RLC may gate GFX. Root. */
+static int
+pg_cntl_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = rdna2_pg_cntl(sc);
+	rdna2_gfx_put(sc);
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 /* The same for a flag, read as SYSCTL_ADD_BOOL gives it. */
 static int
 priv_bool_sysctl(SYSCTL_HANDLER_ARGS)
@@ -674,22 +710,66 @@ priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/*
+ * gds_word: GDS's first word, read and written by a kernel job (root).
+ * gds_word_reg: the same by the kernel's own register access, as a client's IB
+ * may try it. For si_leftover gdsreg: do the registers reach GDS, and is the
+ * word zero after a handover?
+ */
 static int
-gfxoff_probe_sysctl(SYSCTL_HANDLER_ARGS)
+gds_word_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	struct rdna2_softc *sc = arg1;
-	int v = 0, err;
+	uint32_t v = 0;
+	int err;
 
-	err = sysctl_handle_int(oidp, &v, 0, req);
-	if (err != 0 || req->newptr == NULL || v == 0)
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
 		return (err);
-	return (rdna2_gfxoff_probe(sc));
+	if (!sc->fe_on || sc->gpu_dead || sc->ip.gc.nbase < 2)
+		return (ENXIO);
+	sx_slock(&sc->reset_sx);
+	rdna2_gfx_get(sc);
+	err = sc->gpu_dead ? ENXIO : rdna2_gds_word(sc, &v, false);
+	rdna2_gfx_put(sc);
+	sx_sunlock(&sc->reset_sx);
+	if (err != 0)
+		return (err);
+	err = sysctl_handle_32(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	sx_slock(&sc->reset_sx);
+	rdna2_gfx_get(sc);
+	err = sc->gpu_dead ? ENXIO : rdna2_gds_word(sc, &v, true);
+	rdna2_gfx_put(sc);
+	sx_sunlock(&sc->reset_sx);
+	return (err);
+}
+
+static int
+gds_word_reg_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead || sc->ip.gc.nbase < 2)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, GDS_RD_ADDR, 0);
+	v = gc1_r(sc, GDS_RD_DATA);
+	mtx_unlock(&sc->hq_mtx);
+	rdna2_gfx_put(sc);
+	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
 static int
 rdna2_detach(device_t dev)
 {
 	struct rdna2_softc *sc = device_get_softc(dev);
+	bool loaded;
 
 	/* Clients still hold VMs, BOs or queues: keep the device. */
 	if (rdna2_fe_stop(sc) != 0) {
@@ -697,6 +777,11 @@ rdna2_detach(device_t dev)
 		    "refused\n");
 		return (EBUSY);
 	}
+	/* The reset clears gfx_loaded, so what was up is noted here. */
+	loaded = sc->regs != NULL && sc->gfx_loaded;
+	if (loaded && rdna2_gfxoff_forbid(sc, "detach") == 0 &&
+	    rdna2_rlc_running(sc))
+		(void)rdna2_pg_off(sc, "detach");
 	if (sc->regs != NULL)
 		rdna2_sdma_stop(sc);
 	if (sc->regs != NULL)
@@ -736,8 +821,19 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->gl2_mtx);
 	if (lock_initialized(&sc->kiq_sx.lock_object))
 		sx_destroy(&sc->kiq_sx);
+	if (lock_initialized(&sc->gds_sx.lock_object))
+		sx_destroy(&sc->gds_sx);
 	if (lock_initialized(&sc->smu_sx.lock_object))
 		sx_destroy(&sc->smu_sx);
+	return (0);
+}
+
+/* The guest goes down with us attached: GFXOFF must not stay allowed. */
+static int
+rdna2_shutdown(device_t dev)
+{
+	/* A hold that is never put back, so no allow follows. */
+	rdna2_gfx_get(device_get_softc(dev));
 	return (0);
 }
 
@@ -747,6 +843,7 @@ rdna2_attach(device_t dev)
 	struct rdna2_softc *sc = device_get_softc(dev);
 
 	sc->dev = dev;
+	sc->gfx_off = true;		/* until the SMU says otherwise */
 	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
@@ -754,6 +851,7 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->sdma_mtx, "rdna2 sdma", NULL, MTX_DEF);
 	mtx_init(&sc->gl2_mtx, "rdna2 gl2", NULL, MTX_DEF);
 	sx_init(&sc->kiq_sx, "rdna2 kiq");
+	sx_init(&sc->gds_sx, "rdna2 gds");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
@@ -810,6 +908,20 @@ rdna2_attach(device_t dev)
 	rdna2_indirect_init(sc);
 	device_printf(dev, "indirect pair %s\n",
 	    sc->indirect_ok ? "self-checked" : "not available");
+	/*
+	 * Before any GC register: an earlier run may have left GFX down. Not
+	 * after a detach: it disallowed GFXOFF, then reset GFX, and the SMU
+	 * did not answer DisallowGfxOff sent 2 ms after such a reset, and its
+	 * mailbox stayed busy (2026-12-30).
+	 */
+	if (rdna2_psp_ring_gone(sc)) {
+		device_printf(dev, "gfxoff: attach: the last driver detached; "
+		    "GFX is as its reset left it\n");
+		sc->gfx_off = false;
+	} else if (rdna2_gfxoff_forbid(sc, "attach") != 0) {
+		rdna2_detach(dev);
+		return (ENXIO);
+	}
 	rdna2_report_state(sc, "pre-driver");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
@@ -872,19 +984,46 @@ rdna2_attach(device_t dev)
 	    gl2_selftest_sysctl, "I", "write 1: move a written page between "
 	    "two VMs and count what GL2 kept (EIO: something was)");
 #endif
-	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "gfxoff_probe", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
-	    gfxoff_probe_sysctl, "I", "write 1: read a GC register with GFXOFF "
-	    "allowed (bring-up probe; may hang an APU)");
+	    "gfx_refused", CTLFLAG_RD, __DEVOLATILE(u_int *, &sc->gfx_refused),
+	    0, "GC register accesses refused: GFX may have been powered down");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_allows", CTLFLAG_RD, &sc->gfxoff_allows, 0,
 	    "times GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_allow_skips", CTLFLAG_RD, &sc->gfxoff_allow_skips, 0,
+	    "times it was not, with a GPU reset owed (asked again each second)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pings", CTLFLAG_RD, &sc->pings, 0,
+	    "wakes after which the KIQ answered");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ping_max_us", CTLFLAG_RD, &sc->ping_max_us, 0,
+	    "the slowest of those answers, us");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_maps", CTLFLAG_RD, &sc->hq_maps, 0,
+	    "compute queues mapped by the KIQ");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_map_us", CTLFLAG_RD, &sc->hq_map_us, 0,
+	    "the slowest map, us");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_unmaps", CTLFLAG_RD, &sc->hq_unmaps, 0,
+	    "compute queues unmapped by the KIQ");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_unmap_us", CTLFLAG_RD, &sc->hq_unmap_us, 0,
+	    "the slowest unmap, us");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "broker_lease", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE,
@@ -914,6 +1053,10 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
 		sc->turns = on != 0;
+		/* Zero GDS at each handover too. Off until it has run. */
+		on = 0;
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.clean_gds", &on);
+		sc->clean_gds = on != 0;
 		if (sc->turn_test != 0)
 			device_printf(dev, "turns_test %#x: TEST BEHAVIOUR\n",
 			    sc->turn_test);
@@ -950,6 +1093,43 @@ rdna2_attach(device_t dev)
 	    "turn_overruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->turn_overruns, 0, priv_uint_sysctl, "IU",
 	    "turns: queues killed past the limit with others waiting");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "switches", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->switches, 0, priv_uint_sysctl, "IU",
+	    "graphics state cleared on the shared ring for another owner");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "switch_hangs", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->switch_hangs, 0, priv_uint_sysctl, "IU",
+	    "of those, how many hung (the client before is charged the reset)");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "clean_gds", CTLFLAG_RD | CTLFLAG_MPSAFE, &sc->clean_gds, 0,
+	    "1: a handover zeroes GDS (kenv hw.atrium_rdna2.clean_gds)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_zero_failed", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->gds_zero_failed, 0, priv_uint_sysctl, "IU",
+	    "jobs that should have zeroed GDS (attach, recovery) and failed");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_word", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    gds_word_sysctl, "IU", "GDS's first word (root; for the tests)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gds_word_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    gds_word_reg_sysctl, "IU", "the same by GDS_RD_DATA (root)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "me_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    me_cntl_sysctl, "IU",
+	    "CP_ME_CNTL: bit 24 set, the constant engine is halted");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    pg_cntl_sysctl, "IU",
+	    "RLC_PG_CNTL: bit 0 set, the RLC may power-gate GFX (root)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "turn_overlap", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
@@ -1096,6 +1276,12 @@ rdna2_attach(device_t dev)
 	    "accounts charged a GPU reset");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "spared_jobs", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->spared_jobs, 0,
+	    priv_uint_sysctl, "IU",
+	    "jobs failed ECANCELED: lost to a reset their account did not owe");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "charge_uid", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->charge_uid, 0,
 	    priv_uint_sysctl, "IU",
@@ -1162,6 +1348,11 @@ rdna2_attach(device_t dev)
 				/* RLC autoload runs on its own; give it 100 ms. */
 				pause("rdna2rl", hz / 10);
 				rdna2_report_state(sc, "post-autoload");
+				/* An earlier run may have left it on. */
+				if (rdna2_pg_off(sc, "attach") != 0) {
+					rdna2_detach(dev);
+					return (ENXIO);
+				}
 				/*
 				 * kenv hw.atrium_rdna2.gmc: 1 GART + IH (stage
 				 * 3); 2 the CP check, its fault; 3 a fence by
@@ -1253,6 +1444,7 @@ static device_method_t rdna2_methods[] = {
 	DEVMETHOD(device_probe,		rdna2_probe),
 	DEVMETHOD(device_attach,	rdna2_attach),
 	DEVMETHOD(device_detach,	rdna2_detach),
+	DEVMETHOD(device_shutdown,	rdna2_shutdown),
 	DEVMETHOD_END
 };
 

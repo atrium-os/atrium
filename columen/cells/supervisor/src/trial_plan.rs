@@ -274,6 +274,41 @@ const ENTRIES: &[Entry] = &[
         ..APP
     },
     Entry {
+        name: "changes",
+        memory: true,
+        limit: 3,
+        uses: &[
+            Uses {
+                name: "files",
+                number: cell::TO_FILES,
+                rights: cell::FILES_CHANGES,
+                shares: cell::FILES_SHARE,
+            },
+            witness(cell::CHANGES),
+        ],
+        ..APP
+    },
+    Entry {
+        name: "tidies",
+        memory: true,
+        limit: 3,
+        time: Time {
+            class: Class::Background,
+            budget: 2_000,
+            period: 2_000,
+        },
+        uses: &[
+            Uses {
+                name: "files",
+                number: cell::TO_FILES,
+                rights: cell::FILES_TIDIES,
+                shares: 0,
+            },
+            witness(cell::TIDIES),
+        ],
+        ..APP
+    },
+    Entry {
         name: "store",
         time: RESERVE,
         asks: NO_TIMES,
@@ -310,7 +345,7 @@ const ENTRIES: &[Entry] = &[
         uses: &[],
         ..APP
     },
-    // Its tables take more than one chunk, and more than others use of
+    // Its tables take four chunks, and more than others use of
     // their stacks.
     Entry {
         name: "files",
@@ -319,7 +354,7 @@ const ENTRIES: &[Entry] = &[
         time: RESERVE,
         asks: NO_TIMES,
         memory: true,
-        limit: 4,
+        limit: 7,
         // Longer than it waits itself for its disk, twice.
         serves: Some(Serves {
             name: "files",
@@ -331,7 +366,7 @@ const ENTRIES: &[Entry] = &[
             Uses {
                 name: "disk-of-files",
                 number: cell::FILES_TO_DISK,
-                rights: cell::DISK_READS,
+                rights: cell::DISK_READS | cell::DISK_WRITES,
                 shares: cell::FILES_DISK_SHARES,
             },
             Uses {

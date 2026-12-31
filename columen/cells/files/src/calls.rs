@@ -28,6 +28,48 @@ pub const LIST: u16 = 5;
 /// The file's number is not needed any more. Words: the epoch, the file.
 /// Answer: the epoch.
 pub const CLOSE: u16 = 6;
+/// Begin a draft: a file that has no name yet. It is open as a file is, can
+/// be read as one, and is gone when it is closed. Words: the epoch, the
+/// file that it begins as, or [`OWN`] for an empty one. Answer: the epoch,
+/// the draft's number.
+pub const DRAFT: u16 = 7;
+/// Write into a draft. Words: the epoch, the draft, at which byte, how
+/// many, the bytes. Behind its end there are noughts up to them. Answer:
+/// the epoch, how many were written, one at least.
+pub const WRITE: u16 = 8;
+/// As [`WRITE`], from the memory that the client shares with the store. In
+/// place of the bytes: at which byte of that memory they begin.
+pub const WRITE_FROM: u16 = 9;
+/// Have a draft end here. Words: the epoch, the draft, its new size.
+/// Answer: the epoch.
+pub const CUT: u16 = 10;
+/// Have a file of this name be what the draft is, in one step that is on
+/// the disk for certain when this is answered. Words: the epoch, the draft,
+/// the directory where the path begins, [`NEW`], [`ANY`] or [`SAME`], the
+/// time, [`RUNS`] or nought, the path's length, the path. Answer: the epoch
+/// and what [`IS`] answers. The draft goes on, as one of that file.
+pub const KEEP: u16 = 11;
+/// Make a directory. Words: the epoch, the directory where the path
+/// begins, the time, the path's length, the path. Answer: the epoch.
+pub const MAKE_DIRECTORY: u16 = 12;
+/// Remove a file, a link, or a directory with nothing in it. Words and
+/// answer as of [`MAKE_DIRECTORY`].
+pub const REMOVE: u16 = 13;
+/// Give something another name. Words: the epoch, the directory where the
+/// first path begins, the same of the second, [`NEW`] or [`ANY`], the time,
+/// the length of the first path, that of the second, the first path, and
+/// from a new word on the second. Answer: the epoch.
+pub const MOVE: u16 = 14;
+/// Go on for one step with freeing what nobody needs any more. No words.
+/// Answer: the epoch, and 1 if there is more to do at once, else 0.
+pub const TEND: u16 = 15;
+
+/// There may be nothing of the new name yet.
+pub const NEW: u64 = 0;
+/// A file of that name is replaced, if there is one.
+pub const ANY: u64 = 1;
+/// There has to be one, with the content that the draft began with.
+pub const SAME: u64 = 2;
 
 /// The number of the client's own directory, which is always open.
 pub const OWN: u64 = 0;
@@ -58,8 +100,26 @@ pub const FAILED: u16 = 7;
 /// client, may have. Later, or in smaller pieces, it may be done.
 pub const TOO_MUCH: u16 = 8;
 
+/// There is no room on the disk.
+pub const NO_ROOM: u16 = 9;
+/// This can't be changed here: by what it is, by what the disk is, or by
+/// what has become of it.
+pub const READ_ONLY: u16 = 10;
+/// It is not done yet, but went on: the same is to be asked again.
+pub const LATER: u16 = 11;
+/// The name is there already.
+pub const THERE: u16 = 12;
+/// The file is not any more what the draft began with.
+pub const CHANGED: u16 = 13;
+/// The directory has names in it.
+pub const NOT_EMPTY: u16 = 14;
+
 /// The right in a badge to read.
 pub const MAY_READ: u32 = 1;
+/// And to change what is in the client's own directory.
+pub const MAY_WRITE: u32 = 2;
+/// To have the store free what nobody needs any more, and nothing else.
+pub const MAY_TEND: u32 = 4;
 /// The bits of a badge's rights that say which place of the store's table
 /// is the client's own directory.
 const PLACE_AT: u32 = 8;
@@ -71,6 +131,12 @@ const PLACE_BITS: u32 = 8;
 pub fn reads(place: usize) -> Option<u32> {
     let place = u8::try_from(place).ok()?;
     Some(MAY_READ | u32::from(place) << PLACE_AT)
+}
+
+/// The same, of one that may write too.
+#[must_use]
+pub fn writes(place: usize) -> Option<u32> {
+    reads(place).map(|rights| rights | MAY_WRITE)
 }
 
 /// The place in these rights.
@@ -96,6 +162,8 @@ pub const RUNS: u64 = 1;
 pub const ROOM: usize = 240;
 /// The most bytes that an answer to [`READ`] has room for.
 pub const MOST_BYTES: usize = (ROOM - 2) * 8;
+/// And a [`WRITE`].
+pub const MOST_WRITTEN: usize = (ROOM - 4) * 8;
 /// The most bytes of names, with their lengths, in an answer to [`LIST`].
 pub const MOST_NAMES: usize = (ROOM - 4) * 8;
 /// The longest name.

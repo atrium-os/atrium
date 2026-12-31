@@ -28,6 +28,8 @@ pub struct Disk<R, S, M> {
     pub is: Is,
     /// Whatever it runs on.
     pub machine: M,
+    /// A flush has failed. See [`Drive::does`].
+    pub refused: bool,
 }
 
 impl<R: Registers, S: Shared, M: Machine> Drive for Disk<R, S, M> {
@@ -43,6 +45,13 @@ impl<R: Registers, S: Shared, M: Machine> Drive for Disk<R, S, M> {
         if what == Do::Flush && !self.is.keeps {
             return Ok(());
         }
+        if what == Do::Flush {
+            if self.refused {
+                return Err(Wrong::Failed);
+            }
+            // Until it is done.
+            self.refused = true;
+        }
         self.machine.begins();
         let Disk {
             requests, machine, ..
@@ -54,6 +63,9 @@ impl<R: Registers, S: Shared, M: Machine> Drive for Disk<R, S, M> {
             let more = self.machine.waits();
             let machine = &self.machine;
             if self.requests.finish(&|| machine.order(), what, &mut data)? {
+                if what == Do::Flush {
+                    self.refused = false;
+                }
                 return Ok(());
             }
             if !self.device.goes() {

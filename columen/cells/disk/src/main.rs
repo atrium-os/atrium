@@ -240,6 +240,7 @@ mod program {
             let reaches = reaches.ok_or(Without::Fails)?;
             let (device, queue, is) = Device::begin(registers, places, reaches)?;
             Ok(Disk {
+                refused: false,
                 device,
                 requests: Requests::new(queue, buffers, shared),
                 is,

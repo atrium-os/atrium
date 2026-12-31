@@ -24,8 +24,8 @@ use columen_supervisor::client::{Manager, No, State};
 use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
-    ASKS, BLOCKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK,
-    LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, STRAYS_TO, WIDE, WRITES,
+    ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES,
+    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, STARTS, STRAYS_TO, TIDIES, WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -34,16 +34,14 @@ use columen_supervisor::FIRST_NUMBER;
 const LOG: usize = 0;
 /// And the witness the fourth.
 const WITNESS: usize = 3;
-/// How often a cell that stops each time is started.
-const STARTS: u64 = 6;
 /// The times there are once everything is settled: the supervisor's, that
-/// of the one that asks, of the driver, of whoever uses the disk and of
-/// whoever reads the files, and the reserves of the store, the witness, the
+/// of the one that asks, of the driver, of whoever uses the disk, and of
+/// those who read files, change them and tidy up, and the reserves of the store, the witness, the
 /// log, the files, their disk, the other disk and the device manager.
-const TIMES: u64 = 12;
+const TIMES: u64 = 14;
 /// How long all of them may take, in nanoseconds: some two times what it
-/// takes on a slow machine.
-const PATIENCE: u64 = 150_000_000_000;
+/// takes on a slow machine, which is up to two and a half minutes.
+const PATIENCE: u64 = 300_000_000_000;
 
 /// What the witness knows of a cell: the number of the instance that
 /// told it last, how often it was told, and four words.
@@ -72,7 +70,10 @@ impl Seen {
         let [_, wrote, ..] = self.of(WRITES);
         let ([_, drives, ..], [_, looked, ..]) = (self.of(DRIVES), self.of(LOOKS));
         let ([_, blocks, ..], [_, reads, ..]) = (self.of(BLOCKS), self.of(READS));
+        let ([_, changes, ..], [_, tidies, ..]) = (self.of(CHANGES), self.of(TIDIES));
         last == BROKEN.saturating_add(1)
+            && changes != 0
+            && tidies != 0
             && drives != 0
             && blocks != 0
             && reads != 0
@@ -178,8 +179,8 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 8], new: bool) {
-    let [served, broken, given_up, loud, times, devices, disk, files] = names;
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 9], new: bool) {
+    let [served, broken, given_up, loud, times, devices, disk, files, changes] = names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
     // calls that stood in the queue are answered by the next.
@@ -225,6 +226,11 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 8], new: b
     // the one it spoiled to be damaged.
     let [_, told, rounds, _, wrong, _] = seen.of(READS);
     said.check(files, told != 0 && rounds != 0 && wrong == 0);
+    // Whoever changes files found what it had made, and what nobody needs
+    // was freed.
+    let ([_, _, rounds, _, wrong, _], [_, _, tidy, _, odd, _]) =
+        (seen.of(CHANGES), seen.of(TIDIES));
+    said.check(changes, rounds != 0 && tidy != 0 && (wrong, odd) == (0, 0));
 }
 
 /// Whether what the driver told is of its device: what it was told that
@@ -561,14 +567,19 @@ fn files<G: Gate>(
     let k = root.k;
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     let [reader, ..] = look(&k, witness, READS, until);
+    let [changer, ..] = look(&k, witness, CHANGES, until);
     // It has read everything twice more: once, it may have been about to
-    // end when this began.
+    // end when this began. And two more changes were made.
     let goes_on = |root: &mut Root<'_, Noted<G>>| {
-        let [_, _, before, ..] = look(&k, witness, READS, until);
-        becomes(root, until, || {
-            let [who, _, rounds, _, wrong, _] = look(&k, witness, READS, until);
-            who == reader && wrong == 0 && rounds >= before.saturating_add(2)
-        })
+        [(READS, reader), (CHANGES, changer)]
+            .iter()
+            .all(|(role, whose)| {
+                let [_, _, before, ..] = look(&k, witness, *role, until);
+                becomes(root, until, || {
+                    let [who, _, rounds, _, wrong, _] = look(&k, witness, *role, until);
+                    who == *whose && wrong == 0 && rounds >= before.saturating_add(2)
+                })
+            })
     };
     for (name, epoch, check) in [
         // This one came again twice with whoever manages the devices.
@@ -585,9 +596,14 @@ fn files<G: Gate>(
         let is = is.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, epoch, 0));
         said.check(check, good && is);
     }
-    let line = Line::new().text("root files");
-    let told = look(&k, witness, READS, until);
-    told.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+    for role in [READS, CHANGES, TIDIES] {
+        let line = Line::new().text("root files");
+        let told = look(&k, witness, role, until);
+        told.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+    }
+    // For whoever looks at the disk afterwards: so many are to be there.
+    let [_, _, rounds, ..] = look(&k, witness, CHANGES, until);
+    Line::new().text("root changed").hex(rounds).say(k.gate);
 }
 
 /// The log, asked by whoever may read (docs/spec/columen-log.md §10).
@@ -649,15 +665,20 @@ impl Lines {
             "last-words-are-kept",
             last.is_some_and(|(n, b)| n == BROKEN && (b.pushed, b.lost) == (0, 0)),
         );
-        // The store of files names what is damaged, and once.
+        // The store of files names what is damaged, and once. On a machine
+        // that is slow it may also have waited in vain for the disk.
+        let named = core::cell::Cell::new(0u64);
         let damaged = self.all(&k, entry(b"files"), |_, line| {
             let text = line.text.iter().flat_map(|word| word.to_le_bytes());
             let length = usize::from(line.about.length);
-            line.about.severity == Severity::Error && text.take(length).eq(SPOILED.bytes())
+            let text = text.take(length);
+            let is_named = text.clone().eq(SPOILED.bytes());
+            named.set(named.get().saturating_add(is_named.into()));
+            line.about.severity == Severity::Error && (is_named || text.eq(UNSURE.bytes()))
         });
         said.check(
             "a-damaged-file-is-in-the-log",
-            damaged.is_some_and(|(n, b)| (n, b.lost) == (1, 0)),
+            damaged.is_some_and(|(_, b)| (named.get(), b.lost) == (1, 0)),
         );
         // One said more than a ring holds: its last lines are there, and
         // how many are not is known.
@@ -714,6 +735,8 @@ impl Lines {
 
 /// What the store says of the file that the script spoiled.
 const SPOILED: &str = "a blob is not what its name says";
+/// And of a superblock whose write or flush had no answer in time.
+const UNSURE: &str = "nobody knows if the last change is on the disk";
 
 /// Eight letters of the one that says too much.
 const WS: u64 = u64::from_le_bytes([b'w'; 8]);
@@ -791,6 +814,7 @@ pub(crate) fn run<G: Gate>(
             "a-driver-has-its-device",
             "a-disk-is-read-and-written",
             "files-are-read",
+            "files-are-changed",
         ],
         true,
     );
@@ -848,6 +872,7 @@ pub(crate) fn run<G: Gate>(
             "device-again",
             "disk-again",
             "files-again",
+            "changes-again",
         ],
         false,
     );
@@ -873,7 +898,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 21 && down == Ok(()) && after == before && before.is_some(),
+        entries == 23 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

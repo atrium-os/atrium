@@ -10,9 +10,9 @@
     clippy::as_conversions
 )]
 
-use crate::packs::MOST_BLOB;
+use crate::packs::{MOST_BLOB, MOST_MANIFEST};
 use crate::volume::{Node, Slot, Tessera};
-use columen_files::blocks::{Blocks, Disk, Held, Is as DiskIs, BLOCK};
+use columen_files::blocks::{Blocks, Disk, Flushed, Held, Is as DiskIs, BLOCK};
 use columen_files::calls::{BEGINNING, END};
 use columen_files::names::is_name;
 use columen_files::{Allowed, Kind, Run, Volume, Wrong};
@@ -26,6 +26,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use tessera_decode::crc::crc32;
+
+mod writing;
 
 struct Random(u64);
 
@@ -151,6 +153,12 @@ impl Plan {
         }
     }
 
+    /// A file that is there gets something more.
+    fn attributes(&mut self, inode: u32, bytes: &[u8]) {
+        let data = self.data(bytes);
+        writeln!(self.text, "attributes {inode} {data}").unwrap();
+    }
+
     fn raw(&mut self, inode: u32, mode: u32, size: u64, manifest: &[u8]) {
         let data = self.data(manifest);
         let changed = time(inode);
@@ -165,6 +173,11 @@ impl Plan {
 
     fn pack(&mut self, pieces: u32) {
         writeln!(self.text, "pack {pieces}").unwrap();
+    }
+
+    /// All that is there at the end is in a snapshot too.
+    fn snapshot(&mut self) {
+        writeln!(self.text, "snapshot").unwrap();
     }
 
     fn index(&mut self, how: &str) {
@@ -305,7 +318,18 @@ impl Disk for Rubble {
         Some(DiskIs {
             sectors: self.bytes.borrow().len() as u64 / 512,
             epoch: self.epoch.get(),
+            writes: true,
         })
+    }
+    fn put(&mut self, at: usize, from: &[u8]) -> bool {
+        self.memory.borrow_mut()[at..at + from.len()].copy_from_slice(from);
+        true
+    }
+    fn write(&mut self, _: u64, _: u64) -> Option<u64> {
+        None
+    }
+    fn flush(&mut self) -> Flushed {
+        Flushed::Refused
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()
@@ -335,11 +359,16 @@ impl Memory {
     fn new() -> Memory {
         Memory {
             held: vec![Held::NONE; 64],
-            blobs: vec![vec![0; MOST_BLOB]; 4],
+            blobs: vec![
+                vec![0; MOST_MANIFEST],
+                vec![0; MOST_MANIFEST],
+                vec![0; MOST_MANIFEST],
+                vec![0; MOST_BLOB],
+            ],
         }
     }
 
-    fn open(&mut self, disk: Rubble) -> Tessera<'_, Rubble> {
+    fn open<D: Disk>(&mut self, disk: D) -> Tessera<'_, D> {
         self.held.fill(Held::NONE);
         let mut blobs = self.blobs.iter_mut().map(|blob| Slot::new(blob));
         let manifests = std::array::from_fn(|_| blobs.next().unwrap());
@@ -356,20 +385,25 @@ const MUCH: Allowed = Allowed {
 };
 
 /// Do one call, which has to keep to its limit.
-fn call<'a, 'm, T>(
-    store: &'a mut Store<'m>,
-    it: impl FnOnce(&'a mut Store<'m>) -> Result<T, Wrong>,
-    reads: &Rubble,
+fn call<'a, 'm, T, D: Disk>(
+    store: &'a mut Tessera<'m, D>,
+    it: impl FnOnce(&'a mut Tessera<'m, D>) -> Result<T, Wrong>,
+    reads: &D,
 ) -> Result<T, Wrong> {
-    let before = reads.reads.get();
+    let before = reads.now();
     store.begins(MUCH);
     let result = it(store);
-    assert!(reads.reads.get() - before <= u64::from(MUCH.reads));
+    assert!(reads.now() - before <= u64::from(MUCH.reads));
     result
 }
 
 /// The bytes of a file from there on, some at least.
-fn some(store: &mut Store<'_>, disk: &Rubble, node: &Node, from: u64) -> Result<Vec<u8>, Wrong> {
+fn some<D: Disk>(
+    store: &mut Tessera<'_, D>,
+    disk: &D,
+    node: &Node,
+    from: u64,
+) -> Result<Vec<u8>, Wrong> {
     let left = (store.facts(node).size - from) as usize;
     let run = call(store, |store| store.read(node, from), disk)?;
     let mut bytes = match run {
@@ -382,19 +416,19 @@ fn some(store: &mut Store<'_>, disk: &Rubble, node: &Node, from: u64) -> Result<
     Ok(bytes)
 }
 
-fn whole(store: &mut Store<'_>, disk: &Rubble, node: &Node) -> Result<Vec<u8>, Wrong> {
+fn whole<D: Disk>(store: &mut Tessera<'_, D>, disk: &D, node: &Node) -> Result<Vec<u8>, Wrong> {
     let mut all = Vec::new();
     while (all.len() as u64) < store.facts(node).size {
         all.extend(some(store, disk, node, all.len() as u64)?);
-        assert!(all.len() <= 1 << 24);
+        assert!(all.len() <= 1 << 25);
     }
     Ok(all)
 }
 
 /// The names in a directory, so many a call.
-fn names(
-    store: &mut Store<'_>,
-    disk: &Rubble,
+fn names<D: Disk>(
+    store: &mut Tessera<'_, D>,
+    disk: &D,
     directory: &Node,
     most: usize,
 ) -> Result<Vec<Vec<u8>>, Wrong> {
@@ -418,10 +452,14 @@ fn names(
 }
 
 /// All that a store has, and what is wrong with the rest.
-fn look(store: &mut Store<'_>, disk: &Rubble, most: usize) -> (Tree, BTreeMap<Vec<u8>, Wrong>) {
+fn look<D: Disk>(
+    store: &mut Tessera<'_, D>,
+    disk: &D,
+    most: usize,
+) -> (Tree, BTreeMap<Vec<u8>, Wrong>) {
     let (mut all, mut wrong) = (Tree::new(), BTreeMap::new());
     let mut left = Vec::new();
-    match call(store, Volume::root, disk) {
+    match call(store, |store| store.root(), disk) {
         Ok(root) => left.push((Vec::new(), root)),
         Err(it) => drop(wrong.insert(Vec::new(), it)),
     }
@@ -432,7 +470,7 @@ fn look(store: &mut Store<'_>, disk: &Rubble, most: usize) -> (Tree, BTreeMap<Ve
         }
         let facts = store.facts(&node);
         let bytes = match facts.kind {
-            Kind::File | Kind::Link if facts.size <= 1 << 24 => whole(store, disk, &node),
+            Kind::File | Kind::Link if facts.size <= 1 << 25 => whole(store, disk, &node),
             _ => Ok(Vec::new()),
         };
         let listed = if facts.kind == Kind::Directory {
@@ -483,18 +521,21 @@ fn same(all: &Tree, wanted: &Tree) {
     assert_eq!(all.len(), wanted.len());
 }
 
-/// Hold a plan against both readers.
-fn agrees(plan: &Plan, wanted: &Tree, hash: &str, random: &mut Random) -> Vec<u8> {
-    let volume = plan.make(hash);
-    // Atrium's checker, where somebody has built it.
+/// Atrium's checker, where somebody has built it, finds nothing.
+fn checks(path: &Path) {
     if let Some(checker) = std::env::var_os("TESSERA_FSCK") {
-        let out = Command::new(checker).arg(plan.path()).output().unwrap();
+        let out = Command::new(checker).arg(path).output().unwrap();
         let said = String::from_utf8(out.stdout).unwrap();
-        // How many links an inode has is not said by the plan.
-        let bad = |line: &&str| line.starts_with("    - ") && !line.contains("nlink");
+        let bad = |line: &&str| line.starts_with("    - ");
         assert_eq!(said.lines().find(bad), None);
         assert!(said.contains("result:"), "{said}");
     }
+}
+
+/// Hold a plan against both readers.
+fn agrees(plan: &Plan, wanted: &Tree, hash: &str, random: &mut Random) -> Vec<u8> {
+    let volume = plan.make(hash);
+    checks(&plan.path());
     let mut loaders = plan.dump();
     // The loader follows no links and gives noughts for one.
     for (path, is) in &mut loaders {
@@ -584,7 +625,11 @@ fn each_kind(random: &mut Random) -> Make {
             ),
             (
                 name("largest"),
-                file("list 262144 0", random.bytes(300_000)),
+                file("list 1048576 0", random.bytes((1 << 20) + 300_000)),
+            ),
+            (
+                name("largest inline"),
+                file("inline 0 0", random.bytes(1 << 18)),
             ),
             (
                 name("program"),

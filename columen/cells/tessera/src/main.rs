@@ -1,5 +1,6 @@
-//! The store's program: it reads the Tessera volume on one disk, by the
-//! disk driver's leave, and serves the files on it on its clients' time.
+//! The store's program: it reads and writes the Tessera volume on one disk,
+//! by the disk driver's leave, and serves the files on it on its clients'
+//! time.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -9,8 +10,8 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Access, FOREVER};
-    use columen_disk::client::{Sectors, Wide};
-    use columen_files::blocks::{Blocks, Disk, Held, Is};
+    use columen_disk::client::{No, Sectors, Wide};
+    use columen_files::blocks::{Blocks, Disk, Flushed, Held, Is};
     use columen_files::calls::ROOM;
     use columen_files::service::{Client, Request, Service as Files, Shares};
     use columen_files::{Damage, Run};
@@ -27,7 +28,9 @@ mod program {
     use columen_rt::start::{Mapped, Service, Serving, Shared, Started, With};
     use columen_supervisor::calls::{HEARD, READY};
     use columen_supervisor::places::PLACES;
-    use columen_tessera::packs::MOST_BLOB;
+    use columen_tessera::commit::Desk;
+    use columen_tessera::packs::{MOST_BLOB, MOST_MANIFEST};
+    use columen_tessera::pens::{Draft, Pen};
     use columen_tessera::volume::{Node, Slot, Tessera, MANIFESTS};
     use columen_tessera::{TO_DISK, TO_LOG};
 
@@ -44,12 +47,20 @@ mod program {
     const TRIES: u32 = 10_000;
     /// How many clients it serves, each of which may share memory with it.
     const CLIENTS: usize = 8;
+    /// How many of them may write at once.
+    const WRITERS: usize = 4;
     /// How many damaged places it names in the log.
     const NAMED: usize = 16;
 
     static HELD: Rows<Held, 64> = Rows::new();
-    static BLOBS: Rows<u8, { (MANIFESTS + 1) * MOST_BLOB }> = Rows::new();
-    static OPEN: Rows<Client<Node>, CLIENTS> = Rows::new();
+    static CONTENT: Rows<u8, MOST_BLOB> = Rows::new();
+    static LISTS: Rows<u8, { MANIFESTS * MOST_MANIFEST }> = Rows::new();
+    static OPEN: Rows<Client<Node, Draft>, CLIENTS> = Rows::new();
+    // Neither fits on the stack: they are made where they stay. If a
+    // compiler ever did otherwise, this program would end at its first
+    // step, at each boot.
+    static DESK: Rows<Desk, 1> = Rows::new();
+    static PENS: Rows<Pen, WRITERS> = Rows::new();
 
     type Own<'a> = Kernel<'a, TrapPage>;
 
@@ -78,6 +89,7 @@ mod program {
             Some(Is {
                 sectors: size.sectors,
                 epoch: size.epoch,
+                writes: !size.read_only,
             })
         }
 
@@ -91,22 +103,29 @@ mod program {
         }
 
         fn copy(&self, at: usize, into: &mut [u8]) -> bool {
-            let (words, rest) = into.as_chunks_mut::<4>();
-            let mut next = (at..).step_by(4);
-            for (to, at) in words.iter_mut().zip(&mut next) {
-                let Some(word) = self.memory.read32(at) else {
-                    return false;
-                };
-                *to = word.to_le_bytes();
+            take(&self.memory, at, into)
+        }
+
+        fn put(&mut self, at: usize, from: &[u8]) -> bool {
+            let end = at.checked_add(from.len());
+            let is_inside = end.is_some_and(|end| end <= self.bytes);
+            if is_inside {
+                put(&self.memory, at, from);
             }
-            let Some(last) = next.next() else {
-                return false;
-            };
-            (last..).zip(rest).all(|(at, to)| {
-                let byte = self.memory.read8(at);
-                *to = byte.unwrap_or(0);
-                byte.is_some()
-            })
+            is_inside
+        }
+
+        fn write(&mut self, first: u64, count: u64) -> Option<u64> {
+            let wide = self.wide.as_ref()?;
+            wide.write(&self.k, (first, count), 0, counter()).ok()
+        }
+
+        fn flush(&mut self) -> Flushed {
+            match self.disk.flush(&self.k, counter()) {
+                Ok(epoch) => Flushed::By(epoch),
+                Err(No::Failed(_) | No::Refused) => Flushed::Refused,
+                Err(No::Call(_) | No::Answer(_)) => Flushed::Unheard,
+            }
         }
 
         fn now(&self) -> u64 {
@@ -126,6 +145,13 @@ mod program {
     impl Shares for Regions {
         fn room(&self, entry: usize) -> u64 {
             self.of(entry).map_or(0, |(_, bytes, _)| *bytes)
+        }
+
+        fn take(&self, entry: usize, at: u64, into: &mut [u8]) {
+            let there = self.of(entry).zip(usize::try_from(at).ok());
+            if !there.is_some_and(|((.., memory), at)| take(memory, at, into)) {
+                into.fill(0);
+            }
         }
 
         fn put(&mut self, entry: usize, at: u64, what: Run<'_>) {
@@ -148,6 +174,32 @@ mod program {
                 }
             }
         }
+    }
+
+    /// Copy the bytes from there on, by the word where that can be. Whether
+    /// all of them are there.
+    fn take(memory: &Mapped, at: usize, into: &mut [u8]) -> bool {
+        let before = into.len().min(at.wrapping_neg() % 4);
+        let (first, rest) = into.split_at_mut(before);
+        let (words, last) = rest.as_chunks_mut::<4>();
+        let mut at = at;
+        let byte = |at: &mut usize, to: &mut u8| {
+            let byte = memory.read8(*at);
+            *to = byte.unwrap_or(0);
+            *at = at.saturating_add(1);
+            byte.is_some()
+        };
+        if !first.iter_mut().all(|to| byte(&mut at, to)) {
+            return false;
+        }
+        for to in words {
+            let Some(word) = memory.read32(at) else {
+                return false;
+            };
+            *to = word.to_le_bytes();
+            at = at.saturating_add(4);
+        }
+        last.iter_mut().all(|to| byte(&mut at, to))
     }
 
     /// Put these bytes there, by the word where that can be. What would lie
@@ -222,12 +274,15 @@ mod program {
             bytes,
             wide: None,
         };
-        let mut blobs = BLOBS.take(0)?.chunks_exact_mut(MOST_BLOB);
-        let mut slot = || blobs.next().map(Slot::new);
+        let mut lists = LISTS.take(0)?.chunks_exact_mut(MOST_MANIFEST);
+        let mut slot = || lists.next().map(Slot::new);
         let manifests = [slot()?, slot()?, slot()?];
-        let content = slot()?;
+        let content = Slot::new(CONTENT.take(0)?);
         let blocks = Blocks::new(medium, HELD.take(Held::NONE)?);
-        let mut volume = Tessera::new(blocks, manifests, content);
+        let desk = DESK.take_each(|| Desk::NONE)?.first_mut()?;
+        let pens = PENS.take_each(|| Pen::NONE)?;
+        let volume = Tessera::new(blocks, manifests, content);
+        let mut volume = volume.with_desk(desk, pens);
         let clients = OPEN.take(Client::NONE)?;
 
         // Its last call before others: from here on it has time only from

@@ -46,8 +46,12 @@ pub const COSTS: u32 = 12;
 pub const WIDE: u32 = 13;
 /// Reads the files on a volume for ever.
 pub const READS: u32 = 14;
+/// Changes files there for ever.
+pub const CHANGES: u32 = 15;
+/// Has the store free what nobody needs any more, for ever.
+pub const TIDIES: u32 = 16;
 /// How many there are.
-pub const ROLES: usize = 15;
+pub const ROLES: usize = 17;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -96,7 +100,8 @@ pub const DISK: Description = Description::Pci {
     which: 1,
 };
 /// The disk after that, on which is a volume of files that the script
-/// (`scripts/columen-cells-volume.py`) made. Nobody writes to it.
+/// (`scripts/columen-cells-volume.py`) made. One cell changes what is in
+/// one directory of it.
 pub const FILES_DISK: Description = Description::Pci {
     vendor: 0x1af4,
     device: 0x1042,
@@ -134,6 +139,25 @@ pub mod volume {
     /// When everything there was changed, in nanoseconds since 1970.
     pub const CHANGED: u64 = 1_700_000_000_000_000_000;
 }
+/// What whoever changes files does in its own directory, round by round,
+/// and what is there after so many of them. The script knows it too.
+pub mod changes {
+    /// How many files there are at most, but for [`COUNT`]. A round's is
+    /// the one of the rest.
+    pub const FILES: u64 = 5;
+    /// A file with the numbers of all rounds that are done, each in eight
+    /// bytes, the lowest first. It gets one more at the end of each.
+    pub const COUNT: &[u8] = b"count";
+    /// Where a file is until it gets its name.
+    pub const NEW: &[u8] = b"new";
+
+    /// How many bytes the file of a round has. Its `n`th eight are those of
+    /// [`super::sector_word`] of the round.
+    #[must_use]
+    pub const fn size(round: u64) -> u64 {
+        round.wrapping_mul(37_813) % 180_000
+    }
+}
 /// How much the reader shares with the store, and the store with the disk:
 /// bytes as a power of two.
 pub const FILES_SHARE: u8 = 16;
@@ -147,6 +171,11 @@ pub const FILES_LOG: u32 = 2;
 /// The reader's rights there: to read, in the place of
 /// [`crate::places::TRIAL`] (`columen_files::calls::reads`).
 pub const FILES_READS: u32 = 1;
+/// To read and write in that of [`crate::places::TRIAL_CHANGES`].
+pub const FILES_CHANGES: u32 = 1 << PLACE | 3;
+/// To have what nobody needs freed, and nothing else.
+pub const FILES_TIDIES: u32 = 4;
+const PLACE: u32 = 8;
 
 /// The numbers by which the disk driver knows the device manager and the
 /// log, and the rights it knows (`columen_disk::calls`).
@@ -233,6 +262,10 @@ pub const TO_FILES: u32 = 8;
 pub const ASK: u16 = 1;
 /// To a service: that it stop. There is no answer.
 pub const STOP: u16 = 2;
+
+/// How often a cell that stops each time is started, if that is all within
+/// a minute.
+pub const STARTS: u64 = 6;
 
 /// To the witness: who tells it, and four words. They are in place of
 /// what that one told it before.

@@ -17,7 +17,7 @@ const CHUNK: usize = 4096;
 
 /// What is not so, by a number; nought if whoever was asked was not there,
 /// and it is to be tried again.
-type Is<T> = Result<T, u64>;
+pub type Is<T> = Result<T, u64>;
 
 /// The reader.
 pub struct Reads<'a, G: Gate> {
@@ -26,12 +26,12 @@ pub struct Reads<'a, G: Gate> {
     shared: Mapped,
 }
 
-fn is(good: bool, n: u64) -> Is<()> {
+pub fn is(good: bool, n: u64) -> Is<()> {
     good.then_some(()).ok_or(n)
 }
 
 /// What came of it, or by which number it is wrong.
-fn done<T>(result: Result<T, No>, n: u64) -> Is<T> {
+pub fn done<T>(result: Result<T, No>, n: u64) -> Is<T> {
     result.map_err(|no| match no {
         No::Call(_) | No::Stale | No::Failed | No::TooMuch => 0,
         _ => n,
