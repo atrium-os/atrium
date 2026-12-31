@@ -23,7 +23,7 @@ use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::CPUS;
 use columen_hal::aarch64::firmware;
 use columen_hal::aarch64::gic;
-use columen_hal::aarch64::lines::{self as wires, Kind, Lines, Step, Steps};
+use columen_hal::aarch64::lines::{self as wires, Kind, Lines, Step, Steps, Take};
 use columen_hal::aarch64::registers::{self, Features, Registers, USER_END, WORDS};
 use columen_hal::aarch64::timer::{self, Timer, Write as TimerWrite};
 use columen_hal::aarch64::trap::{self, Again};
@@ -667,49 +667,33 @@ fn place() -> *mut Kept {
     core::ptr::with_exposed_provenance_mut(usize::try_from(tables::kernel_state()).unwrap_or(0))
 }
 
-/// What an interrupt this core took is, if it is a line: the vector of
-/// its handler here, or late.
-enum Taken {
-    /// Not one of the lines given.
-    NotLine,
-    /// The vector of the line's last handler, which is this core's.
-    Vector(u8),
-    /// Ended already, for nobody.
-    Late,
-}
-
-/// The line this core took (`held.taken`), looked up under the lock,
-/// so that an unbinding on another core is either before it (the vector
-/// then names nobody, `Arrived::Unbound`, and the end is a drop alone)
-/// or after it (review C-LN-7).
-///
-/// A line whose last handler is another core's, or that had none, is
-/// late (review C-LN-11): forwarded to this core before an unbinding
-/// switched it off and taken after the record retired, the line since
-/// bound again elsewhere. Nothing is owed for it. It is ended whole at
-/// once, since it is active here and its next owner cannot have it
-/// until it is deactivated, counted, and delivered to nobody. Only an
-/// interrupt that no line is and nothing asked for stops the machine.
-fn line_taken(core: &mut Core, held: &mut Held, lines: &Lines) -> Taken {
-    let Some(t) = held.taken.filter(|t| lines.state(*t).is_some()) else {
-        return Taken::NotLine;
+/// The line this core took (`held.taken`), looked up under the lock
+/// (`Lines::took`), so that an unbinding on another core is either
+/// before it (the vector then names nobody, `Arrived::Unbound`, and the
+/// end is a drop alone) or after it (review C-LN-7). A late one (review
+/// C-LN-11, `lines::Take::Late`) is ended whole at once, counted, and
+/// delivered to nobody: `None`. Its deactivation must stay: where the
+/// line is now on for another core, it is what lets that core take a
+/// level that is still up. Only an interrupt that no line is and nothing
+/// asked for stops the machine.
+fn line_taken(core: &mut Core, held: &mut Held, lines: &Lines) -> Take {
+    let Some(t) = held.taken else {
+        return Take::NotLine;
     };
-    match lines.taken(t) {
-        Some((to, vector)) if u32::from(to) == held.core => Taken::Vector(vector),
-        whose => {
-            held.taken = None;
-            core.end(t, gic::WHOLE);
-            held.late = held.late.saturating_add(1);
-            if cfg!(feature = "test") {
-                say!(
-                    "columen: line {t} taken late on core {}, its handler's {whose:?}: ended whole, for nobody ({} so far)",
-                    held.core,
-                    held.late
-                );
-            }
-            Taken::Late
+    let took = lines.took(t, u8::try_from(held.core).unwrap_or(u8::MAX));
+    if let Take::Late(whose) = took {
+        held.taken = None;
+        core.end(t, gic::WHOLE);
+        held.late = held.late.saturating_add(1);
+        if cfg!(feature = "test") {
+            say!(
+                "columen: line {t} taken late on core {}, its handler's {whose:?}: ended whole, for nobody ({} so far)",
+                held.core,
+                held.late
+            );
         }
     }
+    took
 }
 
 /// A test image's delay (`late-read`) of a fiftieth of a second before
@@ -1190,10 +1174,10 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
     // (the vector then names nobody, `Arrived::Unbound`, and the end is
     // a drop alone) or after it (review C-LN-7).
     let entry = match (entry, line_taken(core, held, &guard.shared.lines)) {
-        (Entry::Interrupt(Interrupt::Unknown), Taken::Vector(vector)) => {
+        (Entry::Interrupt(Interrupt::Unknown), Take::Vector(vector)) => {
             Entry::Interrupt(Interrupt::Outside(vector))
         }
-        (Entry::Interrupt(Interrupt::Unknown), Taken::Late) => Entry::Interrupt(Interrupt::Gone),
+        (Entry::Interrupt(Interrupt::Unknown), Take::Late(_)) => Entry::Interrupt(Interrupt::Gone),
         (entry, _) => entry,
     };
     let Ok(booted) = guard.shared.booted.as_mut() else {
@@ -1343,9 +1327,9 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
         // A device's interrupt is a line's, to its handler's vector here,
         // or late; anything else stops the machine.
         let vector = match (device, line_taken(core, held, &guard.shared.lines)) {
-            (None, _) | (Some(_), Taken::Late) => None,
-            (Some(_), Taken::Vector(vector)) => Some(vector),
-            (Some(other), Taken::NotLine) => stop(
+            (None, _) | (Some(_), Take::Late(_)) => None,
+            (Some(_), Take::Vector(vector)) => Some(vector),
+            (Some(other), Take::NotLine) => stop(
                 core,
                 conduit,
                 format_args!(

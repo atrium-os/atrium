@@ -133,6 +133,26 @@ pub enum Refused {
     NotOn,
 }
 
+/// What an interrupt that a core took is, by [`Lines::took`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    /// No line given: the kernel's own, or nothing it asked for.
+    NotLine,
+    /// The line's last handler is this core's, at this vector.
+    Vector(u8),
+    /// Late (review C-LN-11): the line's last handler is another
+    /// core's (its core and vector), or it never had one. It was
+    /// forwarded here before an unbinding switched it off and taken
+    /// after the unbinding's record retired, and may be bound again
+    /// elsewhere. Nothing is owed for it: it is ended whole
+    /// ([`gic::WHOLE`](super::gic::WHOLE)) at once and delivered to
+    /// nobody. The deactivation is not to be left out: while it is
+    /// active here, the line's next owner cannot take it, and a level
+    /// that is still up comes to that owner only once this core has
+    /// deactivated it.
+    Late(Option<(u8, u8)>),
+}
+
 /// One shared interrupt's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot {
@@ -360,6 +380,18 @@ impl Lines {
     pub fn taken(&self, number: u32) -> Option<(u8, u8)> {
         let slot = self.slot(number).ok()?;
         (slot.kind.is_some() && slot.bound).then_some((slot.core, slot.vector))
+    }
+
+    /// What interrupt `number`, taken by `core`, is to it ([`Take`]).
+    #[must_use]
+    pub fn took(&self, number: u32, core: u8) -> Take {
+        if self.state(number).is_none() {
+            return Take::NotLine;
+        }
+        match self.taken(number) {
+            Some((to, vector)) if to == core => Take::Vector(vector),
+            whose => Take::Late(whose),
+        }
     }
 
     /// What ends interrupt `number`, which this core took: the drop of
@@ -768,4 +800,45 @@ mod tests {
         // deactivated it.
         assert_eq!(lines.end(EDGE), [Some(End::Drop), None]);
     }
+    /// C-LN-11: a level forwarded to core A, then unbound (the record
+    /// retired), then bound to core C; A's `IAR` returns it only now.
+    /// A finds it late, ends it whole, and the level, still up, comes
+    /// to C after that deactivation and not before.
+    #[test]
+    fn a_line_taken_late_after_it_was_bound_elsewhere_is_ended_whole() {
+        let (mut gic, mut lines) = machine();
+        let (a, c) = (1u8, 2u8);
+        gic.apply_all(lines.on(LEVEL, (a, 5), CORE).unwrap());
+        gic.raise(LEVEL);
+        // Forwarded to A's CPU interface: A will read it, whatever the
+        // distributor is told before that.
+        assert!(gic.signalled(LEVEL));
+        gic.apply_all(lines.off(LEVEL, false).unwrap());
+        gic.apply_all(lines.on(LEVEL, (c, 9), CORE + 1).unwrap());
+        // A's IAR, late: active at A.
+        set(&mut gic.active, LEVEL, true);
+        assert!(!gic.signalled(LEVEL), "C cannot have it while it is active at A");
+        assert_eq!(lines.took(LEVEL, a), Take::Late(Some((c, 9))));
+        assert_eq!(lines.took(LEVEL, c), Take::Vector(9));
+        assert_eq!(lines.end(LEVEL), crate::aarch64::gic::WHOLE);
+        gic.end(LEVEL, crate::aarch64::gic::WHOLE);
+        assert_eq!(lines.state(LEVEL), Some(State::On), "nothing of C's handler changed");
+        assert!(gic.take(LEVEL), "the level, still up, comes to C");
+        // A drop alone would leave it active at A, and C would never
+        // hear it.
+        let (mut gic, mut lines) = machine();
+        gic.apply_all(lines.on(LEVEL, (a, 5), CORE).unwrap());
+        gic.raise(LEVEL);
+        gic.apply_all(lines.off(LEVEL, false).unwrap());
+        gic.apply_all(lines.on(LEVEL, (c, 9), CORE + 1).unwrap());
+        set(&mut gic.active, LEVEL, true);
+        gic.end(LEVEL, [Some(End::Drop), None]);
+        assert!(!gic.take(LEVEL));
+        // Never a line: not late.
+        assert_eq!(lines.took(LEVEL + 1, a), Take::NotLine);
+        // A line never bound: late, with no handler.
+        let (_, lines) = machine();
+        assert_eq!(lines.took(EDGE, a), Take::Late(None));
+    }
+
 }
