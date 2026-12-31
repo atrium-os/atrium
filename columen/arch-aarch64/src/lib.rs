@@ -437,18 +437,19 @@ impl Core {
         }
     }
 
-    /// A plant's [`Core::load_program_root`] that forgets nothing, as a
-    /// load will with ASIDs: only what is forgotten for the core then
-    /// clears its translations.
+    /// A plant's [`Core::load_program_root`] that forgets nothing, even
+    /// of a shared number: `root` is `TTBR0_EL1`'s value, the table with
+    /// its number (`asid::ttbr0`). Only what is forgotten for the core
+    /// then clears its translations.
     ///
     /// # Safety
     /// As for [`Core::load_program_root`], and translations of the
     /// program's from before are still the tables' or the plant's to
     /// answer for.
     #[cfg(feature = "plant-no-forget")]
-    pub unsafe fn load_program_root_keeping(&mut self, table: u64) {
+    pub unsafe fn load_program_root_keeping(&mut self, root: u64) {
         // SAFETY: as for `load_program_root`.
-        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) table, options(nostack)) }
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) root, options(nostack)) }
     }
 
     /// Load `TTBR1_EL1` with the kernel's top table ([`KernelRoot`]:

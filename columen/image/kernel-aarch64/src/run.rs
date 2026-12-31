@@ -227,12 +227,13 @@ fn held() -> &'static mut Held {
     unsafe { &mut *place }
 }
 
-/// The ASID of the space whose top table `root` is. The kernel proper
-/// is to give each space its own (review A64-13 (a)); until it does,
-/// every space shares [`asid::SHARED`], and is loaded so that none sees
-/// another's translations.
-fn number(_: Option<Header>) -> u16 {
-    asid::SHARED
+/// The ASID of the space being loaded, as the kernel proper gave it
+/// (`Header::space_number`): its own, or [`asid::SHARED`] when none
+/// was free. One the space cannot say is taken as the shared one, which
+/// is forgotten at every load and so mixes no two spaces.
+fn number<M: Mem>(mem: &M, root: Option<(Header, Header)>) -> u16 {
+    root.and_then(|(space, _)| space.space_number(mem).ok())
+        .map_or(asid::SHARED, u16::from)
 }
 
 /// The thread's registers in its object, from its body.
@@ -265,20 +266,26 @@ impl Hardware for On<'_> {
             Some(Ok(table)) => table.raw(),
             Some(Err(_)) => self.held.empty,
         };
+        let size = asid::Size::of(self.core.id(Id::Mmfr0));
+        let number = number(mem, root);
         // A plant's core keeps its translations on every load after its
-        // first of a program's tables, as it will with ASIDs.
+        // first of a program's tables, even of a shared number: each
+        // space keeps its number, so that only what the unmaps leave
+        // undone is seen.
         #[cfg(feature = "no-forget")]
         if crate::core_word(crate::PLANT) != 0 {
             // SAFETY: as below.
-            unsafe { self.core.load_program_root_keeping(table) };
+            unsafe {
+                self.core
+                    .load_program_root_keeping(asid::ttbr0(table, number, size))
+            };
             return;
         }
         #[cfg(feature = "no-forget")]
         if table != self.held.empty {
             keep_core_word(crate::PLANT, 1);
         }
-        let size = asid::Size::of(self.core.id(Id::Mmfr0));
-        let steps = asid::load(table, number(root), self.held.empty, size);
+        let steps = asid::load(table, number, self.held.empty, size);
         // SAFETY: the table is a top table the kernel's objects hold,
         // made by the core's rules for tables (user pages of memory it
         // gave), or the boot's page of zeros, which is every root the
