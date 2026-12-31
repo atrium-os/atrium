@@ -302,10 +302,25 @@ mod second {
     /// table would find them. HVF hides such a walk; the window is for
     /// the first KVM host or board.
     const REUSED: u64 = 5;
-    /// How many times that window is run in one boot: once alone it
-    /// held under `no-forget` in one boot of four, a weak control
-    /// (review of 81eb174ae). It fails if any round does.
+    /// How many times the windows of a move (2), a cut table (4) and its
+    /// memory used again (5) are run in one boot: once alone each held
+    /// under `no-forget` in some boots, a weak control, and each is the
+    /// only net for its path (reviews of 81eb174ae and d763c07f2). A
+    /// window fails if any of its rounds does.
     const ROUNDS: u64 = 8;
+    /// The runs of the windows: 0, 1, then `ROUNDS` of 2, 3, `ROUNDS`
+    /// of 4 and of 5. The window of run `run`, and whether it is a
+    /// round after its first.
+    const RUNS: u64 = 3 + 3 * ROUNDS;
+    fn window_of(run: u64) -> (u64, bool) {
+        match run {
+            0 | 1 => (run, false),
+            r if r < 2 + ROUNDS => (MOVED, r > 2),
+            r if r == 2 + ROUNDS => (IDLE, false),
+            r if r < 3 + 2 * ROUNDS => (TABLE, r > 3 + ROUNDS),
+            r => (REUSED, r > 3 + 2 * ROUNDS),
+        }
+    }
     /// Where the page is mapped for that window, below a table made of
     /// memory of its own.
     const AGAIN: u64 = 0x4040_0000;
@@ -381,7 +396,7 @@ mod second {
                 kernel.say("its page went at once when it was unmapped");
                 kernel.say("after a wake, a start, a move, on an idle");
                 kernel.say("core, and with its table taken: each heard");
-                kernel.say("and its table reused, eight times: no walk");
+                kernel.say("and its table reused: no walk, 8 rounds each");
             }
             n if n >= 100 => {
                 let mut line = *b"the unmap windows that failed: 000000";
@@ -621,8 +636,9 @@ mod second {
         // fails is told in the mask and the next goes on, so that a
         // plant shows that each can fail.
         let mut failed = 0u64;
-        for run in 0..WINDOWS + ROUNDS - 1 {
-            let window = run.min(REUSED);
+        const _: () = assert!(WINDOWS == 6);
+        for run in 0..RUNS {
+            let (window, again_round) = window_of(run);
             let base = 30 + window * 10;
             let there = match window {
                 TABLE => TABLED,
@@ -637,13 +653,21 @@ mod second {
                 }
                 count.store(0, Ordering::Relaxed);
                 if window == TABLE {
+                    // The last round's table went with its delete: a
+                    // new one in the same slot.
+                    if again_round {
+                        let made = make(ObjectType::PageTable, 0, table);
+                        if !ok(made) {
+                            return base + 1;
+                        }
+                    }
                     let level =
                         kernel.call(space, Method::AddressSpaceMapTable, &[at(table), TABLED, 4]);
                     if !ok(level) {
                         return base + 1;
                     }
                 }
-                if run > REUSED {
+                if window == REUSED && again_round {
                     // The last round's frame of the table's memory goes,
                     // so that the block is empty and made from again.
                     if !ok(kernel.call(root, Method::CNodeDelete, &[u64::from(again)])) {
@@ -672,7 +696,7 @@ mod second {
                 // After the last window's table went, the page's mapping
                 // went with it; what its capability still says of it is
                 // ended here, whatever it says.
-                if window == REUSED {
+                if window == REUSED || window == TABLE {
                     let _ = kernel.method(page, Method::FrameUnmap);
                 }
                 let mapped =
@@ -707,6 +731,18 @@ mod second {
                         ),
                     ];
                     if moved != [0, 0] {
+                        return base + 4;
+                    }
+                }
+                // A round after the first of a move starts again on its
+                // own core, from which it is moved.
+                if window == MOVED && again_round && next.is_some() {
+                    let back = kernel.call(
+                        control,
+                        Method::SchedControlConfigure,
+                        &[at(sched), ENDLESS, 0, core],
+                    );
+                    if !ok(back) {
                         return base + 4;
                     }
                 }
