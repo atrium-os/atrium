@@ -22,7 +22,7 @@ A bare probe ([columen/arm64-probe](../../columen/arm64-probe/README.md)) booted
 | PSCI | 1.0 over **HVC**, SMCCC 1.1 | The conduit is read from the description, never assumed. `CPU_ON` is the way to start cores. |
 | Random | **no `RNDR`**; the board's device tree has no `rng-seed`; there is virtio-rng | The boot needs another source. See §4. |
 | IOMMU | **none** (no SMMU model in Vaahana) | Only the image kind `--test-no-iommu` boots, and no cell gets a device that writes memory by itself. |
-| Protection | PAN, PAC (`API = 5`), BTI, `CSV3`, `DIT`, LSE atomics | Meltdown-free (`CSV3`), so one table root per space with no kernel shadow. LSE is there, as the spec requires. |
+| Protection | PAN, PAC (`API = 5`), BTI, `CSV2` with `CSV2_2`, `CSV3`, `DIT`, LSE atomics; **no `ClearBHB` and no `ECBHB`**, and Vaahana answers SMCCC `ARCH_WORKAROUND_3` as not supported | Meltdown-free (`CSV3`), so one table root per space with no kernel shadow. LSE is there, as the spec requires. Spectre-BHB is open: the entry from EL0 either runs the branch-history loop of Arm's guidance for this core or the claim is left out, said at boot (§6, Lows). |
 | Vectors | NEON; **no SVE**; **SME (version 2) is visible** | `CPACR_EL1` is written at boot with `FPEN` set and `ZEN` and `SMEN` trapping: its reset value is not to be relied on. A cell that uses SME faults. |
 | Boot | `vaahana run --kernel` takes an arm64 `Image` at RAM + 512 KiB (RAM at 1 GiB), MMU off, `x0` = device tree. Also UEFI (EDK2 `ArmVirtQemuKernel`, `guest/uefi/vaahana-uefi.fd`), which gives a device tree and no ACPI. | §4. |
 
@@ -47,13 +47,13 @@ Three layers, as on x86-64 today; what changes is that the middle one gets an ar
 
 `trap.rs`, `others.rs` and `call.rs` use `columen_hal::x86_64::Machine` by name today; they get it through `Platform::Arch` instead. These are moves the kernel's thread is asked to agree before they are made, one file a commit, each with `columen-check.sh` and the smoke passing and no change on x86-64.
 
-**The cells** (from the cells thread's list, 2026-12-31): `rt/src/arch` stays the one switch and gets `aarch64.rs` (the trap, the counter, `order`, `stop`, the first references to the shared pages), with its rows in `TRUSTED.md`. The start registers and the register image's size and program-counter place (`start.rs`, `buffer.rs`, `log.rs`) come from `columen_abi`'s per-architecture constants, not from numbers in the cells; arm64's stack starts 16-byte aligned. The `extern "sysv64"` entries become `extern "C"`. `columen-elf` takes machine 183 beside 62, the image's own machine only. `order()` in the disk queue becomes the same `Release`/`Acquire` pair as the kernel's (§5), and the loader asks for `made_code` on pages it fills with code. `tour.rs`, `devices.rs` and `trial.rs` keep their x86 parts behind the architecture; on arm64 the tour has no ports.
+**The cells** (from the cells thread's list, 2026-12-31): `rt/src/arch` stays the one switch and gets `aarch64.rs` (the trap, the counter, `order`, `stop`, the first references to the shared pages), with its rows in `TRUSTED.md`. The start registers and the register image's size and program-counter place (`start.rs`, `buffer.rs`, `log.rs`) come from `columen_abi`'s per-architecture constants, not from numbers in the cells; arm64's stack starts 16-byte aligned. The `extern "sysv64"` entries become `extern "C"`. `columen-elf` takes machine 183 beside 62, the image's own machine only. `order()` in the disk queue becomes the same `Release`/`Acquire` pair as the kernel's (§5), and the loader does nothing for the instruction cache: the kernel does it when the loader's code pages are sealed (§6, A64-2). `tour.rs`, `devices.rs` and `trial.rs` keep their x86 parts behind the architecture; on arm64 the tour has no ports.
 
 ## 3. The ABI (to agree with the kernel's thread)
 
 - **Call registers** as the kernel spec §5.2 drafts them: `SVC #0`, trap number in `x7`, capability in `x0`, message header in `x1`, second capability in `x2`, timeout in `x3`, message words in `x4`–`x6` and `x8`–`x10`; the answer in `x0`–`x1`, words back where they came. Proposed; the exact list is the kernel's thread's.
 - **The saved image**: 31 general registers, `SP_EL0`, `ELR_EL1`, `SPSR_EL1`, `TPIDR_EL0`, `TPIDRRO_EL0`: 36 words against x86-64's 20. The size assertion in `call.rs` becomes a constant of the architecture in `columen_abi::aarch64`. NEON's 32 × 16 bytes, `FPCR` and `FPSR` go in the vector area, as SSE does (vectors §8).
-- **`registers_ok`** on arm64 refuses an `SPSR` that is not EL0t with AArch64, and any `ELR` that is not a canonical user address.
+- **`registers_ok`** on arm64: §6, A64-1(a).
 - **Faults** to a cell: the `ESR_EL1` class and the fault address, beside x86's codes in a per-architecture enum of `columen_abi`.
 - **Boot information**: what speaks of ACPI and the APIC's numbers becomes a per-architecture part. arm64 gives the GIC's addresses, the timer's interrupt, the PSCI conduit, and processors by `MPIDR`.
 
@@ -72,12 +72,39 @@ The loader stays one shape: a UEFI application (`columen-boot`, built for `aarch
 
 From [columen-arm64-notes.md](columen-arm64-notes.md), with the place each goes:
 
-- **Memory order.** The rate page and the words cores leave for each other are written with `Release` and read with `Acquire` atomics, in general code. This costs nothing on x86-64 (the same instructions) and is right on both; it is a change in the kernel and `rt`, to be made by the kernel's thread or agreed with it.
+- **Memory order.** Every load and store one core makes for another gets its ordering written down; the scope is §6, A64-3. `Release` and `Acquire` cost nothing on x86-64 (the same instructions) and are right on both; it is a change in the kernel and `rt`, to be made by the kernel's thread or agreed with it.
 - **A table's entry before its invalidate**: `DSB ISHST` after the store, then `TLBI`, `DSB ISH`, `ISB`, inside the arm64 `Machine`'s `forget` and `forget_space`. The interrupt-each-core protocol stays as it is at first, though arm64 could broadcast.
-- **Code pages**: a new `Hardware` method, `made_code(frame)`, called when a frame is first mapped executable; empty on x86-64.
+- **Code pages**: a new `Hardware` method, `made_code(frame)`, empty on x86-64; when the kernel calls it is §6, A64-2.
 - **No IOMMU on Vaahana**: `--test-no-iommu` only. An SMMUv3 model in Vaahana is a workstream of its own, after the first boot.
 
-## 6. Steps
+## 6. Rules from the review (2026-12-31, at 2e4c4c58e)
+
+The reviewer found two Highs, both rules the draft did not state. They are rules of the arm64 layer from here on.
+
+**A64-1 (High): a cell must not be able to keep a core.** On x86-64 `RFLAGS.IF` is forced on; arm64 needs three things.
+- (a) `registers_ok` forces, in every image the kernel takes (`Thread.WriteRegisters`, the trap's dispatch, free worlds), `SPSR` to `D = A = I = F = 0`, `SS = 0`, `IL = 0`, `M = EL0t`, `nRW = 0`: it refuses or clears as C-FW-2 does. `ELR` is a user address below `2^(64 - T0SZ)`.
+- (b) The boot writes, and does not take from reset: `SCTLR_EL1.UMA = 0` (EL0 cannot touch `DAIF`) and `UCI = 0` (no cache maintenance from EL0), `DZE` and `UCT` decided (*proposed:* `DZE = 1`, since `DC ZVA` reaches only what EL0 can already write; `UCT = 1`, since `CTR_EL0` hides nothing); `CNTKCTL_EL1` with `EL0VCTEN = 1` and every other enable 0 (the virtual count only, no timer registers); `PMUSERENR_EL0 = 0`; `MDSCR_EL1.KDE = MDE = 0`; `CPACR_EL1` as §1.
+- (c) A boot self-check reads each back and stops loudly on a difference, and the image scan finds every write of `SPSR_EL1` and these registers.
+
+**A64-2 (High): stale instructions.** `made_code` runs once for each sealed content: at `Seal`, or at the first executable map after `Seal`, after every `Retype` or zeroing of the frame. Otherwise a frame that held cell A's code, reused and sealed by B, can run A's instructions from the instruction cache.
+- The kernel calls it inside `Seal` or the map, never because a cell asks: a call a cell could make would let any cell make every core run `IC IALLUIS`.
+- It is bounded or preemptible past 2 MiB (C17-6): `IC IVAU` over the range through the direct map, then `DSB ISH`. Other cores are in step at their next `ERET`, which is a context synchronisation.
+
+**A64-3 (Medium): every cross-core protocol, not only the rate page.** Each unlocked protocol that `cores` and lockstep check rests on x86's store order: the per-core invalidation records, `Run`, the short path's deadline (C-FW-4), the lock itself, and the "answered" word after a local `TLBI` and `DSB`. Before the second core starts on arm64: a list of every load and store one core makes for another, each with its ordering; a lint that refuses `Relaxed` there without a written reason; and litmus or loom checks of the record protocol.
+
+**A64-4 (Medium): address space numbers.** The ASID goes in `TTBR0_EL1` and is freed only at `let_go`, as C29 has it for PCIDs; on rollover `TLBI ASIDE1IS`. `MapTable` and `Map` refuse addresses at or above `2^(64 - T0SZ)`. `TBI0 = 0`, or else the checks of `ELR` and of fault addresses take tags into account; *proposed:* `TBI0 = 0`.
+
+**A64-5 (Medium): device untyped.** The device memory given to the root task excludes the GIC distributor, the redistributors, the GICv2m frame and the timer's frames (C15-1 on arm64).
+
+**Lows.**
+- `Entries` carries the `GP` bit, for BTI on code pages.
+- Where the PAC keys live: *proposed* one set per address space, saved and loaded with the thread's switch, never readable from EL0.
+- An `MRS` of an ID register from EL0 traps on this machine unless the kernel emulates it; Columen does not, and the trap is a loud fault to the cell. A cell learns features from the rate page.
+- `CSV2`: 1, with `CSV2_2`. Spectre-BHB: neither `ClearBHB` nor `ECBHB`, and no firmware workaround from Vaahana; see §1.
+
+How the review placed the five choices of §2 and §3: the entry format behind `Entries`, the cut of `Platform` and memory order are fine as directions (memory order with A64-3's scope); the call registers and saved image once A64-1(a) is in; `made_code` once A64-2 is in. For §4 the reviewer also prefers (A).
+
+## 7. Steps
 
 1. This note, read by the kernel's thread and the reviewer.
 2. Moves that change nothing on x86-64 (`hal` into `x86_64/`, `Platform` cut, `pte` behind `Entries`), each agreed and each with the check and the smoke.

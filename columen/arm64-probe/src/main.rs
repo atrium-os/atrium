@@ -107,6 +107,7 @@ extern "C" fn kmain(dtb: u64) -> ! {
     say!("MMFR1={:#x} MMFR2={:#x} PFR0={:#x} PFR1={:#x}",
         sysreg!("ID_AA64MMFR1_EL1"), sysreg!("ID_AA64MMFR2_EL1"),
         sysreg!("ID_AA64PFR0_EL1"), sysreg!("ID_AA64PFR1_EL1"));
+    say!("ISAR2={:#x} MMFR3={:#x} DFR0={:#x}", sysreg!("ID_AA64ISAR2_EL1"), sysreg!("ID_AA64MMFR3_EL1"), sysreg!("ID_AA64DFR0_EL1"));
     say!("ISAR0={:#x} ISAR1={:#x} CNTFRQ={} CTR={:#x}",
         sysreg!("ID_AA64ISAR0_EL1"), sysreg!("ID_AA64ISAR1_EL1"), sysreg!("CNTFRQ_EL0"), sysreg!("CTR_EL0"));
     if tg4 == 0xf { say!("no 4K granule; stopping"); psci_off(); }
