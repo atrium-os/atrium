@@ -528,7 +528,7 @@ fn moved_self(kernel: Kernel, info: &Info<'_>, bell: u32, core: u64, hz: u64) ->
         return "it could not move itself back";
     }
     if waited == u64::from(Error::TimedOut.raw()) {
-        "it moved itself to another core, and timed out there"
+        "it moved itself to another core and timed out"
     } else {
         "it moved itself, and its wait there did not time out"
     }

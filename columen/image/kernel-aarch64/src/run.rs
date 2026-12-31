@@ -1419,6 +1419,15 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
                     }
                     end(core, conduit, 0)
                 }
+                // The boot core may have looked before this core let go
+                // of the last deadline, and sleep with no timer: the core
+                // that finds nothing left anywhere tells it to look again.
+                if all && !boot {
+                    let to = held.processors.mpidr(u32::from(held.processors.boot()));
+                    if let Some(value) = to.and_then(|mpidr| gic::sgi(mpidr, gic::SERVE)) {
+                        core.sgi(value);
+                    }
+                }
                 if boot && !said && armed {
                     say!("columen: no thread runs on the core: it waits for its timer");
                     said = true;
