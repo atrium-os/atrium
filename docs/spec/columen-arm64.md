@@ -204,7 +204,7 @@ Review of babf29972 (no High):
 - **The core's first load** of the empty root is followed by a full local forget (`tables_changed`): the entry's identity map, which may be global, has no number.
 - **Forgetting** is still the broadcast of every number (`TLBI VAAE1IS`, `VMALLE1IS`), which covers a number's own. `VAE1IS` and `ASIDE1IS` of the space's number (rule point 4) are next, and only make it narrower.
 - **The plant `no-forget`** keeps each space's number and forgets nothing on its loads, so only the unmaps' forgetting is tested. It is caught as before, windows `012-4` at two and four cores.
-- **Messages on the host.** The deliver is now `hal::aarch64::deliver`, and `kernel/tests/aarch64_deliver.rs` runs it: a receive that waits, and one that meets a waiting caller, each come back with the header and all six words. With the old deliver the test fails. x86-64's are in `kernel/tests/boot.rs`.
+- **Messages on the host.** The deliver is now `hal::aarch64::deliver`, and `kernel/tests/deliver.rs` runs one test over both architectures' machines (x86-64's `Machine` from `columen_hal::x86_64`, and arm64's): a receive that waits, and one that meets a waiting caller, each come back with the header and all six words. With either deliver made to drop the words, the test fails, naming the architecture (review, Low).
 
 **An idle core waits (2026-12-31).** `run::waits` is x86-64's loop (`waits` in its image), in the same order:
 1. whether the timer fired;
