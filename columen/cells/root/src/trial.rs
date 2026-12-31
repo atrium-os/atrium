@@ -94,11 +94,13 @@ impl Seen {
     }
 }
 
-/// Whether that is how often one is started that fails each time: six times,
-/// and once or more again on a slow machine, for only those of the last
-/// minute count. The supervisor's own tests hold it to the number.
+/// Whether one that fails each time can be given up after so many starts:
+/// not before the sixth. There is no most to ask for on a boot: only those
+/// of the last minute count, so the slower the machine is, the more there
+/// are (15 were seen). That it is given up is asked of the supervisor, and
+/// its own tests hold it to the number.
 fn tried(times: u64) -> bool {
-    (STARTS..=2 * STARTS).contains(&times)
+    times >= STARTS
 }
 
 /// How often it is looked, a tenth of a second apart, whether something
@@ -305,6 +307,10 @@ fn comes_to<G: Gate>(
     }
     None
 }
+
+/// So many failures of an entry can be told of: the last of the
+/// [`EVENTS`] is that it was given up.
+const MOST_TOLD: u64 = EVENTS as u64 - 1;
 
 /// Of so many starts of one that says each time what it had not to say
 /// and is given up, how many of those words the supervisor still tells.
@@ -671,7 +677,7 @@ fn programs<G: Gate>(
         line.hex(count).hex(all.into()).say(k.gate);
         said.check(
             check,
-            failed.is_some_and(|s| s.epoch == count) && tried(count) && all,
+            failed.is_some_and(|s| s.epoch.min(MOST_TOLD) == count) && tried(count) && all,
         );
     }
     // Whoever runs needs neither the store nor who brought it any more. When
