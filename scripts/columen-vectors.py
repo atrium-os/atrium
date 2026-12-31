@@ -33,7 +33,7 @@ import sys
 # suffix that says an operand's size is taken off first.
 PLAIN = set("""
 adc add and bsf bsr bswap bt btc btr bts call cbtw clac cld cli cltd cltq cmp cmpxchg
-cmpxchg8b cmpxchg16b cpuid cqto cs cwtd cwtl data16 dec div ds hlt idiv imul in inc int3 invlpg
+cmpxchg8b cmpxchg16b cpuid cqto cs cwtd cwtl data16 dec div ds hlt idiv imul in inc int1 int3 invlpg
 invpcid iret jmp lea leave lfence lgdt lidt lldt lock lret ltr mfence mov movabs
 movs movsbl movsbq movsbw movslq movswl movswq movsww movzbl movzbq movzbw movzwl movzwq mul neg nop not
 or out pause pop popf push pushf rdfsbase rdgsbase rdmsr rdrand rdseed rdtsc rdtscp rep repz repnz
