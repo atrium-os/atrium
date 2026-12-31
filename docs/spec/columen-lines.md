@@ -1,0 +1,76 @@
+# Columen: wired interrupts (lines)
+
+Design, 2026-12-31, for the kernel's first machine that has devices with lines of their own (arm64). Not built. It fills in what the
+[kernel spec](atrium-microkernel.md) §3.2 and §7.1 say of lines in two sentences each. Messages (MSI, MSI-X) are as built; what arm64 changes for them is §6.
+
+## 1. What differs from a message
+
+| | Message | Line |
+|---|---|---|
+| Who raises it | the device writes; the IOMMU's table says which entries are its own | a wire; no device can raise another's |
+| How long | an event, over when it has arrived | a level: it stays until the driver has seen to the device |
+| Whose number | an entry of the group's table | a number of the machine's controller, the same for all cores |
+| Repeats before `Ack` | counted, off at a fixed count | must be none, or the core never leaves the kernel |
+
+## 2. Decisions
+
+- **L-1. A line belongs to one group, and the platform description says so.** The kernel takes the list from the description at boot: per group up to 32 lines, each with the controller's number and
+  its kind (level or edge, and which way). The kind is never a caller's to say: a level line set as an edge loses interrupts, and which it is is a fact of the board.
+- **L-2. A line that two groups share is given to nobody.** Whoever held it could keep the other's interrupt off for as long as it liked. The boot leaves it out of both lists and says so. PCI's
+  four old lines (INTx) are such: they stay off, a PCI function uses messages.
+- **L-3. No new method and no new object.** `IrqControl.IssueHandler` takes the index in the group's table: 0 to 63 are its messages, 64 is "the IOMMU refused an access", and **96 to 127 are the
+  group's lines**, in the order of the description. The count is one. So the caller names "the second line of my device", never a number of the machine's, and another driver's line cannot be named at
+  all. An index past the group's lines is `BadArgument`, as on every machine that has none, so x86-64 stays as it is; a line with a handler is `AlreadyBound`. The index has seven bits in a
+  handler's word today, so nothing about its layout changes.
+- **L-4. One arrival for each `Ack`, for both kinds.** The first arrival switches the line off and signals; `Ack` switches it on again. In the core this is the state "switched off" which a storm of
+  messages leads to, entered at the first arrival instead of the fourth, so `Ack`, unbinding and the sweep keep the one rule they have. `Ack` answers "was switched off" for a storm only, so for a line
+  it says no. An edge that comes while the line is off is remembered by the controller, once, and arrives after `Ack`: nothing is lost, and a wire that chatters costs one entry for each `Ack`.
+- **L-5. The line is off before the controller is told that the interrupt is over.** The other way round the level is still there and the core takes it again at once. This is the one order that must
+  be right, and it is the hardware layer's: `irq_set(irq, false)` for a line holds when it returns, and is called before the end of the interrupt is written.
+- **L-6. A line goes to the core the handler was made for** and to one of its vectors, which the kernel picks as for a message. The hardware layer keeps the way back, from the controller's number to
+  the core and the vector.
+
+## 3. On the GICv3
+
+- Off can mean two things there. **Proposed: the interrupt is left *active*.** The controller is used with the drop of priority and the deactivation apart (`EOImode` 1): the end of the interrupt lets others in,
+  and an interrupt that is still active is not given again until it is deactivated. The kernel deactivates everything else at once (timer, other cores', messages), and a line at `Ack`, by the
+  distributor's register, since `Ack` may come from any core. Nothing has to be waited for with the lock held. The cost is one more system register write in every other interrupt.
+- The other way is the enable bit (`GICD_ICENABLER`), which holds only when the distributor says so (`RWP`): a wait on a device's register, under the lock, in every interrupt of a line. It is used
+  when a handler is unbound, which is rare, and there the wait gets a bound; past it the machine stops, for the next owner's safety rests on it.
+- To switch on a line for a new handler: off, not active, and for an edge not pending; then the route (`GICD_IROUTER`), then on. An edge of the earlier owner's time is so not told to the new one. A
+  level that is still up is, and must be: it is the device's state now.
+- Whether the lines used are really off at boot is not trusted: the boot switches all of them off, waits, and clears what is active.
+
+## 4. Unbinding
+
+As for a message: the handler is unbound, the line is off, and the record holds the handler until every core has answered. A core that had taken the interrupt before finds the vector names nobody and ends it,
+and the line is left not active. The IOMMU has nothing to forget for a line, so `irq_forget` does nothing, but the wait for the cores stays.
+
+## 5. What the root task sees
+
+The boot information gets, beside each function's group, how many lines the group has and the name the description gives each. The controller's numbers are not told: nobody outside the kernel has a use for them. The
+device manager gives a driver its handler from the plan, as for messages.
+
+## 6. Messages on arm64
+
+- **With an ITS** (the machine's own table for messages) nothing in the core changes: a device's identity and the number it writes (its *event*) are looked up in a table per device, which is what a group's table
+  is. The event is the index, 0 to 63.
+- **With a GICv2m frame**, as Vaahana's machine has today, there is no such table: whoever reaches the frame can raise any of its numbers. Then a group gets a fixed run of numbers at boot, by the description,
+  and its table has only that many entries. *One driver can raise another's interrupt*, so this is for the variant for boards without full protection and for tests, never for Columen proper (C-DV-1). The limit on
+  unanswered arrivals holds there by the distributor's enable bit.
+- A driver's DMA domain must hold no mapping of the frame or the ITS register that it can also use as memory; how the message's address is reached through stage 1 of the SMMU is for the driver's own note.
+
+## 7. Steps and tests
+
+1. Core and model: the index range, L-4, a list of lines per group. Lockstep walks with lines beside messages: an arrival while off, `Ack` twice, `Ack` from another core, unbinding while off, the
+   same line for a new handler. Planted: the line not switched off at the first arrival; switched on at `Ack` after unbinding; the count of four used for a line.
+2. The GIC's part in `columen-hal`, decided with arrays, with the order of §3 written down by a test. Planted: the end before the off; an edge of the earlier owner's told to the new one.
+3. A boot case with a device whose level stays up until its register is written: the driver gets exactly as many signals as it acknowledged, plus one, while another thread on that core keeps its time. Then one that
+   never acknowledges: one signal, and the core goes on.
+
+Step 1 is the kernel thread's, step 2 the ARM thread's. It needs a device with a line on Vaahana's machine: the serial port (PL011) has one.
+
+## 8. Open
+
+- **Waking the machine from sleep** by a line (`Platform`'s wake sources) comes with suspend.
+- **More than 32 lines** for one group: no board we looked at; the description's reader refuses it.
