@@ -303,10 +303,13 @@ const ENTRIES: &[Entry] = &[
         name: "tidies",
         memory: true,
         limit: 3,
+        // Beside one that never stops writing. At the background level it
+        // had no time for minutes, and the volume was full of what nobody
+        // needed any more.
         time: Time {
-            class: Class::Background,
-            budget: 2_000,
-            period: 2_000,
+            class: Class::Shared,
+            budget: 1_000,
+            period: 4_000,
         },
         uses: &[
             Uses {

@@ -371,6 +371,10 @@ fn the_next_one_goes_on_where_the_last_one_stopped() {
             shop.until(|shop| shop.wants().is_some());
             assert_eq!(shop.wants(), Some(at), "{how}");
             assert_ne!(shop.b.cell(FETCHES).unwrap().number, before.number);
+            // And one that is heard as late as this ends nobody either.
+            let done = shop.b.supervisor.hear(before.number, Said::Part(&good));
+            assert_eq!(done, Do::Answer(REFUSED, 0));
+            assert_eq!(shop.wants(), Some(at), "{how}");
             shop.all_up();
             for n in [0, 1] {
                 assert_eq!((shop.stage(n), shop.failures(n)), (Stage::Ready, 0));
