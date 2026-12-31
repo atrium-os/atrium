@@ -7696,7 +7696,7 @@ The cells that do as they like (core spec §4z) had only run on the software mac
   The device writes at every moment it can meanwhile, and another core asks for the memory (the reviewer's wishes). Four planted faults (nobody waits for the IOMMU, the kernel alone does not, the domain's forget is not told, the hardware keeps a table pointer) are found by the standing checks. With those checks off,
   the test finds the first and the last two by itself, and a fifth, translations that stay remembered; the second ends in the mock's own answer protocol. Its assertion that a remembered translation leads to memory still held is a second net and never fired: a record that lets go of its frames too early is found before it, by the sweep, by the search for names of objects that are gone, and by the harness itself.
 
-### Vector registers, the kernel's part (built 2026-12-31)
+### Vector registers, the kernel's part (built 2026-12-31; under KVM 289 of 289 three times)
 
 - **C-VX-1 (the reviewer's, on the design):** who writes a thread's saved registers must check each field before the write is taken. Nothing but the processor writes them today, so it stays open as a rule for the call that will.
 - What was asked for in the review of the design is built ([columen-vectors.md](../spec/columen-vectors.md) §10): the common part of the processors in the rate page, the look through the finished kernel for who touches these registers, the stop in the sweeping kernel, the boot test with every register, the page used again, and the timing setting.

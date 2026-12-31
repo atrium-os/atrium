@@ -92,7 +92,12 @@ under KVM), so this is about 1 part in 100 of it at most.
 kernel, a case in every switch, and a leak if it is ever wrong. The `lazy` scheme (save only when the next thread touches them) is out for the
 same reason and because it has leaked between programs on real processors.
 
-*Owed:* the same numbers on the Ryzen, and the two instructions with cold memory, as a switch meets them.
+**On the Ryzen** (9 9900X, 2026-12-31, on the machine itself with no guest; `scripts/columen-vectors-measure`, three runs, the two that agree): a save takes 88 to 132 counts and a load 308,
+**whatever the thread has used**, all of AVX-512 as much as nothing. Its counter moves in steps of 44, so the numbers are no finer than that. Together about 440 counts, 0.1 µs, 1 part in
+100 of a switch between cells there (50,282 counts). The first run was slower by about a quarter on every line, the hashes too. So on this processor `vzeroupper` gains nothing here, and a way to opt out would have to skip the load to gain anything.
+The hashes there, in counts for a byte: BLAKE3 ours 7.8 to 7.9, a library's with SSE 1.6; SHA-256 ours 9.7, with the SHA instructions 1.6.
+
+*Owed:* the two instructions with cold memory, as a switch meets them.
 
 ## 5. Cells
 
@@ -185,7 +190,7 @@ such machine, and what AMD's, our first hardware, promise is to be read in their
 
 ## 10. Steps for the kernel
 
-Steps 1 to 4 were built on 2026-12-31.
+All five were done on 2026-12-31.
 
 1. What all processors have in common, taken at boot (§3), in the rate page after the rate's five words. No call changed. The planted unlike one: a smoke image whose second processor says it lacks AES, and every program is then told of no AES.
    The first program checks the words against its own processor's in every smoke boot (`processors-can`).
@@ -193,7 +198,9 @@ Steps 1 to 4 were built on 2026-12-31.
 3. The boot test `all-registers-kept`: every register and both control words over a trap, and over ten times that the timer gives the core to a thread that writes them all, which finds its own again too.
    A kernel that saves no AVX fails it. The page used again (§3). *Left:* the rule C-VX-1, which has nothing to hold on to before a call writes these registers.
 4. `DOITM` where it is (§6).
-5. *Left:* the numbers of §4 on the Ryzen.
+5. The numbers of §4 on the Ryzen.
+
+On that machine under KVM the kernel's smoke passed 289 of 289 three times at 7b8d14d08, with AVX-512 on. It names no setting for step 4.
 
 ## 11. The review (2026-12-31)
 
