@@ -1,6 +1,5 @@
 //! The numbers of address spaces: what a processor tags its
-//! translations with (arm64's ASID; PCID on x86-64, which has no use
-//! for them yet), so that loading another space's tables need not
+//! translations with (arm64's ASID), so that loading another space's tables need not
 //! forget anything.
 //!
 //! A space gets one when it is made and gives it back when its memory
@@ -42,6 +41,20 @@ pub(crate) fn take(numbers: &mut Numbers, number: u8) -> bool {
     }
 }
 
+/// The lowest number that is free, not 0: a look at four words, under
+/// the lock.
+fn lowest(numbers: &Numbers) -> Option<u8> {
+    let mut before = 0u32;
+    for (n, word) in numbers.iter().enumerate() {
+        let word = if n == 0 { *word | 1 } else { *word };
+        if word != u64::MAX {
+            return u8::try_from(before.checked_add(word.trailing_ones())?).ok();
+        }
+        before = before.checked_add(u64::BITS)?;
+    }
+    None
+}
+
 impl Header {
     /// Address space: its number, 0 for the one that spaces share.
     ///
@@ -63,9 +76,12 @@ impl<M: Mem> Kernel<M> {
     /// or leave it the shared one, which its zeroed memory says.
     pub(crate) fn give_number(&mut self, h: Header) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(h.at());
-        let Some(number) = (1..=MOST_NUMBERS).find(|n| take(&mut self.numbers, *n)) else {
+        let Some(number) = lowest(&self.numbers) else {
             return Ok(());
         };
+        if !take(&mut self.numbers, number) {
+            return Err(corrupt);
+        }
         let at = h.body(&self.mem)?.word(space::NUMBER).ok_or(corrupt)?;
         self.mem.store(at, u64::from(number))
     }
