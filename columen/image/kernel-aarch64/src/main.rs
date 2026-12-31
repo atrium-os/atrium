@@ -20,7 +20,8 @@ use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
 use columen_hal::aarch64::tables as rules;
 use columen_hal::aarch64::trap::{self, Entry};
-use columen_hal::aarch64::{board, fdt, firmware, gic};
+use columen_hal::aarch64::{asid, board, fdt, firmware, gic};
+use columen_kernel::aarch64::boot::Processors;
 use core::arch::global_asm;
 use core::fmt::Write;
 
@@ -160,9 +161,11 @@ const fn word(which: u32) -> u32 {
 
 macro_rules! say {
     ($($t:tt)*) => {{
-        let _ = writeln!(serial(), $($t)*);
+        let _ = writeln!($crate::serial(), $($t)*);
     }};
 }
+
+mod run;
 
 /// The devices this image uses, by the board's constants (no device is
 /// taken from a device tree; the board's own description comes later):
@@ -216,35 +219,16 @@ fn until(core: &Core, bound: u64, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// The GIC as `columen_hal::aarch64::gic` decides, then the virtual
-/// timer's interrupt taken through it once: pending at the core with
-/// `DAIF` masked, acknowledged as 27, ended.
-fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate: u64) {
-    let bound = firmware::timer_bound(rate);
-    let mut distributor = frame(DISTRIBUTOR.0, DISTRIBUTOR.1);
-    let _ = distributor.write(gic::GICD_CTLR, 0);
-    let quiet = |d: &DeviceFrame| d.read(gic::GICD_CTLR) & gic::RWP == 0;
-    if !until(core, bound, || quiet(&distributor)) {
-        stop(
-            core,
-            conduit,
-            format_args!("the GIC distributor did not settle"),
-        );
-    }
-    let lines = gic::shared_lines(distributor.read(gic::GICD_TYPER));
-    let shared = gic::FIRST_SHARED.saturating_add(lines);
+/// This core's part of the GIC: its redistributor woken and its SGI
+/// frame written, the timer's line and the serve interrupt enabled,
+/// the CPU interface on, and its priority bits checked. `ICC_CTLR_EL1`.
+fn this_core_interrupts(
+    core: &mut Core,
+    conduit: Conduit,
+    redistributor: (u64, u64),
+    bound: u64,
+) -> u64 {
     let mut written = true;
-    for w in gic::distributor(gic::FIRST_SHARED, shared) {
-        written &= distributor.write(w.offset, w.value);
-    }
-    let _ = distributor.write(gic::GICD_CTLR, gic::DISTRIBUTOR_ON);
-    if !written || !until(core, bound, || quiet(&distributor)) {
-        stop(
-            core,
-            conduit,
-            format_args!("the GIC distributor was not set"),
-        );
-    }
     let mut control = frame(redistributor.0, redistributor.1);
     let waker = control.read(gic::GICR_WAKER) & !gic::PROCESSOR_SLEEP;
     let _ = control.write(gic::GICR_WAKER, waker);
@@ -287,6 +271,39 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
             ),
         );
     }
+    ctlr
+}
+
+/// The GIC as `columen_hal::aarch64::gic` decides, then the virtual
+/// timer's interrupt taken through it once: pending at the core with
+/// `DAIF` masked, acknowledged as 27, ended.
+fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate: u64) {
+    let bound = firmware::timer_bound(rate);
+    let mut distributor = frame(DISTRIBUTOR.0, DISTRIBUTOR.1);
+    let _ = distributor.write(gic::GICD_CTLR, 0);
+    let quiet = |d: &DeviceFrame| d.read(gic::GICD_CTLR) & gic::RWP == 0;
+    if !until(core, bound, || quiet(&distributor)) {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC distributor did not settle"),
+        );
+    }
+    let lines = gic::shared_lines(distributor.read(gic::GICD_TYPER));
+    let shared = gic::FIRST_SHARED.saturating_add(lines);
+    let mut written = true;
+    for w in gic::distributor(gic::FIRST_SHARED, shared) {
+        written &= distributor.write(w.offset, w.value);
+    }
+    let _ = distributor.write(gic::GICD_CTLR, gic::DISTRIBUTOR_ON);
+    if !written || !until(core, bound, || quiet(&distributor)) {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC distributor was not set"),
+        );
+    }
+    let ctlr = this_core_interrupts(core, conduit, redistributor, bound);
     // The timer, unmasked: its interrupt pends with DAIF masked.
     core.write(Sys::CntvTval, firmware::timer_ahead(rate));
     core.write(Sys::CntvCtl, 1);
@@ -353,7 +370,7 @@ extern "C" fn columen_aarch64_irq() {
         }
         Some(other) => {
             core.ended(other);
-            let conduit = conduit_of(core.read(Sys::Tpidr));
+            let conduit = conduit_of(core_word(WORD));
             stop(
                 &mut core,
                 conduit,
@@ -478,8 +495,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         read.reserved.iter().count(),
         read.seed.1
     );
-    // Kept for the vectors, in the kernel's own register.
-    core.write(Sys::Tpidr, kept(conduit, 0));
+    // Kept for the vectors, in this core's state page.
+    keep_core_word(WORD, kept(conduit, 0));
     core.write(Sys::Tpidrro, 0);
     if !el2::conduit_reaches(level, conduit) {
         stop(
@@ -540,8 +557,13 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         after.saturating_sub(before)
     );
 
-    // This core's redistributor, found through the entry's window on
-    // the first GiB, before the kernel's tables map only what is used.
+    // The processors, and each one's redistributor, found through the
+    // entry's window on the first GiB, before the kernel's tables map
+    // only what is used.
+    let processors = match Processors::of(&read, core.id(Id::Mpidr)) {
+        Ok(p) => p,
+        Err(why) => stop(&mut core, conduit, format_args!("{why}")),
+    };
     let Some(redistributor) = redistributor(core.id(Id::Mpidr)) else {
         stop(
             &mut core,
@@ -549,7 +571,31 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
             format_args!("no GIC redistributor names this core"),
         );
     };
-    let devices = [PL011, DISTRIBUTOR, redistributor];
+    let mut devices = [PL011; 2 + fdt::CPUS];
+    let mut mapped = 0usize;
+    for (n, (to, frame)) in devices
+        .iter_mut()
+        .zip(
+            [Some(PL011), Some(DISTRIBUTOR)]
+                .into_iter()
+                .chain(processors.iter().map(crate::redistributor)),
+        )
+        .enumerate()
+    {
+        let Some(frame) = frame else {
+            stop(
+                &mut core,
+                conduit,
+                format_args!(
+                    "no GIC redistributor names processor {}",
+                    n.saturating_sub(2)
+                ),
+            );
+        };
+        *to = frame;
+        mapped = n.saturating_add(1);
+    }
+    let devices = devices.get(..mapped).unwrap_or(&[]);
 
     // The kernel's tables and the program's, in the frames set aside.
     let bits = physical_bits(core.id(Id::Mmfr0) & 0xf);
@@ -574,9 +620,10 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     let image = tables::image(delta);
     keep_core_word(DELTA, delta);
     keep_retry_record(&trap::Retry::default());
+    keep_core_word(MODE, 0);
     // What the root task will be given: never the image (its stack,
     // frames and boot pages among it) or the tree, checked again here.
-    let handed = match rules::handed(&ram, &image, (tree, tree_bytes)) {
+    let handed = match rules::handed(&ram, &image, (tree, tree_bytes), read.file) {
         Ok(handed) => handed,
         Err(wrong) => stop(
             &mut core,
@@ -614,7 +661,7 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     // `delta` above it; no Rust value lives in it.
     let mut memory = unsafe { Frames::reserved(start, end, delta) };
     let mut frames = rules::Frames::new(&mut memory, start, end);
-    let kernel = rules::kernel(&mut frames, &image, ram.iter(), &devices);
+    let kernel = rules::kernel(&mut frames, &image, ram.iter(), devices);
     let program = rules::user(&mut frames, &image, &tables::PROGRAM)
         .and_then(|root| rules::unaccessed(&mut frames, &root, tables::USER_PLANT).map(|()| root));
     let (kernel, program) = match (kernel, program) {
@@ -668,6 +715,16 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         "columen: control registers as decided (SCTLR_EL1 {:#x})",
         control.sctlr
     );
+    let asids = asids_as_decided(&mut core, conduit);
+    say!(
+        "columen: ASIDs of {} bits, TCR_EL1.AS {}, no CnP",
+        if asids == asid::Size::Sixteen { 16 } else { 8 },
+        if asids == asid::Size::Sixteen {
+            "set"
+        } else {
+            "clear"
+        }
+    );
     say!(
         "columen: MMU on, the kernel's tables at {:#x} in the upper half, the program's alone in the lower at {:#x}",
         kernel.address(),
@@ -689,14 +746,20 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
 
     // The kernel proper, over the general half of the boot.
     let mapped = core.id(Id::Cntvct);
-    kernel_boot(
+    let (words, end) = kernel_boot(
         &mut core,
         conduit,
         &read,
         ram,
         &handed,
-        rate,
-        [started, mapped],
+        (rate, [started, mapped]),
+        &[
+            (
+                image.physical(image.code),
+                image.end.wrapping_sub(image.code),
+            ),
+            (tree, tree_bytes),
+        ],
     );
     #[cfg(feature = "fault")]
     {
@@ -714,8 +777,45 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         let _ = deeper(0);
     }
 
-    // To EL0, by the same cleaning every thread's registers get.
+    // The loader's file, when it left one, is the first cell's: built
+    // and run by the kernel proper's own calls.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
+    if let Some((base, bytes)) = read.file {
+        say!("columen: the loader left the first program's file at {base:#x}, {bytes} bytes");
+        // The top table of a core that runs no program: the boot's page
+        // of zeros, in the image, so never handed out, and never written
+        // (review of babf29972, Low). Asserted, not assumed.
+        let (code, image_end) = (image.physical(image.code), image.physical(image.end));
+        let zeros = (0..rules::PAGE / 8).all(|n| {
+            columen_hal::ram::Words::load(&words, empty.wrapping_add(n.wrapping_mul(8))) == 0
+        });
+        if !empty.is_multiple_of(rules::PAGE) || empty < code || empty >= image_end || !zeros {
+            stop(
+                &mut core,
+                conduit,
+                format_args!("the page of zeros at {empty:#x} is not one"),
+            );
+        }
+        let least = columen_kernel::rest::least_ahead(rate, || {
+            let from = core.id(Id::Cntvct);
+            core.write(Sys::CntvCtl, 0);
+            core.id(Id::Cntvct).wrapping_sub(from)
+        });
+        let start = run::Start {
+            words,
+            able: features,
+            empty,
+            least,
+            conduit,
+            processors,
+        };
+        let others = run::start_others(&mut core, &start, delta, rate);
+        if others > 0 {
+            say!("columen: {others} more cores started, each waiting for its first look");
+        }
+        run::begin(&mut core, &start, end);
+    }
+    // To EL0, by the same cleaning every thread's registers get.
     let program = Registers {
         instruction: tables::USER_CODE,
         stack: tables::USER_STACK,
@@ -861,9 +961,9 @@ fn kernel_boot(
     tree: &fdt::Tree,
     ram: fdt::Ranges,
     handed: &fdt::Ranges,
-    rate: u64,
-    times: [u64; 2],
-) {
+    (rate, times): (u64, [u64; 2]),
+    image_kept: &[(u64, u64)],
+) -> (Direct, u64) {
     use columen_core::{Owned, Phys};
     use columen_kernel::aarch64::boot::{self, Given};
     let owned = |base: u64, bytes: u64| Phys::new(base).map(|base| Owned { base, bytes });
@@ -892,6 +992,7 @@ fn kernel_boot(
     // plus it as normal memory, writable but for the image's pages,
     // which the kernel is never handed (`rules::handed`).
     let words = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let kept = words.clone();
     let given = Given {
         tree,
         free: handed,
@@ -900,6 +1001,7 @@ fn kernel_boot(
         generator,
         fenced: &fenced,
         times,
+        kept: image_kept,
     };
     let mut machine = Machine {
         core: &mut *core,
@@ -907,8 +1009,8 @@ fn kernel_boot(
         end,
         generator,
     };
-    let booted = boot::boot(&mut machine, &mut serial(), &given);
-    match &booted {
+    // Made where entries find it, not on this stack.
+    match run::keep(|| boot::boot(&mut machine, &mut serial(), &given)) {
         Ok(b) => say!(
             "columen: the kernel proper booted on arm64: {} KiB taken for its objects, {} blocks of {} MiB to the root task, {} KiB in none, {} processor",
             b.taken >> 10,
@@ -919,6 +1021,7 @@ fn kernel_boot(
         ),
         Err(why) => stop(core, conduit, format_args!("the kernel's boot: {why:?}")),
     }
+    (kept, end)
 }
 
 /// Every 2 MiB of every range of the direct map read through it, and
@@ -962,7 +1065,7 @@ fn walk(core: &mut Core, conduit: Conduit, ram: fdt::Ranges) {
 /// through it, a word beyond the map refused, and every `Order` done
 /// once, the instructions each takes run under Vaahana.
 fn words(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, image: &rules::Image) {
-    use columen_core::{Order, Phys};
+    use columen_core::{Order, Phys, Whose};
     use columen_hal::ram::Words;
     let (base, _) = tables::frames();
     let base = image.physical(base);
@@ -989,11 +1092,13 @@ fn words(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, image: &rules::Ima
             at,
             count: 1,
             range: Some((0x7000_0000, 12)),
+            whose: Whose::Space(1),
         },
         Order::Cleared {
             at,
             count: 1,
             range: None,
+            whose: Whose::Space(1),
         },
         Order::Code {
             at: user,
@@ -1018,7 +1123,7 @@ fn halt(why: &'static str) -> ! {
     // SAFETY: called with DAIF masked by code that does not run again,
     // so no other `Core` is in use from here on.
     let mut core = unsafe { Core::take() };
-    let conduit = conduit_of(core.read(Sys::Tpidr));
+    let conduit = conduit_of(core_word(WORD));
     stop(&mut core, conduit, format_args!("{why}"))
 }
 
@@ -1056,7 +1161,7 @@ extern "C" fn columen_aarch64_fault(
     // SAFETY: the vectors call this with DAIF masked; the code that was
     // interrupted never runs again, so no other `Core` is in use.
     let mut core = unsafe { Core::take() };
-    let conduit = conduit_of(core.read(Sys::Tpidr));
+    let conduit = conduit_of(core_word(WORD));
     let (bottom, _) = tables::stack();
     if trap::overflowed(stack, address, bottom) {
         say!("columen: STOP: stack overflow: the stack pointer {stack:#x} ran below the stack's bottom {bottom:#x} (exception {kind} at {at:#x}, address {address:#x})");
@@ -1081,18 +1186,9 @@ extern "C" fn columen_aarch64_fault(
 /// boot in a test image.
 const MARK: u64 = 0x5afe_57ac_c0de_fa17;
 
-/// The fault stack, by its link addresses: from above its guard page
-/// to its top.
-fn fault_stack() -> (u64, u64) {
-    (
-        tables::stack_top().wrapping_add(0x1000),
-        tables::fault_stack_top(),
-    )
-}
-
 /// Every word of the fault stack written with [`MARK`].
 fn fault_stack_marked() {
-    let (from, to) = fault_stack();
+    let (from, to) = tables::fault_stack();
     let mut at = from;
     while at < to {
         let place: *mut u64 =
@@ -1108,7 +1204,7 @@ fn fault_stack_marked() {
 /// How many bytes of the fault stack, from its top, are no longer all
 /// [`MARK`].
 fn fault_stack_used() -> u64 {
-    let (from, to) = fault_stack();
+    let (from, to) = tables::fault_stack();
     let mut at = from;
     while at < to {
         let place: *const u64 =
@@ -1141,9 +1237,89 @@ fn program_reaches(core: &Core, address: u64, access: columen_abi::Access) -> bo
 }
 
 /// The words of this core's state page (`tables::core_state`): the
-/// record of the fault it last ran again, then the image's delta.
+/// record of the fault it last ran again, then the image's delta, and
+/// those below. `run`'s `Held` is in the same page, after them.
 const RETRY: u64 = 0;
 const DELTA: u64 = 4;
+/// Which program entries are for: the image's own (0), or the kernel
+/// proper's first cell ([`MODE_KERNEL`], `run`).
+const MODE: u64 = 5;
+const MODE_KERNEL: u64 = 1;
+/// The conduit and what the image's own program expects ([`kept`]).
+const WORD: u64 = 6;
+/// This core's number in the kernel's numbering.
+const CORE: u64 = 7;
+/// The ASIDs as the entry left them, read back: `TCR_EL1.AS` as
+/// `ASIDBits` says, `A1` clear, no `CnP` (A64-13's Lows). A test image
+/// built `narrow-asid` reads `AS` as clear, and must stop here where
+/// the processor has sixteen bits.
+fn asids_as_decided(core: &mut Core, conduit: Conduit) -> asid::Size {
+    let mmfr0 = core.id(Id::Mmfr0);
+    let tcr = core.id(Id::Tcr);
+    let tcr = if cfg!(feature = "narrow-asid") {
+        tcr & !asid::TCR_AS
+    } else {
+        tcr
+    };
+    let ttbr = [core.id(Id::Ttbr0), core.id(Id::Ttbr1)];
+    if let Some(wrong) = asid::wrong(mmfr0, tcr, ttbr) {
+        stop(
+            core,
+            conduit,
+            format_args!("the ASIDs: {wrong} (ID_AA64MMFR0_EL1 {mmfr0:#x}, TCR_EL1 {tcr:#x})"),
+        );
+    }
+    // The order a space that shares a number is loaded in, as the
+    // loads will run it: a plant (`forget-first`) forgets first.
+    let (empty, table) = (0x1000, 0x2000);
+    let steps = asid::load(table, asid::SHARED, empty, asid::Size::of(mmfr0));
+    if !asid::keeps_apart(&steps, empty) {
+        stop(
+            core,
+            conduit,
+            format_args!("the ASIDs: a shared number is forgotten with another root in"),
+        );
+    }
+    // What an unmap forgets, and how, as the table writer will run it
+    // (review of 817188c87): under HVF the host broadcasts every TLBI,
+    // so no program can see a core's alone; this is the check. The
+    // plant `table-by-page` is told and goes on, for the second
+    // thread's window that would see it on a host that does not; so is
+    // any plant in an image built `tell-check`, for a run of the
+    // windows with `local-forget` or `nsh` on a KVM host or a board.
+    if let Err(wrong) = columen_hal::aarch64::order::wrong() {
+        if cfg!(feature = "tell-check") {
+            say!("columen: the boot's check would stop the boot: {wrong}");
+        } else if cfg!(feature = "table-by-page") {
+            say!("columen: the plant table-by-page would stop the boot: {wrong}");
+        } else {
+            stop(
+                core,
+                conduit,
+                format_args!("what an unmap forgets: {wrong}"),
+            );
+        }
+    }
+    asid::Size::of(mmfr0)
+}
+
+/// Set by a core started by PSCI: [`IN_STEP`] once the kernel has it,
+/// [`OUT_OF_STEP`] if its counter is not in step with the boot core's.
+const ARRIVED: u64 = 8;
+const IN_STEP: u64 = 1;
+const OUT_OF_STEP: u64 = 2;
+/// The exchange of counters (`columen_kernel::others::Apart`): the
+/// started core counts `ASKS` up, the boot core writes its own count
+/// into `THEIRS` and then the same number into `ANSWERS`. What the
+/// started core found, where it is out of step, in `STEP`.
+const ASKS: u64 = 9;
+const ANSWERS: u64 = 10;
+const THEIRS: u64 = 11;
+const STEP: u64 = 12;
+/// A `no-forget` plant's: set once this core has loaded a program's
+/// tables.
+#[cfg(feature = "no-forget")]
+const PLANT: u64 = 13;
 
 /// Word `n` of this core's state page.
 fn core_word(n: u64) -> u64 {
@@ -1154,6 +1330,29 @@ fn core_word(n: u64) -> u64 {
     // tables and the kernel's; read and written only by this core with
     // DAIF masked, through these two functions.
     unsafe { place.read_volatile() }
+}
+
+/// Word `n` of the state page at `state`, as two cores share it: the
+/// exchange of counters and `ARRIVED`. Only with the MMU and caches on,
+/// on both cores: exclusives on memory that is not cacheable need not
+/// work.
+fn shared_word(state: u64, n: u64) -> &'static core::sync::atomic::AtomicU64 {
+    let place: *mut u64 = core::ptr::with_exposed_provenance_mut(
+        usize::try_from(state.wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
+    );
+    // SAFETY: a core's state page, mapped writable by the kernel's
+    // tables, 8-aligned; these words are used only through atomics once
+    // both cores run, never through `core_word` or `keep_word_of`.
+    unsafe { core::sync::atomic::AtomicU64::from_ptr(place) }
+}
+
+/// Write word `n` of another core's state page, before it starts.
+fn keep_word_of(state: u64, n: u64, word: u64) {
+    let place: *mut u64 = core::ptr::with_exposed_provenance_mut(
+        usize::try_from(state.wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
+    );
+    // SAFETY: as for `word_of`; the core it is for does not run yet.
+    unsafe { place.write_volatile(word) };
 }
 
 /// Write word `n` of it.
@@ -1183,7 +1382,7 @@ fn keep_retry_record(record: &trap::Retry) {
     keep_core_word(RETRY + 3, record.count);
 }
 
-/// What the kernel keeps in `TPIDR_EL1`, its own word that EL0 cannot
+/// What the kernel keeps in its core word [`WORD`], which EL0 cannot
 /// read: the conduit in bit 0 (1 for `SMC`), and where the program goes
 /// on at its next fault if it said it expects one (`test_image::EXPECT`),
 /// an instruction's address, so a multiple of 4; 0 for none.
@@ -1214,8 +1413,8 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     // SAFETY: the vector calls this with DAIF masked; the program that
     // made the entry is not running, and no other `Core` is in use.
     let mut core = unsafe { Core::take() };
-    let word = core.read(Sys::Tpidr);
-    if !frame.at_top(tables::stack_top()) {
+    let word = core_word(WORD);
+    if !frame.at_top(tables::call_top()) {
         stop(
             &mut core,
             conduit_of(word),
@@ -1223,6 +1422,17 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
         );
     }
     let conduit = conduit_of(word);
+    if core_word(MODE) == MODE_KERNEL {
+        run::entered(&mut core, frame, syndrome, address);
+        return;
+    }
+    if syndrome == columen_arch_aarch64::INTERRUPTED {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("an interrupt from EL0, which the image's own program never has"),
+        );
+    }
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let mut saved = frame.saved();
     let reg = |general: &[u64; 31], n: usize| general.get(n).copied().unwrap_or(0);
@@ -1250,7 +1460,7 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
                     }
                 }
                 test_image::EXPECT => {
-                    core.write(Sys::Tpidr, kept(conduit, reg(&saved.general, 0)));
+                    keep_core_word(WORD, kept(conduit, reg(&saved.general, 0)));
                     0
                 }
                 YIELD => 0,
@@ -1310,7 +1520,7 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
                 );
             }
             say!("columen: the program's fault {code:#x} at {at:#x}, as it expected");
-            core.write(Sys::Tpidr, kept(conduit, 0));
+            keep_core_word(WORD, kept(conduit, 0));
             for (n, value) in FAULT.into_iter().zip([code, error, at]) {
                 if let Some(r) = saved.general.get_mut(n) {
                     *r = value;
@@ -1328,6 +1538,65 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
             }
         }
     }
+}
+
+/// Where a core started by PSCI comes from its entry
+/// (`columen_secondary_start`), on its own stacks with the MMU on, at
+/// the level `entered` says it came in at: its control registers as the
+/// boot core's, its part of the GIC, its timer off, then the kernel's
+/// (`run::arrives`).
+#[unsafe(no_mangle)]
+extern "C" fn columen_aarch64_secondary(state: u64, entered: u64) -> ! {
+    // SAFETY: the entry calls this once on this core, at EL1 with DAIF
+    // masked; nothing else made a `Core` here.
+    let mut core = unsafe { Core::take() };
+    let conduit = conduit_of(core_word(WORD));
+    let n = core_word(CORE);
+    if state != tables::core_state() || matches!(el2::level(entered), Level::Other(_)) {
+        stop(&mut core, conduit, format_args!("core {n} came in wrong"));
+    }
+    if !core.write_sctlr(control::sctlr(true)) {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("core {n}: SCTLR_EL1 without the MMU"),
+        );
+    }
+    core.write(Sys::Cntkctl, control::CNTKCTL);
+    let debug = core.id(Id::Dfr0);
+    let monitors = control::has_pmu(debug);
+    if monitors {
+        core.write(Sys::Pmuserenr, control::PMUSERENR);
+    }
+    core.write(Sys::Mdscr, control::MDSCR);
+    core.write(Sys::Cpacr, control::CPACR);
+    core.write(Sys::Tpidrro, 0);
+    let control = Control {
+        sctlr: core.id(Id::Sctlr),
+        cntkctl: core.read(Sys::Cntkctl),
+        pmuserenr: monitors.then(|| core.read(Sys::Pmuserenr)),
+        mdscr: core.read(Sys::Mdscr),
+        cpacr: core.read(Sys::Cpacr),
+    };
+    if let Some(wrong) = control::wrong(&control, control::has_trace(debug), true) {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("core {n}: a control register reads back wrong: {wrong:?}"),
+        );
+    }
+    let _ = asids_as_decided(&mut core, conduit);
+    core.write(Sys::CntvCtl, 0);
+    let Some(redistributor) = redistributor(core.id(Id::Mpidr)) else {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("core {n}: no GIC redistributor names it"),
+        );
+    };
+    let bound = firmware::timer_bound(core.id(Id::Cntfrq));
+    let _ = this_core_interrupts(&mut core, conduit, redistributor, bound);
+    run::arrives(&mut core)
 }
 
 #[panic_handler]

@@ -20,6 +20,23 @@ measure = []
 # image shows with it that a refused write is gone on from. Never in
 # a kernel that ships.
 refusable-test = []
+# A plant: a space that shares ASID 0 is loaded with the number
+# forgotten while the old root is still in (`aarch64::asid::load`),
+# which the boot's check refuses. Never in a kernel that ships.
+plant-forget-first = []
+# Plants: a core's answer forgets the number after the space's, or a
+# range wider than a page (a table taken away) by its first page alone;
+# the second thread's windows must see either. Never in a kernel that
+# ships.
+plant-wrong-number = []
+plant-table-by-page = []
+# Plants the boot check must stop (`aarch64::order::steps`): every
+# forgetting this core's alone, or its last barrier this core's alone.
+plant-local-forget = []
+plant-nsh = []
+# A test image's knob: every space loaded and forgotten as the shared
+# number 0. Never in a kernel that ships.
+all-shared = []
 
 [dependencies]
 columen-abi = { path = "../abi" }

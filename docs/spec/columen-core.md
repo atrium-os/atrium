@@ -475,6 +475,11 @@ children that have no capability left (32 free bits of word 6). A device untyped
 object's watermark goes back to 0 only when it has no frame capability *and* no
 hold (gate list item 13).
 
+A page table that is taken out while a walk still reaches it is named with its place:
+the space, and the addresses that went through it (all 48 bits for a top table).
+`Kernel::place_waits` asks the unanswered records for it before a table, a page of 2 MiB,
+or anything in a DMA domain is put at an address (kernel spec §5.5 rule 9).
+
 **Stale mappings are named again by whoever removes them** (C25-1, C26-1). When
 `drop_mapping` finds the table or the address space of a mapping gone from where
 it was, it asks whether a record some party has not answered names that table,
@@ -1833,6 +1838,7 @@ What it asks, by the names in `Rule`:
 | `Lent` | Lent time and the Reply objects it went through. |
 | `Core` | What a core says it runs, what its record names, and its handlers, are there. |
 | `Counts` | The counts of one object, or of all: capabilities, revokes, holds, writers, runners, entries, tables, devices. |
+| `Number` | No two address spaces have one number, other than the one that is shared, and each that is given out is a space's. |
 
 **How the sweep itself is checked.** The comparison with the model runs it after every step of its
 random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by_the_sweep` changes

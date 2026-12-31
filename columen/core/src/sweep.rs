@@ -92,11 +92,14 @@ pub enum Rule {
     /// The counts of one object, or of all: capabilities, revokes,
     /// holds, writers, runners, entries, tables, devices.
     Counts,
+    /// No two address spaces have one number, other than the one that
+    /// is shared, and each that is given out is a space's.
+    Number,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Rule; 26] = [
+    pub const ALL: [Rule; 27] = [
         Rule::Reads,
         Rule::Header,
         Rule::Place,
@@ -123,6 +126,7 @@ impl Rule {
         Rule::Lent,
         Rule::Core,
         Rule::Counts,
+        Rule::Number,
     ];
 }
 
@@ -190,6 +194,8 @@ pub struct Swept {
     /// how many the roots' lists have.
     members: u32,
     listed: u32,
+    /// The numbers of the address spaces it came to.
+    numbers: crate::numbers::Numbers,
 }
 
 fn add(n: &mut u32, more: u32) {
@@ -243,6 +249,12 @@ impl<M: Mem> Kernel<M> {
                 ..nowhere
             });
         }
+        if swept.numbers != self.numbers {
+            return Err(Broken {
+                rule: Rule::Number,
+                ..nowhere
+            });
+        }
         self.sweep_cores(boot, &swept)?;
         for n in 0..self.groups.map_or(0, |g| g.count) {
             self.sweep_hears(n)?;
@@ -264,7 +276,7 @@ impl<M: Mem> Kernel<M> {
             ObjectType::Notification => self.sweep_notification(h),
             ObjectType::Reply => self.sweep_reply(h),
             ObjectType::AddressSpace | ObjectType::DmaDomain | ObjectType::PageTable => {
-                self.sweep_table(h)
+                self.sweep_table(h, swept)
             }
             ObjectType::IrqHandler => self.sweep_handler(h),
             _ => Ok(()),

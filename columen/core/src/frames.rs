@@ -24,7 +24,7 @@
 
 use crate::handle::{GrantFor, Header, MapRecord, SlotAt};
 use crate::kernel::{has, Kernel, SlotName, Stop, PAGE_BITS};
-use crate::mem::{Fault, Mem, Order, Phys};
+use crate::mem::{Fault, Mem, Order, Phys, Whose};
 use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, Error, ObjectType, Rights, MAX_FRAME_BITS, MAX_TABLE_LEVELS};
@@ -57,7 +57,9 @@ impl<M: Mem> Kernel<M> {
     /// not the user's, not a multiple of the frame's size or below
     /// 64 KiB, and for an executable mapping in a DMA domain; `Sealed`; `MappingConflict`;
     /// `Busy` while a record that some core has yet to answer names a
-    /// removed mapping of the frame that would have been in the way.
+    /// removed mapping of the frame that would have been in the way, or
+    /// says that a table was taken from where a large frame is to go;
+    /// in a DMA domain, that anything was taken from there.
     pub fn map(
         &mut self,
         frame: SlotName,
@@ -285,6 +287,11 @@ impl<M: Mem> Kernel<M> {
             uncached: device,
         };
 
+        // What was here is forgotten first, where that matters.
+        if self.place_waits(s, dma, false, (vaddr, bits))? {
+            return Err(Error::Busy.into());
+        }
+
         // Commit. Nothing below is refused.
         if let Some((f, writers, executors)) = counts {
             if dma {
@@ -447,6 +454,17 @@ impl<M: Mem> Kernel<M> {
         // Before anything changes: whoever may still hold the
         // translation is told, and the frame stays until they answer.
         let live = self.note_mapping(&cap, &r, bits)?;
+        // Without cores nobody is told, but the place is what it is.
+        let reached = match live {
+            None if self.cores.is_none() => self.mapping_live(&r)?,
+            live => live,
+        };
+        let whose = match reached {
+            Some(_) => self.whose(Some(
+                Header::lookup(&self.mem, self.keys, r.space, r.space_born)?.ok_or(corrupt)?,
+            ))?,
+            None => Whose::Nobody,
+        };
         node.set_mapping(&mut self.mem, None)?;
         if let Some(through) = node.peer(&self.mem, self.keys)? {
             through.set_peer(&mut self.mem, None)?;
@@ -472,7 +490,8 @@ impl<M: Mem> Kernel<M> {
             self.mem.order(Order::Cleared {
                 at,
                 count: pages,
-                range: live.map(|vaddr| (vaddr, bits)),
+                range: reached.map(|vaddr| (vaddr, bits)),
+                whose,
             });
         }
         // Nothing is counted on a frame of device memory, which is

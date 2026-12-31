@@ -26,6 +26,14 @@
 //! the boot core's stack, 16-aligned, and `__columen_writable` to
 //! `__columen_image_end`, all the image writes before its MMU is on.
 //!
+//! `TPIDR_EL1` is set here, before any vector can be taken, to the
+//! core's state page (`__columen_core_state` on the boot core): the
+//! vectors take the fault stack's top from it. Every other core starts
+//! at `columen_secondary_start` (PSCI `CPU_ON`), takes the same step
+//! from EL2 (`columen_el2_step`, which `ERET`s to x23), turns its MMU on
+//! with the kernel's tables and calls the image's
+//! `columen_aarch64_secondary(state, entered)` on its own stack.
+//!
 //! Only the kernel's image has this code.
 
 use columen_hal::aarch64::{control, el2, tables};
@@ -40,6 +48,14 @@ const fn index(at: u64, shift: u32) -> u64 {
 unsafe extern "C" {
     safe static columen_replace_kernel_root: u8;
     safe static __columen_boot: u8;
+    safe static columen_secondary_start: u8;
+}
+
+/// Where a core started by PSCI begins, at its link address: less the
+/// image's delta, the entry point `CPU_ON` is given.
+#[must_use]
+pub fn secondary_start() -> u64 {
+    u64::try_from((&raw const columen_secondary_start).addr()).unwrap_or(0)
 }
 
 /// Where the routine `Core::load_kernel_root` runs is linked.
@@ -126,8 +142,13 @@ global_asm!(
     "mov sp, x1",
     "cmp x20, #8",
     "b.ne 3f",
-    // At EL2. A vector table that stops on anything, while this runs
-    // and after.
+    // At EL2, the step to EL1: from here to its `ERET`, which goes to
+    // x23. A core started by PSCI takes it too
+    // (`columen_secondary_start`). A vector table that stops on
+    // anything, while this runs and after.
+    "adrp x23, 3f",
+    "add x23, x23, :lo12:3f",
+    "columen_el2_step:",
     "adrp x1, columen_vectors_el2",
     "add x1, x1, :lo12:columen_vectors_el2",
     "msr vbar_el2, x1",
@@ -180,9 +201,7 @@ global_asm!(
     "msr vmpidr_el2, x1",
     "columen_imm x1, {sctlr_el1}",
     "msr sctlr_el1, x1",
-    "adrp x1, 3f",
-    "add x1, x1, :lo12:3f",
-    "msr elr_el2, x1",
+    "msr elr_el2, x23",
     "columen_imm x1, {spsr}",
     "msr spsr_el2, x1",
     "isb",
@@ -290,6 +309,13 @@ global_asm!(
     "csel x2, x2, x3, ls",
     "columen_imm x1, {tcr}",
     "orr x1, x1, x2, lsl #32",
+    // TCR_EL1.AS where the ASIDs have sixteen bits (ASIDBits 0b0010):
+    // without it the top eight are ignored and two spaces alias.
+    "mrs x2, id_aa64mmfr0_el1",
+    "ubfx x2, x2, #4, #4",
+    "cmp x2, #2",
+    "cset x3, eq",
+    "orr x1, x1, x3, lsl #36",
     "msr tcr_el1, x1",
     "msr ttbr0_el1, x10",
     "msr ttbr1_el1, x13",
@@ -325,6 +351,11 @@ global_asm!(
     // image's `columen_aarch64_main(tree, entered, image, tree_bytes)`.
     "columen_addr x1, __columen_stack_top",
     "mov sp, x1",
+    // This core's state page, by which the vectors find its fault
+    // stack and `Core::to_el0` its call stack, before any vector can
+    // be taken.
+    "columen_addr x1, __columen_core_state",
+    "msr tpidr_el1, x1",
     "columen_addr x1, columen_vectors",
     "msr vbar_el1, x1",
     "isb",
@@ -340,6 +371,83 @@ global_asm!(
     "99:",
     "wfi",
     "b 99b",
+    // Where PSCI's `CPU_ON` starts every other core, with the MMU off
+    // at EL2 or EL1 and the physical address of its state page in x0.
+    // The boot core wrote in that page, and cleaned to memory, the
+    // page's link address (`STATE_SELF`) and the kernel's top table
+    // (`STATE_ROOT`). Nothing here writes memory: the caches' lines the
+    // firmware may have left are the boot core's to mind, and it
+    // invalidated the image's at its own entry.
+    ".balign 4",
+    ".global columen_secondary_start",
+    "columen_secondary_start:",
+    "msr daifset, #0xf",
+    "mov x19, x0",
+    "mrs x20, CurrentEL",
+    "cmp x20, #8",
+    "b.ne 16f",
+    "columen_imm x1, {sctlr_el2}",
+    "msr sctlr_el2, x1",
+    "isb",
+    "adrp x23, 17f",
+    "add x23, x23, :lo12:17f",
+    "b columen_el2_step",
+    "16:",
+    "columen_imm x1, {sctlr_el1}",
+    "msr sctlr_el1, x1",
+    "isb",
+    // At EL1, the MMU off: the kernel's tables in TTBR1, the boot's
+    // identity map of the image's 2 MiB in TTBR0 for the instructions
+    // up to the jump, as at the boot core's entry; then its stacks by
+    // its state page, its vectors, and the image's
+    // `columen_aarch64_secondary(state, entered)`.
+    ".balign 4",
+    "17:",
+    "ldr x21, [x19, #{state_self}]",
+    "ldr x22, [x19, #{state_root}]",
+    "columen_imm x1, {mair}",
+    "msr mair_el1, x1",
+    "mrs x2, id_aa64mmfr0_el1",
+    "and x2, x2, #0xf",
+    "mov x3, #6",
+    "cmp x2, x3",
+    "csel x2, x2, x3, ls",
+    "columen_imm x1, {tcr}",
+    "orr x1, x1, x2, lsl #32",
+    // TCR_EL1.AS where the ASIDs have sixteen bits (ASIDBits 0b0010):
+    // without it the top eight are ignored and two spaces alias.
+    "mrs x2, id_aa64mmfr0_el1",
+    "ubfx x2, x2, #4, #4",
+    "cmp x2, #2",
+    "cset x3, eq",
+    "orr x1, x1, x3, lsl #36",
+    "msr tcr_el1, x1",
+    "adrp x10, __columen_boot",
+    "add x10, x10, :lo12:__columen_boot",
+    "msr ttbr0_el1, x10",
+    "msr ttbr1_el1, x22",
+    "isb",
+    "tlbi vmalle1",
+    "dsb nsh",
+    "ic iallu",
+    "dsb nsh",
+    "isb",
+    "columen_imm x1, {sctlr_boot}",
+    "msr sctlr_el1, x1",
+    "isb",
+    "sub x1, x21, #{call_below}",
+    "mov sp, x1",
+    "msr tpidr_el1, x21",
+    "columen_addr x1, columen_vectors",
+    "msr vbar_el1, x1",
+    "isb",
+    "mov x0, x21",
+    "mov x1, x20",
+    "columen_addr x4, columen_aarch64_secondary",
+    "blr x4",
+    "18:",
+    "wfi",
+    "b 18b",
     // `Core::load_kernel_root`: run at its physical address, through
     // the boot's identity map. x0 the kernel's top table, x1 a page of
     // zeros. No memory, no stack.
@@ -370,7 +478,8 @@ global_asm!(
     // At EL1 the fault is told of on a stack of its own (A64-12), unless
     // it is that stack's: a fault while one is told of stops here.
     ".ifc \\level, el1",
-    "columen_addr x6, __columen_fault_stack_top",
+    // The fault stack's top is the core's state page.
+    "mrs x6, tpidr_el1",
     "sub x7, x6, x5",
     "cmp x7, #{fault_stack}",
     "b.lo 6f",
@@ -404,8 +513,17 @@ global_asm!(
     ".balign 128",
     "sub sp, sp, #{frame}",
     "stp x0, x1, [sp, #0]",
+    "mov x1, xzr",
     "b columen_from_el0",
-    ".irp kind, 9,10,11,12,13,14,15",
+    // 9: an interrupt from EL0 in AArch64: saved whole as a trap is,
+    // and handed to the same `columen_aarch64_trap` with a syndrome no
+    // exception has (`ESR_EL1`'s top bits are RES0): `INTERRUPTED`.
+    ".balign 128",
+    "sub sp, sp, #{frame}",
+    "stp x0, x1, [sp, #0]",
+    "mov x1, #1",
+    "b columen_from_el0",
+    ".irp kind, 10,11,12,13,14,15",
     "columen_vector el1, \\kind",
     ".endr",
     ".balign 2048",
@@ -476,8 +594,14 @@ global_asm!(
     "mov x\\n, xzr",
     ".endr",
     "mov x0, sp",
+    "cbnz x1, 1f",
     "mrs x1, esr_el1",
     "mrs x2, far_el1",
+    "b 2f",
+    "1:",
+    "movn x1, #0",
+    "mov x2, xzr",
+    "2:",
     "bl columen_aarch64_trap",
     // Back to EL0 with what the frame at `sp` holds, which only
     // `Frame::set` writes, from a `Clean`.
@@ -542,6 +666,9 @@ global_asm!(
     frame = const core::mem::size_of::<crate::Frame>(),
     irq_frame = const 192,
     fault_stack = const 0x3000,
+    state_self = const crate::STATE_SELF,
+    state_root = const crate::STATE_ROOT,
+    call_below = const crate::CALL_BELOW,
     x30_at = const 30 * 8,
     stack_at = const columen_abi::aarch64::STACK_WORD * 8,
     instruction_at = const columen_abi::aarch64::INSTRUCTION_WORD * 8,

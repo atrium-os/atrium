@@ -18,8 +18,8 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")
 VAAHANA=${1:-${VAAHANA:-vaahana}}
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+WORK=${COLUMEN_SMOKE_WORK:-$(mktemp -d)}
+[ -n "${COLUMEN_SMOKE_WORK:-}" ] || trap 'rm -rf "$WORK"' EXIT
 TARGET=${COLUMEN_TARGET_DIR:-$WORK/target}
 
 cd "$WORK"
@@ -28,6 +28,13 @@ RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET" \
     --manifest-path "$ROOT/columen/image/Cargo.toml" \
     -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test
 ELF="$TARGET/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64"
+# The first program, which the loader carries (`--initrd`) and the
+# kernel proper builds the first cell from.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-root-aarch64 --target aarch64-unknown-none-softfloat --features test
+cp "$TARGET/aarch64-unknown-none-softfloat/release/columen-root-aarch64" "$WORK/root.elf"
 OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-objcopy 2>/dev/null | head -1)
 [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
 "$OBJCOPY" -O binary "$ELF" "$WORK/columen.img"
@@ -92,6 +99,201 @@ if [ -n "$(fold EL1)" ] && [ "$(fold EL1)" != "$(fold EL1-again)" ]; then
     echo "  ok two boots, two seeds ($(fold EL1), $(fold EL1-again))"
 else
     echo "  FAIL two boots gave one seed: '$(fold EL1)' and '$(fold EL1-again)'"
+    failed=1
+fi
+
+# The first program, from the loader's file: built into the first cell
+# and run by the kernel proper's own calls (first.rs, call.rs), its
+# lines said through the test image's call, until it stops itself. On
+# one core, on four (the others started by PSCI, each sent the serve
+# interrupt once), and on two entered at EL2.
+for cores in 1 4 2-el2; do
+    case "$cores" in
+    1) flags="--smp 1"; others="no other core to run a second thread on" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each" ;;
+    esac
+    status=0
+    # shellcheck disable=SC2086
+    "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G $flags --kernel "$WORK/columen.img" \
+        --initrd "$WORK/root.elf" >"$WORK/first-$cores.log" 2>&1 || status=$?
+    missing=""
+    old_ifs=$IFS
+    IFS='|'
+    for line in "the loader left the first program's file at" "the kernel proper booted on arm64" "first cell built:" \
+        "the first program to EL0 at" "EL0: the first program runs on arm64" "EL0: it was told of its trap page, thread and more" \
+        "EL0: a yield came back with nothing wrong" "no thread runs on the core: it waits for its timer" \
+        "the core waited, and a thread is ready again" "EL0: a wait of 10 ms timed out, as it was to" \
+        "no thread runs on any core, and nothing is to wake one" "the timer is off and no interrupt is pending" \
+        "first program done" "guest stopped: TestExit(0)" $others; do
+        grep -q "$line" "$WORK/first-$cores.log" || missing="$missing [$line]"
+    done
+    IFS=$old_ifs
+    if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/first-$cores.log"; then
+        echo "  ok the first program ran in the first cell, by the kernel's calls ($flags)"
+        if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/first-$cores.log"; fi
+    else
+        cat "$WORK/first-$cores.log"
+        echo "  FAIL the first program, $flags (status $status, missing$missing)"
+        failed=1
+    fi
+done
+# The second thread's unmap, with what the table writer forgets
+# planted wrong: nothing (no-forget), the number after the space's
+# (wrong-number), a cut table or block by one page (table-by-page). Each
+# must be caught where the machine can show it. On the unmapping core
+# alone (local-forget), or with a last barrier that waits for it alone
+# (nsh), the boot's check of the instructions must stop: under HVF the
+# host broadcasts every TLBI, so no window can see those (review of
+# 817188c87). And every space as the shared number 0 (all-shared), which
+# must hold, and with the wrong number, which must not.
+# local-forget,tell-check and nsh,tell-check: the same plants with the
+# boot's check told to say and go on, so the windows run against them;
+# HVF hides both from the windows, so they are said, not judged.
+for plant in no-forget local-forget nsh local-forget,tell-check nsh,tell-check wrong-number table-by-page all-shared all-shared,wrong-number; do
+    name=$(echo "$plant" | tr , _)
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$name" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$plant"
+    "$OBJCOPY" -O binary "$TARGET/$name/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$name.img"
+    for cores in 2 4; do
+        status=0
+        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/$name.img" \
+            --initrd "$WORK/root.elf" >"$WORK/$name-$cores.log" 2>&1 || status=$?
+        failures=$(sed -n 's/.*EL0: the unmap windows that failed: \([-0-9]*\).*/\1/p' "$WORK/$name-$cores.log" | head -1)
+        # Each window shows it can fail but the one on an idle core (3):
+        # below the guest (Hypervisor.framework, or the host moving the
+        # vCPU while it waits) its translations are cleared, which hides
+        # it (§6). Window 0 was once seen to pass under no-forget, of
+        # fourteen boots.
+        case "$plant" in
+            # Windows 2, 4 and 5 run eight rounds each, as once each
+            # held in some boots (§6); window 0 was once seen to pass,
+            # and is told, not required.
+            no-forget) echo "$failures" | grep -qE '^[0-]12-45$' && caught=1 || caught= ;;
+            local-forget | nsh)
+                if grep -q "STOP: what an unmap forgets: " "$WORK/$name-$cores.log" && grep -q "guest stopped: TestExit(1)" "$WORK/$name-$cores.log"; then
+                    echo "  ok the plant $plant on $cores cores stops the boot: $(sed -n 's/.*STOP: what an unmap forgets: \(.*\)/\1/p' "$WORK/$name-$cores.log" | head -1 | tr -d '\r')"
+                else
+                    grep "STOP\|guest stopped" "$WORK/$name-$cores.log" | tail -3
+                    echo "  FAIL the plant $plant on $cores cores did not stop the boot (status $status)"
+                    failed=1
+                fi
+                continue
+                ;;
+            local-forget,tell-check | nsh,tell-check)
+                if ! grep -q "the boot's check would stop the boot: [a-z]" "$WORK/$name-$cores.log" \
+                    || { [ -z "$failures" ] && ! grep -q "core, and with its table taken" "$WORK/$name-$cores.log"; }; then
+                    grep "EL0: \|STOP" "$WORK/$name-$cores.log" | tail -4
+                    echo "  FAIL the plant $plant on $cores cores: the check did not say and go on to the windows (status $status)"
+                    failed=1
+                elif [ -n "$failures" ]; then
+                    echo "  ok the plant $plant on $cores cores is caught by the windows after all: $failures"
+                else
+                    echo "  note the plant $plant on $cores cores: the boot's check says it and goes on; the windows do not see it under HVF, as expected"
+                fi
+                continue
+                ;;
+            table-by-page)
+                # The boot's check must say it would stop, and the boot
+                # goes on for the windows. They cannot see it under HVF
+                # (§6): the host broadcasts a core's own TLBI, and a cut
+                # table's mappings are each forgotten by page as they
+                # go, so only a walk cached through the freed table
+                # would show it, which window 5 (the table's memory used
+                # again) is for, on a host that keeps one. Said, not
+                # judged; a failure would be news, and is told.
+                if ! grep -q "the plant table-by-page would stop the boot: [a-z]" "$WORK/$name-$cores.log"; then
+                    echo "  FAIL the boot's check did not see the plant table-by-page on $cores cores"
+                    failed=1
+                elif [ -n "$failures" ]; then
+                    echo "  ok the plant $plant on $cores cores is caught after all: the unmap windows that failed: $failures"
+                else
+                    echo "  note the plant $plant on $cores cores: the boot's check sees it; the windows do not under HVF, as expected (status $status)"
+                fi
+                continue
+                ;;
+            all-shared)
+                if [ -z "$failures" ] && [ "$status" = 0 ] && grep -q "each heard" "$WORK/$name-$cores.log"; then
+                    echo "  ok every space as the shared number on $cores cores: each window heard"
+                else
+                    grep "EL0: \|STOP" "$WORK/$name-$cores.log" | tail -6
+                    echo "  FAIL every space as the shared number on $cores cores (status $status)"
+                    failed=1
+                fi
+                continue
+                ;;
+            *) [ -n "$failures" ] && caught=1 || caught= ;;
+        esac
+        if [ -n "$caught" ]; then
+            echo "  ok the plant $plant on $cores cores is caught: the unmap windows that failed: $failures"
+        else
+            grep "EL0: \|STOP" "$WORK/$name-$cores.log" | tail -6
+            echo "  FAIL the plant $plant on $cores cores was not caught (status $status)"
+            failed=1
+        fi
+    done
+done
+# The ASIDs as the entry left them: with sixteen bits TCR_EL1.AS must
+# be set, and a plant that reads it clear must stop the boot.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/narrow-asid" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,narrow-asid
+"$OBJCOPY" -O binary "$TARGET/narrow-asid/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/narrow-asid.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 2 --kernel "$WORK/narrow-asid.img" \
+    --initrd "$WORK/root.elf" >"$WORK/narrow-asid.log" 2>&1 || status=$?
+if grep -q "ASIDs of 16 bits, TCR_EL1.AS set" "$WORK/first-4.log"; then
+    if grep -q "STOP: the ASIDs: TCR_EL1.AS is not what ASIDBits says" "$WORK/narrow-asid.log" && grep -q "guest stopped: TestExit(1)" "$WORK/narrow-asid.log"; then
+        echo "  ok ASIDs of 16 bits with TCR_EL1.AS set, and the plant that reads it clear stops the boot"
+    else
+        tail -5 "$WORK/narrow-asid.log"
+        echo "  FAIL the plant narrow-asid did not stop the boot (status $status)"
+        failed=1
+    fi
+elif grep -q "ASIDs of 8 bits, TCR_EL1.AS clear" "$WORK/first-4.log"; then
+    echo "  ok ASIDs of 8 bits, TCR_EL1.AS clear (the narrow-asid plant needs sixteen and was not judged)"
+else
+    echo "  FAIL the boot did not say its ASIDs"
+    failed=1
+fi
+# A space that shares ASID 0 is loaded with the empty root in while
+# the number is forgotten; a plant that forgets first must stop the boot.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/forget-first" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,forget-first
+"$OBJCOPY" -O binary "$TARGET/forget-first/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/forget-first.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 2 --kernel "$WORK/forget-first.img" \
+    --initrd "$WORK/root.elf" >"$WORK/forget-first.log" 2>&1 || status=$?
+if grep -q "STOP: the ASIDs: a shared number is forgotten with another root in" "$WORK/forget-first.log" && grep -q "guest stopped: TestExit(1)" "$WORK/forget-first.log"; then
+    echo "  ok the plant forget-first, a shared ASID forgotten with the old root in, stops the boot"
+else
+    tail -5 "$WORK/forget-first.log"
+    echo "  FAIL the plant forget-first did not stop the boot (status $status)"
+    failed=1
+fi
+# A core whose counter is out of step with the boot core's stops the
+# boot, named, before the kernel has it (C-T-14): the `skew` image's
+# third core reads its counter a hundredth of a second ahead.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/skew" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,skew
+"$OBJCOPY" -O binary "$TARGET/skew/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/skew.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 4 --kernel "$WORK/skew.img" \
+    --initrd "$WORK/root.elf" >"$WORK/skew.log" 2>&1 || status=$?
+if grep -q "core 1 started by PSCI: its counter in step" "$WORK/skew.log" \
+    && grep -q "STOP: core 2 (0x2): its counter is not in step with the boot core's" "$WORK/skew.log" \
+    && ! grep -q "core 3 started" "$WORK/skew.log" && grep -q "guest stopped: TestExit(1)" "$WORK/skew.log"; then
+    echo "  ok a core out of step stops the boot: $(sed -n 's/.*\(core 2 (0x2): .*\)/\1/p' "$WORK/skew.log")"
+else
+    tail -20 "$WORK/skew.log"
+    echo "  FAIL a core out of step (status $status)"
     failed=1
 fi
 # A stack run over on purpose stops loudly, on the fault stack, and

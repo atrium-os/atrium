@@ -809,7 +809,10 @@ pub(crate) mod core_block {
     /// A mapping's words 2 to 5: the address space or DMA domain with
     /// the frame's size as a power of two, that object's birth stamp,
     /// the address, and for a frame of device memory where in its
-    /// untyped object it is (the capability's word).
+    /// untyped object it is (the capability's word). A table's words 2
+    /// to 4, if a walk still reached it: the space, how many addresses
+    /// went through it as a power of two (48 for a top table), the
+    /// space's birth stamp and the first of them; else nought.
     pub(crate) const IN_SPACE: u64 = 2;
     pub(crate) const SIZE_BITS: Field = Field::new(52, 6);
     pub(crate) const IN_SPACE_BORN: u64 = 3;
@@ -863,6 +866,8 @@ pub(crate) mod space {
     /// that frame's birth stamp.
     pub(crate) const FRAME: u64 = 1;
     pub(crate) const FRAME_BORN: u64 = 2;
+    /// Word 3: the space's number (`numbers.rs`).
+    pub(crate) const NUMBER: u64 = 3;
     const _: () = assert!(PAGE.end() == crate::pte::LEVELS_BITS && OFFSET.end() <= 64);
 }
 

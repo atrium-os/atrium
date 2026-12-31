@@ -11,7 +11,7 @@
 //! waits for every core, then `ISB`. Code is cleaned to the point of
 //! unification and the instruction caches forget it.
 
-use columen_core::Order;
+use columen_core::{Order, Whose};
 
 /// One way an [`Order`] is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,28 +38,217 @@ pub enum Plan {
     },
 }
 
-/// Which translations are forgotten.
+/// Which translations are forgotten, on every core, of one address
+/// space's number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forget {
-    /// One page's, in every address space: `TLBI VAAE1IS` with this
-    /// operand (the address's bits 55 to 12).
+    /// One page's: `TLBI VAE1IS` with this operand (the number in bits
+    /// 63:48, the address's bits 55 to 12 below), every level of its
+    /// walk (never `VALE1IS`).
     Page(u64),
-    /// Every one: `TLBI VMALLE1IS`.
+    /// The number's whole: `TLBI ASIDE1IS` with this operand.
+    Number(u64),
+}
+
+/// One instruction of a [`Forget`], in the order it is run: each is
+/// run by the architecture crate as one instruction of its own
+/// (`Direct::order`), so that what is checked here is what is run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// `DSB` over a domain, of the stores alone (`ST`) or of everything.
+    Dsb(Domain, Kind),
+    /// `TLBI` of this form with this operand.
+    Tlbi(Tlbi, u64),
+    /// `ISB`.
+    Isb,
+}
+
+/// Which cores a barrier waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Domain {
+    /// Every core's (`ISH`).
+    Inner,
+    /// This core's (`NSH`).
+    Local,
+}
+
+/// What a barrier waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Stores (`ST`).
+    Stores,
+    /// Everything before it, `TLBI`s included.
     All,
 }
 
-/// How `what` is kept on arm64. Entries made nought for one known page
-/// forget that page; for any wider or unknown range, everything (a
-/// range by pages could be any size, and one broadcast is the bound).
+/// The forms of `TLBI` a forgetting can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tlbi {
+    /// `VAE1IS`: one page of one number, every level, every core.
+    Vae1is,
+    /// `ASIDE1IS`: one number's whole, every core.
+    Aside1is,
+    /// `VAE1`: this core's alone (a plant's).
+    Vae1,
+    /// `ASIDE1`: this core's alone (a plant's).
+    Aside1,
+}
+
+/// What a [`Forget`] is run as.
+pub type Steps = [Step; 4];
+
+/// The instructions of `what`: `DSB ISHST` so that every walker sees
+/// the noughts, the broadcast `TLBI`, `DSB ISH`, which waits until every
+/// core has forgotten, and `ISB` (review of 817188c87: under HVF the
+/// host broadcasts every `TLBI`, so the broadcast is checked here, and
+/// at boot by [`wrong`], and not by what a test program sees).
+///
+/// A test image's plants: each core's alone (`plant-local-forget`), or
+/// the last barrier this core's alone (`plant-nsh`), which the boot
+/// check must stop.
 #[must_use]
-pub const fn plan(what: Order) -> Plan {
+pub const fn steps(what: Forget) -> Steps {
+    let local = cfg!(feature = "plant-local-forget");
+    let (form, operand) = match (what, local) {
+        (Forget::Page(o), false) => (Tlbi::Vae1is, o),
+        (Forget::Number(o), false) => (Tlbi::Aside1is, o),
+        (Forget::Page(o), true) => (Tlbi::Vae1, o),
+        (Forget::Number(o), true) => (Tlbi::Aside1, o),
+    };
+    let (first, last) = if local {
+        (Domain::Local, Domain::Local)
+    } else if cfg!(feature = "plant-nsh") {
+        (Domain::Inner, Domain::Local)
+    } else {
+        (Domain::Inner, Domain::Inner)
+    };
+    [
+        Step::Dsb(first, Kind::Stores),
+        Step::Tlbi(form, operand),
+        Step::Dsb(last, Kind::All),
+        Step::Isb,
+    ]
+}
+
+/// What is wrong with `steps` as the forgetting of `what`, if anything:
+/// the noughts not seen by every walker first, a `TLBI` that is not
+/// broadcast or not of `what`'s form and operand, a last barrier that
+/// does not wait for every core, or no `ISB` after it.
+#[must_use]
+pub fn wrong_steps(what: Forget, steps: &Steps) -> Option<&'static str> {
+    let want = match what {
+        Forget::Page(o) => Step::Tlbi(Tlbi::Vae1is, o),
+        Forget::Number(o) => Step::Tlbi(Tlbi::Aside1is, o),
+    };
+    let [first, tlbi, last, isb] = *steps;
+    if matches!(tlbi, Step::Tlbi(Tlbi::Vae1 | Tlbi::Aside1, _)) {
+        Some("a TLBI that is this core's alone")
+    } else if tlbi != want {
+        Some("not the TLBI of the order")
+    } else if first != Step::Dsb(Domain::Inner, Kind::Stores) {
+        Some("the noughts not seen by every walker before the TLBI")
+    } else if matches!(last, Step::Dsb(Domain::Local, _)) {
+        Some("a last barrier that waits for this core alone")
+    } else if last != Step::Dsb(Domain::Inner, Kind::All) {
+        Some("no DSB ISH after the TLBI")
+    } else if isb != Step::Isb {
+        Some("no ISB after the DSB")
+    } else {
+        None
+    }
+}
+
+/// What is wrong with the plan of an order that cleared entries of
+/// `space`'s tables over `range` (none: a cut table), if anything: one
+/// page alone is forgotten by its page; anything more, by the whole
+/// number, as one `VAE1IS` clears only the walk of its own address.
+#[must_use]
+pub fn wrong_plan(range: Option<(u64, u8)>, space: u8, plan: Plan) -> Option<&'static str> {
+    let tag = u64::from(crate::aarch64::asid::forgotten(space)) << 48;
+    match (range, plan) {
+        (Some((address, 12)), Plan::Forget(Forget::Page(o)))
+            if o == tag | (address >> 12) & OPERAND =>
+        {
+            None
+        }
+        (Some((_, 12)), _) => Some("one page not forgotten by its page and number"),
+        (_, Plan::Forget(Forget::Number(o))) if o == tag => None,
+        (None, _) => Some("a cut table not forgotten by its whole number"),
+        (Some(_), _) => Some("more than a page not forgotten by its whole number"),
+    }
+}
+
+/// The boot check (review of 817188c87): the plans of a page, a block
+/// and a cut table of a program's space, and the instructions each is
+/// run as, as the kernel will run them. `Err` says what is wrong.
+///
+/// # Errors
+/// The first thing wrong.
+pub fn wrong() -> Result<(), &'static str> {
+    let at = columen_core::Phys::new(0x4000_0000).ok_or("no address")?;
+    for range in [Some((0x8000_3000, 12)), Some((0x8000_0000, 21)), None] {
+        let p = plan(Order::Cleared {
+            at,
+            count: 1,
+            range,
+            whose: Whose::Space(1),
+        });
+        if let Some(why) = wrong_plan(range, 1, p) {
+            return Err(why);
+        }
+        let Plan::Forget(f) = p else {
+            return Err("nothing forgotten");
+        };
+        if let Some(why) = wrong_steps(f, &steps(f)) {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+/// How `what` is kept on arm64. Entries made nought of a program's
+/// space forget, on every core, what that space's number held: one
+/// known page by its address; a cut table (no range), or anything wider
+/// than a page, by the whole number, since one `VAE1IS` clears the walk
+/// of its own address alone, and what the walk caches hold for the rest
+/// of a table's range would stay (review, 2026-12-31). Entries that
+/// nobody's tables lead to any more, or a device's, which no processor
+/// translates by, need only be seen (`DSB ISHST`). The kernel's own
+/// tables are never cleared by this order.
+///
+/// A test image's plants: the number after the space's
+/// (`plant-wrong-number`), or a wide range forgotten by its first page
+/// alone (`plant-table-by-page`), which the second thread's windows
+/// must see.
+#[must_use]
+pub fn plan(what: Order) -> Plan {
     match what {
         Order::BeforeEntries => Plan::Stores,
         Order::Stored { .. } => Plan::Entries,
-        Order::Cleared { range, .. } => match range {
-            Some((address, 12)) => Plan::Forget(Forget::Page((address >> 12) & OPERAND)),
-            _ => Plan::Forget(Forget::All),
-        },
+        Order::Cleared {
+            whose: Whose::Nobody | Whose::Device,
+            ..
+        } => Plan::Stores,
+        Order::Cleared {
+            range,
+            whose: Whose::Space(number),
+            ..
+        } => {
+            let number = crate::aarch64::asid::forgotten(number);
+            let tag = u64::from(number) << 48;
+            match range {
+                Some((address, 12)) => Plan::Forget(Forget::Page(tag | (address >> 12) & OPERAND)),
+                // The range's last page, so as never to be its first.
+                Some((address, bits)) if cfg!(feature = "plant-table-by-page") => {
+                    let last = address
+                        .wrapping_add(1u64.checked_shl(u32::from(bits)).unwrap_or(0))
+                        .wrapping_sub(0x1000);
+                    Plan::Forget(Forget::Page(tag | (last >> 12) & OPERAND))
+                }
+                None if cfg!(feature = "plant-table-by-page") => Plan::Forget(Forget::Page(tag)),
+                _ => Plan::Forget(Forget::Number(tag)),
+            }
+        }
         Order::InTurn => Plan::InTurn,
         Order::Code { at, bytes } => Plan::Code {
             at: at.raw(),
@@ -176,26 +365,151 @@ mod tests {
     }
 
     #[test]
-    fn one_page_is_forgotten_alone_and_anything_more_as_all() {
+    fn every_forgetting_is_broadcast_and_waited_for() {
+        let page = Forget::Page(0x0001_0000_0008_0003);
+        let whole = Forget::Number(0x0001_0000_0000_0000);
+        assert_eq!(
+            steps(page),
+            [
+                Step::Dsb(Domain::Inner, Kind::Stores),
+                Step::Tlbi(Tlbi::Vae1is, 0x0001_0000_0008_0003),
+                Step::Dsb(Domain::Inner, Kind::All),
+                Step::Isb
+            ]
+        );
+        assert_eq!(
+            steps(whole)[1],
+            Step::Tlbi(Tlbi::Aside1is, 0x0001_0000_0000_0000)
+        );
+        for f in [page, whole] {
+            assert_eq!(wrong_steps(f, &steps(f)), None);
+        }
+        assert_eq!(wrong(), Ok(()));
+        // Every plan of a space's entries is a broadcast form.
         let at = Phys::new(0x4010_0000).unwrap();
-        let cleared = |range| Order::Cleared {
+        for space in [0u8, 1, 255] {
+            for range in [
+                Some((0x8000_3000, 12)),
+                Some((0x8000_0000, 21)),
+                Some((0, 30)),
+                None,
+            ] {
+                let p = plan(Order::Cleared {
+                    at,
+                    count: 1,
+                    range,
+                    whose: Whose::Space(space),
+                });
+                assert_eq!(wrong_plan(range, space, p), None);
+                assert!(matches!(p, Plan::Forget(_)));
+                if let Plan::Forget(f) = p {
+                    assert!(matches!(
+                        steps(f)[1],
+                        Step::Tlbi(Tlbi::Vae1is | Tlbi::Aside1is, _)
+                    ));
+                    if range.is_none_or(|(_, bits)| bits > 12) {
+                        assert!(matches!(f, Forget::Number(_)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_checks_refuse_each_plant() {
+        let page = Forget::Page(0x0001_0000_0008_0003);
+        let good = steps(page);
+        // A local form.
+        let mut local = good;
+        local[1] = Step::Tlbi(Tlbi::Vae1, 0x0001_0000_0008_0003);
+        assert_eq!(
+            wrong_steps(page, &local),
+            Some("a TLBI that is this core's alone")
+        );
+        let mut local = good;
+        local[1] = Step::Tlbi(Tlbi::Aside1, 0x0001_0000_0000_0000);
+        assert!(wrong_steps(Forget::Number(0x0001_0000_0000_0000), &local).is_some());
+        // DSB NSH in place of ISH.
+        let mut nsh = good;
+        nsh[2] = Step::Dsb(Domain::Local, Kind::All);
+        assert_eq!(
+            wrong_steps(page, &nsh),
+            Some("a last barrier that waits for this core alone")
+        );
+        // No ISB, a store barrier last, the first barrier local, the
+        // wrong operand or form.
+        let mut no_isb = good;
+        no_isb[3] = Step::Dsb(Domain::Inner, Kind::All);
+        assert!(wrong_steps(page, &no_isb).is_some());
+        let mut stores = good;
+        stores[2] = Step::Dsb(Domain::Inner, Kind::Stores);
+        assert!(wrong_steps(page, &stores).is_some());
+        let mut first = good;
+        first[0] = Step::Dsb(Domain::Local, Kind::Stores);
+        assert!(wrong_steps(page, &first).is_some());
+        assert!(wrong_steps(Forget::Page(0x0002_0000_0008_0003), &good).is_some());
+        assert!(wrong_steps(Forget::Number(0x0001_0000_0000_0000), &good).is_some());
+        // VAE1IS on a cut table, or on a block; a page by the number's
+        // whole (never wrong for memory, but not the plan), or of the
+        // wrong number.
+        let by_page = Plan::Forget(page);
+        assert_eq!(
+            wrong_plan(None, 1, by_page),
+            Some("a cut table not forgotten by its whole number")
+        );
+        assert!(wrong_plan(Some((0x8000_0000, 21)), 1, by_page).is_some());
+        assert!(wrong_plan(
+            Some((0x8000_3000, 12)),
+            1,
+            Plan::Forget(Forget::Number(1 << 48))
+        )
+        .is_some());
+        assert!(wrong_plan(Some((0x8000_3000, 12)), 2, by_page).is_some());
+        assert!(wrong_plan(None, 1, Plan::Stores).is_some());
+    }
+
+    #[test]
+    fn one_page_is_forgotten_alone_and_anything_more_as_the_number() {
+        let at = Phys::new(0x4010_0000).unwrap();
+        let cleared = |range, whose| Order::Cleared {
             at,
             count: 1,
             range,
+            whose,
         };
+        let one = Whose::Space(1);
         assert_eq!(
-            plan(cleared(Some((0x8000_3000, 12)))),
+            plan(cleared(Some((0x8000_3000, 12)), one)),
+            Plan::Forget(Forget::Page(0x0001_0000_0008_0003))
+        );
+        // Bits 55 to 12 of the address, no more.
+        assert_eq!(
+            plan(cleared(Some((0xffff_8000_0000_1000, 12)), one)),
+            Plan::Forget(Forget::Page(0x0001_0ff8_0000_0001))
+        );
+        // A block, or a cut table: the whole number, never one page.
+        assert_eq!(
+            plan(cleared(Some((0x8000_0000, 21)), one)),
+            Plan::Forget(Forget::Number(0x0001_0000_0000_0000))
+        );
+        assert_eq!(
+            plan(cleared(None, one)),
+            Plan::Forget(Forget::Number(0x0001_0000_0000_0000))
+        );
+        // The shared number too.
+        assert_eq!(
+            plan(cleared(Some((0x8000_3000, 12)), Whose::Space(0))),
             Plan::Forget(Forget::Page(0x8_0003))
         );
-        // A kernel address in the upper half: bits 55 to 12, no more.
         assert_eq!(
-            plan(cleared(Some((0xffff_8000_0000_1000, 12)))),
-            Plan::Forget(Forget::Page(0xff8_0000_0001))
+            plan(cleared(None, Whose::Space(0))),
+            Plan::Forget(Forget::Number(0))
         );
+        // Nobody's, and a device's: only seen.
+        assert_eq!(plan(cleared(None, Whose::Nobody)), Plan::Stores);
         assert_eq!(
-            plan(cleared(Some((0x8000_0000, 21)))),
-            Plan::Forget(Forget::All)
+            plan(cleared(Some((0x8000_3000, 12)), Whose::Device)),
+            Plan::Stores
         );
-        assert_eq!(plan(cleared(None)), Plan::Forget(Forget::All));
     }
 }

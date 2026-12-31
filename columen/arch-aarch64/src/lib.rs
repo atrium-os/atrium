@@ -15,11 +15,12 @@
 #![no_std]
 #![cfg(target_arch = "aarch64")]
 
+use columen_hal::aarch64::asid::{self, Step};
 use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
 use columen_hal::aarch64::gic;
-use columen_hal::aarch64::order::{self, Forget, Plan};
+use columen_hal::aarch64::order::{self, Domain, Kind, Plan, Tlbi};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
 use columen_hal::aarch64::tables::{KernelRoot, Mair, Memory, Root, Tcr};
 use columen_hal::ram::{Order, Words};
@@ -27,6 +28,12 @@ use core::arch::asm;
 
 #[cfg(feature = "entry")]
 pub mod start;
+
+/// The syndrome `columen_aarch64_trap` is given for an interrupt taken
+/// from EL0, in place of `ESR_EL1`, whose top byte no exception sets.
+pub const INTERRUPTED: u64 = u64::MAX;
+// The vector writes it as `MOVN x1, #0`.
+const _: () = assert!(INTERRUPTED == !0);
 
 /// One processor core, in the kernel's hands, at EL1.
 #[derive(Debug)]
@@ -48,9 +55,8 @@ pub enum Sys {
     CntvCtl,
     /// `CNTV_TVAL_EL0`: the virtual timer's count down.
     CntvTval,
-    /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
-    /// cannot read.
-    Tpidr,
+    /// `CNTV_CVAL_EL0`: the count the virtual timer fires at.
+    CntvCval,
     /// `TPIDRRO_EL0`: EL0 reads it and cannot write it. Not one of a
     /// thread's words, so written 0 at boot: its reset value is
     /// unknown (review of 23e455d41).
@@ -87,7 +93,41 @@ pub enum Id {
     /// `TTBR0_EL1`: the program's tables, as `Core::load_root` loaded
     /// them.
     Ttbr0,
+    /// `TTBR1_EL1`: the kernel's tables.
+    Ttbr1,
+    /// `TCR_EL1`, as the entry wrote it.
+    Tcr,
+    /// `TPIDR_EL1`: where this core's state page is, at its link
+    /// address ([`STATE_SELF`]). Written only by the entry
+    /// (`start`), as the vectors and [`Core::to_el0`] find the core's
+    /// stacks by it.
+    Own,
 }
+
+/// Where this core's state page is ([`Id::Own`]), without a [`Core`]:
+/// for what reads the core's own words.
+#[must_use]
+pub fn own() -> u64 {
+    let value: u64;
+    // SAFETY: reading a system register at EL1 changes nothing.
+    unsafe { asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack)) };
+    value
+}
+
+/// A core's stacks and state page lie together, in this order: a guard
+/// page, the call stack, a guard page, the fault stack of
+/// [`FAULT_STACK`] bytes, then the state page, at `TPIDR_EL1`. Its call
+/// stack's top is this far below the state page.
+pub const CALL_BELOW: u64 = 0x3000;
+/// The fault stack's bytes, below the state page.
+pub const FAULT_STACK: u64 = 0x2000;
+/// Where in a core's state page the entry of a core started by PSCI
+/// finds the page's own link address ([`Id::Own`] from then on), and
+/// the kernel's top table for `TTBR1_EL1`: read with the MMU off, so
+/// written to memory first (`Core::clean`).
+pub const STATE_SELF: u64 = 0xff0;
+/// The kernel's top table, as above.
+pub const STATE_ROOT: u64 = 0xff8;
 
 impl Core {
     /// The core this code runs on.
@@ -134,9 +174,9 @@ impl Core {
             Sys::CntvTval => unsafe {
                 asm!("msr cntv_tval_el0, {}", "isb", in(reg) value, options(nostack))
             },
-            // SAFETY: a word for the kernel's own use; nothing else reads it.
-            Sys::Tpidr => unsafe {
-                asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
+            // SAFETY: the virtual timer's count; as above.
+            Sys::CntvCval => unsafe {
+                asm!("msr cntv_cval_el0, {}", "isb", in(reg) value, options(nostack))
             },
             // SAFETY: a word EL0 may read; nothing of the kernel's.
             Sys::Tpidrro => unsafe {
@@ -175,8 +215,8 @@ impl Core {
                 asm!("mrs {}, cntv_tval_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
-            Sys::Tpidr => unsafe {
-                asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
+            Sys::CntvCval => unsafe {
+                asm!("mrs {}, cntv_cval_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
             Sys::Tpidrro => unsafe {
@@ -229,8 +269,12 @@ impl Core {
             },
             // SAFETY: as above; `ISB` first, so the count is not read
             // ahead of what came before it.
+            // Not `nomem`: the read stays where it is among atomics, the
+            // lock's and the words another core wrote, which the
+            // exchange of counters and the time told under the lock
+            // depend on.
             Id::Cntvct => unsafe {
-                asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack))
+                asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack))
             },
             // SAFETY: as above.
             Id::Isar0 => unsafe {
@@ -241,6 +285,16 @@ impl Core {
             // SAFETY: as above.
             Id::Ttbr0 => unsafe {
                 asm!("mrs {}, ttbr0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Ttbr1 => unsafe {
+                asm!("mrs {}, ttbr1_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Tcr => unsafe { asm!("mrs {}, tcr_el1", out(reg) value, options(nomem, nostack)) },
+            // SAFETY: as above.
+            Id::Own => unsafe {
+                asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
             },
         }
         value
@@ -344,6 +398,60 @@ impl Core {
         self.tables_changed();
     }
 
+    /// Load `TTBR0_EL1` with a program's top table that the kernel
+    /// proper built from its objects (`Hardware::load_root`), by the
+    /// steps `columen_hal::aarch64::asid::load` decided, in their order:
+    /// for a space that shares ASID 0, the empty root, `ISB`, `TLBI
+    /// ASIDE1`, `DSB NSH`, the space's root, `ISB`. Nothing else runs
+    /// between them, and the kernel touches no program's address until
+    /// it returns to one.
+    ///
+    /// # Safety
+    /// Every root in `steps` is the physical address of a top table
+    /// that the kernel's objects hold, whose entries map only memory
+    /// the kernel gave the program, as user pages (the core's rules for
+    /// tables), or a table of zeros.
+    pub unsafe fn load_program_root(&mut self, steps: &asid::Steps) {
+        for step in steps.iter().flatten() {
+            match *step {
+                // SAFETY: the kernel runs in the upper half
+                // (`TTBR1_EL1`), so what runs goes on running; what the
+                // lower half holds is the caller's to answer for.
+                Step::Root(value) => unsafe {
+                    asm!("msr ttbr0_el1, {}", in(reg) value, options(nostack, preserves_flags))
+                },
+                // SAFETY: a barrier; nothing in memory changes.
+                Step::Isb => unsafe { asm!("isb", options(nostack, preserves_flags)) },
+                // SAFETY: forgetting this core's translations for a
+                // number only makes it walk the tables again.
+                Step::Forget(number) => unsafe {
+                    asm!(
+                        "tlbi aside1, {}",
+                        in(reg) u64::from(number) << 48,
+                        options(nostack, preserves_flags)
+                    )
+                },
+                // SAFETY: a barrier; nothing in memory changes.
+                Step::Dsb => unsafe { asm!("dsb nsh", options(nostack, preserves_flags)) },
+            }
+        }
+    }
+
+    /// A plant's [`Core::load_program_root`] that forgets nothing, even
+    /// of a shared number: `root` is `TTBR0_EL1`'s value, the table with
+    /// its number (`asid::ttbr0`). Only what is forgotten for the core
+    /// then clears its translations.
+    ///
+    /// # Safety
+    /// As for [`Core::load_program_root`], and translations of the
+    /// program's from before are still the tables' or the plant's to
+    /// answer for.
+    #[cfg(feature = "plant-no-forget")]
+    pub unsafe fn load_program_root_keeping(&mut self, root: u64) {
+        // SAFETY: as for `load_program_root`.
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) root, options(nostack)) }
+    }
+
     /// Load `TTBR1_EL1` with the kernel's top table ([`KernelRoot`]:
     /// only `tables::kernel` makes one) in place of the entry's: by the
     /// entry's `columen_replace_kernel_root`, which runs at its physical
@@ -395,8 +503,9 @@ impl Core {
         unsafe {
             asm!(
                 // x0: the words; x1 to x3 are free, never coming back.
-                "adrp x1, __columen_stack_top",
-                "add x1, x1, :lo12:__columen_stack_top",
+                // The core's call stack, by its state page.
+                "mrs x1, tpidr_el1",
+                "sub x1, x1, #{below}",
                 "sub sp, x1, #{frame}",
                 "mov x2, #{words}",
                 "2:",
@@ -406,6 +515,7 @@ impl Core {
                 "cbnz x2, 2b",
                 "b columen_back_to_el0",
                 in("x0") from,
+                below = const CALL_BELOW,
                 frame = const core::mem::size_of::<Frame>(),
                 words = const WORDS,
                 options(noreturn),
@@ -511,6 +621,77 @@ impl Core {
         // SAFETY: ends the interrupt this core took; nothing in memory
         // changes.
         unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(number), options(nostack)) }
+    }
+
+    /// Send the software interrupt `ICC_SGI1R_EL1` names
+    /// (`columen_hal::aarch64::gic::sgi`), after every write this core
+    /// made is seen by the others (`DSB ISHST`): what the interrupt
+    /// asks the other core to look at is there when it looks.
+    pub fn sgi(&mut self, value: u64) {
+        // SAFETY: a barrier, then an interrupt to another core, which
+        // the kernel there takes as any other; nothing in memory changes.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "msr icc_sgi1r_el1, {}",
+                "isb",
+                in(reg) value,
+                options(nostack, preserves_flags)
+            )
+        }
+    }
+
+    /// Forget on this core alone what `columen_hal::aarch64::asid`
+    /// decided a record's answer forgets (`TLBI VAE1` or `ASIDE1`), then
+    /// `DSB NSH` and `ISB`, before the core returns to a program. The
+    /// table writes the record answers were made visible to every
+    /// walker at the order (`DSB ISHST`).
+    pub fn forget_number(&mut self, what: asid::Forgets) {
+        match what {
+            // SAFETY: forgetting translations of this core's only makes
+            // it walk the tables again; nothing in memory changes.
+            asid::Forgets::Page(operand) => unsafe {
+                asm!(
+                    "tlbi vae1, {}",
+                    "dsb nsh",
+                    "isb",
+                    in(reg) operand,
+                    options(nostack, preserves_flags)
+                )
+            },
+            // SAFETY: as above.
+            asid::Forgets::Number(operand) => unsafe {
+                asm!(
+                    "tlbi aside1, {}",
+                    "dsb nsh",
+                    "isb",
+                    in(reg) operand,
+                    options(nostack, preserves_flags)
+                )
+            },
+        }
+    }
+
+    /// Write every cached line of `bytes` bytes at `at` (a link address
+    /// of the kernel's) back to memory (`DC CVAC`, to the point of
+    /// coherency), and wait until it is there: for what a core reads
+    /// with its MMU off.
+    pub fn clean(&mut self, at: u64, bytes: u64) {
+        let ctr: u64;
+        // SAFETY: reading the cache type changes nothing.
+        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+        let line = 4u64 << ((ctr >> 16) & 0xf);
+        let end = at.saturating_add(bytes);
+        let mut line_at = at & !line.wrapping_sub(1);
+        while line_at < end {
+            // SAFETY: a clean writes back what the cache holds of the
+            // line and changes no value; the address is mapped (the
+            // caller's), so it does not fault.
+            unsafe { asm!("dc cvac, {}", in(reg) line_at, options(nostack, preserves_flags)) };
+            line_at = line_at.saturating_add(line);
+        }
+        // SAFETY: a barrier.
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
     }
 
     /// Wait for an interrupt or an event.
@@ -822,6 +1003,50 @@ impl Direct {
     }
 }
 
+/// One step of a forgetting (`columen_hal::aarch64::order::Step`), as
+/// one instruction. Not `nomem`: each stays where it is among the
+/// stores of the tables before it and the accesses after.
+fn forget_step(step: order::Step) {
+    match step {
+        // SAFETY: a barrier; nothing in memory changes.
+        order::Step::Dsb(Domain::Inner, Kind::Stores) => unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Dsb(Domain::Inner, Kind::All) => unsafe {
+            asm!("dsb ish", options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Dsb(Domain::Local, Kind::Stores) => unsafe {
+            asm!("dsb nshst", options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Dsb(Domain::Local, Kind::All) => unsafe {
+            asm!("dsb nsh", options(nostack, preserves_flags))
+        },
+        // SAFETY: forgetting translations only makes the cores walk the
+        // tables again; nothing in memory changes.
+        order::Step::Tlbi(Tlbi::Vae1is, operand) => unsafe {
+            asm!("tlbi vae1is, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Tlbi(Tlbi::Aside1is, operand) => unsafe {
+            asm!("tlbi aside1is, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: as above, on this core alone (a plant's).
+        order::Step::Tlbi(Tlbi::Vae1, operand) => unsafe {
+            asm!("tlbi vae1, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Tlbi(Tlbi::Aside1, operand) => unsafe {
+            asm!("tlbi aside1, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: a barrier of this core's instructions; nothing in
+        // memory changes.
+        order::Step::Isb => unsafe { asm!("isb", options(nostack, preserves_flags)) },
+    }
+}
+
 impl Words for Direct {
     type Arch = columen_hal::ram::Aarch64;
 
@@ -832,28 +1057,15 @@ impl Words for Direct {
             Plan::Stores => unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) },
             // SAFETY: as above.
             Plan::Entries => unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) },
-            // SAFETY: forgetting a translation every core keeps only
-            // makes them walk the tables again; nothing in memory changes.
-            Plan::Forget(Forget::Page(operand)) => unsafe {
-                asm!(
-                    "dsb ishst",
-                    "tlbi vaae1is, {}",
-                    "dsb ish",
-                    "isb",
-                    in(reg) operand,
-                    options(nostack, preserves_flags)
-                )
-            },
-            // SAFETY: as above.
-            Plan::Forget(Forget::All) => unsafe {
-                asm!(
-                    "dsb ishst",
-                    "tlbi vmalle1is",
-                    "dsb ish",
-                    "isb",
-                    options(nostack, preserves_flags)
-                )
-            },
+            // A plant: nothing forgotten.
+            Plan::Forget(_) if cfg!(feature = "plant-no-forget") => {}
+            // Each step one instruction, as `order::steps` says and the
+            // boot checked (`order::wrong`).
+            Plan::Forget(f) => {
+                for step in order::steps(f) {
+                    forget_step(step);
+                }
+            }
             // SAFETY: a barrier; nothing in memory changes.
             Plan::InTurn => unsafe { asm!("dmb ish", options(nostack, preserves_flags)) },
             Plan::Code { at, bytes } => {

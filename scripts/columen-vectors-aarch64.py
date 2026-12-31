@@ -34,6 +34,7 @@ An allow-list of encoding classes, a list of refused registers. With
 added to what was read, and must be refused: the check's own control.
 """
 import re
+import os
 import subprocess
 import sys
 
@@ -60,6 +61,29 @@ REFUSED_SYSREGS = {
     (3, 3, 4, 4, 1): "FPSR",
 }
 
+
+
+def objdump():
+    """The objdump to read an arm64 ELF with: `OBJDUMP` if set, Xcode's
+    llvm-objdump on a Mac, else llvm-objdump on the PATH (Linux), else
+    the one in the Rust toolchain's sysroot (`llvm-tools`)."""
+    import shutil
+    if os.environ.get("OBJDUMP"):
+        return [os.environ["OBJDUMP"]]
+    if shutil.which("xcrun"):
+        return ["xcrun", "llvm-objdump"]
+    for name in ("llvm-objdump", "rust-objdump"):
+        if shutil.which(name):
+            return [name]
+    import glob
+    try:
+        root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
+        found = glob.glob(os.path.join(root, "lib", "rustlib", "*", "bin", "llvm-objdump"))
+        if found:
+            return [found[0]]
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return ["llvm-objdump"]
 
 def refused_class(word):
     """Why `word`'s encoding class is not the kernel's, or None."""
@@ -106,11 +130,11 @@ def main():
         return 2
     path = args[0]
     sections = []
-    for line in subprocess.run(["objdump", "-h", path], capture_output=True, text=True, check=True).stdout.splitlines():
+    for line in subprocess.run(objdump() + ["-h", path], capture_output=True, text=True, check=True).stdout.splitlines():
         m = SECTION.match(line)
         if m and m.group(1) not in SKIPPED:
             sections.append((m.group(1), int(m.group(3), 16), int(m.group(2), 16)))
-    out = subprocess.run(["objdump", "-d", path], capture_output=True, text=True, check=True).stdout.splitlines()
+    out = subprocess.run(objdump() + ["-d", path], capture_output=True, text=True, check=True).stdout.splitlines()
     image_start = min((base for _, base, _ in sections), default=0)
 
     words = {}  # address -> (word, shown as data, text)

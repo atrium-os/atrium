@@ -122,6 +122,8 @@ fn tree(seed: usize) -> Tree {
         smc: Some(true),
         seed: (bytes, seed),
         seed_at: (0x40, seed as u64),
+        file: None,
+        cpus: columen_hal::aarch64::fdt::Cpus::none(),
     }
 }
 
@@ -152,8 +154,8 @@ impl Hardware for Hw {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, mem: &M, _: u32, root: Option<Header>) {
-        self.root = root.map(|r| r.body(mem).unwrap().raw());
+    fn load_root<M: Mem>(&mut self, mem: &M, _: u32, root: Option<(Header, Header)>) {
+        self.root = root.map(|(_, r)| r.body(mem).unwrap().raw());
     }
     fn load_registers<M: Mem>(&mut self, mem: &M, _: u32, thread: Header) {
         let at = thread.body(mem).unwrap().raw() + THREAD_REGISTERS;
@@ -291,6 +293,7 @@ fn booted(file: &[u8]) -> (Memory, Booted<Memory>) {
             bytes: 0x1_0000,
         }],
         times: [3, 4],
+        kept: &[],
     };
     let mut log = String::new();
     let mut b = boot(&mut m, &mut log, &given).unwrap_or_else(|e| panic!("{e:?}\n{log}"));

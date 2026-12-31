@@ -1,0 +1,29 @@
+[package]
+name = "columen-image-root-aarch64"
+description = "Columen's first program for arm64, which the loader carries and the kernel builds the first cell from. Until there is a root task, it only shows that a program runs: it reads what the kernel tells it, makes a call and stops its own thread. Built to test, it says so through a call only a test image's kernel answers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-root-aarch64"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# The program of a test image: it says what it did through calls only
+# a test image's kernel answers.
+test = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }

@@ -15,7 +15,7 @@ use crate::aarch64::Platform;
 use crate::handed::Handed;
 use crate::rest::{self, Found, Notes, Refused, Seeds};
 use columen_core::Owned;
-use columen_hal::aarch64::fdt::{Ranges, Tree, SEED};
+use columen_hal::aarch64::fdt::{Ranges, Tree, CPUS, SEED};
 use columen_hal::memory::{self, Free, Region, CONVENTIONAL, WRITE_BACK};
 use core::fmt::Write;
 
@@ -40,6 +40,44 @@ pub struct Given<'a> {
     pub fenced: &'a [Owned],
     /// When the kernel was entered and when its tables were checked.
     pub times: [u64; 2],
+    /// What of memory the image keeps for itself, as base and length:
+    /// the image and the tree's own bytes. The first program's file may
+    /// lie in none of it.
+    pub kept: &'a [(u64, u64)],
+}
+
+/// What is wrong with where the tree says the first program's file is
+/// (C-SD-2, arm64's part), or nothing: it is to be some bytes that do
+/// not wrap, all in one range of `/memory`, in no reservation and in
+/// nothing the image keeps. Else the kernel would read a root task from
+/// wherever `/chosen` points, a device's registers among it.
+#[must_use]
+pub fn file_wrong(
+    (base, bytes): (u64, u64),
+    tree: &Tree,
+    kept: &[(u64, u64)],
+) -> Option<&'static str> {
+    let Some(end) = base.checked_add(bytes) else {
+        return Some("the first program's file wraps");
+    };
+    if bytes == 0 {
+        return Some("the first program's file is empty");
+    }
+    let inside = tree
+        .memory
+        .iter()
+        .any(|(from, n)| from <= base && from.checked_add(n).is_some_and(|to| end <= to));
+    if !inside {
+        return Some("the first program's file is not in one range of memory");
+    }
+    let meets = |(from, n): (u64, u64)| from < end && base < from.saturating_add(n);
+    if tree.reserved.iter().any(meets) {
+        return Some("the first program's file is in reserved memory");
+    }
+    if kept.iter().copied().any(meets) {
+        return Some("the first program's file is in the image or the tree");
+    }
+    None
 }
 
 /// Why the boot stopped, after a line that says so: the general half's
@@ -56,6 +94,107 @@ pub type Booted<W> = rest::Made<W>;
 /// No device memory for the root task yet: a constant, not a frame's
 /// worth of the boot's stack.
 const NO_DEVICES: Handed = Handed::none();
+
+/// How many processors, as the boot's line says it.
+struct Count(usize);
+
+impl core::fmt::Display for Count {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            1 => f.write_str("alone"),
+            n => write!(f, "with {} processors in all", n),
+        }
+    }
+}
+
+/// The processors the kernel has, in its numbering: those of `/cpus`
+/// that PSCI starts, and the one that boots, in the tree's order; the
+/// one that boots alone where the tree lists none. A processor the
+/// tree lists without `psci` cannot be started, so it is left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Processors {
+    mpidr: [u64; CPUS],
+    count: usize,
+    boot: u8,
+}
+
+impl Processors {
+    /// The processors of `tree`, with the one whose `MPIDR_EL1` is
+    /// `mpidr` booting.
+    ///
+    /// # Errors
+    /// Why not: the tree lists processors but not this one.
+    pub fn of(tree: &Tree, mpidr: u64) -> Result<Processors, &'static str> {
+        let own = affinity(mpidr);
+        let mut p = Processors {
+            mpidr: [0; CPUS],
+            count: 0,
+            boot: 0,
+        };
+        let listed = tree
+            .cpus
+            .iter()
+            .filter(|c| c.psci || affinity(c.mpidr) == own);
+        for (slot, cpu) in p.mpidr.iter_mut().zip(listed) {
+            if affinity(cpu.mpidr) == own {
+                p.boot = u8::try_from(p.count).map_err(|_| "too many processors")?;
+            }
+            *slot = cpu.mpidr;
+            p.count = p.count.saturating_add(1);
+        }
+        if p.count == 0 {
+            p.mpidr = [mpidr & 0xff_00ff_ffff; CPUS];
+            p.count = 1;
+        } else if !p.iter().any(|m| affinity(m) == own) {
+            return Err("the core that boots is not among /cpus");
+        }
+        // Every core is woken by a software interrupt that names it by
+        // its Aff0 in a list of sixteen (`gic::sgi`): one past that
+        // would be left asleep for good.
+        if p.iter().any(|m| m & 0xff >= 16) {
+            return Err("a processor's Aff0 is 16 or more, which no software interrupt names");
+        }
+        Ok(p)
+    }
+
+    /// How many.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Which is the one that boots.
+    #[must_use]
+    pub const fn boot(&self) -> u8 {
+        self.boot
+    }
+
+    /// The `MPIDR_EL1` affinity of core `core`, which PSCI's `CPU_ON`
+    /// and the GIC's software interrupts name it by.
+    #[must_use]
+    pub fn mpidr(&self, core: u32) -> Option<u64> {
+        let n = usize::try_from(core).ok()?;
+        (n < self.count)
+            .then(|| self.mpidr.get(n).copied())
+            .flatten()
+    }
+
+    /// Every one's `MPIDR_EL1` affinity, in order.
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.mpidr.iter().take(self.count).copied()
+    }
+
+    /// Each one's number at the GIC ([`affinity`]), for
+    /// `rest::Found::processors`.
+    #[must_use]
+    pub fn affinities(&self) -> [u32; CPUS] {
+        let mut a = [0; CPUS];
+        for (to, from) in a.iter_mut().zip(self.iter()) {
+            *to = affinity(from);
+        }
+        a
+    }
+}
 
 /// The number a core is known by at the GIC, in the kernel's
 /// numbering: its four affinity fields, `Aff3.Aff2.Aff1.Aff0`.
@@ -126,6 +265,14 @@ pub fn boot<P: Platform>(
     macro_rules! say {
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
     }
+    if let Some(wrong) = given
+        .tree
+        .file
+        .and_then(|file| file_wrong(file, given.tree, given.kept))
+    {
+        say!("columen: STOP {wrong}");
+        return Err(Refused::Found(wrong));
+    }
     if given.rate == 0 {
         say!("columen: STOP the counter's rate is not set");
         return Err(Refused::Found("the counter's rate is not set"));
@@ -136,11 +283,19 @@ pub fn boot<P: Platform>(
     })?;
     let free_bytes = free.bytes();
     let least = least_ahead(p, given.rate);
-    let core = [affinity(given.mpidr)];
+    let processors = Processors::of(given.tree, given.mpidr).map_err(|why| {
+        say!("columen: STOP {why}");
+        Refused::Found(why)
+    })?;
+    let affinities = processors.affinities();
+    let cores = affinities
+        .get(..processors.count())
+        .ok_or(Refused::Found("too many processors"))?;
     say!(
-        "columen: arm64: {} MiB free, core {:#x} boots alone, counter at {} Hz, a timer at least {} counts ahead",
+        "columen: arm64: {} MiB free, core {:#x} boots {}, counter at {} Hz, a timer at least {} counts ahead",
         free_bytes >> 20,
         affinity(given.mpidr),
+        Count(processors.count()),
         given.rate,
         least
     );
@@ -149,15 +304,15 @@ pub fn boot<P: Platform>(
         free,
         free_bytes,
         notes: Notes::none(),
-        processors: &core,
-        boot_core: 0,
+        processors: cores,
+        boot_core: processors.boot(),
         time_hz: Some(given.rate),
         least,
         vectors: 0,
         groups: 0,
         handed: &NO_DEVICES,
         fenced: given.fenced,
-        task: None,
+        task: given.tree.file,
         seeds: seeds(&given.tree.seed),
         source: None,
         generator: given.generator.then_some("generator (rndr)"),
@@ -170,6 +325,65 @@ pub fn boot<P: Platform>(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn the_processors_are_those_psci_starts_and_the_boot_one() {
+        use columen_hal::aarch64::fdt::{Cpu, Cpus};
+        let tree = |cpus: &[Cpu]| {
+            let mut c = Cpus::none();
+            for cpu in cpus {
+                c.push(*cpu).unwrap();
+            }
+            Tree {
+                cpus: c,
+                ..empty_tree()
+            }
+        };
+        let psci = |mpidr| Cpu { mpidr, psci: true };
+        // None listed: the boot core alone.
+        let alone = Processors::of(&tree(&[]), 0x8000_0003).unwrap();
+        assert_eq!(
+            (alone.count(), alone.boot(), alone.mpidr(0)),
+            (1, 0, Some(3))
+        );
+        // Two and one that PSCI does not start; booting on the second.
+        let t = tree(&[
+            psci(0),
+            Cpu {
+                mpidr: 1,
+                psci: false,
+            },
+            psci(0x100),
+        ]);
+        let p = Processors::of(&t, 0x8000_0100).unwrap();
+        assert_eq!((p.count(), p.boot()), (2, 1));
+        assert_eq!(
+            (p.mpidr(0), p.mpidr(1), p.mpidr(2)),
+            (Some(0), Some(0x100), None)
+        );
+        assert_eq!(&p.affinities()[..2], &[0, 0x100]);
+        // The boot core without `psci` is one all the same.
+        let p = Processors::of(&t, 0x8000_0001).unwrap();
+        assert_eq!((p.count(), p.boot()), (3, 1));
+        // Not listed at all.
+        assert!(Processors::of(&t, 0x8000_0002).is_err());
+        // One that no software interrupt can name, listed or alone.
+        assert!(Processors::of(&tree(&[psci(0), psci(0x10)]), 0x8000_0000).is_err());
+        assert!(Processors::of(&tree(&[]), 0x8000_0011).is_err());
+    }
+
+    fn empty_tree() -> Tree {
+        Tree {
+            size: 0,
+            memory: Ranges::none(),
+            reserved: Ranges::none(),
+            smc: None,
+            seed: ([0; SEED], 0),
+            seed_at: (0, 0),
+            file: None,
+            cpus: columen_hal::aarch64::fdt::Cpus::none(),
+        }
+    }
 
     #[test]
     fn affinity_packs_the_four_fields() {
@@ -197,5 +411,43 @@ mod tests {
         let mut r = Ranges::none();
         r.push(0x4020_0000, 0x3fc0_0000).unwrap();
         assert_eq!(free(&r).unwrap().bytes(), 0x3fc0_0000);
+    }
+
+    #[test]
+    fn a_file_where_no_program_may_be_is_refused() {
+        let mut memory = Ranges::none();
+        memory.push(0x4000_0000, 0x4000_0000).unwrap();
+        memory.push(0x1_0000_0000, 0x1000_0000).unwrap();
+        let mut reserved = Ranges::none();
+        reserved.push(0x4900_0000, 0x2000).unwrap();
+        let tree = Tree {
+            size: 0x1000,
+            memory,
+            reserved,
+            smc: Some(true),
+            seed: ([0; SEED], 0),
+            seed_at: (0, 0),
+            file: None,
+            cpus: columen_hal::aarch64::fdt::Cpus::none(),
+        };
+        let kept = [(0x4008_0000, 0x20_0000), (0x7fe0_0000, 0x1000)];
+        let wrong = |file| file_wrong(file, &tree, &kept);
+        assert_eq!(wrong((0x7f00_0000, 0x1_2345)), None);
+        assert_eq!(wrong((0x1_0000_0000, 0x1000)), None);
+        for (file, why) in [
+            ((0x7f00_0000, 0), "empty"),
+            ((u64::MAX - 0xff, 0x1000), "wraps"),
+            // A device's registers, and memory that is not there.
+            ((0x0900_0000, 0x1000), "not in one range"),
+            ((0x8000_0000, 0x1000), "not in one range"),
+            // Over the end of a range, and over the gap to the next.
+            ((0x7fff_f000, 0x2000), "not in one range"),
+            ((0x48ff_f000, 0x2000), "reserved"),
+            ((0x4010_0000, 0x1000), "the image or the tree"),
+            ((0x7fdf_f800, 0x1000), "the image or the tree"),
+        ] {
+            let said = wrong(file).unwrap_or("nothing");
+            assert!(said.contains(why), "{file:x?}: {said}");
+        }
     }
 }

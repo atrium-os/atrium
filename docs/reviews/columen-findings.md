@@ -6994,8 +6994,60 @@ Review of 2de36fe (no High). Asked for and built:
   was asked of Vaahana's thread: it does, looking, clearing and raising are one step under one lock, and a stop
   of the host only makes a timer late. So the test image now keeps, for each core, the last 14 settings of
   its timer and interrupts it handled, and says them for the first interrupt that comes much too early, with
-  what the processor's register held then (`Hasty` in the kernel image; tried by forcing one). Next: boot
-  until it happens.
+  what the processor's register held then (`Hasty` in the kernel image; tried by forcing one). **Recorded the same day** in
+  a boot of the cells' (core 2, 3.6 ms early): the timer was set for 171,441,289,233, an interrupt was handled at
+  171,441,680,730, the timer was set for 171,445,365,834, and an interrupt of the timer came at once. The kernel had
+  forgotten the first count by then, which only `expire` does, so that count seems to have interrupted twice; or
+  the interrupt that was handled was another one. The record did not say which, nor whether one waited: now it
+  names the timer's own and says at each setting whether one of the timer's waits in the controller. Next: the same
+  record once more, from the boots that run anyway. Nothing but the count is known to be wrong: the look finds
+  nothing due and ends no wait.
+- **A64-14 (High, the reviewer's, 2026-12-31; arm64 only, open):** a program may use the vector registers, and the
+  arm64 kernel neither saves nor loads them, so a thread could read what the one before it on the core left there.
+  x86-64 is not affected. As it turned out nothing could be read: with `FPEN` at 01 a program's use traps, which
+  we had taken for the kernel's. The registers are to be saved and loaded with the others
+  ([columen-vectors.md](../spec/columen-vectors.md) §8); built on the ARM thread's branch (9dc618690), for the round after this.
+- **C-PS-1 (Medium-High while open, the reviewer's, 2026-12-31, on both architectures), fixed:** between a removal and
+  the last core's answer another core could put a page table where a page of 2 MiB had been, or the other way round. A
+  core that had not answered then had one address in two sizes, which stops some processors with a machine check: any
+  cell with two threads could have tried for it, also on main up to dfdc7ee5a. Kernel spec §5.5 rule 9 is new:
+  such a call is `Busy` until the place is forgotten. The record of a table that is taken out now says which addresses
+  it was for. Only the place counts, so nobody can hold another back by removing elsewhere
+  (`whoever_removes_elsewhere_holds_no_table_back`). Tests: both directions
+  (`a_page_changes_its_size_only_when_nobody_remembers_the_old_one`), a device's page, a top table. Planted: no wait, the
+  space alone, a top table without its place, the large page ignored, the table ignored, a device's small page let
+  through: six of six found; and with the rule off in the kernel and in the harness's own reckoning, the look at what
+  the cores remember finds the two sizes. (A top table whose record named fewer addresses is no fault by itself: the
+  next one is for all addresses and overlaps it anyway.)
+- **A DMA domain's page mapped anew before the IOMMU has answered (asked by the arm64 thread's work, 2026-12-31),
+  fixed by the same rule:** harmless on the IOMMUs of x86-64, not allowed on an SMMU.
+- **Whose entries were made nought (the arm64 thread's and the reviewer's question, 2026-12-31), built:**
+  `Order::Cleared` says so, with the number of the space, so that arm64 forgets for one space and not for all. It stays
+  a broadcast that is over before the lock is free. A shorter way, a store barrier there and the cores' own answers,
+  was looked at and is not safe: nothing holds a small `Map` back from the place. On the Mac a missing broadcast does
+  not show (its host broadcasts by itself), so that is owed to a board or to KVM on arm64.
+- **A64-13 (Medium, the reviewer's, 2026-12-31, on arm64's address-space numbers), built in the core:** a processor
+  has 255 numbers for spaces at the least, so a cell that makes spaces could have used them all and kept everybody
+  else, the root task included, from another. A space now gets the lowest free number when it is made and, where none
+  is free, the number 0, which all such spaces share and which a core forgets each time it loads one of them: nobody
+  is refused, and only the spaces beyond the numbers are slower (`core/src/numbers.rs`). A number is free again when
+  the space's memory is, which is after every core has answered the record that names the space. The sweep has a rule
+  for it (`Number`): no two spaces have one number, and every number given out is a space's. Planted: a number given
+  back as the space is destroyed, before the cores have answered: found by the sweep in all seven of the walks among
+  cores that were tried. x86-64 does not use the numbers (decision H-D2).
+  The lowest free number is found by a look at four words, under the lock of the call that makes the space, so nothing
+  that grows is added to the longest hold (the reviewer's Low). x86-64's PCIDs, if they are ever used, are the same
+  numbers under the same rule; that is said beside the numbering.
+- **Who is waited for (asked by the arm64 thread, 2026-12-31):** every core but the one that calls, whether or not it
+  runs anything, so a core that sleeps with translations of a space it ran is waited for too. That was so already and
+  is now tested by itself (`a_core_that_ran_a_space_and_sleeps_now_is_waited_for`); a kernel that skips cores that run
+  nothing fails that test and 20 others of the 23 among cores.
+- **A counter read is held in order by the compiler too (Low, own finding, 2026-12-31), built:** the instructions that
+  read a time counter were ordered for the processor (C-T-15), but the compiler was told that they touch no memory,
+  and could have moved the read ahead of the lock or of a word another core wrote. Nothing was seen moved. The check
+  script now refuses an unordered read of a counter in the kernel, with four planted ones.
+- **A least lead of nought (Low, the reviewer's, 2026-12-31), built:** `Found::check` let it pass where nobody knows
+  the counter's rate. It is refused now, and `rest::least_ahead` never answers it.
 - **A64-3, A64-4 (Medium, the reviewer's, 2026-12-31, on arm64), built as far as the core goes:** what cores
   share without the kernel's lock is listed in [columen-orders.md](../spec/columen-orders.md), and the core announces
   each store to a translation table (`Mem::order`), which the lockstep suite checks over both architectures' tables.

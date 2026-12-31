@@ -566,6 +566,8 @@ pub struct Kernel<M: Mem> {
     /// has given something to look at, a bit each. Not state: empty
     /// between steps.
     pub(crate) gained: u64,
+    /// The numbers of address spaces that are given out.
+    pub(crate) numbers: crate::numbers::Numbers,
     /// The cores whose running thread the step in progress gave a
     /// lower level, a bit each. Not state: empty between steps.
     pub(crate) lowered: u64,
@@ -946,6 +948,7 @@ impl<M: Mem> Kernel<M> {
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
+                numbers: [0; 4],
                 lowered: 0,
                 joined: [0; 64],
                 entry: 1,
@@ -1314,6 +1317,7 @@ impl<M: Mem> Kernel<M> {
                 return Err(Fault::Corrupt(at.at()));
             }
             let parent = at.parent(&self.mem, self.keys)?;
+            self.free_number(at)?;
             at.destroy(&mut self.mem)?;
             let Some(p) = parent else {
                 return Ok(());
@@ -2409,6 +2413,9 @@ impl<M: Mem> Kernel<M> {
                 },
             )?;
             h.set_caps(&mut self.mem, 1)?;
+            if kind == ObjectType::AddressSpace {
+                self.give_number(h)?;
+            }
             at.fill(
                 &mut self.mem,
                 self.keys,

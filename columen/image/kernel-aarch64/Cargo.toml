@@ -23,6 +23,35 @@ overflow = ["test"]
 # A test image that reads an unmapped address of the kernel's once it
 # has booted: the fault's whole line, and how deep it went.
 fault = ["test"]
+# A test image whose third core reads its counter a hundredth of a
+# second ahead of what it says (as x86-64's `smoke-left`): its exchange
+# with the boot core finds it out of step, and the boot stops, naming
+# it (C-T-14).
+skew = ["test"]
+# Plants for the unmap: translations forgotten on the core that unmaps
+# alone, or with a last barrier that waits for it alone, which the boot
+# check must stop; or on none, which the second thread's windows must
+# see.
+local-forget = ["test", "columen-arch-aarch64/plant-local-forget"]
+nsh = ["test", "columen-hal/plant-nsh"]
+# With a plant above: the boot's check of what an unmap forgets says
+# what it found and goes on, so that the second thread's windows run
+# against the plant (for a KVM host or a board, where they can see it).
+tell-check = ["test"]
+no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
+# A plant: TCR_EL1.AS read as clear, which the boot must refuse where
+# the ASIDs have sixteen bits.
+narrow-asid = ["test"]
+# A plant: a space that shares ASID 0 loaded with the number forgotten
+# first, while the old root is in; the boot must refuse it.
+forget-first = ["test", "columen-arch-aarch64/plant-forget-first"]
+# Every space loaded and forgotten as the shared number 0.
+all-shared = ["test", "columen-hal/all-shared"]
+# Plants: the table writer forgets the number after the space's, or a
+# cut table or a block by one page; the second thread's windows must
+# see either.
+wrong-number = ["test", "columen-hal/plant-wrong-number"]
+table-by-page = ["test", "columen-hal/plant-table-by-page"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

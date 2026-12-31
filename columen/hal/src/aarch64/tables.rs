@@ -294,8 +294,10 @@ pub struct Image {
     /// What the kernel writes: its stacks and the tables' frames.
     pub writable: u64,
     /// The pages of it no table maps, one below each stack (A64-12): a
-    /// stack that runs over faults there, and is stopped as such.
-    pub guards: [u64; 2],
+    /// stack that runs over faults there, and is stopped as such. Two
+    /// for each core, its call stack's and its fault stack's; a page
+    /// may be named more than once.
+    pub guards: [u64; GUARDS],
     /// The image's end.
     pub end: u64,
     /// Link address less physical address.
@@ -308,6 +310,21 @@ impl Image {
     pub const fn physical(&self, at: u64) -> u64 {
         at.wrapping_sub(self.delta)
     }
+}
+
+/// How many guard pages an image names: two for each core.
+pub const GUARDS: usize = 2 * crate::aarch64::fdt::CPUS;
+
+/// `guards` as [`Image::guards`] holds them, the last named again in
+/// the places left; none (an empty list) is the page `writable`.
+#[must_use]
+pub fn guards(guards: &[u64], writable: u64) -> [u64; GUARDS] {
+    let last = guards.last().copied().unwrap_or(writable);
+    let mut all = [last; GUARDS];
+    for (to, from) in all.iter_mut().zip(guards) {
+        *to = *from;
+    }
+    all
 }
 
 /// Where the first program goes in its space.
@@ -445,17 +462,23 @@ pub fn direct(memory: &Ranges, reserved: &Ranges) -> Result<Ranges, fdt::Wrong> 
 
 /// What memory goes to the root task, as untyped: the direct map's
 /// ranges less the image (its code, the stack, the tables' frames, the
-/// boot's pages: `image.code` to `image.end`) and the device tree's
-/// bytes, each page they touch (review of c91093604, Low).
+/// boot's pages: `image.code` to `image.end`), the device tree's bytes
+/// and the first program's file, if the loader left one, each page
+/// they touch (review of c91093604, Low).
 ///
 /// # Errors
 /// As [`direct`]'s.
-pub fn handed(direct: &Ranges, image: &Image, tree: (u64, u64)) -> Result<Ranges, fdt::Wrong> {
+pub fn handed(
+    direct: &Ranges,
+    image: &Image,
+    tree: (u64, u64),
+    file: Option<(u64, u64)>,
+) -> Result<Ranges, fdt::Wrong> {
     let image = (
         image.physical(image.code),
         image.end.wrapping_sub(image.code),
     );
-    less(direct, [image, tree].into_iter())
+    less(direct, [image, tree].into_iter().chain(file))
 }
 
 /// `memory`'s whole pages less every page a range of `cuts` touches.
@@ -698,7 +721,7 @@ mod tests {
             user: code + 0x6000,
             trap: code + 0x7000,
             writable: code + 0x8000,
-            guards: [code + 0x8000, code + 0xa000],
+            guards: guards(&[code + 0x8000, code + 0xa000], code + 0x8000),
             end: code + 0x2f000,
             delta: code - 0x4008_0000,
         }
@@ -882,7 +905,7 @@ mod tests {
         // A guard page outside what is written.
         let mut frames = Frames::new(&mut m, BASE, end);
         let unguarded = Image {
-            guards: [image().writable - PAGE, image().writable],
+            guards: guards(&[image().writable - PAGE, image().writable], 0),
             ..image()
         };
         assert!(kernel(&mut frames, &unguarded, RAM.into_iter(), &[]).is_err());
@@ -929,7 +952,8 @@ mod tests {
         memory.push(0x4000_0000, 0x4000_0000).unwrap();
         let i = image();
         let tree = (0x7fe0_0010, 0x10_0000);
-        let free = handed(&memory, &i, tree).unwrap();
+        let file = (0x7f00_0800, 0x2000);
+        let free = handed(&memory, &i, tree, Some(file)).unwrap();
         let (from, to) = (i.physical(i.code), i.physical(i.end));
         for (base, bytes) in free.iter() {
             let end = base + bytes;
@@ -938,9 +962,13 @@ mod tests {
                 end <= 0x7fe0_0000 || base >= 0x7ff0_1000,
                 "{base:#x} holds the tree"
             );
+            assert!(
+                end <= 0x7f00_0000 || base >= 0x7f00_3000,
+                "{base:#x} holds the file"
+            );
         }
         let total: u64 = free.iter().map(|(_, n)| n).sum();
-        assert_eq!(total, 0x4000_0000 - (to - from) - 0x10_1000);
+        assert_eq!(total, 0x4000_0000 - (to - from) - 0x10_1000 - 0x3000);
     }
 
     #[test]

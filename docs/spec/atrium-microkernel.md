@@ -1795,6 +1795,43 @@ interleaving of two and three cores:
    in an address space and levels of tables, the entry counts, records by
    generation, the IOMMU as a party.
 
+9. **A place is written again only when nobody remembers what was there, where that
+   matters.** A core that has not answered may still have the old translation of an
+   address when another core maps something new there. For two pages of one size that
+   is harmless on x86-64: the core uses the old one until it answers, the old frame is
+   held by the record and is given to nobody, whoever runs there belongs to the same
+   address space and reached the frame before, and whoever unmapped it is told "done"
+   only after every answer. Two things are not harmless (review finding C-PS-1):
+   - **Another size.** A large page and a page table for one address at once can stop
+     the machine on some processors (Intel SDM vol. 3A §4.10.2.3 and the "iTLB
+     multihit" machine check; AMD erratum 383). So `MapTable` returns `Busy` while an
+     unanswered record took a table, or a page of 2 MiB, from the addresses the new
+     table is for, and `Map` of a frame of 2 MiB while one took a table from there.
+     There is one pair of sizes, 4 KiB and 2 MiB: the kernel makes no page of 1 GiB.
+     A top table is for all addresses of its space, and its record says so: no new one
+     goes in until every core has answered for the old. arm64 needs that too, since a
+     core would load the new table under the number whose old translations it still has.
+   - **A DMA domain.** The IOMMU answers in its own time, and an SMMU may not have two
+     different entries for one address at all. There every `Map` and `MapTable` waits
+     for whatever was taken from the same addresses.
+
+   A `Map` of small pages into an address space never waits. On arm64 it need not
+   either: entries made nought are forgotten by every core before the lock is free
+   (`Order::Cleared`, "break before make"). The rule is the same on both.
+
+   **Only the place counts, never the space.** Whoever takes things out elsewhere in
+   the space, on however many cores, holds nobody back; a new record about the same
+   place comes only from somebody who first put something there again, and that would
+   be in the way as well (`AlreadyMapped`). So nobody gets a power over another by it
+   that filling the place does not give. A manager that meets `Busy` at one place time
+   after time counts it against the owner of the space, like any other request that
+   cannot be served, and leaves the place alone (its policy, not the kernel's).
+
+   The model has no addresses, so whoever makes a call in it says whether its place was
+   just taken from. In lockstep the harness works that out by itself, and after every
+   step it asks of whatever each core and the IOMMU remember that no other size (for the
+   IOMMU: no other entry) stands at that address in memory.
+
 What the model shows. With these rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
@@ -2004,7 +2041,7 @@ subject. The rules above become rules about real operations:
   failure of C23-1 and C1-1 again, and the answer is the same: **a call that takes
   memory back makes progress that cannot be undone in its first locked section, and
   is held back by nothing another party can do.** Only `Seal`, `Map`, `MapTable`
-  and `Retype` are ever told `Busy` for a record. A
+  and `Retype` are ever told `Busy` for a record (rule 9 has the last cases). A
   core can load a translation through the pointer it remembers without a walk from
   the root, whatever has become of the table; the model has that step.
 
