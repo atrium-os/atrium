@@ -1,0 +1,43 @@
+04:47:25.557 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+04:47:25.576 guest 0: first: start
+04:47:52.499 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+04:47:53.251 guest 0: reboot into the atrium kernel
+04:48:21.545 guest 0: the run
+REPORT arm c100: 100us 1 of 1 (3, 1 late, 100 to 212 us); 100us 1 of 1 (3, 1 late, 100 to 216 us); 100us 1 of 1 (3, 1 late, 100 to 224 us); 
+REPORT arm c150: 150us 1 of 1 (3, 1 late, 150 to 272 us); 150us 1 of 1 (3, 1 late, 150 to 266 us); 150us 1 of 1 (3, 1 late, 150 to 287 us); 
+REPORT arm c200: 200us 1 of 1 (3, 1 late, 200 to 319 us); 200us 1 of 1 (3, 1 late, 200 to 314 us); 200us 1 of 1 (3, 1 late, 200 to 321 us); 
+REPORT arm c250: 250us 0 of 30 (60, 30 late, 250 to 449 us); 250us 0 of 30 (60, 30 late, 250 to 422 us); 250us 0 of 30 (60, 30 late, 250 to 439 us); 
+REPORT arm c300: 300us 0 of 30 (60, 30 late, 300 to 458 us); 300us 0 of 30 (60, 30 late, 300 to 472 us); 300us 0 of 30 (60, 30 late, 300 to 471 us); 
+REPORT arm f: 
+REPORT arm h: 100us 0 of 30 (60, 30 late, 100 to 237 us); 150us 0 of 30 (60, 30 late, 150 to 268 us); 200us 0 of 30 (60, 30 late, 200 to 325 us); 250us 0 of 30 (60, 30 late, 250 to 390 us); 300us 0 of 30 (60, 30 late, 300 to 446 us); 100us 0 of 30 (60, 30 late, 100 to 267 us); 150us 0 of 30 (60, 30 late, 150 to 304 us); 200us 0 of 30 (60, 30 late, 200 to 360 us); 250us 0 of 30 (60, 30 late, 250 to
+REPORT arm rc: 200us 1 of 1 (3, 1 late, 200 to 368 us); 200us 1 of 1 (3, 1 late, 200 to 335 us); 200us 1 of 1 (3, 1 late, 200 to 377 us); 
+REPORT arm rf: 
+REPORT arm rh: 200us 0 of 30 (31, 1 late, 200 to 370 us); 200us 0 of 30 (31, 1 late, 200 to 388 us); 200us 0 of 30 (31, 1 late, 200 to 388 us); 
+REPORT arm sc: 200us 0 of 2 (4, 2 late, 200 to 4827 us); 200us 0 of 2 (4, 2 late, 200 to 5123 us); 200us 0 of 2 (4, 2 late, 200 to 19105 us); 
+REPORT arm sf: 
+REPORT arm sh: 200us 0 of 2 (4, 2 late, 200 to 19159 us); 200us 0 of 2 (4, 2 late, 200 to 19680 us); 200us 0 of 2 (4, 2 late, 200 to 19149 us); 
+REPORT arm q: 100us 0 of 30 (60, 30 late, 100 to 250 us); 150us 0 of 30 (60, 30 late, 150 to 249 us); 200us 0 of 30 (60, 30 late, 200 to 310 us); 250us 0 of 30 (60, 30 late, 250 to 364 us); 300us 0 of 30 (60, 30 late, 300 to 407 us); 100us 0 of 30 (60, 30 late, 100 to 215 us); 150us 0 of 30 (60, 30 late, 150 to 265 us); 200us 0 of 30 (60, 30 late, 200 to 306 us); 250us 0 of 30 (60, 30 late, 250 to
+REPORT arm l: 
+REPORT power u16, GFX mW: none
+REPORT power u16, socket mW: none
+REPORT power v16, GFX mW: 2437 (1469 to 2969, 15)
+REPORT power v16, socket mW: 21 (14 to 24, 15)
+REPORT power u500, GFX mW: none
+REPORT power u500, socket mW: none
+REPORT power v500, GFX mW: 2909 (1462 to 3879, 15)
+REPORT power v500, socket mW: 21 (14 to 24, 15)
+gate FAIL: the run counts: main's way loses a first job at 150, 200 and 250 us, on time, 3 of 3
+gate FAIL: fix: no first job lost at 100 to 300 us, 3 of 3
+gate FAIL: hold: no first job lost at 100 to 300 us, 3 of 3
+gate FAIL: the turns ring's first job, a new ring each time, fix and hold: none lost, 3 of 3
+gate FAIL: a kept queue's first job after each of 2 GPU resets, fix and hold: none lost, 3 of 3
+gate FAIL: a new compute queue's first job: none lost, 3 of 3
+gate FAIL: every fresh queue's first job at 200 us, the cleaner's too: gfxjob, hangclose, turnclose, 3 of 3
+gate FAIL: a lost first IB: the queue refused, one GPU reset, then all run, 3 of 3
+gate FAIL: each cure really ran, in its own arms only, 3 of 3
+gate FAIL: all 66 runs finished, 66 of them, none refused by its guard, each after 12 slots took a queue
+VGQ first: FAIL, 11 of 11 checks ran, 10 failed
+04:55:50.204 guest 0: first: rc 1
+04:55:50.216 guest 0: its results are on disk (402 files)
+04:55:57.397 down; iGPU driver: vfio-pci
+04:55:57.404 guest 0: stopped here, to look first
