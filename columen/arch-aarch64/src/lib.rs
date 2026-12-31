@@ -19,12 +19,12 @@ use columen_hal::aarch64::asid::{self, Step};
 use columen_hal::aarch64::control::{self, Sctlr};
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
-use columen_hal::aarch64::{gic, lines};
 use columen_hal::aarch64::order::{self, Domain, Kind, Plan, Tlbi};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
 #[cfg(feature = "entry")]
 use columen_hal::aarch64::tables::KernelRoot;
 use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
+use columen_hal::aarch64::{gic, lines};
 use columen_hal::ram::{Order, Words};
 use core::arch::asm;
 

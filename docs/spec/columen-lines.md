@@ -51,6 +51,17 @@ Design, 2026-12-31, for the kernel's first machine that has devices with lines o
 As for a message: the handler is unbound, the line is off, and the record holds the handler until every core has answered. A core that had taken the interrupt before finds the vector names nobody and ends it,
 and the line is left not active. The IOMMU has nothing to forget for a line, so `irq_forget` does nothing, but the wait for the cores stays.
 
+**The wait for the cores is what keeps a late interrupt off the next owner's line (C-LN-7), and must never be narrowed.** A core can have taken the interrupt from the controller and stand at the lock while
+another core unbinds the handler and wants to bind the line again. Three things together make that safe:
+
+1. `IssueHandler` answers `Busy` for the whole group while any record names an unbound handler of it (`Kernel::irq_kept`), so the line gets no new owner before the core it went to has answered.
+2. That core answers in the entry in which it handles the interrupt: `Kernel::arrive` answers what waits for the core before it returns, and the interrupt is ended (`Enters::handled`) right after it, with the
+   lock still held. Nobody else holds the lock between the answer and the end, so no end can come after the line is somebody else's.
+3. Which handler a line leads to is looked up with the lock held. A line that was switched off while the core stood at the lock leads to none: the interrupt is ended whole and gone on from. It is no
+   interrupt that nothing asked for, which stops the machine.
+
+`irq_set(irq, false)` comes from two places. In an arrival it is for the very interrupt this core is taking and for no other; from an unbinding it comes in a call, where the core is taking none.
+
 ## 5. What the root task sees
 
 The boot information gets, beside each function's group, how many lines the group has and the name the description gives each. The controller's numbers are not told: nobody outside the kernel has a use for them. The
