@@ -225,6 +225,9 @@ static const uint32_t left_load[] = {
 	0x4a0c0306u, 0x16140306u, 0x3a0e0507u, 0x16160507u, 0x4a100708u,
 	0x16180708u, 0x80848104u, 0xbf078004u, 0xbf85ffbdu, 0xbf810000u,
 };
+#ifndef nitems
+#define nitems(x)	(sizeof(x) / sizeof((x)[0]))
+#endif
 #define REGION		131072u		/* a workgroup's part of dst */
 #define IB_RSRC1_DW	14u
 #define IB_RSRC2_DW	15u
@@ -6061,6 +6064,94 @@ wake_new(void)
 }
 
 /*
+ * wakeat: (kenv gfxoff 1) a graphics queue made, and its first job sent, at a
+ * set time after an allow: `now` is as the allow begins (the call that makes the
+ * queue waits for it), then 0 us to 10 ms after. SI_WA (20) of each, one of each in
+ * turn; a time that lost SI_WA_LOST (2) is not tried again. Every job is on a new
+ * queue. off: from RLC power gating armed to the wake, by the driver.
+ */
+static void
+wake_at(void)
+{
+	static const int at[] = { -1, 0, 50, 100, 200, 300, 500, 1000, 2000,
+	    5000, 10000 };
+	int n = env_int("SI_WA", 20), most = env_int("SI_WA_LOST", 2);
+	int done[nitems(at)] = { 0 }, lost[nitems(at)] = { 0 };
+	long lo[nitems(at)], hi[nitems(at)], off, a, w;
+	int i, r, e, setup = 0, all = 0, tried = 0;
+	const char *leaf;
+	struct timespec t0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+		setup = 1;
+	cl_step = 1;
+	if (setup == 0 && cl_pass(&c, 1, 0x6b500000u, 0) != 0)
+		setup = 1;
+	cl_step = 2;
+	if (c.q >= 0) {
+		close(c.q);
+		c.q = -1;
+	}
+	for (r = 0; r < n && setup == 0; r++) {
+		for (i = 0; i < (int)nitems(at) && setup == 0; i++) {
+			if (lost[i] >= most)
+				continue;
+			leaf = at[i] < 0 ? "allow_pings" : "gfxoff_allows";
+			a = dev_sysctl(leaf);
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while (dev_sysctl(leaf) == a && us_since(&t0) < 5e6)
+				;
+			if (us_since(&t0) >= 5e6) {
+				setup = 2;
+				break;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while (us_since(&t0) < at[i])
+				;
+			w = dev_sysctl("gfxoff_wakes");
+			if (first_queue(&c, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+				setup = 3;
+				break;
+			}
+			off = dev_sysctl("off_last_us");
+			if (dev_sysctl("gfxoff_wakes") == w)
+				setup = 4;	/* it woke nothing */
+			if ((e = cl_pass(&c, 1, 0, 0)) == 0)
+				e = cl_wait(&c, 5000);
+			if (e != 0) {
+				lost[i]++;
+				printf("wakeat: lost (%d): at %d us, off %ld "
+				    "us\n", e, at[i], off);
+			}
+			if (done[i]++ == 0)
+				lo[i] = hi[i] = off;
+			lo[i] = off < lo[i] ? off : lo[i];
+			hi[i] = off > hi[i] ? off : hi[i];
+			close(c.q);
+			c.q = -1;
+		}
+	}
+	for (i = 0; i < (int)nitems(at); i++) {
+		tried += done[i];
+		all += lost[i];
+		if (done[i] > 0)
+			printf("RESULT: wakeat: %d us: %d of %d lost, off %ld "
+			    "to %ld us\n", at[i], lost[i], done[i], lo[i],
+			    hi[i]);
+	}
+	printf("RESULT: wakeat: %d of %d lost, setup %d\n", all, tried, setup);
+	cl_step = 0;
+	cl_close(&c);
+	check(setup == 0 && all == 0, "wakeat: no first job lost", NULL);
+	gate("wakeat-ran", setup == 0 && tried > 0);
+	gate("wakeat", setup == 0 && all == 0 && tried == n * (int)nitems(at));
+}
+
+/*
  * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
  * first compute job since the attach. Prints 0, or 60 if it never landed.
  */
@@ -6962,6 +7053,8 @@ gfx_turn_modes(const char *mode)
 		draw_excl();
 	else if (strcmp(mode, "gpuload") == 0)
 		gpu_load();
+	else if (strcmp(mode, "wakeat") == 0)
+		wake_at();
 	else if (strcmp(mode, "gfxpace") == 0)
 		gfx_pace();
 	else if (strcmp(mode, "wakenew") == 0)

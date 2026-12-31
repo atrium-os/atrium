@@ -55,6 +55,7 @@
 #define RLC_SRM_CNTL_ENABLE		0x00000001u
 #define RLC_SRM_CNTL_AUTO_INCR		0x00000002u
 #define GFX_ALLOW_DELAY_MS		100	/* amdgpu's GFX_OFF_DELAY_ENABLE */
+#define RDNA2_OFF_MIN_US	2000	/* gating is due 200 us after GFX idles */
 #define GFX_PING_MS			100	/* the slowest of 750 took 1.0 ms */
 /* SMUIO, segment 0: not a GC register, so readable while GFX is off. */
 #define SMUIO_GFX_MISC_CNTL		0x00c5
@@ -339,6 +340,7 @@ gfx_pg(struct rdna2_softc *sc, bool on)
 static bool
 gfx_pg_allow(struct rdna2_softc *sc)
 {
+	sc->armed_at = sbinuptime();
 	if (!sc->pg_hold || !sc->gating_on || gfx_pg(sc, true) == 0)
 		return (true);
 	if (gfx_pg(sc, false) != 0) {
@@ -438,6 +440,27 @@ gfx_ping(struct rdna2_softc *sc)
 }
 
 /*
+ * A wake right after an allow: the RLC may be gating GFX by now, and clearing
+ * its enable bit does not take that back. A new graphics queue's first job
+ * would come in the middle of it and be lost. So GFX goes down first, and
+ * this is a wake like any other. gfx_sx held.
+ */
+static void
+gfx_off_settle(struct rdna2_softc *sc)
+{
+	const sbintime_t end = sc->armed_at + sc->off_min_us * SBT_1US;
+	sbintime_t now = sbinuptime();
+
+	if (now < end) {
+		sc->off_waits++;
+		do {
+			pause_sbt("rdna2off", end - now, 0, C_PREL(0));
+		} while ((now = sbinuptime()) < end);
+	}
+	sc->off_last_us = (u_int)((now - sc->armed_at) / SBT_1US);
+}
+
+/*
  * Hold GFX on: after this, GC registers are safe to touch. Sleeps. If the SMU
  * or the KIQ does not answer, GFX may be down for good: the device is dead, and GC
  * registers stay refused.
@@ -449,6 +472,7 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		return;
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfx_holds++ == 0 && sc->gfx_off) {
+		gfx_off_settle(sc);
 		sc->gfxoff_ms += (u_int)(sbttoms(sbinuptime() -
 		    sc->allowed_at));
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
@@ -531,6 +555,10 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	/* kenv hw.atrium_rdna2.pg_hold=0: the negative control. */
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.pg_hold", &hold);
 	sc->pg_hold = hold != 0;
+	/* kenv hw.atrium_rdna2.off_min_us=0: that one's. 20 ms at most. */
+	sc->off_min_us = RDNA2_OFF_MIN_US;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.off_min_us", &sc->off_min_us);
+	sc->off_min_us = MIN(MAX(sc->off_min_us, 0), 20000);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
 	/* Made now, with GFX up: gfx_ping asks it after every wake. */

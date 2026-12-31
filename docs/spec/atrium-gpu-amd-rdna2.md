@@ -1091,6 +1091,20 @@ show what the cure costs.
 The merged driver, with the fix for memory after a failed flush, passed the full set with
 `gfxoff=0` (kit next69: 5, 3 and 55 checks).
 
+**The cure had a hole, found in kit next70** (2026-12-31; hold.sh, `wakenew` with turns
+on, run 3): the first queue made after the attach lost its first job. Its wake came within
+1 ms of the allow. Then the bit is cleared while the RLC may already be gating, which it
+does not take back (the likely cause; `si_leftover wakeat` tests it at set times from the
+allow on). Every wake tested before came 100 ms or more after its allow. So a wake now
+waits until `off_min_us` (kenv, 2000) after the bit was set, and only then sends
+`DisallowGfxOff`: GFX goes down first, and the wake is one like the others. It costs up
+to 2 ms, only for work that comes in those 2 ms. `off_min_us=0` is the negative control;
+sysctls `off_waits`, `off_last_us`. Not run on the iGPU yet.
+
+The same run showed that with `turns=1` GFX was never off for more than about 1 ms while a
+queue was open: `rdna2_turn_run`, which runs with the service task every 100 ms, held GFX
+before it looked whether any job waits. It looks first now.
+
 What did not work (branch `rdna2-gq-first`): the bit cleared only while a queue starts, and
 an empty kernel IB run on it before the bit is set again. That IB itself never landed, 30
 of 30. It came within microseconds of the bit's change and of the preamble; which of the

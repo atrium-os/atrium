@@ -1041,6 +1041,14 @@ rdna2_attach(device_t dev)
 	    "ms GFXOFF was allowed, up to the last wake (not proof it was off)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "off_waits", CTLFLAG_RD, &sc->off_waits, 0,
+	    "wakes that came so soon after an allow that they waited");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "off_last_us", CTLFLAG_RD, &sc->off_last_us, 0,
+	    "us from power gating armed for an allow to the last wake");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "allow_ping_skips", CTLFLAG_RD, &sc->allow_ping_skips, 0,
 	    "times it could not be asked (tried again each second)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

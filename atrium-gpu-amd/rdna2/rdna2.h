@@ -379,6 +379,14 @@ struct rdna2_softc {
 	u_int			gfxoff_allows, gfxoff_wakes;
 	u_int			allow_pings;	/* the KIQ answered before one */
 	sbintime_t		allowed_at;	/* the last allow; gfx_sx */
+	/*
+	 * No wake sooner than this after RLC power gating was armed for an
+	 * allow: gating under way is let finish (rdna2_gfx_get). gfx_sx.
+	 */
+	sbintime_t		armed_at;
+	int			off_min_us;	/* kenv off_min_us */
+	u_int			off_waits;	/* wakes that waited for it */
+	u_int			off_last_us;	/* armed to the last wake */
 	u_int			gfxoff_ms;	/* from allows to wakes, summed */
 	u_int			allow_ping_skips;	/* it could not be asked */
 	u_int			allow_ping_fails;	/* or not: a reset owed */
