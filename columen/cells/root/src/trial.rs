@@ -161,8 +161,10 @@ fn settled<G: Gate>(
             let longest = by.state(&k, 0, after(10_000_000_000)).map(|s| s.longest);
             if let (Some(Ok(its)), Ok(longest)) = (its, longest) {
                 let line = Line::new().text("root supervisor ran").hex(its.ran);
-                let line = line.text(" dry").hex(its.emptied);
-                line.text(" longest").hex(longest).say(k.gate);
+                line.text(" dry").hex(its.emptied).say(k.gate);
+                // On its own: a line that is too long loses its end.
+                let line = Line::new().text("root supervisor longest step");
+                line.hex(longest).say(k.gate);
             }
             for (role, told) in (0u64..).zip(&seen.told) {
                 // Two to a line: more would be cut off at its end.
