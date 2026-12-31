@@ -30,8 +30,8 @@ pub mod x86_64;
 #[cfg(feature = "checking")]
 pub use rest::SweepsFrom;
 pub use rest::{
-    Told, MOST_BLOCKS, MOST_LOST, MOST_OWED_MICROS, MOST_OWED_STEPS, MOST_TAKEN, RANDOM_TRIES,
-    ROOT_SLOT_BITS,
+    Told, LEAST_AHEAD_MICROS, MOST_BLOCKS, MOST_LOST, MOST_OWED_MICROS, MOST_OWED_STEPS,
+    MOST_TAKEN, RANDOM_TRIES, ROOT_SLOT_BITS,
 };
 pub use x86_64::boot::*;
 
