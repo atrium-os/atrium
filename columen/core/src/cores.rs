@@ -184,8 +184,12 @@ pub trait Hardware {
     /// [`Kernel::iommu_answered`] with the same number.
     fn device_wait(&mut self, serial: u64);
     /// Have the core walk from this top table from now on, or with
-    /// none from the kernel's own, which maps nothing of any cell.
-    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>);
+    /// none from the kernel's own, which maps nothing of any cell. The
+    /// table's address space comes with it, before it. What the core
+    /// remembers of other spaces may stay, by their numbers
+    /// ([`Header::space_number`]): but of number 0, which spaces share, it
+    /// forgets everything at each load of such a space.
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<(Header, Header)>);
     /// The core runs this thread now: its floating-point registers
     /// are loaded there (at once or when it first uses them).
     fn load_registers<M: Mem>(&mut self, mem: &M, core: u32, thread: Header);
@@ -254,7 +258,7 @@ impl Hardware for Never {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+    fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<(Header, Header)>) {}
     fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
     fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
     fn wake(&mut self, _: u64) {}
@@ -1449,7 +1453,7 @@ impl<M: Mem> Kernel<M> {
             None => hw.load_registers(&self.mem, core, thread),
         }
         self.set_registers(block, Some(me))?;
-        hw.load_root(&self.mem, core, Some(root));
+        hw.load_root(&self.mem, core, Some((space, root)));
         Ok(true)
     }
 

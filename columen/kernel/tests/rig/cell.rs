@@ -130,9 +130,9 @@ impl Hardware for Loads {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &columen_core::GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<(Header, Header)>) {
         self.roots
-            .push((core, root.map(|r| r.body(mem).unwrap().raw())));
+            .push((core, root.map(|(_, r)| r.body(mem).unwrap().raw())));
     }
     fn load_registers<M: Mem>(&mut self, _: &M, core: u32, thread: Header) {
         self.registers.push((core, thread.at().raw()));

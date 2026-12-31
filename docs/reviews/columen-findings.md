@@ -7002,6 +7002,25 @@ Review of 2de36fe (no High). Asked for and built:
   names the timer's own and says at each setting whether one of the timer's waits in the controller. Next: the same
   record once more, from the boots that run anyway. Nothing but the count is known to be wrong: the look finds
   nothing due and ends no wait.
+- **A64-13 (Medium, the reviewer's, 2026-12-31, on arm64's address-space numbers), built in the core:** a processor
+  has 255 numbers for spaces at the least, so a cell that makes spaces could have used them all and kept everybody
+  else, the root task included, from another. A space now gets the lowest free number when it is made and, where none
+  is free, the number 0, which all such spaces share and which a core forgets each time it loads one of them: nobody
+  is refused, and only the spaces beyond the numbers are slower (`core/src/numbers.rs`). A number is free again when
+  the space's memory is, which is after every core has answered the record that names the space. The sweep has a rule
+  for it (`Number`): no two spaces have one number, and every number given out is a space's. Planted: a number given
+  back as the space is destroyed, before the cores have answered: found by the sweep in all seven of the walks among
+  cores that were tried. x86-64 does not use the numbers (decision H-D2).
+- **Who is waited for (asked by the arm64 thread, 2026-12-31):** every core but the one that calls, whether or not it
+  runs anything, so a core that sleeps with translations of a space it ran is waited for too. That was so already and
+  is now tested by itself (`a_core_that_ran_a_space_and_sleeps_now_is_waited_for`); a kernel that skips cores that run
+  nothing fails that test and 20 others of the 23 among cores.
+- **A counter read is held in order by the compiler too (Low, own finding, 2026-12-31), built:** the instructions that
+  read a time counter were ordered for the processor (C-T-15), but the compiler was told that they touch no memory,
+  and could have moved the read ahead of the lock or of a word another core wrote. Nothing was seen moved. The check
+  script now refuses an unordered read of a counter in the kernel, with four planted ones.
+- **A least lead of nought (Low, the reviewer's, 2026-12-31), built:** `Found::check` let it pass where nobody knows
+  the counter's rate. It is refused now, and `rest::least_ahead` never answers it.
 - **A64-3, A64-4 (Medium, the reviewer's, 2026-12-31, on arm64), built as far as the core goes:** what cores
   share without the kernel's lock is listed in [columen-orders.md](../spec/columen-orders.md), and the core announces
   each store to a translation table (`Mem::order`), which the lockstep suite checks over both architectures' tables.

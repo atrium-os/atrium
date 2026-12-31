@@ -2841,7 +2841,10 @@ impl Hasty {
             use columen_hal::x86_64::Doings;
             let (said, set) = match at {
                 Doings::HANDLED => ("columen: TEST  another interrupt was handled at ", false),
-                Doings::FIRED => ("columen: TEST  the timer's interrupt was handled at ", false),
+                Doings::FIRED => (
+                    "columen: TEST  the timer's interrupt was handled at ",
+                    false,
+                ),
                 _ => ("columen: TEST  the timer was set at ", true),
             };
             serial.text(said);

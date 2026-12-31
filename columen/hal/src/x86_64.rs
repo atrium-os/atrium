@@ -1182,11 +1182,13 @@ impl<C: Cpu> Hardware for Machine<C> {
         }
     }
 
-    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<(Header, Header)>) {
         if !self.own(core) {
             return;
         }
-        let Some(root) = root else {
+        // No space's number is used yet: every load forgets all
+        // (decision H-D2).
+        let Some((_, root)) = root else {
             self.kernel_only();
             return;
         };
@@ -2653,7 +2655,7 @@ mod tests {
         let asks: [Ask; 6] = [
             |m, mem, any| m.forget(mem, 1, any, 0, 12),
             |m, mem, any| m.forget_space(mem, 1, any),
-            |m, mem, any| m.load_root(mem, 1, Some(any)),
+            |m, mem, any| m.load_root(mem, 1, Some((any, any))),
             |m, mem, _| m.load_root(mem, 1, None),
             |m, mem, any| m.load_registers(mem, 1, any),
             |m, mem, any| m.unload_registers(mem, 1, Some(any)),
@@ -2675,7 +2677,7 @@ mod tests {
         assert_eq!(m.broken(), None);
         // Something that has not the kernel's half in it is never
         // loaded: the kernel's own table is, and the machine stops.
-        m.load_root(k.mem(), 2, Some(not_a_table));
+        m.load_root(k.mem(), 2, Some((not_a_table, not_a_table)));
         assert_eq!(took(&mut m), [Did::Root(KERNEL_ROOT)]);
         assert!(matches!(
             m.broken(),

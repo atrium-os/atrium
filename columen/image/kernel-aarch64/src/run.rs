@@ -259,8 +259,8 @@ impl Hardware for On<'_> {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, mem: &M, _: u32, root: Option<Header>) {
-        let table = match root.map(|r| r.body(mem)) {
+    fn load_root<M: Mem>(&mut self, mem: &M, _: u32, root: Option<(Header, Header)>) {
+        let table = match root.map(|(_, r)| r.body(mem)) {
             None => self.held.empty,
             Some(Ok(table)) => table.raw(),
             Some(Err(_)) => self.held.empty,

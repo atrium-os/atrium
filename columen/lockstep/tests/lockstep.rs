@@ -1844,9 +1844,15 @@ impl World {
             let body = h.body(mem).unwrap();
             for word in 0..(1u64 << h.bits(mem).unwrap()) / 8 {
                 let at = body.word(word).unwrap();
+                // But a space has its number, which nothing had before
+                // (the sweep asks that of every step).
+                let number = match (k.kind, word) {
+                    (ObjectType::AddressSpace, 3) => h.space_number(mem).unwrap(),
+                    _ => 0,
+                };
                 assert_eq!(
                     columen_core::Mem::load(mem, at),
-                    Ok(0),
+                    Ok(number.into()),
                     "word {word} of a new {:?}",
                     k.kind
                 );
@@ -3354,7 +3360,7 @@ impl World {
                 ObjectType::Endpoint => (19, true),
                 ObjectType::Reply => (7, false),
                 ObjectType::Notification => (2, false),
-                ObjectType::AddressSpace => (3, false),
+                ObjectType::AddressSpace => (4, false),
                 ObjectType::IrqHandler => (3 * SLOT_WORDS as usize + 1, true),
                 ObjectType::CNode => (SLOT_WORDS as usize * CN, true),
                 ObjectType::PageTable => (1024, false),
@@ -5018,8 +5024,9 @@ impl Hardware for Heard {
     fn device_wait(&mut self, _: u64) {
         self.all.push(Tell::Other("device wait"));
     }
-    fn load_root<M: Mem>(&mut self, _: &M, core: u32, root: Option<Header>) {
-        self.all.push(Tell::Root(core, root.map(|r| r.at().raw())));
+    fn load_root<M: Mem>(&mut self, _: &M, core: u32, root: Option<(Header, Header)>) {
+        self.all
+            .push(Tell::Root(core, root.map(|(_, r)| r.at().raw())));
     }
     fn load_registers<M: Mem>(&mut self, _: &M, core: u32, thread: Header) {
         self.registers = None;
@@ -5737,8 +5744,12 @@ impl Hardware for Hw {
         self.pending.push(DeviceCommand::Wait(serial));
     }
 
-    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
-        let now = root.map(|r| r.at().raw());
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<(Header, Header)>) {
+        let now = root.map(|(_, r)| r.at().raw());
+        // The table is that space's top table.
+        if let Some((space, top)) = root {
+            assert_eq!(space.top(mem, KEYS).unwrap(), Some(top));
+        }
         assert!(self.roots[core as usize] != now || now.is_some());
         self.roots[core as usize] = now;
         // x86-64's machine loads no table of arm64's.
@@ -5747,7 +5758,7 @@ impl Hardware for Hw {
             // The table itself, or with none the kernel's own: the
             // last thing told, and told once.
             let table = match root {
-                Some(r) => {
+                Some((_, r)) => {
                     assert_eq!(r.has_kernel_half(mem), Ok(true));
                     r.body(mem).unwrap().raw()
                 }
@@ -16552,6 +16563,41 @@ fn run_world_in(booted: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId, ObjId) 
     (w, a, b, c, d)
 }
 
+/// A core that ran a space and runs nothing now is waited for like any
+/// other: with numbers for spaces its translations outlive its thread
+/// (review of the arm64 step, A64-13). It sleeps with one, another core
+/// unmaps the page: that call waits for the sleeper, which is sent an
+/// interrupt, and is done only when the sleeper has forgotten.
+#[test]
+fn a_core_that_ran_a_space_and_sleeps_now_is_waited_for() {
+    let (mut w, a, _, c, _) = run_world();
+    let (thread, frame) = (slot(a, 0), slot(c, 0));
+    assert!(w.dispatch(1, thread));
+    assert_eq!(w.touch(1, frame), Some(true));
+    assert!(w.yield_core(1));
+    assert_eq!(w.kernel.running(1).unwrap().thread, None);
+    let kept = |w: &World| w.cored().hw.tlbs[1].iter().flatten().count();
+    assert_eq!(kept(&w), 1, "the core's translation outlived its thread");
+    let told = w.cored().hw.interrupts;
+    assert_eq!(by(&mut w, 0, Op::Unmap(frame)), JoinOutcome::Waiting);
+    assert_eq!(w.kernel.record(0).unwrap().waiting & 0b11, 0b10);
+    assert_eq!(w.cored().hw.interrupts, told + 1);
+    // Every other core answers: the call waits on for the sleeper.
+    for core in (0..CORES).filter(|core| *core != 1) {
+        w.serve(core);
+    }
+    assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+    assert_eq!(kept(&w), 1);
+    w.serve(1);
+    assert_eq!(kept(&w), 0);
+    let mut end = w.retire(0);
+    if end == Some(JoinOutcome::Waiting) {
+        w.iommu_serve();
+        end = w.retire(0);
+    }
+    assert_eq!(end, Some(JoinOutcome::Done));
+}
+
 /// `run_world` with a page of trap stubs mapped in the threads'
 /// address space: a sealed frame run by a ticket, in slots 4 and 5 of
 /// the fourth CNode. Registered if `dispatch` says how a trap from
@@ -18612,7 +18658,7 @@ fn a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere() {
 )]
 #[test]
 fn the_machine_never_loads_a_table_without_the_kernels_half() {
-    let (mut w, _, b, _, d) = run_world();
+    let (mut w, a, b, _, d) = run_world();
     let fresh = slot(b, 6);
     let make = Op::Retype {
         untyped: S::BOOT_UNTYPED_SLOT,
@@ -18628,11 +18674,12 @@ fn the_machine_never_loads_a_table_without_the_kernels_half() {
     assert_eq!(top.has_kernel_half(mem), Ok(true));
     let mut under = Under::new();
     let m = &mut under.machines[1];
-    m.load_root(mem, 1, Some(top));
+    let space = w.headers[&object(&w, slot(a, 4)).0];
+    m.load_root(mem, 1, Some((space, top)));
     assert_eq!(m.broken(), None);
     let did = std::mem::take(&mut m.cpu_mut().did);
     assert_eq!(did.last(), Some(&Did::Root(top.body(mem).unwrap().raw())));
-    m.load_root(mem, 1, Some(never_installed));
+    m.load_root(mem, 1, Some((space, never_installed)));
     assert_eq!(m.broken(), Some(columen_hal::x86_64::Broken::NoKernelHalf));
     assert_eq!(m.cpu().did, [Did::Root(UNDER_KERNEL_ROOT)]);
 }

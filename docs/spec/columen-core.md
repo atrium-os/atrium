@@ -1833,6 +1833,7 @@ What it asks, by the names in `Rule`:
 | `Lent` | Lent time and the Reply objects it went through. |
 | `Core` | What a core says it runs, what its record names, and its handlers, are there. |
 | `Counts` | The counts of one object, or of all: capabilities, revokes, holds, writers, runners, entries, tables, devices. |
+| `Number` | No two address spaces have one number, other than the one that is shared, and each that is given out is a space's. |
 
 **How the sweep itself is checked.** The comparison with the model runs it after every step of its
 random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by_the_sweep` changes
