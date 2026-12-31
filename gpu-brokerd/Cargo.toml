@@ -17,9 +17,10 @@ path = "src/main.rs"
 # Hard Gate B1 invariant: ZERO shader compiler, renderer, or Vulkan crate
 # dependencies (no ludus-*, atrium-rdna4-*, atrium-vk-icd, ash, naga, fresco-*).
 [dependencies]
-atrium-fdpass   = { path = "../atrium-fdpass" }
-atrium-gpu-rs   = { path = "../atrium-gpu-rs" }
-atrium-listen   = { path = "../atrium-listen" }
+atrium-fdpass           = { path = "../atrium-fdpass" }
+atrium-gpu-native-proto = { path = "../atrium-gpu-native-proto" }
+atrium-gpu-rs           = { path = "../atrium-gpu-rs" }
+atrium-listen           = { path = "../atrium-listen" }
 portcullis-ipc  = { path = "../portcullis/portcullis-ipc" }
 portcullis-peer = { path = "../portcullis/portcullis-peer" }
 libc            = "0.2"

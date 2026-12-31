@@ -40,11 +40,11 @@
 //! An entry from a program is not decided here but named
 //! ([`Entry`]): the caller has the thread it belongs to.
 
-use columen_hal::apic;
-use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_CODE};
-use columen_hal::legacy;
-use columen_hal::syscall;
 use columen_hal::uart::Log;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_CODE};
+use columen_hal::x86_64::legacy;
+use columen_hal::x86_64::syscall;
 use columen_hal::x86_64::{outside_vector, SERVE_VECTOR, TIMER_VECTOR};
 
 /// What the processor's own registers said when the entry was made.
@@ -161,13 +161,13 @@ pub const fn name(vector: u64) -> &'static str {
 /// Decide an entry. `mask` reads the register of the flags cleared
 /// at `SYSCALL`; it is asked only when a step at a call entry is
 /// about to be gone on from. `core` is what
-/// `columen_hal::paging::core_at` makes of the address the entry
+/// `columen_hal::x86_64::paging::core_at` makes of the address the entry
 /// code passed. `loud` is for smoke and test images, which say
 /// when an entry returns; the kernel proper writes nothing on that
 /// path (review finding C-H3-4).
 ///
 /// `stopping` is whether a core has claimed the machine's stop
-/// (`columen_hal::stopping`): the interrupt nothing holds back is
+/// (`columen_hal::x86_64::stopping`): the interrupt nothing holds back is
 /// then that core's word, and this one halts with nothing said.
 /// `claim` claims the stop for this core, and is asked before
 /// anything is written about one: where it is not had, nothing is

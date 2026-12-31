@@ -37,6 +37,8 @@ impl VecMem {
 }
 
 impl Mem for VecMem {
+    type Arch = columen_core::X86_64;
+    fn order(&mut self, _: columen_core::Order) {}
     fn load(&self, at: Phys) -> Result<u64, Fault> {
         Ok(self.words[self.at(at)?])
     }

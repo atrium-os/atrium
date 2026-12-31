@@ -1214,7 +1214,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_ports_the_fixed_table_names_are_kept() {
-        use crate::ports::Kept;
+        use crate::x86_64::ports::Kept;
         use columen_abi::ports::Width;
         // One block at a time, in the short form and in the long.
         let read = |len: usize, put: &[(usize, &[u8])]| {

@@ -4834,6 +4834,38 @@ fn handle_session_state_dir(peer: u32, of: u32, persona: &str, shared: &Mutex<Te
     }
 }
 
+fn authorize_persona_service_dir(
+    peer: u32,
+    services_dir: &std::path::Path,
+) -> Result<(String, u32, u32, bool), String> {
+    let manifests = portcullisd::system_services::load_dir(services_dir)
+        .map_err(|e| format!("services.d load: {e}"))?
+        .manifests;
+    let Some(m) = manifests.iter().find(|m| {
+        m.enabled
+            && m.exec
+                .as_ref()
+                .is_some_and(|e| e.uid != 0 && e.gid != 0 && e.uid == peer)
+            && m.capabilities.persona_state_dir.is_some()
+    }) else {
+        return Err(format!(
+            "cap.persona_state_dir.denied: uid {peer} has no persona_state_dir grant"
+        ));
+    };
+    let Some(top_dir) = m.capabilities.persona_state_dir.as_deref() else {
+        return Err("missing persona_state_dir".into());
+    };
+    let Some(e) = m.exec.as_ref() else {
+        return Err("service manifest missing [exec]".into());
+    };
+    Ok((
+        top_dir.to_string(),
+        e.uid,
+        e.gid,
+        m.capabilities.persona_state_group_rw,
+    ))
+}
+
 fn handle_persona_service_dir(
     peer: u32,
     of: u32,
@@ -4842,35 +4874,35 @@ fn handle_persona_service_dir(
     shared: &Mutex<Tenants>,
     writer: &mut UnixStream,
 ) -> std::io::Result<()> {
+    handle_persona_service_dir_in(
+        peer,
+        of,
+        persona,
+        leaf,
+        std::path::Path::new(SERVICES_DIR),
+        shared,
+        writer,
+    )
+}
+
+fn handle_persona_service_dir_in(
+    peer: u32,
+    of: u32,
+    persona: &str,
+    leaf: &str,
+    services_dir: &std::path::Path,
+    shared: &Mutex<Tenants>,
+    writer: &mut UnixStream,
+) -> std::io::Result<()> {
     let refuse = |w: &mut UnixStream, why: String| {
         eprintln!("portcullisd: PersonaServiceDir of uid {of} ({persona}/{leaf}): {why}");
         write_response(w, &Response::Error { message: why })
     };
-    let manifests = match portcullisd::system_services::load_dir(std::path::Path::new(SERVICES_DIR))
+    let (top_dir, svc_uid, svc_gid, group_rw) = match authorize_persona_service_dir(peer, services_dir)
     {
-        Ok(o) => o.manifests,
-        Err(e) => return refuse(writer, format!("services.d load: {e}")),
+        Ok(grant) => grant,
+        Err(why) => return refuse(writer, why),
     };
-    let Some(m) = manifests.iter().find(|m| {
-        m.enabled
-            && m.exec
-                .as_ref()
-                .is_some_and(|e| e.uid != 0 && e.gid != 0 && e.uid == peer)
-            && m.capabilities.persona_state_dir.is_some()
-    }) else {
-        return refuse(
-            writer,
-            format!("cap.persona_state_dir.denied: uid {peer} has no persona_state_dir grant"),
-        );
-    };
-    let Some(top_dir) = m.capabilities.persona_state_dir.as_deref() else {
-        return refuse(writer, "missing persona_state_dir".into());
-    };
-    let (svc_uid, svc_gid) = match m.exec.as_ref() {
-        Some(e) => (e.uid, e.gid),
-        None => return refuse(writer, "service manifest missing [exec]".into()),
-    };
-    let group_rw = m.capabilities.persona_state_group_rw;
     let person = match username_for_uid(of) {
         Ok(p) => p,
         Err(e) => return refuse(writer, format!("uid {of}: {e}")),
@@ -4886,7 +4918,7 @@ fn handle_persona_service_dir(
             return refuse(writer, format!("{persona:?} is not one of {person}'s personas"));
         }
     }
-    match stoa_state::service_dir_for(svc_uid, svc_gid, of, &person, persona, top_dir, leaf, group_rw)
+    match stoa_state::service_dir_for(svc_uid, svc_gid, of, &person, persona, &top_dir, leaf, group_rw)
     {
         Ok(fd) => {
             write_response(writer, &Response::PersonaServiceDirReady)?;
@@ -5841,5 +5873,169 @@ mod owner_tests {
         let second = launch_owner("atrium-app-50001", Some("alice"));      // dock -> app
         let third  = launch_owner("atrium-app-50002", Some(&second));      // app  -> app
         assert_eq!(third, "alice");
+    }
+
+    #[test]
+    fn persona_service_dir_authorization_and_handler_enforces_manifest_and_persona() {
+        use super::{
+            authorize_persona_service_dir, handle_persona_service_dir_in, TenantPolicy, Tenants,
+        };
+        use portcullis_ipc::{read_response, Response};
+        use portcullis_policy::Policy;
+        use std::collections::HashMap;
+        use std::os::unix::net::UnixStream;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!(
+            "portcullisd-persona-svc-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Disabled service manifest with matching uid must be denied.
+        std::fs::write(
+            dir.join("10-disabled.toml"),
+            r#"
+enabled = false
+name = "disabled-svc"
+class = "login"
+path = "/var/lib/atrium/jails/disabled-svc"
+[exec]
+path = "/usr/local/bin/disabled-svc"
+argv = ["disabled-svc"]
+uid = 65020
+gid = 65020
+[capabilities]
+persona_state_dir = ".gpu-cache"
+persona_state_group_rw = true
+"#,
+        )
+        .unwrap();
+
+        // 2. Enabled root (uid 0) manifest must be denied.
+        std::fs::write(
+            dir.join("11-root-uid.toml"),
+            r#"
+enabled = true
+name = "root-svc"
+class = "login"
+path = "/var/lib/atrium/jails/root-svc"
+[exec]
+path = "/usr/local/bin/root-svc"
+argv = ["root-svc"]
+uid = 0
+gid = 65021
+[capabilities]
+persona_state_dir = ".gpu-cache"
+persona_state_group_rw = true
+"#,
+        )
+        .unwrap();
+
+        // 3. Enabled gid 0 manifest must be denied.
+        std::fs::write(
+            dir.join("12-root-gid.toml"),
+            r#"
+enabled = true
+name = "root-gid-svc"
+class = "login"
+path = "/var/lib/atrium/jails/root-gid-svc"
+[exec]
+path = "/usr/local/bin/root-gid-svc"
+argv = ["root-gid-svc"]
+uid = 65022
+gid = 0
+[capabilities]
+persona_state_dir = ".gpu-cache"
+persona_state_group_rw = true
+"#,
+        )
+        .unwrap();
+
+        // 4. Enabled manifest without persona_state_dir must be denied.
+        std::fs::write(
+            dir.join("13-no-cap.toml"),
+            r#"
+enabled = true
+name = "no-cap-svc"
+class = "login"
+path = "/var/lib/atrium/jails/no-cap-svc"
+[exec]
+path = "/usr/local/bin/no-cap-svc"
+argv = ["no-cap-svc"]
+uid = 65023
+gid = 65023
+"#,
+        )
+        .unwrap();
+
+        // 5. Copy the real shipped 34-atrium-gpu-brokerd.toml manifest.
+        let shipped = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../gpu-brokerd/etc/services.d/34-atrium-gpu-brokerd.toml");
+        std::fs::copy(&shipped, dir.join("34-atrium-gpu-brokerd.toml")).unwrap();
+
+        assert!(authorize_persona_service_dir(65020, &dir).is_err(), "disabled manifest denied");
+        assert!(authorize_persona_service_dir(0, &dir).is_err(), "root uid manifest denied");
+        assert!(authorize_persona_service_dir(65022, &dir).is_err(), "root gid manifest denied");
+        assert!(authorize_persona_service_dir(65023, &dir).is_err(), "missing cap denied");
+        assert!(authorize_persona_service_dir(65015, &dir).is_err(), "executor uid denied");
+        assert_eq!(
+            authorize_persona_service_dir(65014, &dir).expect("gpu-brokerd manifest authorized"),
+            (".gpu-cache".to_string(), 65014, 65014, true)
+        );
+
+        // End-to-end handle_persona_service_dir_in over UnixStream::pair().
+        let mut policy = Policy::default();
+        policy.add_persona("work", "blue").unwrap();
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
+        let my_uid = unsafe { libc::getuid() };
+        let my_name = super::username_for_uid(my_uid).unwrap_or_else(|_| "root".into());
+        let shared = Mutex::new(Tenants {
+            cache: HashMap::from([(
+                my_name,
+                TenantPolicy { policy, policy_path: PathBuf::new() },
+            )]),
+            session_procdescs: HashMap::new(),
+        });
+
+        // Unauthorized peer receives cap.persona_state_dir.denied.
+        let (mut srv, mut cli) = UnixStream::pair().unwrap();
+        handle_persona_service_dir_in(65020, my_uid, "personal", "leaf1", &dir, &shared, &mut srv)
+            .unwrap();
+        match read_response(&mut cli).unwrap() {
+            Response::Error { message } => {
+                assert!(message.contains("cap.persona_state_dir.denied"), "{message}");
+            }
+            other => panic!("expected Error for unauthorized peer, got {other:?}"),
+        }
+
+        // Authorized peer asking for an unknown named persona is refused.
+        let (mut srv, mut cli) = UnixStream::pair().unwrap();
+        handle_persona_service_dir_in(65014, my_uid, "ghost", "leaf1", &dir, &shared, &mut srv)
+            .unwrap();
+        match read_response(&mut cli).unwrap() {
+            Response::Error { message } => {
+                assert!(message.contains("is not one of"), "{message}");
+            }
+            other => panic!("expected Error for unknown persona, got {other:?}"),
+        }
+
+        // Authorized peer asking for a bad leaf fails closed in service_dir_for.
+        let (mut srv, mut cli) = UnixStream::pair().unwrap();
+        handle_persona_service_dir_in(65014, my_uid, "personal", "../escape", &dir, &shared, &mut srv)
+            .unwrap();
+        match read_response(&mut cli).unwrap() {
+            Response::Error { message } => {
+                assert!(
+                    message.contains("invalid service leaf") || message.contains("not a person"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error for traversal leaf, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

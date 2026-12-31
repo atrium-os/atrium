@@ -6991,8 +6991,20 @@ Review of 2de36fe (no High). Asked for and built:
   took, and no order was found in which the kernel forgets a count that can still fire, as long as a
   write of the deadline replaces the one before it for good. Whether the software machine keeps to that
   (its timer's thread stopped by the host between finding a deadline passed and raising the interrupt)
-  is asked of Vaahana's thread. If it does: that image's ring of settings and interrupts in the image
-  of the cells' boot.
+  was asked of Vaahana's thread: it does, looking, clearing and raising are one step under one lock, and a stop
+  of the host only makes a timer late. So the test image now keeps, for each core, the last 14 settings of
+  its timer and interrupts it handled, and says them for the first interrupt that comes much too early, with
+  what the processor's register held then (`Hasty` in the kernel image; tried by forcing one). Next: boot
+  until it happens.
+- **A64-3, A64-4 (Medium, the reviewer's, 2026-12-31, on arm64), built as far as the core goes:** what cores
+  share without the kernel's lock is listed in [columen-orders.md](../spec/columen-orders.md), and the core announces
+  each store to a translation table (`Mem::order`), which the lockstep suite checks over both architectures' tables.
+  13 planted faults, all found. Every arm64 entry of a program is of one address space (`nG`), marked used, and
+  never the kernel's to run: a test over all of them, 4 planted faults found. Open until an arm64
+  kernel runs: the barrier before an interrupt to another core, cleaning before `CPU_ON`, the forms of `TLBI`, `ASIDBits`.
+- **C-H4-3, one step more (2026-12-31):** the lock and the published page's reader are tried in every order of
+  two cores over a memory that shows a load any value it may (`columen/hal/tests/orders.rs`). Left: a run
+  on real arm64 cores.
 - **C-F-5 accepted by the reviewer** (2026-12-27); it asked for the state of a thread
   whose queued report ends as the slot is emptied, which the model test asserts: it
   runs its instruction again, faults, finds no endpoint and stops, counted.

@@ -1,7 +1,7 @@
 //! Columen's UEFI loader for x86-64 (hardware layer design §4).
 //!
 //! It puts the kernel's image into memory as `columen_hal::elf` reads
-//! it, builds the kernel's page tables with `columen_hal::paging`,
+//! it, builds the kernel's page tables with `columen_hal::x86_64::paging`,
 //! copies the firmware's memory map as the firmware gave it, finds
 //! the ACPI root pointer and asks the firmware for random bytes,
 //! leaves boot services and jumps. It decides nothing: what is free,
@@ -32,12 +32,12 @@ mod firmware;
 use columen_hal::acpi::{self, ConfigSpaces, Iommus};
 use columen_hal::devices::{Driven, Reach};
 use columen_hal::elf;
-use columen_hal::features;
 use columen_hal::handover::{entry_words, Handover, ENTRY_WORDS, MAX_ENTRIES, WORDS};
 use columen_hal::memory::{Free, Region};
-use columen_hal::paging::{self, Pages, HUGE, PAGE, STACK_TOP};
 use columen_hal::pci;
 use columen_hal::uart;
+use columen_hal::x86_64::features;
+use columen_hal::x86_64::paging::{self, Pages, HUGE, PAGE, STACK_TOP};
 use core::fmt::Write;
 use firmware::Firmware;
 use uefi_raw::table::boot::MemoryType;

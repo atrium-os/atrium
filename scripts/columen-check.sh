@@ -123,6 +123,15 @@ cp "$WORK/out.log" "$WORK/all.log"
 run "the model's cores test, alone and one test at a time" \
     cargo test --manifest-path "$MANIFEST" -p columen-model --test cores -- --test-threads=1
 cat "$WORK/out.log" >>"$WORK/all.log"
+# The kernel proper over arm64's translation tables, in the worlds that
+# map, unmap and take tables out. (All of the crate runs that way with
+# the same feature; it takes ten minutes.)
+arm_tables() {
+    cargo test --manifest-path "$MANIFEST" -p columen-lockstep --features aarch64 --test lockstep -- \
+        page_tables executable a_table_goes three_cores_remove free::programs || return 1
+    grep -q '^test result: ok. [1-9][0-9]* passed' "$WORK/out.log"
+}
+run "the kernel over arm64's tables" arm_tables
 
 # A green run can hide tests that never ran. Every function marked #[test]
 # in the sources must show up by name as passed.
@@ -131,21 +140,21 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 1485 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 1529 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes
-# them, except the four that may hold unsafe code (the architecture
-# crate, the two images and the first program), which must instead
+# them, except the six that may hold unsafe code (the two architecture
+# crates, the three images and the first program), which must instead
 # refuse an unsafe block
 # without its reason and one that does two things.
 # The cells' three are the same, and are no part of the kernel's trusted
 # base: a wrong line there harms the cell it runs in.
 CELLS_UNSAFE="cells/probe cells/root cells/rt"
-UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64 image/root-x86_64"
+UNSAFE_CRATES="arch-aarch64 arch-x86_64 image/boot-x86_64 image/kernel-aarch64 image/kernel-x86_64 image/root-x86_64"
 : >"$WORK/lint.log"
 for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
     crate=${toml#"$ROOT/columen/"}
@@ -175,7 +184,7 @@ if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
     bad "a crate is outside the safety lints"
 else
-    ok "every crate takes the safety lints; the four of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
+    ok "every crate takes the safety lints; the six of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -293,7 +302,7 @@ done
 everywhere=$(unsafe_in "$ROOT/columen")
 planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
 if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
-    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's four crates, $((total - kernels)) in the cells' three, none elsewhere)"
+    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's six crates, $((total - kernels)) in the cells' three, none elsewhere)"
 else
     [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
     bad "unsafe code differs from columen/TRUSTED.md (in the named crates $total, in all of columen $everywhere, planted $planted of 2)"

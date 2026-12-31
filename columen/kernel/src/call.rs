@@ -25,11 +25,11 @@ use columen_core::{
     Accept, Answered, Fault, Give, GroupSet, Hardware, Header, Kernel, Mem, NotShort, Progress,
     Ran, Reach, Short, SlotName, Stop, Trapped,
 };
-use columen_hal::descriptors::vector;
-use columen_hal::registers::Registers;
-use columen_hal::registers::{self, USER_END};
+use columen_hal::x86_64::descriptors::vector;
+use columen_hal::x86_64::registers::Registers;
+use columen_hal::x86_64::registers::{self, USER_END};
+use columen_hal::x86_64::{apic, legacy, syscall};
 use columen_hal::x86_64::{outside_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR, UNITS};
-use columen_hal::{apic, legacy, syscall};
 
 /// What an entry asks of the hardware of the core it came on, beyond
 /// what the kernel proper asks of it ([`Hardware`]): the time, the

@@ -66,7 +66,7 @@ pub const MOST_CORES: u64 = 256;
 /// Where the interrupt table is mapped, read-only.
 pub const INTERRUPT_TABLE: u64 = OWN + MOST_CORES * OWN_EACH;
 /// The page after it: the word a core claims to stop the machine,
-/// and who is told ([`crate::stopping::Stopping`], which all zeros
+/// and who is told ([`crate::x86_64::stopping::Stopping`], which all zeros
 /// are). Every core finds it here with nothing else in hand; the
 /// kernel's image has no part that is written.
 pub const STOPPING: u64 = INTERRUPT_TABLE + PAGE;
@@ -311,7 +311,7 @@ pub struct Stacks {
     /// The top of the stack for calls and traps.
     pub call: u64,
     /// The tops of the stacks of their own, in the order of
-    /// [`crate::descriptors::stack`].
+    /// [`crate::x86_64::descriptors::stack`].
     pub own: [u64; OWN_STACKS],
 }
 
@@ -353,7 +353,8 @@ impl Stacks {
     /// from a program: the one frame at the top of the call stack.
     #[must_use]
     pub const fn frame(&self) -> u64 {
-        self.enter().saturating_sub(crate::descriptors::FRAME_BYTES)
+        self.enter()
+            .saturating_sub(crate::x86_64::descriptors::FRAME_BYTES)
     }
 
     /// The address of each mapped page, lowest first.

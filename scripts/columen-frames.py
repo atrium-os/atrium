@@ -97,7 +97,7 @@ ENTRY_CODE = r"^columen_(stubs|call|call_32|entered)$"
 # Functions that call themselves, and how many of them can be on the stack.
 RECURSION = {
     # One for each level of tables.
-    r"^columen_hal::paging::check_table::<": 4,
+    r"^columen_hal::x86_64::paging::check_table::<": 4,
     # Only in the smoke image that is built to run over its stack, which it
     # does: the count is not a bound there.
     r"^columen_kernel::sink$": 1,

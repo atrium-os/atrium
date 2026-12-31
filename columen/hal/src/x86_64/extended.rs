@@ -9,7 +9,7 @@
 //! it, or the kernel does not boot. A saved area is always the
 //! kernel's own format: nothing a user gives is ever loaded as one.
 
-use crate::features::control::Registers;
+use crate::x86_64::features::control::Registers;
 
 /// The state components the kernel may turn on, by their bit in the
 /// extended control register (XCR0).

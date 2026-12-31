@@ -1,0 +1,531 @@
+//! Columen on arm64: the primitives (hardware layer design, decision
+//! H-D1; the note on arm64, `docs/spec/columen-arm64.md`).
+//!
+//! With `columen-arch-x86_64`, the only crates of the kernel with
+//! `unsafe` code. Each `unsafe` block is one instruction or one access
+//! to memory, has a `SAFETY:` comment, and is counted in
+//! `columen/TRUSTED.md`. Nothing here decides anything: which value goes
+//! into a control register is in `columen_hal::aarch64`, in safe code
+//! under test on a host.
+//!
+//! What the type system cannot say is said once, at `Core::take`:
+//! whoever calls it promises the machine is in the state the
+//! primitives need. Everything else is a safe method on the values
+//! made there.
+#![no_std]
+#![cfg(target_arch = "aarch64")]
+
+use columen_hal::aarch64::control::Sctlr;
+use columen_hal::aarch64::el2::Conduit;
+use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
+use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
+use core::arch::asm;
+
+#[cfg(feature = "entry")]
+pub mod start;
+
+/// One processor core, in the kernel's hands, at EL1.
+#[derive(Debug)]
+pub struct Core(());
+
+/// A system register this crate writes, each one the hardware layer
+/// decides the value of (`columen_hal::aarch64::control`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sys {
+    /// `CNTKCTL_EL1`: what EL0 may do with the counter and timers.
+    Cntkctl,
+    /// `PMUSERENR_EL0`: what EL0 may do with the performance monitors.
+    Pmuserenr,
+    /// `MDSCR_EL1`: the debug controls.
+    Mdscr,
+    /// `CPACR_EL1`: who may use the vector registers.
+    Cpacr,
+    /// `CNTV_CTL_EL0`: the virtual timer's control.
+    CntvCtl,
+    /// `CNTV_TVAL_EL0`: the virtual timer's count down.
+    CntvTval,
+    /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
+    /// cannot read.
+    Tpidr,
+}
+
+/// A register this crate only reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Id {
+    /// `CurrentEL`.
+    CurrentEl,
+    /// `SCTLR_EL1`, written only as `control::Sctlr` ([`Core::write_sctlr`]).
+    Sctlr,
+    /// `MIDR_EL1`.
+    Midr,
+    /// `MPIDR_EL1`.
+    Mpidr,
+    /// `ID_AA64PFR0_EL1`.
+    Pfr0,
+    /// `ID_AA64PFR1_EL1`.
+    Pfr1,
+    /// `ID_AA64MMFR0_EL1`.
+    Mmfr0,
+    /// `ID_AA64DFR0_EL1`.
+    Dfr0,
+    /// `CNTFRQ_EL0`: the counter's rate.
+    Cntfrq,
+    /// `CNTVCT_EL0`: the virtual count.
+    Cntvct,
+}
+
+impl Core {
+    /// The core this code runs on.
+    ///
+    /// # Safety
+    /// The caller runs at EL1 on this core with `DAIF` masked, and no
+    /// other value made here for this core is in use.
+    #[must_use]
+    pub const unsafe fn take() -> Core {
+        Core(())
+    }
+
+    /// Write a control register, then `ISB`, so what follows runs
+    /// under the new value. `PMUSERENR_EL0` only where the processor has
+    /// the performance monitors (`columen_hal::aarch64::control::has_pmu`):
+    /// elsewhere it is an undefined instruction.
+    pub fn write(&mut self, register: Sys, value: u64) {
+        match register {
+            // SAFETY: what EL0 may read of the counter; nothing of the
+            // kernel's changes.
+            Sys::Cntkctl => unsafe {
+                asm!("msr cntkctl_el1, {}", "isb", in(reg) value, options(nostack))
+            },
+            // SAFETY: what EL0 may do with the performance monitors.
+            Sys::Pmuserenr => unsafe {
+                asm!("msr pmuserenr_el0, {}", "isb", in(reg) value, options(nostack))
+            },
+            // SAFETY: debug controls; the kernel does not debug itself.
+            Sys::Mdscr => unsafe {
+                asm!("msr mdscr_el1, {}", "isb", in(reg) value, options(nostack))
+            },
+            // SAFETY: who may use the vector registers. The kernel is
+            // built without them, so taking them from EL1 changes
+            // nothing it runs.
+            Sys::Cpacr => unsafe {
+                asm!("msr cpacr_el1, {}", "isb", in(reg) value, options(nostack))
+            },
+            // SAFETY: the virtual timer's control; it interrupts only
+            // where the interrupt controller lets it, and DAIF is masked.
+            Sys::CntvCtl => unsafe {
+                asm!("msr cntv_ctl_el0, {}", "isb", in(reg) value, options(nostack))
+            },
+            // SAFETY: the virtual timer's count; as above.
+            Sys::CntvTval => unsafe {
+                asm!("msr cntv_tval_el0, {}", "isb", in(reg) value, options(nostack))
+            },
+            // SAFETY: a word for the kernel's own use; nothing else reads it.
+            Sys::Tpidr => unsafe {
+                asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
+            },
+        }
+    }
+
+    /// Read a control register back.
+    #[must_use]
+    pub fn read(&self, register: Sys) -> u64 {
+        let value: u64;
+        match register {
+            // SAFETY: reading a system register at EL1 changes nothing.
+            Sys::Cntkctl => unsafe {
+                asm!("mrs {}, cntkctl_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::Pmuserenr => unsafe {
+                asm!("mrs {}, pmuserenr_el0", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::Mdscr => unsafe {
+                asm!("mrs {}, mdscr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::Cpacr => unsafe {
+                asm!("mrs {}, cpacr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::CntvCtl => unsafe {
+                asm!("mrs {}, cntv_ctl_el0", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::CntvTval => unsafe {
+                asm!("mrs {}, cntv_tval_el0", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::Tpidr => unsafe {
+                asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
+            },
+        }
+        value
+    }
+
+    /// Read an identification or status register.
+    #[must_use]
+    pub fn id(&self, register: Id) -> u64 {
+        let value: u64;
+        match register {
+            // SAFETY: reading a system register at EL1 changes nothing.
+            Id::CurrentEl => unsafe {
+                asm!("mrs {}, CurrentEL", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Sctlr => unsafe {
+                asm!("mrs {}, sctlr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Midr => unsafe {
+                asm!("mrs {}, midr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Mpidr => unsafe {
+                asm!("mrs {}, mpidr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Pfr0 => unsafe {
+                asm!("mrs {}, id_aa64pfr0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Pfr1 => unsafe {
+                asm!("mrs {}, id_aa64pfr1_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Mmfr0 => unsafe {
+                asm!("mrs {}, id_aa64mmfr0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Dfr0 => unsafe {
+                asm!("mrs {}, id_aa64dfr0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Cntfrq => unsafe {
+                asm!("mrs {}, cntfrq_el0", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above; `ISB` first, so the count is not read
+            // ahead of what came before it.
+            Id::Cntvct => unsafe {
+                asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack))
+            },
+        }
+        value
+    }
+
+    /// A call to the firmware by the given conduit (SMC Calling
+    /// Convention, fast call): `x0` to `x3` in, `x0` out.
+    ///
+    /// The caller has checked, as `columen_hal::aarch64::el2` decides,
+    /// that the conduit reaches firmware from where the kernel runs: a
+    /// conduit that reaches nothing is an undefined instruction, which
+    /// the kernel stops at.
+    pub fn firmware(&mut self, conduit: Conduit, x: [u64; 4]) -> u64 {
+        let [mut x0, x1, x2, x3] = x;
+        match conduit {
+            // SAFETY: the firmware's fast calls keep every register but
+            // x0 to x17, which are named as clobbered; it changes no
+            // memory of the kernel's. A call that powers the core off
+            // or the machine down does not return.
+            Conduit::Hvc => unsafe {
+                asm!("hvc #0", inout("x0") x0, inout("x1") x1 => _, inout("x2") x2 => _, inout("x3") x3 => _,
+                    out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _,
+                    out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+                    out("x16") _, out("x17") _, options(nostack))
+            },
+            // SAFETY: as above, by SMC.
+            Conduit::Smc => unsafe {
+                asm!("smc #0", inout("x0") x0, inout("x1") x1 => _, inout("x2") x2 => _, inout("x3") x3 => _,
+                    out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _,
+                    out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+                    out("x16") _, out("x17") _, options(nostack))
+            },
+        }
+        x0
+    }
+
+    /// What was written to tables is seen by the walker and every
+    /// translation of this core's is forgotten: `DSB ISH`, `TLBI
+    /// VMALLE1`, `DSB ISH`, `ISB`.
+    pub fn tables_changed(&mut self) {
+        // SAFETY: barriers and an invalidation of this core's
+        // translations change no memory; what is mapped after it is
+        // what the tables say, which the caller made.
+        unsafe {
+            asm!(
+                "dsb ish",
+                "tlbi vmalle1",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        }
+    }
+
+    /// Turn the MMU and caches on with `sctlr` (A64-7, review of
+    /// ee86b8b4c). What was written with the caches off went to memory;
+    /// a line the firmware left cached could be read in its place once
+    /// they are on, by the table walker first. So every line of
+    /// `from..to` is forgotten (`DC IVAC`, `DSB SY`), then every
+    /// instruction line (`IC IALLU`, `DSB ISH`, `ISB`), and only then is
+    /// `SCTLR_EL1` written (`ISB`).
+    ///
+    /// # Safety
+    /// The tables loaded map the code running at the address it runs
+    /// at, and `from..to` holds nothing written with the caches on that
+    /// is not yet in memory: with them off, nothing is.
+    pub unsafe fn mmu_on(&mut self, sctlr: Sctlr, from: u64, to: u64) {
+        let sctlr = sctlr.value();
+        // SAFETY: as the caller promises; forgetting a line of what was
+        // written with the caches off loses nothing.
+        unsafe {
+            asm!(
+                "mrs {step}, ctr_el0",
+                "ubfx {step}, {step}, #16, #4",
+                "mov {mask}, #4",
+                "lsl {step}, {mask}, {step}",
+                "sub {mask}, {step}, #1",
+                "bic {at}, {at}, {mask}",
+                "2:",
+                "dc ivac, {at}",
+                "add {at}, {at}, {step}",
+                "cmp {at}, {to}",
+                "b.lo 2b",
+                "dsb sy",
+                "ic iallu",
+                "dsb ish",
+                "isb",
+                "msr sctlr_el1, {sctlr}",
+                "isb",
+                at = inout(reg) from => _,
+                to = in(reg) to,
+                sctlr = in(reg) sctlr,
+                step = out(reg) _,
+                mask = out(reg) _,
+                options(nostack)
+            )
+        }
+    }
+
+    /// Write `SCTLR_EL1` with a value the hardware layer made
+    /// (`control::sctlr`), then `ISB`. With the MMU's bits on, only by
+    /// [`Core::mmu_on`].
+    pub fn write_sctlr(&mut self, value: Sctlr) {
+        let value = value.value();
+        // SAFETY: a `Sctlr` is made only by `control::sctlr`, whose every
+        // bit is decided; written here with the MMU on only if it was on
+        // already (the boot writes `sctlr(false)` before its tables), so
+        // what runs next runs where it did.
+        unsafe { asm!("msr sctlr_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Write `MAIR_EL1` with the hardware layer's attributes, then `ISB`.
+    pub fn write_mair(&mut self, value: Mair) {
+        let value = value.value();
+        // SAFETY: the one value `tables::mair` makes, the attributes every
+        // table's entries are made for; nothing in memory changes.
+        unsafe { asm!("msr mair_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Write `TCR_EL1` with the hardware layer's table format, then `ISB`.
+    pub fn write_tcr(&mut self, value: Tcr) {
+        let value = value.value();
+        // SAFETY: a `Tcr` is made only by `tables::tcr`, the format every
+        // table `tables::make` writes is in; nothing in memory changes.
+        unsafe { asm!("msr tcr_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Load `TTBR0_EL1` with a top table the hardware layer made
+    /// ([`Root`]: only `tables::make` makes one), ASID 0, then `ISB`.
+    pub fn load_root(&mut self, root: &Root) {
+        let value = root.address();
+        // SAFETY: the tables under a `Root` map the image at its own
+        // address with its rights, so the code running goes on running;
+        // nothing else is mapped but what `tables::make` decides.
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Go to EL0 with `registers`, every one of them: the kernel's stack
+    /// starts again at its top, with a [`Frame`] of them there, and the
+    /// way back from a trap (`columen_back_to_el0`) takes them. Comes
+    /// back only by an exception, to the vectors.
+    #[cfg(feature = "entry")]
+    pub fn to_el0(&mut self, registers: &Clean) -> ! {
+        let words = registers.registers().words();
+        let from: *const u64 = words.as_ptr();
+        // SAFETY: `Clean` is made only by
+        // `columen_hal::aarch64::registers::clean` or `resume`, which keep
+        // only what a program sets itself of the state, so the `ERET`
+        // lands at EL0t with nothing masked; what EL0 can reach is what
+        // the loaded tables give it, as the hardware layer decides
+        // (`tables::leaf`). Nothing on the kernel's stack is used again:
+        // this does not return. The words are copied from the last, as
+        // the frame at the stack's top may be above them and overlap.
+        unsafe {
+            asm!(
+                // x0: the words; x1 to x3 are free, never coming back.
+                "adrp x1, __columen_stack_top",
+                "add x1, x1, :lo12:__columen_stack_top",
+                "sub sp, x1, #{frame}",
+                "mov x2, #{words}",
+                "2:",
+                "sub x2, x2, #1",
+                "ldr x3, [x0, x2, lsl #3]",
+                "str x3, [sp, x2, lsl #3]",
+                "cbnz x2, 2b",
+                "b columen_back_to_el0",
+                in("x0") from,
+                frame = const core::mem::size_of::<Frame>(),
+                words = const WORDS,
+                options(noreturn),
+            )
+        }
+    }
+
+    /// Wait for an interrupt or an event.
+    pub fn wait(&mut self) {
+        // SAFETY: `WFI` waits and changes nothing; with DAIF masked a
+        // pending interrupt ends it all the same.
+        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) }
+    }
+}
+
+/// A thread's registers as an entry from EL0 saved them on the kernel's
+/// stack, in `columen_abi::aarch64`'s order, and as they go back: only
+/// [`Frame::set`] writes them, from a `Clean`.
+#[derive(Debug)]
+#[repr(C, align(16))]
+pub struct Frame {
+    words: [u64; WORDS],
+    rest: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Frame>() == 288);
+
+impl Frame {
+    /// What was saved.
+    #[must_use]
+    pub const fn saved(&self) -> Registers {
+        Registers::from_words(&self.words)
+    }
+
+    /// What goes back.
+    pub const fn set(&mut self, registers: &Clean) {
+        self.words = registers.registers().words();
+    }
+}
+
+/// A PL011 serial port's registers, at a physical address the kernel
+/// reaches as it is (the MMU off, or the address mapped to itself as a
+/// device).
+#[derive(Debug)]
+pub struct Pl011 {
+    base: usize,
+}
+
+/// Data register.
+const DR: usize = 0x000;
+/// Flag register.
+const FR: usize = 0x018;
+/// `FR`: the transmit queue is full.
+const TXFF: u32 = 1 << 5;
+
+impl Pl011 {
+    /// The port at `base`.
+    ///
+    /// # Safety
+    /// A PL011's 4 KiB of registers are at `base`, reached as device
+    /// memory, and nothing else writes them while this value is used.
+    #[must_use]
+    pub const unsafe fn at(base: usize) -> Pl011 {
+        Pl011 { base }
+    }
+
+    /// Send one byte, once there is room.
+    pub fn put(&mut self, byte: u8) {
+        let flags = self.base.wrapping_add(FR);
+        let data = self.base.wrapping_add(DR);
+        loop {
+            let place: *const u32 = core::ptr::with_exposed_provenance(flags);
+            // SAFETY: the flag register, inside the port's registers by
+            // the contract of `at`; reading it changes nothing.
+            let read = unsafe { place.read_volatile() };
+            if read & TXFF == 0 {
+                break;
+            }
+        }
+        let place: *mut u32 = core::ptr::with_exposed_provenance_mut(data);
+        // SAFETY: the data register, by the contract of `at`; writing
+        // it sends the byte and changes no memory.
+        unsafe { place.write_volatile(u32::from(byte)) }
+    }
+}
+
+impl core::fmt::Write for Pl011 {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            if byte == b'\n' {
+                self.put(b'\r');
+            }
+            self.put(byte);
+        }
+        Ok(())
+    }
+}
+
+/// Memory the image's linker set aside for the boot's tables, which
+/// holds nothing of the running program's.
+#[derive(Debug)]
+pub struct Frames {
+    base: u64,
+    end: u64,
+}
+
+impl Frames {
+    /// The bytes from `base` to `end`.
+    ///
+    /// # Safety
+    /// `base` to `end` is RAM that the image's linker set aside, mapped
+    /// as it is (the MMU off) or to itself, that no Rust value lives in
+    /// and that nothing else writes while this value is used.
+    #[must_use]
+    pub const unsafe fn reserved(base: u64, end: u64) -> Frames {
+        Frames { base, end }
+    }
+
+    /// Where the memory begins.
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Where it ends.
+    #[must_use]
+    pub const fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Write a word at `at`. False, and nothing written, for an address
+    /// outside the memory or no multiple of 8.
+    pub fn write(&mut self, at: u64, word: u64) -> bool {
+        let inside = at >= self.base && at.checked_add(8).is_some_and(|end| end <= self.end);
+        let Some(place) = usize::try_from(at)
+            .ok()
+            .filter(|_| inside && at.is_multiple_of(8))
+        else {
+            return false;
+        };
+        let place: *mut u64 = core::ptr::with_exposed_provenance_mut(place);
+        // SAFETY: inside the set-aside memory and aligned, by the checks
+        // above and the contract of `reserved`; nothing else reads or
+        // writes it as a Rust value.
+        unsafe { place.write_volatile(word) };
+        true
+    }
+}
+
+impl Memory for Frames {
+    fn write(&mut self, at: u64, word: u64) -> bool {
+        Frames::write(self, at, word)
+    }
+}
