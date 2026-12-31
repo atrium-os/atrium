@@ -539,10 +539,12 @@ macro_rules! cell_entry {
     ($main:path) => {
         /// The cell's first thread begins here, with the address of
         /// its start record.
+        // The C convention of the processor (`arch::own::Entry`'s):
+        // `at` in its first argument's register, `rdi` or `x0`.
         // SAFETY: the name is the one the linker script names as the
         // entry, and no other symbol of the program has it.
         #[unsafe(no_mangle)]
-        pub extern "sysv64" fn _start(at: u64) -> ! {
+        pub extern "C" fn _start(at: u64) -> ! {
             // SAFETY: this is the program's entry, which runs once,
             // and `at` is what whoever built the cell handed it.
             let started = unsafe { $crate::start::Started::take(at) };
@@ -561,10 +563,12 @@ macro_rules! root_entry {
     ($main:path) => {
         /// The kernel enters here, with the address of the boot
         /// information.
+        // The C convention of the processor (`arch::own::Entry`'s):
+        // `at` in its first argument's register, `rdi` or `x0`.
         // SAFETY: the name is the one the linker script names as the
         // entry, and no other symbol of the program has it.
         #[unsafe(no_mangle)]
-        pub extern "sysv64" fn _start(at: u64) -> ! {
+        pub extern "C" fn _start(at: u64) -> ! {
             // SAFETY: this is the program's entry, which runs once,
             // and `at` is what the kernel handed it.
             let boot = unsafe { $crate::start::Boot::take(at) };
