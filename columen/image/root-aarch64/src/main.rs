@@ -86,6 +86,36 @@ impl Kernel {
         )
     }
 
+    /// A `Recv` on the endpoint in `door` with the reply object in
+    /// `reply`, until the counter reaches `deadline`: the status, the
+    /// badge, the header, and the first five words in registers (a
+    /// fault's).
+    #[cfg(feature = "test")]
+    fn heard(self, door: u32, reply: u32, deadline: u64) -> [u64; 8] {
+        let (status, badge, header): (u64, u64, u64);
+        let (a, b, c, d, e, f): (u64, u64, u64, u64, u64, u64);
+        // SAFETY: as in `trap_all`: the kernel answers a receive in the
+        // registers named as written, and changes no memory of the
+        // program's but its message buffer, which no Rust reference
+        // holds.
+        unsafe {
+            asm!(
+                "blr {page}",
+                page = in(reg) self.page,
+                inout("x7") Trap::Recv.raw() => status,
+                inout("x0") SlotAddr::root(door).raw() => badge,
+                inout("x1") 0u64 => header,
+                inout("x2") SlotAddr::root(reply).raw() => _,
+                inout("x3") deadline => _,
+                inout("x4") 0u64 => a, inout("x5") 0u64 => b, inout("x6") 0u64 => c,
+                inout("x8") 0u64 => d, inout("x9") 0u64 => e, inout("x10") 0u64 => f,
+                out("x30") _,
+            );
+        }
+        let _ = f;
+        [status, badge, header, a, b, c, d, e]
+    }
+
     /// `Wait` on the notification in `slot` until the counter reaches
     /// `deadline`: the status.
     fn wait_until(self, slot: u32, deadline: u64) -> u64 {
@@ -253,6 +283,21 @@ mod second {
     const WOKE: u64 = 2;
     const WOKE_AT: u64 = 3;
     const BEGAN: u64 = 4;
+    /// Where the page is mapped for the window that takes its table
+    /// away: below a last table of its own, made for it.
+    const TABLED: u64 = 0x4020_0000;
+    /// The windows: after a wake, a start on its core, a move while it
+    /// counts, its core idle when the mapping goes, its table taken.
+    /// Three were the review of dee042503's; the last two its next
+    /// (80615fed5). A core started after the space ran elsewhere needs
+    /// none: it comes with no translations at all (the entry forgets
+    /// every one before its MMU is on, `start.rs`).
+    const WINDOWS: u64 = 5;
+    const MOVED: u64 = 2;
+    const IDLE: u64 = 3;
+    const TABLE: u64 = 4;
+    /// The badge its faults come with.
+    const BADGE: u64 = 0x51;
 
     fn word(at: u64, n: u64) -> &'static AtomicU64 {
         let place: *mut u64 =
@@ -292,6 +337,24 @@ mod second {
         done()
     }
 
+    /// A line of four words in hex, for what a failed window found.
+    fn say_words(kernel: Kernel, words: [u64; 4]) {
+        let mut line = [b' '; 47];
+        for (n, word) in words.iter().enumerate() {
+            for d in 0..11usize {
+                let nibble = u8::try_from(word >> ((10 - d) * 4) & 0xf).unwrap_or(0);
+                if let Some(c) = line.get_mut(n * 12 + d) {
+                    *c = if nibble < 10 {
+                        b'0' + nibble
+                    } else {
+                        b'a' + nibble - 10
+                    };
+                }
+            }
+        }
+        kernel.say(core::str::from_utf8(&line).unwrap_or("?"));
+    }
+
     /// Say how it went: `0` all, otherwise the step that failed.
     pub fn said(kernel: Kernel, step: u64) {
         match step {
@@ -299,7 +362,22 @@ mod second {
                 kernel.say("a second thread ran on another core");
                 kernel.say("it was moved in its wait and timed out");
                 kernel.say("its page went at once when it was unmapped");
-                kernel.say("three times: after a wake, a start, a move");
+                kernel.say("after a wake, a start, a move, on an idle");
+                kernel.say("core, and with its table taken: each heard");
+            }
+            n if n >= 100 => {
+                let mut line = *b"the unmap windows that failed: 00000";
+                let len = line.len();
+                for w in 0..5usize {
+                    if let Some(d) = line.get_mut(len - 5 + w) {
+                        *d = if (n - 100) >> w & 1 == 1 {
+                            b'0' + u8::try_from(w).unwrap_or(0)
+                        } else {
+                            b'-'
+                        };
+                    }
+                }
+                kernel.say(core::str::from_utf8(&line).unwrap_or("the unmap windows failed"));
             }
             n => {
                 let mut line = *b"the second thread failed at step   ";
@@ -339,6 +417,7 @@ mod second {
             free + 5,
             free + 6,
         );
+        let (door, reply, told, table) = (free + 7, free + 8, free + 9, free + 10);
         let at = |slot: u32| SlotAddr::root(slot).raw();
         let ok = |status: u64| status == 0;
         let make = |kind: ObjectType, bits: u64, to: u32| loop {
@@ -393,6 +472,20 @@ mod second {
             kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
             kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
             kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
+            make(ObjectType::Endpoint, 0, door),
+            make(ObjectType::Reply, 0, reply),
+            make(ObjectType::PageTable, 0, table),
+            kernel.call(
+                root,
+                Method::CNodeMint,
+                &[
+                    at(door),
+                    u64::from(told),
+                    u64::from(Rights::WRITE.raw()),
+                    BADGE,
+                ],
+            ),
+            kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]),
         ];
         if let Some(n) = steps.iter().position(|s| !ok(*s)) {
             return u64::try_from(n).unwrap_or(0) + 1;
@@ -467,36 +560,44 @@ mod second {
             return 29;
         }
         let count = word(MINE, COUNT);
-        // Three windows: after the move back and the wake; started
-        // again on its core; and started again and then moved, while
-        // it counts, to another core (the third; with two cores, to the
-        // boot core's queue and back while it is stopped).
-        for window in 0..3u64 {
+        // The unmap windows, each its own check: a window whose check
+        // fails is told in the mask and the next goes on, so that a
+        // plant shows that each can fail.
+        let mut failed = 0u64;
+        for window in 0..WINDOWS {
             let base = 30 + window * 10;
+            let there = if window == TABLE { TABLED } else { THEIRS };
             if window > 0 {
-                // Its mapping again, and its registers at the loop.
-                count.store(0, Ordering::Relaxed);
-                if !ok(kernel.call(
-                    page,
-                    Method::FrameMap,
-                    &[at(space), THEIRS | write, NO_SLOT],
-                )) {
+                // Stopped wherever it was, its mapping again, and its
+                // registers at the loop that only counts.
+                if !ok(kernel.method(thread, Method::ThreadSuspend)) {
                     return base;
+                }
+                count.store(0, Ordering::Relaxed);
+                if window == TABLE {
+                    let level =
+                        kernel.call(space, Method::AddressSpaceMapTable, &[at(table), TABLED, 4]);
+                    if !ok(level) {
+                        return base + 1;
+                    }
+                }
+                if !ok(kernel.call(page, Method::FrameMap, &[at(space), there | write, NO_SLOT])) {
+                    return base + 2;
                 }
                 for n in 0..u64::from(columen_abi::aarch64::REGISTER_IMAGE) {
                     image(n).store(0, Ordering::Relaxed);
                 }
-                image(0).store(THEIRS, Ordering::Relaxed);
+                image(0).store(there, Ordering::Relaxed);
                 image(columen_abi::aarch64::STACK_WORD as u64)
                     .store(STACK + 0x4000, Ordering::Relaxed);
                 let counts = counts as extern "C" fn(u64) -> ! as usize;
                 image(columen_abi::aarch64::INSTRUCTION_WORD as u64)
                     .store(u64::try_from(counts).unwrap_or(0), Ordering::Relaxed);
                 if !ok(kernel.method(thread, Method::ThreadWriteRegisters)) {
-                    return base + 1;
+                    return base + 3;
                 }
-                if window == 2 && next.is_none() {
-                    let there = [
+                if window == MOVED && next.is_none() {
+                    let moved = [
                         kernel.call(
                             control,
                             Method::SchedControlConfigure,
@@ -508,51 +609,100 @@ mod second {
                             &[at(sched), ENDLESS, 0, core],
                         ),
                     ];
-                    if there != [0, 0] {
-                        return base + 2;
+                    if moved != [0, 0] {
+                        return base + 4;
                     }
                 }
                 if !ok(kernel.method(thread, Method::ThreadResume)) {
-                    return base + 3;
+                    return base + 5;
                 }
             }
-            // Relaxed: only whether it moves is looked at.
+            // Relaxed: only whether it moves is looked at, here and below.
             if !until(hz, || count.load(Ordering::Relaxed) > 1000) {
-                return base + 4;
+                return base + 6;
             }
-            if let (2, Some(to)) = (window, next) {
+            if let (MOVED, Some(to)) = (window, next) {
                 if !ok(kernel.call(
                     control,
                     Method::SchedControlConfigure,
                     &[at(sched), ENDLESS, 0, to],
                 )) {
-                    return base + 5;
+                    return base + 7;
                 }
-                // Relaxed: as above.
-                let there = count.load(Ordering::Relaxed);
+                let was = count.load(Ordering::Relaxed);
                 if !until(hz, || {
-                    count.load(Ordering::Relaxed) > there.saturating_add(1000)
+                    count.load(Ordering::Relaxed) > was.saturating_add(1000)
                 }) {
-                    return base + 6;
+                    return base + 8;
                 }
             }
-            // Its mapping taken away while it writes through it, on its
-            // core, with no call and no timer of its own: once the call
-            // is back no write can be made through it. The count is read
-            // the moment the call is back, and must stand from there.
-            if !ok(kernel.method(page, Method::FrameUnmap)) {
-                return base + 7;
-            }
-            // Relaxed: as above.
+            let held = if window == IDLE {
+                // Taken off its core, which then idles in its wait for
+                // the interrupt: the unmap comes while that core runs
+                // nothing, and the thread goes back to it after.
+                if !ok(kernel.method(thread, Method::ThreadSuspend)) {
+                    return base + 9;
+                }
+                let soon = now().saturating_add(hz / 500);
+                while now() < soon {
+                    core::hint::spin_loop();
+                }
+                true
+            } else {
+                false
+            };
+            // The count seen moving, and the mapping taken away at
+            // once while it writes through it, on its core, with no call
+            // and no timer of its own: once the call is back no write
+            // can be made through it. Its first write after faults at
+            // that address, which the fault endpoint hears in the window.
+            let was = count.load(Ordering::Relaxed);
+            let seen = until(hz, || held || count.load(Ordering::Relaxed) != was);
+            let seen_at = now();
+            // Made within a thousandth of a second of the count seen moving.
+            let call_at = now();
+            let removed = if window == TABLE {
+                // The table above the page goes, with what walks of
+                // it the cores keep; the page is gone with it.
+                kernel.call(root, Method::CNodeDelete, &[u64::from(table)])
+            } else {
+                kernel.method(page, Method::FrameUnmap)
+            };
             let stood = count.load(Ordering::Relaxed);
+            let late = !held && call_at.saturating_sub(seen_at) > hz / 1000;
+            if !ok(removed) {
+                return base + 9 + u64::from(window == TABLE);
+            }
+            if held && !ok(kernel.method(thread, Method::ThreadResume)) {
+                return base + 9;
+            }
             let soon = now().saturating_add(hz / 100);
             while now() < soon {
                 core::hint::spin_loop();
             }
-            // Relaxed: as above.
-            if count.load(Ordering::Relaxed) != stood {
-                return base + 8;
+            let heard = kernel.heard(door, reply, now().saturating_add(hz / 100));
+            let fine = seen
+                && !late
+                && count.load(Ordering::Relaxed) == stood
+                && heard[0] == 0
+                && heard[1] == BADGE
+                && heard.get(3 + columen_abi::fault::ADDRESS).copied() == Some(there);
+            if !fine {
+                failed |= 1 << window;
+                let checks = u64::from(seen)
+                    | u64::from(!late) << 1
+                    | u64::from(count.load(Ordering::Relaxed) == stood) << 2;
+                let address = heard
+                    .get(3 + columen_abi::fault::ADDRESS)
+                    .copied()
+                    .unwrap_or(0);
+                say_words(kernel, [window << 8 | checks, heard[0], heard[1], address]);
+                say_words(kernel, [heard[2], heard[3], heard[4], heard[5]]);
             }
+        }
+        let _ = kernel.method(thread, Method::ThreadSuspend);
+        if failed != 0 {
+            return 100 + failed;
         }
         0
     }

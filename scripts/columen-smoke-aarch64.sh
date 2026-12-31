@@ -18,8 +18,8 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")
 VAAHANA=${1:-${VAAHANA:-vaahana}}
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+WORK=${COLUMEN_SMOKE_WORK:-$(mktemp -d)}
+[ -n "${COLUMEN_SMOKE_WORK:-}" ] || trap 'rm -rf "$WORK"' EXIT
 TARGET=${COLUMEN_TARGET_DIR:-$WORK/target}
 
 cd "$WORK"
@@ -110,8 +110,8 @@ fi
 for cores in 1 4 2-el2; do
     case "$cores" in
     1) flags="--smp 1"; others="no other core to run a second thread on" ;;
-    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|three times: after a wake, a start, a move" ;;
-    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|three times: after a wake, a start, a move" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard" ;;
     esac
     status=0
     # shellcheck disable=SC2086
@@ -151,8 +151,14 @@ for plant in no-forget local-forget; do
         status=0
         "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/$plant.img" \
             --initrd "$WORK/root.elf" >"$WORK/$plant-$cores.log" 2>&1 || status=$?
-        caught=$(sed -n 's/.*EL0: \(the second thread failed at step [0-9]*\).*/\1/p' "$WORK/$plant-$cores.log")
+        # Each window shows it can fail but the one on an idle core (3):
+        # below the guest (Hypervisor.framework, or the host moving the
+        # vCPU while it waits) its translations are cleared, which hides
+        # it (§6). Window 0 was once seen to pass as well, of fourteen
+        # boots.
+        caught=$(sed -n 's/.*EL0: \(the unmap windows that failed: [0-]12-4\).*/\1/p' "$WORK/$plant-$cores.log")
         if [ "$plant" = local-forget ]; then
+            caught=$(sed -n 's/.*EL0: \(the unmap windows that failed: .*\)/\1/p' "$WORK/$plant-$cores.log")
             # Forgotten on the unmapping core alone, the unmap is still
             # whole: the call waits until core 1, served, has forgotten
             # its own (call::waited), which this plant leaves as it is.
