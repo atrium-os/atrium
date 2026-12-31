@@ -1,0 +1,158 @@
+05:12:55.516 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+05:12:55.535 guest 0: quick: start
+05:13:22.118 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:13:22.927 guest 0: reboot into the atrium kernel
+05:13:49.160 guest 0: the run
+REPORT queues by the KIQ, run 1: 29 maps, slowest 2371 us; 29 unmaps, slowest 37 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 2815 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 1460 us; 29 unmaps, slowest 31 us
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+05:16:08.572 guest 0: quick: rc 0
+05:16:08.581 guest 0: its results are on disk (41 files)
+05:16:15.750 down; iGPU driver: vfio-pci
+05:16:15.763 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:16:15.776 host healthy after guest 0
+05:16:15.782 guest 1: hold: start
+05:16:42.577 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:16:43.345 guest 1: reboot into the atrium kernel
+05:17:11.641 guest 1: the run
+REPORT arm wn run 1: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 5 to 29 us after the queue was made
+REPORT arm wn run 1: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 105 to 110 us after the queue was made
+REPORT arm wn run 1: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 155 to 171 us after the queue was made
+REPORT arm wn run 1: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 1 to 10 us after the queue was made
+REPORT arm wn run 1: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 106 us and returned 101 to 109 us after the queue was made
+REPORT arm wn run 1: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 151 to 154 us after the queue was made
+REPORT arm wn run 2: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 6 to 12 us after the queue was made
+REPORT arm wn run 2: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 106 to 112 us after the queue was made
+REPORT arm wn run 2: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 153 to 159 us after the queue was made
+REPORT arm wn run 2: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 1 to 5 us after the queue was made
+REPORT arm wn run 2: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 101 to 104 us after the queue was made
+REPORT arm wn run 2: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 152 to 154 us after the queue was made
+REPORT arm wn run 3: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 6 to 11 us after the queue was made
+REPORT arm wn run 3: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 106 to 110 us after the queue was made
+REPORT arm wn run 3: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 156 to 161 us after the queue was made
+REPORT arm wn run 3: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 1 to 7 us after the queue was made
+REPORT arm wn run 3: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 101 us and returned 101 to 111 us after the queue was made
+REPORT arm wn run 3: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 152 to 154 us after the queue was made
+REPORT arm wt run 1: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 11 to 24 us after the queue was made
+REPORT arm wt run 1: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 109 to 151 us after the queue was made
+REPORT arm wt run 1: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 167 us and returned 158 to 182 us after the queue was made
+REPORT arm wt run 1: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 2 to 15 us after the queue was made
+REPORT arm wt run 1: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 102 to 108 us after the queue was made
+REPORT arm wt run 1: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 153 us and returned 152 to 158 us after the queue was made
+REPORT arm wt run 2: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 8 to 17 us after the queue was made
+REPORT arm wt run 2: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 110 us and returned 108 to 125 us after the queue was made
+REPORT arm wt run 2: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 160 to 170 us after the queue was made
+REPORT arm wt run 2: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 2 to 15 us after the queue was made
+REPORT arm wt run 2: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 102 to 105 us after the queue was made
+REPORT arm wt run 2: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 151 us and returned 152 to 157 us after the queue was made
+REPORT arm wt run 3: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 9 to 20 us after the queue was made
+REPORT arm wt run 3: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 109 to 118 us after the queue was made
+REPORT arm wt run 3: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 167 us and returned 159 to 183 us after the queue was made
+REPORT arm wt run 3: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 2 to 8 us after the queue was made
+REPORT arm wt run 3: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 102 to 105 us after the queue was made
+REPORT arm wt run 3: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 152 to 157 us after the queue was made
+REPORT power u16, GFX mW: 3605 (1959 to 7799, 15)
+REPORT power u16, socket: 26 (20 to 31, 15)
+REPORT power u16, GFX MHz: 600 (600 to 600, 15)
+REPORT power v16, GFX mW: 3429 (2587 to 4859, 15)
+REPORT power v16, socket: 24 (23 to 26, 15)
+REPORT power v16, GFX MHz: 600 (600 to 600, 15)
+REPORT power u500, GFX mW: 3395 (1469 to 6894, 15)
+REPORT power u500, socket: 24 (14 to 32, 15)
+REPORT power u500, GFX MHz: 600 (600 to 600, 15)
+REPORT power v500, GFX mW: 3959 (1469 to 6337, 15)
+REPORT power v500, socket: 25 (14 to 33, 15)
+REPORT power v500, GFX MHz: 600 (600 to 600, 15)
+VGQ hold: PASS, 7 of 7 checks ran, 0 failed
+05:23:40.487 guest 1: hold: rc 0
+05:23:40.497 guest 1: its results are on disk (150 files)
+05:23:47.673 down; iGPU driver: vfio-pci
+05:23:47.688 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:23:47.702 host healthy after guest 1
+05:23:47.708 guest 2: on: start
+05:24:14.310 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:24:15.831 guest 2: reboot into the atrium kernel
+05:24:41.324 guest 2: the run
+REPORT compute stops, kb run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, kb run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, kb run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, sb run 1: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT compute stops, sb run 2: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT compute stops, sb run 3: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT allows put off for an owed reset: 
+REPORT wakes: 1329, no freeze: the rate is below 0.23 % (95 %); slowest ping 67 us, slowest map 10312 us, slowest unmap 102 us
+VGQ on: PASS, 14 of 14 checks ran, 0 failed
+05:40:44.330 guest 2: on: rc 0
+05:40:44.340 guest 2: its results are on disk (462 files)
+05:40:51.523 down; iGPU driver: vfio-pci
+05:40:51.537 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:40:51.550 host healthy after guest 2
+05:40:51.556 guest 3: silent: start
+05:41:18.221 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:41:19.329 guest 3: reboot into the atrium kernel
+05:41:45.265 guest 3: the run
+REPORT silent KIQ, ko run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 3: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 3: RESULT: wakefirst: 0, resets 1, dead 0
+VGQ silent: PASS, 3 of 3 checks ran, 0 failed
+05:42:51.895 guest 3: silent: rc 0
+05:42:51.904 guest 3: its results are on disk (42 files)
+05:42:59.783 down; iGPU driver: vfio-pci
+05:42:59.937 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:42:59.105 host healthy after guest 3
+05:42:59.110 guest 4: park: start
+05:43:25.777 iGPU at the start of guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:43:26.535 guest 4: reboot into the atrium kernel
+05:43:54.825 guest 4: the run
+REPORT arm fp run 1: RESULT: flushpark: setup 0; window kept 1 (before the reset 1), given back 1; VMIDs kept 0x2 (before the reset 1), given back 1; then a copy 0, a job 0; gpu_resets +2, good +1 and +2, gpu_dead 0; then 0 flushes by the KIQ, 0 pings
+REPORT arm fp run 2: RESULT: flushpark: setup 0; window kept 1 (before the reset 1), given back 1; VMIDs kept 0x2 (before the reset 1), given back 1; then a copy 0, a job 0; gpu_resets +2, good +1 and +2, gpu_dead 0; then 0 flushes by the KIQ, 0 pings
+REPORT arm fp run 3: RESULT: flushpark: setup 0; window kept 1 (before the reset 1), given back 1; VMIDs kept 0x2 (before the reset 1), given back 1; then a copy 0, a job 0; gpu_resets +2, good +1 and +2, gpu_dead 0; then 0 flushes by the KIQ, 0 pings
+VGQ park: PASS, 3 of 3 checks ran, 0 failed
+05:44:06.535 guest 4: park: rc 0
+05:44:06.547 guest 4: its results are on disk (21 files)
+05:44:13.714 down; iGPU driver: vfio-pci
+05:44:13.727 iGPU after guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:44:13.740 host healthy after guest 4
+05:44:13.745 guest 5: full: start
+05:44:40.324 iGPU at the start of guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+05:44:41.755 guest 5: reboot into the atrium kernel
+05:45:07.268 guest 5: the run
+gate FAIL: copies in flight at another account's reset read ECANCELED, the culprit's own EIO, 3 of 3
+REPORT compute stops, this module, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+VGQ full (next44): FAIL, 55 of 55 checks ran, 1 failed
+06:11:32.618 guest 5: full: rc 1
+06:11:32.632 guest 5: its results are on disk (1215 files)
+06:11:39.802 down; iGPU driver: vfio-pci
+06:11:39.814 iGPU after guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:11:39.826 host healthy after guest 5
+06:11:39.832 guest 6: follow: start
+06:12:06.497 iGPU at the start of guest 6: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:12:07.283 guest 6: reboot into the atrium kernel
+06:12:33.518 guest 6: the run
+REPORT copies, try 1: counts: RESULT: copyspare: setup 0, child 0; 43 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 2: counts: RESULT: copyspare: setup 0, child 0; 43 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 3: counts: RESULT: copyspare: setup 0, child 0; 40 and 44 submissions sent; the culprit's copies 0, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT busy apps killed, this module, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 2: RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+REPORT busy apps killed, main, run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT handover, middle of 3: turns on 90.5 us a job, main 92.2; turns off 1352 us an owner, main 1361
+REPORT handover, middle with turns off: 1352 us against main's 1361 us, within main's plus 10 ms; slowest single change 1741 us, main's 1831 us
+VGQ follow (next45): PASS, 14 of 14 checks ran, 0 failed
+06:18:28.120 guest 6: follow: rc 0
+06:18:28.130 guest 6: its results are on disk (273 files)
+06:18:35.306 down; iGPU driver: vfio-pci
+06:18:35.322 iGPU after guest 6: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:18:35.334 host healthy after guest 6
+06:18:35.338 finished and the host did not freeze;  full:1
