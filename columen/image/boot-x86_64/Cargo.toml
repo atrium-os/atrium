@@ -14,7 +14,7 @@ bench = false
 
 [features]
 # For an emulator that lacks some of what the kernel needs: see
-# columen_hal::features::SMOKE_WAIVED. Goes with the kernel image's
+# columen_hal::x86_64::features::SMOKE_WAIVED. Goes with the kernel image's
 # feature of the same name.
 smoke = []
 # A smoke loader that calls the memory of ACPI's tables reserved, in

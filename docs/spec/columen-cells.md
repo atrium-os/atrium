@@ -33,7 +33,7 @@ Checked in the tree:
   one SchedContext. It gets no message buffer. Its root CNode has 512 slots
   (`ROOT_SLOT_BITS` 9).
 - A program reaches the kernel only by a `call` into its trap page, which holds
-  `syscall; ret` at offset 0 (`columen_hal::syscall::TRAP_PAGE_CODE`).
+  `syscall; ret` at offset 0 (`columen_hal::x86_64::syscall::TRAP_PAGE_CODE`).
 - Methods without an argument row answer `Unsupported` (`columen_abi::arguments`):
   among them `MapBatch`, `Thread.Configure`, `SetTimeoutEndpoint` and
   `SchedContext.YieldTo`. Nothing in slices 1 and 2 needs them.

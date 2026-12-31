@@ -295,12 +295,12 @@ impl<W: Words, O: FnMut(u64) -> bool, T: Fn(u64) -> u64> acpi::Bytes for Windowe
         }
         // Every page is opened before any word is read.
         let mut open = self.open.try_borrow_mut().map_err(|_| not)?;
-        let mut page = first & !(crate::paging::PAGE.wrapping_sub(1));
+        let mut page = first & !(crate::x86_64::paging::PAGE.wrapping_sub(1));
         while page < last {
             if !open(page) {
                 return Err(not);
             }
-            page = page.checked_add(crate::paging::PAGE).ok_or(not)?;
+            page = page.checked_add(crate::x86_64::paging::PAGE).ok_or(not)?;
         }
         bytes_of(&self.through, at, into)
     }

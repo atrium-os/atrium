@@ -1,5 +1,5 @@
 /* Columen's kernel image: linked for the last 2 GiB of the address
-   space (columen_hal::paging::IMAGE), in three parts that each begin
+   space (columen_hal::x86_64::paging::IMAGE), in three parts that each begin
    at a page: code, what is only read, what is written. The loader
    maps each as its flags say and refuses a part that is writable and
    executable. */

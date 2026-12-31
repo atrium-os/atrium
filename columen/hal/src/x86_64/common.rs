@@ -8,7 +8,7 @@
 //! kind of instruction that needs something of the kernel's cannot
 //! reach a program by accident.
 
-use crate::extended::component;
+use crate::x86_64::extended::component;
 use columen_abi::processors::Processors;
 use columen_abi::x86_64::Can;
 

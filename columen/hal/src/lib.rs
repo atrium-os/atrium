@@ -10,29 +10,13 @@
 #![no_std]
 
 pub mod acpi;
-pub mod alike;
-pub mod amdvi;
-pub mod apic;
-pub mod common;
-pub mod descriptors;
 pub mod devices;
 pub mod elf;
-pub mod extended;
-pub mod features;
 pub mod handover;
-pub mod ioapic;
-pub mod iommu;
-pub mod legacy;
 pub mod lock;
 pub mod memory;
-pub mod paging;
 pub mod pci;
-pub mod ports;
 pub mod ram;
-pub mod registers;
-pub mod start;
-pub mod stopping;
-pub mod syscall;
 pub mod time;
 pub mod uart;
 pub mod x86_64;

@@ -3,7 +3,7 @@
 //! order, over a trait, so that the order runs under test on a host
 //! and is the same at boot and afterwards.
 
-use crate::amdvi;
+use crate::x86_64::amdvi;
 
 /// The memory and the registers an IOMMU is driven through.
 pub trait Io {

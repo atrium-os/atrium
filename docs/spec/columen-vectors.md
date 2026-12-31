@@ -10,7 +10,7 @@ the hash of the store.
 
 ## 1. What there is today
 
-- The kernel turns on x87, SSE, AVX and AVX-512 where a processor has them whole (`columen_hal::extended`), and
+- The kernel turns on x87, SSE, AVX and AVX-512 where a processor has them whole (`columen_hal::x86_64::extended`), and
   nothing else. All processors must have the same ones, or the odd one is left out. Every thread has a page of
   its own for them. A switch saves all of one thread's and loads all of the next one's (`XSAVES`, `XRSTORS`), always
   with one mask (hardware layer spec, §5b).
