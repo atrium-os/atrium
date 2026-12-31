@@ -12,6 +12,8 @@
     clippy::unreachable
 )]
 
+use columen_abi::rate::Rate;
+use columen_abi::x86_64::Can;
 use columen_core::{Boot, Fault, SlotName, BOOT_UNTYPED_INDEX, ROOT_CNODE_INDEX};
 use columen_hal::alike::{Likeness, Unlike};
 use columen_hal::apic;
@@ -26,7 +28,7 @@ use columen_hal::ports::Kept;
 use columen_hal::ram::Words;
 use columen_hal::syscall;
 use columen_kernel::others::{self, Arrived, Expect, Left};
-use columen_kernel::{boot, Booted, Platform, Stopped, MOST_BLOCKS, ROOT_SLOT_BITS};
+use columen_kernel::{boot, Booted, Platform, Stopped, Timing, MOST_BLOCKS, ROOT_SLOT_BITS};
 use std::collections::BTreeMap;
 
 mod rig;
@@ -8909,6 +8911,97 @@ fn expect<'a>(b: &Booted<Memory>, alike: &'a Likeness) -> Expect<'a> {
     }
 }
 
+/// What the usual processor can do of what programs are told.
+const USUAL_CAN: u64 = Can::Aes.bit() | Can::Avx.bit() | Can::Avx512.bit();
+
+/// Programs are told what all processors can do, in the page they
+/// read the rate from: what one of them lacks is not there, and the
+/// rate stays what it was, also when the counter jumps afterwards.
+#[test]
+fn programs_are_told_what_every_processor_can_do() {
+    use columen_abi::processors::Processors;
+    // Without a rate there is no page to say it in, and that is no
+    // reason to stop.
+    let (mut b, mut ap, alike) = two(|ap| ap.lacks = Some((1, 2, 1 << 25)));
+    assert_eq!(b.kernel.published(), Ok(None));
+    assert!(columen_kernel::tell_processors(&mut b, |l, s| ap.cpuid(l, s), 1).is_ok());
+    let mut m = machine(&usual_map(), 3);
+    m.hosted_khz = Some(3_000_000);
+    let mut b = run(&mut m).0.unwrap();
+    let arrived = others::arrive(&mut ap, &expect(&b, &alike)).unwrap();
+    assert_eq!(b.facts.can, USUAL_CAN);
+    assert_eq!(arrived.can, USUAL_CAN & !Can::Aes.bit());
+    let page = |b: &mut Booted<Memory>, n: usize| {
+        let body = b.kernel.published().unwrap().unwrap();
+        let body = body.body(b.kernel.mem()).unwrap();
+        columen_core::Mem::load(b.kernel.mem(), body.word(n as u64).unwrap()).unwrap()
+    };
+    let rate = Rate::read(|n| page(&mut b, n)).unwrap();
+    assert_eq!(Processors::read(|n| page(&mut b, n)), None);
+    let can = b.facts.can & arrived.can;
+    let told = columen_kernel::tell_processors(&mut b, |l, s| ap.cpuid(l, s), can).unwrap();
+    assert_eq!(told.words(), [can, 0xe7, 2696]);
+    assert_eq!(Processors::read(|n| page(&mut b, n)), Some(told));
+    let after = Rate::read(|n| page(&mut b, n)).unwrap();
+    assert_eq!((rate.version, after.version), (2, 4));
+    assert_eq!(
+        Rate {
+            version: 2,
+            ..after
+        },
+        rate
+    );
+    assert!((8..512).all(|n| page(&mut b, n) == 0));
+    b.kernel.publish(rate.words().get(1..).unwrap()).unwrap();
+    assert_eq!(Processors::read(|n| page(&mut b, n)), Some(told));
+}
+
+/// The setting that keeps the data out of the instructions' times is
+/// made where the processor says it has it, is read back, and is
+/// never what stops a processor.
+#[test]
+fn the_time_of_an_instruction_tells_nothing_where_that_is_a_setting() {
+    let has = 1 << 12;
+    for (secret, timing, holds) in [
+        (None, Timing::NoSetting, None),
+        (
+            Some((!has, Some(0), Written::Kept)),
+            Timing::NoSetting,
+            Some(0),
+        ),
+        (Some((has, Some(6), Written::Kept)), Timing::Set, Some(7)),
+        (Some((has, Some(1), Written::Refused)), Timing::Set, Some(1)),
+        (
+            Some((has, Some(6), Written::Dropped)),
+            Timing::Refused,
+            Some(6),
+        ),
+        (
+            Some((has, Some(6), Written::Refused)),
+            Timing::Refused,
+            Some(6),
+        ),
+        (Some((has, None, Written::Kept)), Timing::Refused, None),
+    ] {
+        let (b, mut ap, alike) = two(|ap| ap.secret = secret);
+        let arrived = others::arrive(&mut ap, &expect(&b, &alike)).unwrap();
+        assert_eq!(arrived.timing, timing, "{secret:?}");
+        assert_eq!(ap.secret.and_then(|s| s.1), holds, "{secret:?}");
+        // The processor that boots does the same, and says so.
+        let mut m = machine(&usual_map(), 3);
+        m.secret = secret;
+        let (booted, log) = run(&mut m);
+        assert!(booted.is_ok(), "{log}");
+        assert_eq!(m.secret.and_then(|s| s.1), holds);
+        let said = match timing {
+            Timing::NoSetting => "names no setting",
+            Timing::Set => "tell nothing of the data",
+            Timing::Refused => "may tell of the data",
+        };
+        assert!(log.contains(said), "{log}");
+    }
+}
+
 /// A processor that arrives does to itself what the boot processor
 /// did, its own tables first, and ends as that one is.
 #[test]
@@ -8918,7 +9011,9 @@ fn a_processor_that_arrives_is_set_up_as_the_boot_processor_was() {
     assert_eq!(
         arrived,
         Ok(Arrived {
-            ranges_given: false
+            ranges_given: false,
+            can: USUAL_CAN,
+            timing: Timing::NoSetting,
         })
     );
     // Its own tables, before any register was written.
@@ -8957,7 +9052,7 @@ fn a_processor_that_lost_its_memory_type_ranges_is_given_them_and_goes_on() {
         }
     });
     let arrived = others::arrive(&mut ap, &expect(&b, &alike));
-    assert_eq!(arrived, Ok(Arrived { ranges_given: true }));
+    assert!(arrived.unwrap().ranges_given);
     assert_eq!(ap.ranges, usual_ranges());
     // The caches were emptied before and after, and the control
     // registers are as the boot processor's again.

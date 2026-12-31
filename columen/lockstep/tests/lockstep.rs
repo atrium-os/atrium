@@ -25283,7 +25283,16 @@ fn a_published_page_is_read_and_nothing_else_in_both() {
     // More words than the page has after the first are refused, and
     // nothing is written.
     assert!(w.kernel.publish(&[0; 512]).is_err());
+    assert!(w.kernel.publish_from(511, &[0; 2]).is_err());
+    assert!(w.kernel.publish_from(u64::MAX, &[0]).is_err());
+    // Nor is the version's own word written this way.
+    assert!(w.kernel.publish_from(0, &[1]).is_err());
     assert_eq!(word(&w, 0), 4);
+
+    // From a later word on, the ones before stay.
+    w.kernel.publish_from(3, &[5, 6]).unwrap();
+    w.model.publish().unwrap();
+    assert_eq!([0, 1, 2, 3, 4, 5].map(|n| word(&w, n)), [6, 1, 8, 5, 6, 0]);
 
     // Revoked, the copy and its mapping go and the page stays.
     assert_eq!(w.apply(&Op::Revoke(slot, 100)), Ok(true));
@@ -25296,7 +25305,7 @@ fn a_published_page_is_read_and_nothing_else_in_both() {
     assert_eq!(w.model.publish(), Err(Error::NotConfigured));
     assert!(w.kernel.publish(&[5]).is_err());
     assert_eq!(w.kernel.published(), Ok(None));
-    assert_eq!([word(&w, 0), word(&w, 1)], [4, 1]);
+    assert_eq!([word(&w, 0), word(&w, 1)], [6, 1]);
 }
 
 /// The machine's I/O ports (kernel spec §7.4): whatever calls hand

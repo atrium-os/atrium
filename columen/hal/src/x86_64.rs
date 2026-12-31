@@ -1626,7 +1626,24 @@ mod tests {
         stuck: BTreeMap<u64, u64>,
         /// Areas the processor will not load.
         refuses: Vec<u64>,
+        /// One register, and what the processor knows of it: it does
+        /// not write what it takes the area to have already.
+        skips: Option<Skips>,
     }
+
+    /// What a processor that skips goes by: what the register holds,
+    /// the area it was last loaded from, and whether the program
+    /// wrote it since.
+    #[derive(Clone, Copy, Default)]
+    struct Skips {
+        held: u64,
+        loaded: u64,
+        written: bool,
+        skipped: u32,
+    }
+
+    /// Where in a saved form that register is.
+    const HELD_AT: u64 = 160;
 
     impl Cpu for Recorder {
         fn write_root(&mut self, table: TopTable) {
@@ -1652,9 +1669,27 @@ mod tests {
         }
         fn save(&mut self, area: u64, mask: u64) {
             self.did.push(Did::Save(area, mask));
+            if let Some(skips) = self.skips.as_mut() {
+                if skips.loaded == area && !skips.written {
+                    skips.skipped += 1;
+                } else {
+                    self.words.insert(area + HELD_AT, skips.held);
+                }
+                // The header it always writes.
+                self.words.insert(area + SAVED_WORD, 1 << 63 | mask);
+            }
         }
         fn restore(&mut self, area: u64, mask: u64) -> bool {
             self.did.push(Did::Restore(area, mask));
+            let held = self.load_word(area + HELD_AT);
+            if let Some(skips) = self.skips.as_mut() {
+                *skips = Skips {
+                    held,
+                    loaded: area,
+                    written: false,
+                    skipped: skips.skipped,
+                };
+            }
             !self.refuses.contains(&area)
         }
         fn fill_return_stack(&mut self) {
@@ -1759,11 +1794,53 @@ mod tests {
         Kernel::boot(ArrayMem::<8192>::new(at(0), 0), Keys::new(1, 2), boot).unwrap()
     }
 
-    /// A thread's registers are loaded from its area if anything was
-    /// ever saved there, and from the kernel's first state if not.
-    /// An area the processor refuses is the one fault the kernel
-    /// goes on from: the first state is loaded in its place and the
-    /// thread is named, once, for whoever stops it.
+    /// The processor leaves out of a save what it takes the area to
+    /// have already: what it loaded from there and the program did
+    /// not change. That is right only while nobody else writes the
+    /// area. Where a thread was deleted and another is made of the
+    /// same memory, on the same core, the new one begins with the
+    /// first state and keeps what it has, whoever was there before
+    /// (the note on vector registers, §3).
+    #[test]
+    fn a_page_used_again_is_never_taken_for_the_one_that_was_loaded() {
+        const FIRST: u64 = 0x11;
+        let (k, thread) = kernel();
+        let area = thread.body(k.mem()).unwrap().raw() + THREAD_EXTENDED;
+        let mut m = machine(0, &[]);
+        m.cpu_mut().words.insert(FRESH + HELD_AT, FIRST);
+        m.cpu_mut().skips = Some(Skips::default());
+        let held = |m: &mut Machine<Recorder>| m.cpu_mut().skips.unwrap().held;
+        let writes = |m: &mut Machine<Recorder>, value: u64| {
+            let skips = m.cpu_mut().skips.as_mut().unwrap();
+            (skips.held, skips.written) = (value, true);
+        };
+        // The first one writes, goes, comes back, writes nothing and
+        // goes: the processor skips, and it is right.
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(held(&mut m), FIRST);
+        writes(&mut m, 7);
+        m.unload_registers(k.mem(), 0, Some(thread));
+        m.load_registers(k.mem(), 0, thread);
+        m.unload_registers(k.mem(), 0, Some(thread));
+        assert_eq!(m.cpu_mut().skips.unwrap().skipped, 1);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(held(&mut m), 7);
+        // It is deleted while it has the core, its memory is cleared,
+        // and the next thread is made there. It writes nothing before
+        // it goes: what it began with is what it finds.
+        m.unload_registers(k.mem(), 0, None);
+        m.cpu_mut()
+            .words
+            .retain(|at, _| !(area..area + 3072).contains(at));
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(held(&mut m), FIRST);
+        m.unload_registers(k.mem(), 0, Some(thread));
+        writes(&mut m, 9);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(held(&mut m), FIRST);
+        assert_eq!(m.cpu_mut().skips.unwrap().skipped, 1);
+    }
+
     /// The processor saves and loads extended registers only at an
     /// address that is a multiple of 64, and faults on any other; the
     /// translator in the cloud does not (review list C-H4-18, 6).
@@ -1790,6 +1867,11 @@ mod tests {
         }
     }
 
+    /// A thread's registers are loaded from its area if anything was
+    /// ever saved there, and from the kernel's first state if not.
+    /// An area the processor refuses is the one fault the kernel
+    /// goes on from: the first state is loaded in its place and the
+    /// thread is named, once, for whoever stops it.
     #[test]
     fn registers_are_loaded_from_the_thread_or_the_first_state_and_a_refusal_is_recovered() {
         let (k, thread) = kernel();

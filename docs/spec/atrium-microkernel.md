@@ -3265,6 +3265,9 @@ giving the guest that memory at its first touch, is not yet known.
 
 ### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer; the rate page built 2026-12-24)
 
+*Since 2026-12-31* the same page says, after the rate, which instructions all processors have, which extended registers are on and how large
+their saved form is ([columen-vectors.md](columen-vectors.md) §3), so that no program has to ask the one processor it is on.
+
 Shankar asked what a program that needs timing gets from the kernel. This is the
 proposal, to be reviewed before the clock is built. It adds no object type.
 

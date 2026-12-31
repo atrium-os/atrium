@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 289; else gate_begin columen-smoke 283; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 295; else gate_begin columen-smoke 289; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -277,6 +277,8 @@ check "the time counter's rate is the one the machine says" 1 \
 # kernel goes on from, once, and the first state loads after it.
 check "the extended registers are on, saved in the standard form here" 1 \
     "$(has '^columen: extended registers on: mask 0x[0-9a-f]*[37], [0-9]* bytes saved, standard form$')"
+check "programs are told what all processors can do, on alike ones all of it" 1 \
+    "$(has '^columen: all processors can do 0x[1-9a-f][0-9a-f]*, registers 0x[0-9a-f]*[37], [0-9]* bytes; the boot processor 0x0 more$')"
 check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST the processor refused a saved state: going on without it')"
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
 # A register no processor has is refused, read and written, and the
@@ -305,7 +307,7 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     sysenter user-gs-base call-with-nested-task-flag entries-with-access-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
-    same-core-yield-wait higher-thread-takes-the-core other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own port-read-back port-range-holds port-kept port-revoked wait-deadline-passed \
+    same-core-yield-wait higher-thread-takes-the-core all-registers-kept other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read processors-can rate-page-not-written rate-page-kernels-own port-read-back port-range-holds port-kept port-revoked wait-deadline-passed \
     signal-before-deadline other-core-times-out budget-ends tiny-budget-runs second-budget-goes-on other-core-budget call-answered lower-server-answers long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
     foreign-calls-reach-the-entry foreign-call-in-single-steps foreign-program-ended fault-mended fault-never-answered fault-nowhere called-by-and-for-whom fault-in-the-kernels-half-made-again fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted receive-hears-bits receive-woken-by-signal receive-unbound endpoint-deleted notification-deleted \
     last-call; do
@@ -733,6 +735,16 @@ check "the same with one bit changed: the run ended through the exit port, stopp
 check "the sweep named the rule, and the machine stopped" 1,1 \
     "$(has '^columen: the sweep found rule 20 broken at [1-9]'),$(has "^columen: STOP the kernel's state is not whole: ")"
 
+# The same kernel has the processor refuse it every floating-point and
+# vector register while it runs, but for the save and the load; the
+# control is one that uses an x87 instruction at its first entry from
+# the program: the processor's fault 7 there, and the machine stops.
+TOUCH="$(sh "$ROOT/scripts/columen-image.sh" --smoke-sweep-touch)" || gate_abort "the images did not build"
+boot "$TOUCH" "$LOG.touch"
+check "a kernel that uses an x87 instruction: the run ended through the exit port, stopped" 35 "$code"
+check "the processor stopped it where it did" 1 \
+    "$(has '^columen: STOP kernel fault: vector 7 (device not available), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+
 # A started core stops the machine while the boot core is starting
 # the next one. The boot core is sent the interrupt nothing holds
 # back and halts: the core that stopped waits two seconds before it
@@ -761,6 +773,8 @@ check "it said why, and the boot core counted without it" 1 \
         && has "^columen: $((CORES - 1)) of $CORES processors run; " || echo 0)"
 check "the first program was told which processor does not run, and why" 1 \
     "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 6$' || echo 0)"
+check "programs are not told of what one processor says it lacks, and of nothing else less" 1 \
+    "$(has '^columen: all processors can do .*; the boot processor 0x100 more$')"
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
         && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away, for at most [1-9][0-9]* counts; core 1 answered [1-9]' || echo 0)"

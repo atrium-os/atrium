@@ -1,0 +1,14 @@
+[package]
+name="columen-vectors-measure"
+version="0.1.0"
+edition="2021"
+[dependencies]
+ours-blake3={package="columen-blake3",path="../../columen/cells/blake3"}
+ours-sha={package="columen-sha256",path="../../columen/cells/sha256"}
+blake3={version="1",features=["no_avx512","no_avx2"]}
+sha2="0.10"
+[profile.release]
+opt-level=2
+debug-assertions=true
+overflow-checks=true
+[workspace]

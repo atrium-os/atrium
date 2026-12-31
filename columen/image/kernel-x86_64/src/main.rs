@@ -428,6 +428,9 @@ impl Local {
         if self.shared.held_by(self.number) {
             return false;
         }
+        // The program may use them; the kernel's timer is still last.
+        #[cfg(feature = "sweep")]
+        let _ = self.hw.cpu_mut().allow_extended();
         self.hw.leaves();
         true
     }
@@ -454,6 +457,9 @@ struct Wake {
     /// Why it is left out, if it is, as the boot information says
     /// it (`columen_abi::boot::left`), written before it says so.
     why: AtomicU32,
+    /// What it can do of what programs are told
+    /// (`columen_hal::common`), written before it says that it runs.
+    can: AtomicU64,
     /// The exchange of time counters (`others::Apart`): the started
     /// processor counts `asks` up, the core that started it writes
     /// its own count into `theirs` and then the same number into
@@ -658,23 +664,25 @@ fn split((step, nothing): (u64, u64), zeroed: u64, held: u64) -> (u64, u64) {
 /// other, and wait for each to say that it runs or is left out.
 /// While one is being started this core writes nothing to the
 /// serial line: the line is the started processor's, under the
-/// lock.
-fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
+/// lock. Gives back what all that run can do
+/// (`columen_hal::common`).
+fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
     let facts = local.facts;
+    let mut common = facts.can;
     // Nothing comes from the old interrupt controllers: their pin
     // is masked at this core's controller, and every line at their
     // own since the boot, after a set-up that puts the one interrupt
     // they can still raise where the kernel knows it.
     if facts.processors <= 1 {
-        return;
+        return common;
     }
     // Why not, if not, the boot said.
     let Some((page, root)) = facts.start else {
-        return;
+        return common;
     };
     let Some((hz, _)) = facts.time else {
         serial.text("columen: no other processor is started: the time counter's rate is not known, and the waits of a start cannot be kept\n");
-        return;
+        return common;
     };
     let alike = match Likeness::read(local.hw.cpu_mut(), |core, leaf, subleaf| {
         core.cpuid(leaf, subleaf)
@@ -686,7 +694,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                 "columen: no other processor is started: {} memory type ranges are more than are compared",
                 many.0
             );
-            return;
+            return common;
         }
     };
     let mut ids = [0u32; 64];
@@ -753,6 +761,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                 Wake {
                     said: AtomicU32::new(0),
                     why: AtomicU32::new(0),
+                    can: AtomicU64::new(0),
                     asks: AtomicU32::new(0),
                     answers: AtomicU32::new(0),
                     theirs: AtomicU64::new(0),
@@ -811,6 +820,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                     match wake.said.load(Ordering::Acquire) {
                         said::RUNS => {
                             running = running.saturating_add(1);
+                            common &= wake.can.load(Ordering::Acquire);
                             note(left::RUNS);
                             break;
                         }
@@ -887,6 +897,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
         serial,
         "columen: {running} of {count} processors run; processors that share a core are started like any other"
     );
+    common
 }
 
 /// Has the core watch the register for its time counter's
@@ -1102,8 +1113,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
     // The line is this processor's while it starts: the core that
     // started it waits, and writes nothing.
     let lock = |core: &Core| take_lock(wake.shared, wake.number, &wake.patience, core);
-    let ranges_given = match arrived {
-        Some(Ok(arrived)) => arrived.ranges_given,
+    let arrived = match arrived {
+        Some(Ok(arrived)) => arrived,
         left => {
             if let Ok(shared) = lock(&machine.core) {
                 let _ = writeln!(
@@ -1178,8 +1189,11 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                 serial.text(" runs, number ");
                 serial.hex(u64::from(wake.id));
                 serial.text(" at its interrupt controller");
-                if ranges_given {
+                if arrived.ranges_given {
                     serial.text("; its memory type ranges were not the boot processor's and were written as those");
+                }
+                if arrived.timing == columen_kernel::Timing::Refused {
+                    serial.text("; it did not take the setting that keeps secrets out of its instructions' times");
                 }
                 serial.text("\n");
             }
@@ -1206,6 +1220,18 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             serial.ports_mut().halt();
         }
     }
+    // A smoke image has the second processor say that it lacks the
+    // instructions for AES, to show that no program is told of what
+    // one processor cannot do.
+    #[cfg(feature = "smoke-left")]
+    let can = if wake.number == 1 {
+        arrived.can & !columen_abi::x86_64::Can::Aes.bit()
+    } else {
+        arrived.can
+    };
+    #[cfg(not(feature = "smoke-left"))]
+    let can = arrived.can;
+    wake.can.store(can, Ordering::Release);
     wake.said.store(said::RUNS, Ordering::Release);
     // Nothing has been asked of this core yet, and the boot core
     // may hold the lock for long while it builds the first cell: so
@@ -1362,6 +1388,8 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 } else {
                     Ok(())
                 };
+                #[cfg(feature = "sweep")]
+                local.hw.cpu_mut().forbid_extended();
                 let (arrived, strayed) = devices(local, &mut shared);
                 let arrived = timed.and(arrived);
                 stray = strayed;
@@ -1886,7 +1914,37 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     // Before any other processor is started: from here on every
     // line of this core's goes out whole, with the line's turn.
     serial.in_turn(stopping(), local.number);
-    start_others(local, &mut serial);
+    let common = start_others(local, &mut serial);
+    // Now that every processor that will run does: what they have in
+    // common, for the programs.
+    {
+        let told = match local.lock() {
+            Ok(mut shared) => columen_kernel::tell_processors(
+                &mut shared.booted,
+                |leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf),
+                common,
+            )
+            .map_err(|_| "the rate page could not be written"),
+            Err(why) => Err(lost(&mut serial, why, local.number)),
+        };
+        match told {
+            Ok(told) => {
+                let _ = writeln!(
+                    serial,
+                    "columen: all processors can do {:#x}, registers {:#x}, {} bytes; the boot processor {:#x} more",
+                    told.can,
+                    told.registers,
+                    told.saved,
+                    local.facts.can & !told.can
+                );
+            }
+            Err(why) => {
+                claim_stop(&mut serial, Some(local.number));
+                let _ = writeln!(serial, "columen: STOP {why}");
+                stopped(local.hw.cpu_mut(), &mut serial)
+            }
+        }
+    }
     // The first cell is built here, on the loader's stack: the
     // builder keeps lists of what it made, more than a core's own
     // stack is for. The others wait meanwhile; nothing the builder
@@ -2209,6 +2267,20 @@ fn user(
     exchanged: u64,
     serial: &mut Serial<Io>,
 ) -> Result<(), &'static str> {
+    // A kernel that checks itself uses no register of a program's from
+    // here to the way out, or the processor stops it.
+    // Every way out to a program allows them again (`Local::leaves`):
+    // nothing else makes a program's use of them this fault.
+    #[cfg(feature = "sweep")]
+    if matches!(entry, Entry::Fault { vector: 7, .. }) {
+        return Err("a program was left with its floating-point and vector registers forbidden");
+    }
+    #[cfg(feature = "sweep")]
+    local.hw.cpu_mut().forbid_extended();
+    #[cfg(feature = "smoke-sweep-touch")]
+    if local.number == 0 {
+        local.hw.cpu_mut().touch_extended();
+    }
     // The kernel got here without the base of GS, and its own is
     // where the call entry looks for it, whatever the program
     // loaded.

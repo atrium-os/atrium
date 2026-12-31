@@ -1,4 +1,4 @@
-# Vector registers on Columen (design, 2026-12-31; reviewed, nothing new built)
+# Vector registers on Columen (design, 2026-12-31; reviewed; the kernel's part built the same day, §10)
 
 Asked for by Shankar on 2026-12-31: which part of the kernel needs SSE, AVX, NEON and the like, or
 are they for cells alone? Written by the kernel's thread, the part on cells (§5) with the cells' thread.
@@ -26,12 +26,18 @@ the hash of the store.
    one, at each trap and not only at a switch.
 3. **It is less to trust.** What the kernel never writes it cannot leave behind for the next program.
 
-*To build,* since assembly could break what the compiler's target promises (review):
+*Built,* since assembly could break what the compiler's target promises (review):
 
-- The image script goes through the finished kernel function by function, and refuses it if any but the few that save, load and set up
+- The image script (`scripts/columen-vectors.py`) goes through the finished kernel function by function, and refuses it if any but the few that save, load and set up
   holds an instruction that touches this state: x87 and MMX too, and those that only load a control word. A list of who may, not of what
   to look for. What it read must cover every section that can run, whole, so bytes written out by hand or data between functions can't slip by unseen.
+  Every jump and call that names its target, every name and each of the processor's 256 entries must be where an instruction that was read begins, so that no bytes run that were read another way.
+  A target in a register can't be checked. Writes of CR4 are held to their functions like those of CR0.
+  Seven faults put into what it read are its control at every build.
 - The kernel for tests that sweeps its memory also makes the processor stop at such an instruction while it is in the kernel (`CR0.TS`), but for the save and the load.
+  A smoke image that runs one x87 instruction in the kernel is its control: it stops there with the processor's fault 7.
+  A program that is let go with its registers still forbidden faults the same way at its first use, and that kernel then stops and says so. Only an entry from a program and the loop of a waiting core forbid them: an interrupt that finds the kernel at work
+  leaves the bit as it was.
 
 On arm64 the same is to be had from the processor: its access control can make a use in the kernel a fault.
 
@@ -43,26 +49,27 @@ On arm64 the same is to be had from the processor: its access control can make a
 3. **A thread starts with all of them in their first state.**
 4. **What a cell is told is true of every processor.** It stays true wherever the cell runs.
 
-The first three hold today. *To build for the fourth:* the kernel compares the registers that are on, the microcode and the
-memory types of its processors, but not which *instructions* they have. It is to take the words of CPUID that say so (leaf 1, leaf 7 with its
-subleaves) from each processor and keep **what all of them have** (review: to leave an unlike processor out would cost a core for something most cells never
+The first three held before; the fourth is *built* (2026-12-31). The kernel compares the registers that are on, the microcode and the
+memory types of its processors. Which *instructions* they have it does not compare: it takes the words of CPUID that say so (leaf 1, leaf 7 with its
+subleaves) from each processor and keeps **what all of them have** (review: to leave an unlike processor out would cost a core for something most cells never
 use). A processor is still left out where nothing in common can be taken: other registers on, another size or
 layout of the saved form (leaf 0xD), other microcode. What is not in common is said at boot. A host that changes the processor under a running guest is out of scope.
 
 **Where a cell finds it:** in the rate page, which the kernel writes, seals and every cell reads already: the words that all processors have in common, which registers are on, and
-the size of their saved form. So nobody between the kernel and the cell can add to it, and no cell asks its own
+the size of their saved form (`columen_abi::processors`; the bits have names and numbers of our own, so a bit of the processor's that is not on the kernel's list is never handed on,
+and one whose registers are off is not set). They are there once every processor that will run does, before the first cell; on a machine without that page a cell does without. So nobody between the kernel and the cell can add to it, and no cell asks its own
 processor, which might have more than the others. (A program that asks all the same gets what the core it is on has. It must also ask what is turned on.)
 
 **Who writes a saved form (review, C-VX-1).** The load faults in the kernel if the form is not a right one: a reserved bit in the control word,
 a part the mask does not have, another layout, a reserved byte that is not nought. Today only the processor writes it. The kernel
 does get over that fault: it loads the first state and stops the thread (hardware layer spec, H3-5). But that is a net and not a check. So the
 rule, for the call that will write these registers one day, and for a debugger and a live update: **each of these fields is checked before the write is taken, never left to the load.**
-With it goes a test that writes a bad control word.
+With it goes a test that writes a bad control word. *Owed with that call:* today no call writes them.
 
 **What the save relies on (review).** The processor skips what it thinks the page has already. That is right only
 if a core saves nowhere but into the page of the thread it last loaded, and nobody wrote that page in between. For a
 thread whose page has nothing yet, the first state is loaded from the kernel's own area, so a page that had
-another thread before is never taken for known. To test: a thread deleted and another made of the same memory, on one core, with the skipping built into the host's model of the processor.
+another thread before is never taken for known. Tested: a thread deleted and another made of the same memory, on one core, with the skipping built into the host's model of the processor (`a_page_used_again_is_never_taken_for_the_one_that_was_loaded`); a kernel that leaves the first state out fails it.
 
 ## 4. What saving them costs, and no way to opt out
 
@@ -85,7 +92,12 @@ under KVM), so this is about 1 part in 100 of it at most.
 kernel, a case in every switch, and a leak if it is ever wrong. The `lazy` scheme (save only when the next thread touches them) is out for the
 same reason and because it has leaked between programs on real processors.
 
-*Owed:* the same numbers on the Ryzen, and the two instructions with cold memory, as a switch meets them.
+**On the Ryzen** (9 9900X, 2026-12-31, on the machine itself with no guest; `scripts/columen-vectors-measure`, three runs, the two that agree): a save takes 88 to 132 counts and a load 308,
+**whatever the thread has used**, all of AVX-512 as much as nothing. Its counter moves in steps of 44, so the numbers are no finer than that. Together about 440 counts, 0.1 µs, 1 part in
+100 of a switch between cells there (50,282 counts). The first run was slower by about a quarter on every line, the hashes too. So on this processor `vzeroupper` gains nothing here, and a way to opt out would have to skip the load to gain anything.
+The hashes there, in counts for a byte: BLAKE3 ours 7.8 to 7.9, a library's with SSE 1.6; SHA-256 ours 9.7, with the SHA instructions 1.6.
+
+*Owed:* the two instructions with cold memory, as a switch meets them.
 
 ## 5. Cells
 
@@ -151,8 +163,8 @@ For the second the kernel's part is easy: the mask is one constant for the machi
 must take *what is turned on* for its answer: such a processor goes on saying that it has AVX.
 
 **Time that depends on data.** Newer Intel processors (from Ice Lake on) promise that instructions such as AES take the same time for all
-data only while a control bit is set (`DOITM`), and only a kernel can set it. *Decided with the review:* where the bit is there, every processor sets it at
-boot, for all. The kernel cannot know which cell handles secrets, and a call for it would be one more thing to forget. What that costs is not known here: it is measured on the first
+data only while a control bit is set (`DOITM`), and only a kernel can set it. *Decided with the review, and built:* where the bit is there, every processor sets it at
+boot, for all, reads it back and says how that went; one that refuses it runs all the same (a hypervisor may refuse it). It is tried on the host only: no machine here has the bit. The kernel cannot know which cell handles secrets, and a call for it would be one more thing to forget. What that costs is not known here: it is measured on the first
 such machine, and what AMD's, our first hardware, promise is to be read in their manual. On arm64 a program can set the like for itself.
 
 ## 7. What stays off
@@ -178,11 +190,17 @@ such machine, and what AMD's, our first hardware, promise is to be read in their
 
 ## 10. Steps for the kernel
 
-1. What all processors have in common, taken at boot (§3), with a planted unlike one; the words in the rate page. This adds words to that page and changes no call.
-2. The image script's look for who touches this state (§2), with plants: one in another function, one written as bytes, one in another section. The stop in the sweeping kernel.
-3. The promises and the rule of §3 in the kernel spec. A boot test with all registers and both control words over a trap, a timer's interrupt and a switch to a thread that writes them all (today's holds one register). The test of a page used again.
+All five were done on 2026-12-31.
+
+1. What all processors have in common, taken at boot (§3), in the rate page after the rate's five words. No call changed. The planted unlike one: a smoke image whose second processor says it lacks AES, and every program is then told of no AES.
+   The first program checks the words against its own processor's in every smoke boot (`processors-can`).
+2. The look for who touches this state and the stop in the sweeping kernel (§2), each with its plants.
+3. The boot test `all-registers-kept`: every register and both control words over a trap, and over ten times that the timer gives the core to a thread that writes them all, which finds its own again too.
+   A kernel that saves no AVX fails it. The page used again (§3). *Left:* the rule C-VX-1, which has nothing to hold on to before a call writes these registers.
 4. `DOITM` where it is (§6).
 5. The numbers of §4 on the Ryzen.
+
+On that machine under KVM the kernel's smoke passed 289 of 289 three times at 7b8d14d08, with AVX-512 on. It names no setting for step 4.
 
 ## 11. The review (2026-12-31)
 
