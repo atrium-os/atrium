@@ -508,6 +508,8 @@ cl_wait(struct cl *c, int ms)
  * (into the client's dst). The IB starts with the careful client's
  * ACQUIRE_MEM. With `wait`, 0 or an errno once it landed.
  */
+static int cl_step;	/* 1: cl_pass only writes the IB; 2: only submits it */
+
 static int
 cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
 {
@@ -531,8 +533,10 @@ cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
 	ib[IB_RSRC3_DW] = k->rsrc3;
 	ib[IB_INIT_DW] = k->init;
 	ib[IB_DIM_X_DW] = (uint32_t)nwg;
-	if (bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
+	if (cl_step != 2 && bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
 		return (errno);
+	if (cl_step == 1)
+		return (0);
 	memset(&s, 0, sizeof(s));
 	memset(&pt, 0, sizeof(pt));
 	s.struct_size = sizeof(s);
@@ -5721,6 +5725,145 @@ gfx_job(void)
 	gate("gfxjob", bad[0] + bad[1] + bad[2] == 0);
 }
 
+static double
+us_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ((t.tv_sec - t0->tv_sec) * 1e6 +
+	    (t.tv_nsec - t0->tv_nsec) / 1e3);
+}
+
+static int
+set_sysctl(const char *leaf, int v)
+{
+	char name[96];
+
+	snprintf(name, sizeof(name), "dev.atrium_gpu_amd_rdna2.0.%s", leaf);
+	return (sysctlbyname(name, NULL, NULL, &v, sizeof(v)) != 0 ? errno : 0);
+}
+
+static int
+first_queue(struct cl *c, uint32_t fam)
+{
+	struct atrium_gpu_queue_create qc;
+
+	memset(&qc, 0, sizeof(qc));
+	qc.struct_size = sizeof(qc);
+	qc.family_id = fam;
+	if (ioctl(c->vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+		return (errno);
+	c->q = qc.out_queue_fd;
+	return (0);
+}
+
+/*
+ * gfxpace: one kept graphics queue, a small job each SI_PACE_US (16000) for
+ * SI_PACE_S (6) seconds, asleep between: the driver logs the power once a second.
+ */
+static void
+gfx_pace(void)
+{
+	int us = env_int("SI_PACE_US", 16000), s = env_int("SI_PACE_S", 6);
+	int sec = 0, jobs = 0, e = 0;
+	struct timespec t0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	if ((e = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX)) == 0)
+		usleep(10000);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (e == 0 && us_since(&t0) < s * 1e6) {
+		if ((e = cl_pass(&c, 1, 0x6b200000u, 1)) != 0)
+			break;
+		jobs++;
+		if (us_since(&t0) >= (sec + 1) * 1e6) {
+			sec++;
+			(void)set_sysctl("power_sample", 1);
+		}
+		usleep(us);
+	}
+	cl_close(&c);
+	printf("RESULT: gfxpace: %d jobs, one each %d us, %d samples (%d)\n",
+	    jobs, us, sec, e);
+	check(e == 0 && sec > 0, "gfxpace: every job ran", NULL);
+	gate("gfxpace", e == 0 && sec > 0);
+}
+
+/*
+ * wakenew: (kenv gfxoff 1) a graphics queue made while GFX is off, so that making
+ * it is what wakes GFX, and its first job at once: SI_WN (30) times. Then
+ * SI_WN_TIGHT (200) queues made, used once and closed back to back. The IB is
+ * written before, so a round is a queue made and a submit. Ends at a loss.
+ */
+static void
+wake_new(void)
+{
+	int n = env_int("SI_WN", 30), m = env_int("SI_WN_TIGHT", 200);
+	int i, k, w, e = 0, setup = 0, lost[2] = { 0, 0 }, ran[2] = { 0, 0 };
+	double t, lo = 1e9, hi = 0;
+	struct timespec t0;
+	struct cl c;
+	long a;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+		setup = 1;
+	cl_step = 1;
+	if (setup == 0 && cl_pass(&c, 1, 0x6b300000u, 0) != 0)
+		setup = 1;
+	cl_step = 2;
+	if (c.q >= 0) {
+		close(c.q);
+		c.q = -1;
+	}
+	a = -1;
+	for (w = 0; w < 2; w++)
+		for (i = 0; i < (w == 0 ? n : m) && setup == 0 &&
+		    lost[0] + lost[1] == 0; i++) {
+			/* GFX off: an allow since the last round, and a while. */
+			for (k = 0; w == 0 && k < 500 &&
+			    dev_sysctl("gfxoff_allows") <= a; k++)
+				usleep(10000);
+			if (k == 500) {
+				setup = 2;
+				break;
+			}
+			if (w == 0)
+				usleep(100000);
+			a = dev_sysctl("gfxoff_allows");
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			if ((e = first_queue(&c,
+			    ATRIUM_GPU_QUEUE_FAMILY_GFX)) != 0) {
+				setup = 3;
+				break;
+			}
+			if ((e = cl_pass(&c, 1, 0, 1)) != 0)
+				lost[w]++;
+			t = us_since(&t0);
+			lo = t < lo ? t : lo;
+			hi = t > hi ? t : hi;
+			ran[w]++;
+			close(c.q);
+			c.q = -1;
+		}
+	cl_step = 0;
+	cl_close(&c);
+	printf("RESULT: wakenew: setup %d; made by the wake: %d of %d lost; back "
+	    "to back: %d of %d lost (%d); queue made to job done %.0f to %.0f us\n",
+	    setup, lost[0], ran[0], lost[1], ran[1], e, lo, hi);
+	check(setup == 0 && lost[0] + lost[1] == 0, "wakenew: no first job lost",
+	    NULL);
+	gate("wakenew-ran", setup == 0 && ran[0] > 0);
+	gate("wakenew", setup == 0 && lost[0] + lost[1] == 0 && ran[0] == n &&
+	    ran[1] == m);
+}
+
 /*
  * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
  * first compute job since the attach. Prints 0, or 60 if it never landed.
@@ -6146,16 +6289,6 @@ gds_reg(void)
 	gate("gdsreg-method", r == 0 && method);
 	gate("gdsreg-reach", r != 0 || !method ? -1 : reach);
 	gate("gdsreg-crossed", r != 0 || !method || !seen ? -1 : crossed);
-}
-
-static double
-us_since(const struct timespec *t0)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return ((t.tv_sec - t0->tv_sec) * 1e6 +
-	    (t.tv_nsec - t0->tv_nsec) / 1e3);
 }
 
 /*
@@ -6629,6 +6762,10 @@ gfx_turn_modes(const char *mode)
 		turn_dummy();
 	else if (strcmp(mode, "drawexcl") == 0)
 		draw_excl();
+	else if (strcmp(mode, "gfxpace") == 0)
+		gfx_pace();
+	else if (strcmp(mode, "wakenew") == 0)
+		wake_new();
 	else if (strcmp(mode, "gfxjob") == 0)
 		gfx_job();
 	else if (strcmp(mode, "wakefirst") == 0)

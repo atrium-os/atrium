@@ -1002,6 +1002,14 @@ rdna2_attach(device_t dev)
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0,
+	    "times RLC power gating was set before GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_offs", CTLFLAG_RD, &sc->pg_offs, 0,
+	    "times RLC power gating was cleared after a wake");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,
 	    "wakes after which the KIQ answered");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
