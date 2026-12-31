@@ -1439,6 +1439,7 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	/* Trial: before this queue's first job, or from the ring before each. */
 	if (q->gfx && q->seq == 0)
 		rdna2_ga_act(sc, vmid);
+	q->ran_gen = sc->gpu_resets + 1;
 	if (q->gfx && q->seq == 0 && q->ring == NULL &&
 	    (sc->gfxoff_test & RDNA2_GT_GAP) != 0) {
 		/* RLC_GPM_STAT just before; said after, or its time would count. */
@@ -1460,7 +1461,6 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 			n += m;
 		}
 	}
-	q->ran_gen = sc->gpu_resets + 1;
 	if (q->ring != NULL) {
 		if (!q->live)
 			return (EIO);
