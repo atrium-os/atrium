@@ -64,7 +64,7 @@ run() {
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
     for line in "entered at ${name%-again}" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "seed folds to" "core 0x0 boots alone" "the kernel proper booted on arm64" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "seed folds to" "core 0x0 boots alone" "the kernel proper booted on arm64" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." "the tables say yes and the processor no, 3 times in a row" "EL0: the page without AF came back as a fault" \
         "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done

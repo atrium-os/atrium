@@ -84,6 +84,9 @@ pub enum Id {
     Isar0,
     /// `DAIF`: which exceptions are masked now.
     Daif,
+    /// `TTBR0_EL1`: the program's tables, as `Core::load_root` loaded
+    /// them.
+    Ttbr0,
 }
 
 impl Core {
@@ -235,6 +238,10 @@ impl Core {
             },
             // SAFETY: as above.
             Id::Daif => unsafe { asm!("mrs {}, daif", out(reg) value, options(nomem, nostack)) },
+            // SAFETY: as above.
+            Id::Ttbr0 => unsafe {
+                asm!("mrs {}, ttbr0_el1", out(reg) value, options(nomem, nostack))
+            },
         }
         value
     }

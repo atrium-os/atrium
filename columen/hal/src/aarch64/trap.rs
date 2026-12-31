@@ -84,6 +84,96 @@ pub const fn overflowed(stack: u64, address: u64, bottom: u64) -> bool {
     stack < bottom || (address >= guard && address < bottom)
 }
 
+/// Whether an abort from EL0 may be one the tables already answer
+/// (A64-9): a translation fault, for want of an entry another core has
+/// just written, or an access flag fault, for an entry without `AF`,
+/// which the kernel never makes (so the tables and the processor then
+/// disagree). One for want of a permission is what it says.
+#[must_use]
+pub const fn may_be_stale(syndrome: u64) -> bool {
+    let class = (syndrome >> 26) & 0x3f;
+    let status = syndrome & 0x3f;
+    (class == INSTRUCTION_ABORT || class == DATA_ABORT)
+        && (status >> 2 == 0b0001 || status >> 2 == 0b0010)
+}
+
+/// What the abort asked for: to run, to write, or to read
+/// (`ISS.WnR` of a data abort).
+#[must_use]
+pub const fn access(syndrome: u64) -> columen_abi::Access {
+    if (syndrome >> 26) & 0x3f == INSTRUCTION_ABORT {
+        columen_abi::Access::Exec
+    } else if syndrome & 1 << 6 != 0 {
+        columen_abi::Access::Write
+    } else {
+        columen_abi::Access::Read
+    }
+}
+
+/// How many faults in a row, at one thread's one instruction and one
+/// address, the tables may answer yes before the fault is reported
+/// anyway (C-SF-1): the third is.
+pub const MOST_IN_A_ROW: u64 = 3;
+
+/// A core's record of the fault it last let run again (C-SF-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Retry {
+    /// The thread, by the kernel's word for it.
+    pub thread: u64,
+    /// The instruction.
+    pub at: u64,
+    /// The address.
+    pub address: u64,
+    /// How many times in a row; 0 for none.
+    pub count: u64,
+}
+
+/// What is done with a fault the tables were asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Again {
+    /// The instruction runs again, and nobody is told.
+    Run,
+    /// The fault is the program's, as always.
+    Report,
+    /// The fault is reported, and so is that the tables say yes and the
+    /// processor no, [`MOST_IN_A_ROW`] times.
+    Disagree,
+}
+
+impl Retry {
+    /// Any other entry: nothing in a row.
+    pub fn other(&mut self) {
+        *self = Retry::default();
+    }
+
+    /// A fault [`may_be_stale`] at `at`, `address`, of `thread`, and
+    /// whether the tables let it (`Kernel::reaches_now`).
+    pub fn judge(&mut self, thread: u64, at: u64, address: u64, reaches: bool) -> Again {
+        if !reaches {
+            self.other();
+            return Again::Report;
+        }
+        let same =
+            self.count != 0 && self.thread == thread && self.at == at && self.address == address;
+        let count = if same {
+            self.count.saturating_add(1)
+        } else {
+            1
+        };
+        if count >= MOST_IN_A_ROW {
+            self.other();
+            return Again::Disagree;
+        }
+        *self = Retry {
+            thread,
+            at,
+            address,
+            count,
+        };
+        Again::Run
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +261,39 @@ mod tests {
         assert!(overflowed(bottom + 0x10, bottom - 0x1000, bottom));
         assert!(!overflowed(bottom + 0x10, bottom - 0x1008, bottom));
         assert!(!overflowed(bottom, 0x4000_0000, bottom));
+    }
+
+    #[test]
+    fn only_translation_and_access_flag_faults_are_asked_about() {
+        let data = DATA_ABORT << 26;
+        for level in 0..4 {
+            assert!(may_be_stale(data | 0b00_0100 | level));
+            assert!(may_be_stale(INSTRUCTION_ABORT << 26 | 0b00_1000 | level));
+            assert!(!may_be_stale(data | 0b00_1100 | level), "permission");
+        }
+        assert!(!may_be_stale(SVC << 26 | 0b00_0100));
+        assert_eq!(access(data | 1 << 6), columen_abi::Access::Write);
+        assert_eq!(access(data), columen_abi::Access::Read);
+        assert_eq!(access(INSTRUCTION_ABORT << 26), columen_abi::Access::Exec);
+    }
+
+    #[test]
+    fn a_fault_the_tables_allow_runs_again_twice_then_is_told() {
+        let mut r = Retry::default();
+        assert_eq!(r.judge(1, 0x80, 0x9000, true), Again::Run);
+        assert_eq!(r.judge(1, 0x80, 0x9000, true), Again::Run);
+        assert_eq!(r.judge(1, 0x80, 0x9000, true), Again::Disagree);
+        assert_eq!(r, Retry::default());
+        // Another address, instruction or thread begins again.
+        assert_eq!(r.judge(1, 0x80, 0x9000, true), Again::Run);
+        assert_eq!(r.judge(1, 0x84, 0x9000, true), Again::Run);
+        assert_eq!(r.judge(2, 0x84, 0x9000, true), Again::Run);
+        assert_eq!(r.judge(2, 0x84, 0x9000, true), Again::Run);
+        // Any other entry between two resets the count.
+        r.other();
+        assert_eq!(r.judge(2, 0x84, 0x9000, true), Again::Run);
+        // What the tables refuse is the program's.
+        assert_eq!(r.judge(2, 0x84, 0x9000, false), Again::Report);
+        assert_eq!(r, Retry::default());
     }
 }

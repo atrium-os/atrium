@@ -147,6 +147,15 @@ A call through a pointer (`blr`, `br`) is followed by an approximation, not a pr
 
 Before the check, `aarch64::boot::boot` took 44.5 KiB and `kernel_boot` 28 KiB. Three changes brought them down: `Booted` is now `rest::Made` itself, `Stopped` is `rest::Refused` (arm64's own reasons are `Refused::Found`), and the root task's empty device list is a constant. With those, what `rest` returns is no longer copied twice.
 
+**A64-9 and C-SF-1, the arm64 half (2026-12-31).** `hal::aarch64::trap` decides, under host tests:
+- `may_be_stale`: an abort from EL0 is asked about only for a translation fault or an access-flag fault, never for one of permission;
+- `access`: what the abort was for, run, write or read (`ISS.WnR`);
+- `Retry::judge`: a core's record of thread, instruction, address and count. A fault the tables allow runs again at most twice in a row. The third time it is reported, with `Again::Disagree`. A fault the tables refuse, or any other entry, clears the record.
+
+The image keeps the record in a per-core state page (`__columen_core_state`). It asks the program's own tables, through `TTBR0_EL1` and `tables::entry_at`, by the rule the kernel's objects are held to (`Architecture::allows`, which does not ask for `AF`). The plant is a page made without `AF` (`tables::unaccessed`, `Kind::UserDataUnaccessed`, which the kernel never makes). The program reads it: two faults run again unseen, and the third says "the tables say yes and the processor no, 3 times in a row" and goes to the program as its fault (0x64). The smoke wants both lines at EL1 and EL2.
+
+When the kernel's fault path runs on arm64 (`first.rs` and `call.rs`, the kernel's thread), the image's own look at its tables is replaced by `Kernel::reaches_now`, and the thread is the kernel's word for it.
+
 ## 7. Steps
 
 1. This note, read by the kernel's thread and the reviewer.

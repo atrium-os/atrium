@@ -49,6 +49,22 @@ global_asm!(
     "b.ne 9f",
     "adr x9, 11f",
     "bl 20f",
+    // A read of the page the tables hold without `AF` (C-SF-1): run
+    // again twice, then told as a fault, as EXPECT has it.
+    "adr x0, 3f",
+    "movz x7, #{expect_low}",
+    "movk x7, #{expect_high}, lsl #16",
+    "blr x19",
+    "cbnz x7, 9f",
+    "movz x10, #{plant_low}",
+    "movk x10, #{plant_high}, lsl #16",
+    "ldr x11, [x10]",
+    "b 9f",
+    "3:",
+    "cmp x4, x10",
+    "b.ne 9f",
+    "adr x9, 12f",
+    "bl 20f",
     // Sixteen traps more, each answered: the kernel's stack must be
     // where it began after every one.
     "mov x20, #16",
@@ -85,6 +101,11 @@ global_asm!(
     ".ascii \"an SVC outside the trap page came back...\"",
     ".balign 8",
     ".space 48",
+    "12:",
+    ".byte 40",
+    ".ascii \"the page without AF came back as a fault\"",
+    ".balign 8",
+    ".space 48",
     ".balign 4096",
     ".popsection",
     // The trap page: the one `SVC` and a `RET`, then `BRK #0`.
@@ -97,6 +118,8 @@ global_asm!(
     ".popsection",
     trap_low = const tables::USER_TRAP & 0xffff,
     trap_high = const tables::USER_TRAP >> 16,
+    plant_low = const tables::USER_PLANT & 0xffff,
+    plant_high = const tables::USER_PLANT >> 16,
     expect_low = const test_image::EXPECT & 0xffff,
     expect_high = const test_image::EXPECT >> 16,
     say_low = const test_image::SAY & 0xffff,
@@ -549,6 +572,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         );
     }
     let image = tables::image(delta);
+    keep_core_word(DELTA, delta);
+    keep_retry_record(&trap::Retry::default());
     // What the root task will be given: never the image (its stack,
     // frames and boot pages among it) or the tree, checked again here.
     let handed = match rules::handed(&ram, &image, (tree, tree_bytes)) {
@@ -590,7 +615,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     let mut memory = unsafe { Frames::reserved(start, end, delta) };
     let mut frames = rules::Frames::new(&mut memory, start, end);
     let kernel = rules::kernel(&mut frames, &image, ram.iter(), &devices);
-    let program = rules::user(&mut frames, &image, &tables::PROGRAM);
+    let program = rules::user(&mut frames, &image, &tables::PROGRAM)
+        .and_then(|root| rules::unaccessed(&mut frames, &root, tables::USER_PLANT).map(|()| root));
     let (kernel, program) = match (kernel, program) {
         (Ok(kernel), Ok(program)) => (kernel, program),
         (Err(wrong), _) | (_, Err(wrong)) => stop(
@@ -1097,6 +1123,66 @@ fn fault_stack_used() -> u64 {
     to.saturating_sub(at)
 }
 
+/// Whether the program's tables, loaded in `TTBR0_EL1`, let it do
+/// `access` at `address` now, by the rule the kernel's objects are held
+/// to (`Architecture::allows`), which does not ask for `AF`.
+fn program_reaches(core: &Core, address: u64, access: columen_abi::Access) -> bool {
+    use columen_core::Architecture;
+    let (start, end) = tables::frames();
+    let image = tables::image(core_word(DELTA));
+    let (start, end) = (image.physical(start), image.physical(end));
+    // SAFETY: the tables' memory the linker set aside, mapped writable
+    // at its link address `image.delta` above it; only read here, with
+    // DAIF masked on the one core.
+    let memory = unsafe { Frames::reserved(start, end, image.delta) };
+    let root = core.id(Id::Ttbr0) & 0x0000_ffff_ffff_f000;
+    rules::entry_at(&memory, root, address)
+        .is_some_and(|entry| columen_core::Aarch64::allows(entry, access))
+}
+
+/// The words of this core's state page (`tables::core_state`): the
+/// record of the fault it last ran again, then the image's delta.
+const RETRY: u64 = 0;
+const DELTA: u64 = 4;
+
+/// Word `n` of this core's state page.
+fn core_word(n: u64) -> u64 {
+    let place: *const u64 = core::ptr::with_exposed_provenance(
+        usize::try_from(tables::core_state().wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
+    );
+    // SAFETY: this core's state page, mapped writable by the entry's
+    // tables and the kernel's; read and written only by this core with
+    // DAIF masked, through these two functions.
+    unsafe { place.read_volatile() }
+}
+
+/// Write word `n` of it.
+fn keep_core_word(n: u64, word: u64) {
+    let place: *mut u64 = core::ptr::with_exposed_provenance_mut(
+        usize::try_from(tables::core_state().wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
+    );
+    // SAFETY: as for `core_word`.
+    unsafe { place.write_volatile(word) };
+}
+
+/// This core's record of the fault it last ran again.
+fn retry_record() -> trap::Retry {
+    trap::Retry {
+        thread: core_word(RETRY),
+        at: core_word(RETRY + 1),
+        address: core_word(RETRY + 2),
+        count: core_word(RETRY + 3),
+    }
+}
+
+/// Keep it.
+fn keep_retry_record(record: &trap::Retry) {
+    keep_core_word(RETRY, record.thread);
+    keep_core_word(RETRY + 1, record.at);
+    keep_core_word(RETRY + 2, record.address);
+    keep_core_word(RETRY + 3, record.count);
+}
+
 /// What the kernel keeps in `TPIDR_EL1`, its own word that EL0 cannot
 /// read: the conduit in bit 0 (1 for `SMC`), and where the program goes
 /// on at its next fault if it said it expects one (`test_image::EXPECT`),
@@ -1142,6 +1228,7 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     let reg = |general: &[u64; 31], n: usize| general.get(n).copied().unwrap_or(0);
     match trap::entry(syndrome, saved.instruction, address, tables::USER_TRAP) {
         Entry::Trap => {
+            keep_retry_record(&trap::Retry::default());
             let number = reg(&saved.general, 7);
             let status = match number {
                 test_image::SAY => {
@@ -1181,6 +1268,28 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
             frame.set(&registers::resume(&saved, features));
         }
         fault => {
+            // A fault the tables may already answer (A64-9), run again
+            // at most twice in a row (C-SF-1).
+            if trap::may_be_stale(syndrome) {
+                let reaches = program_reaches(&core, address, trap::access(syndrome));
+                let mut record = retry_record();
+                let verdict = record.judge(0, saved.instruction, address, reaches);
+                keep_retry_record(&record);
+                match verdict {
+                    trap::Again::Run => {
+                        frame.set(&registers::resume(&saved, features));
+                        return;
+                    }
+                    trap::Again::Disagree => say!(
+                        "columen: the tables say yes and the processor no, {} times in a row at {:#x}, address {address:#x}",
+                        trap::MOST_IN_A_ROW,
+                        saved.instruction
+                    ),
+                    trap::Again::Report => {}
+                }
+            } else {
+                keep_retry_record(&trap::Retry::default());
+            }
             let (code, error, at) = match fault {
                 Entry::Outside { address } => (test_image::OUTSIDE, saved.state, address),
                 Entry::Fault {

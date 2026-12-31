@@ -42,6 +42,9 @@ SECTIONS {
    * EL1, so that a stack that ran over can still be told of. */
   . += 0x2000;
   __columen_fault_stack_top = .;
+  /* This core's state: words kept between entries. */
+  __columen_core_state = .;
+  . += 0x1000;
   __columen_frames = .;
   . += 0x40000;
   __columen_frames_end = .;
