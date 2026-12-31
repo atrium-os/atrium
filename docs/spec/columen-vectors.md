@@ -210,10 +210,11 @@ The kernel's thread chose the rate page where the review had each cell ask its o
 ## arm64
 
 The same rule holds on arm64: the kernel names no vector, floating-point,
-SVE or SME register, nor `FPCR` or `FPSR`. `CPACR_EL1.FPEN = 01` traps them at
-EL1 (`columen_hal::aarch64::control::CPACR`), so one would fault where it runs;
-the save and load of a thread's registers will open `FPEN` around themselves
-alone. The kernel is built for `aarch64-unknown-none-softfloat`: the
+SVE or SME register, nor `FPCR` or `FPSR`. The processor does not keep it to that: `CPACR_EL1.FPEN = 01` traps
+these at EL0 only, `00` and `10` at EL0 and EL1, `11` nowhere, and no value traps EL1 alone (the ARM thread's
+finding, 2026-12-31; this page said otherwise until then). So the check of the whole image below is the guard, and
+only a kernel that sweeps its whole state can afford one at run time (`00` at each entry, `11` before a thread's
+registers are loaded; proposed). The kernel is built for `aarch64-unknown-none-softfloat`: the
 hard-float target lets the compiler use NEON for copies, which the first
 upper-half boot found (2026-12-31). `scripts/columen-vectors-aarch64.py`
 reads the disassembly of every executable section but the program EL0 runs

@@ -7004,8 +7004,9 @@ Review of 2de36fe (no High). Asked for and built:
   nothing due and ends no wait.
 - **A64-14 (High, the reviewer's, 2026-12-31; arm64 only, open):** a program may use the vector registers, and the
   arm64 kernel neither saves nor loads them, so a thread could read what the one before it on the core left there.
-  x86-64 is not affected. First the use traps, then they are saved and loaded with the other registers
-  ([columen-vectors.md](../spec/columen-vectors.md) §8). arm64 runs only a test program so far.
+  x86-64 is not affected. As it turned out nothing could be read: with `FPEN` at 01 a program's use traps, which
+  we had taken for the kernel's. The registers are to be saved and loaded with the others
+  ([columen-vectors.md](../spec/columen-vectors.md) §8); built on the ARM thread's branch (9dc618690), for the round after this.
 - **C-PS-1 (Medium-High while open, the reviewer's, 2026-12-31, on both architectures), fixed:** between a removal and
   the last core's answer another core could put a page table where a page of 2 MiB had been, or the other way round. A
   core that had not answered then had one address in two sizes, which stops some processors with a machine check: any
