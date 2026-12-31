@@ -27,6 +27,11 @@ pub const MAIR: u64 = 0xff | 0x04 << 8;
 pub const NORMAL: u64 = 0;
 /// Attribute index of device memory.
 pub const DEVICE: u64 = 1;
+// The entries the core writes name the same two.
+const _: () = assert!(
+    NORMAL == columen_core::Aarch64::ORDINARY_MEMORY
+        && DEVICE == columen_core::Aarch64::DEVICE_MEMORY
+);
 
 /// `TCR_EL1`: `T0SZ`, `T1SZ`, 4 KiB granules in both halves, inner
 /// shareable write-back walks, `EPD1 = 1` (no upper half yet: the boot

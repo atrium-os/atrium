@@ -100,8 +100,21 @@ pub const fn first_state(features: Features) -> u64 {
 /// state (`SPSR_EL1`) and the thread's pointer (`TPIDR_EL0`). Agreed
 /// with the kernel's thread: 35, without `TPIDRRO_EL0`.
 pub const WORDS: u64 = 35;
+const _: () = {
+    use columen_abi::aarch64::{
+        INSTRUCTION_WORD, REGISTER_IMAGE, STACK_WORD, STATE_WORD, THREAD_WORD,
+    };
+    assert!(REGISTER_IMAGE == 35 && WORDS == 35);
+    assert!(core::mem::offset_of!(Registers, general) == 0);
+    assert!(core::mem::offset_of!(Registers, stack) == STACK_WORD * 8);
+    assert!(core::mem::offset_of!(Registers, instruction) == INSTRUCTION_WORD * 8);
+    assert!(core::mem::offset_of!(Registers, state) == STATE_WORD * 8);
+    assert!(core::mem::offset_of!(Registers, thread) == THREAD_WORD * 8);
+};
 
-/// A thread's registers.
+/// A thread's registers, laid out as the entry code saves them and as
+/// the image of `Thread.ReadRegisters` has them.
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Registers {
     /// `x0` to `x30`.
