@@ -5794,20 +5794,24 @@ gfx_pace(void)
 }
 
 /*
- * wakenew: (kenv gfxoff 1) a graphics queue made while GFX is off, so that making
- * it is what wakes GFX, and its first job at once: SI_WN (30) times. Then
- * SI_WN_TIGHT (200) queues made, used once and closed back to back. The IB is
- * written before, so a round is a queue made and a submit. Ends at a loss.
+ * wakenew: (kenv gfxoff 1) graphics queues made while GFX is off, so that making
+ * one is what wakes GFX, its first job at once, 100 and 150 us after: SI_WN (30)
+ * of each. Then queues made, used once and closed back to back: SI_WN_TIGHT
+ * (200) at once, 30 each at 100 and 150 us. The IB is written before, so a round
+ * is a queue made and a submit. Says how long after the queue was made its submit
+ * began and returned: the driver may clean before it rings the doorbell, so the
+ * job came between the two. Ends at a loss.
  */
 static void
 wake_new(void)
 {
+	static const int gap[] = { 0, 100, 150 };
 	int n = env_int("SI_WN", 30), m = env_int("SI_WN_TIGHT", 200);
-	int i, k, w, e = 0, setup = 0, lost[2] = { 0, 0 }, ran[2] = { 0, 0 };
-	double t, lo = 1e9, hi = 0;
+	int i, k, p, w, g, want, ran, e = 0, setup = 0, lost = 0, all = 1;
+	double t, b[2], r[2];
 	struct timespec t0;
 	struct cl c;
-	long a;
+	long a = -1;
 
 	K = &kinds[2];
 	nwg = 1;
@@ -5822,46 +5826,57 @@ wake_new(void)
 		close(c.q);
 		c.q = -1;
 	}
-	a = -1;
-	for (w = 0; w < 2; w++)
-		for (i = 0; i < (w == 0 ? n : m) && setup == 0 &&
-		    lost[0] + lost[1] == 0; i++) {
+	for (p = 0; p < 6 && setup == 0 && lost == 0; p++) {
+		w = p < 3;
+		g = gap[p % 3];
+		want = p == 3 ? m : n;
+		b[0] = r[0] = 1e9;
+		b[1] = r[1] = 0;
+		for (ran = i = 0; i < want && lost == 0; i++) {
 			/* GFX off: an allow since the last round, and a while. */
-			for (k = 0; w == 0 && k < 500 &&
+			for (k = 0; w && k < 500 &&
 			    dev_sysctl("gfxoff_allows") <= a; k++)
 				usleep(10000);
 			if (k == 500) {
 				setup = 2;
 				break;
 			}
-			if (w == 0)
+			if (w)
 				usleep(100000);
 			a = dev_sysctl("gfxoff_allows");
-			clock_gettime(CLOCK_MONOTONIC, &t0);
 			if ((e = first_queue(&c,
 			    ATRIUM_GPU_QUEUE_FAMILY_GFX)) != 0) {
 				setup = 3;
 				break;
 			}
-			if ((e = cl_pass(&c, 1, 0, 1)) != 0)
-				lost[w]++;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while (us_since(&t0) < g)
+				;
 			t = us_since(&t0);
-			lo = t < lo ? t : lo;
-			hi = t > hi ? t : hi;
-			ran[w]++;
+			b[0] = t < b[0] ? t : b[0];
+			b[1] = t > b[1] ? t : b[1];
+			e = cl_pass(&c, 1, 0, 0);
+			t = us_since(&t0);
+			r[0] = t < r[0] ? t : r[0];
+			r[1] = t > r[1] ? t : r[1];
+			if (e != 0 || (e = cl_wait(&c, 5000)) != 0)
+				lost++;
+			ran++;
 			close(c.q);
 			c.q = -1;
 		}
+		all = all && ran == want;
+		printf("RESULT: wakenew: %s, %d us: %d of %d lost (%d), setup "
+		    "%d; submit began %.0f to %.0f us and returned %.0f to "
+		    "%.0f us after the queue was made\n", w ? "made by the wake" :
+		    "back to back", g, lost, ran, e, setup, b[0], b[1], r[0],
+		    r[1]);
+	}
 	cl_step = 0;
 	cl_close(&c);
-	printf("RESULT: wakenew: setup %d; made by the wake: %d of %d lost; back "
-	    "to back: %d of %d lost (%d); queue made to job done %.0f to %.0f us\n",
-	    setup, lost[0], ran[0], lost[1], ran[1], e, lo, hi);
-	check(setup == 0 && lost[0] + lost[1] == 0, "wakenew: no first job lost",
-	    NULL);
-	gate("wakenew-ran", setup == 0 && ran[0] > 0);
-	gate("wakenew", setup == 0 && lost[0] + lost[1] == 0 && ran[0] == n &&
-	    ran[1] == m);
+	check(setup == 0 && lost == 0, "wakenew: no first job lost", NULL);
+	gate("wakenew-ran", setup == 0);
+	gate("wakenew", setup == 0 && lost == 0 && all && p == 6);
 }
 
 /*
