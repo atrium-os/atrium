@@ -1079,7 +1079,15 @@ can't be set, no allow goes out; if it can't be cleared, GFX is taken as lost. I
 of 546 first jobs were lost with it, at the times where without it each run lost its
 first. What it gives up is power gating between jobs less than 100 ms apart. kenv
 `pg_hold=0` is the old way (the negative control); sysctls `pg_ons`, `pg_offs`. With
-`gfxoff=0` nothing changes. This code itself has not run on the iGPU yet.
+`gfxoff=0` nothing changes.
+
+Run on the iGPU (kit next68, 2026-12-31, no freeze). With the cure 0 of 2100 first jobs
+were lost: 540 on queues made by the call that woke GFX and 1560 back to back, sent at
+once, 100 us and 150 us after the queue was made, turns off and on. With `pg_hold=0` the
+new queue's first job was lost 3 of 3. The hang, kill, reset and turns modes passed with
+`gfxoff=1`, and so did a soak of 25 attaches of 10 wakes: 1329 wakes in that guest. The
+power with one queue and a small job each 16 or 500 ms was too noisy (GFX 1.5 to 7.8 W) to
+show what the cure costs.
 
 What did not work (branch `rdna2-gq-first`): the bit cleared only while a queue starts, and
 an empty kernel IB run on it before the bit is set again. That IB itself never landed, 30
@@ -1121,10 +1129,11 @@ no graphics queue at all the gating stays off, and that is logged.
 The driver has no suspend method. One added later must first hold GFX on
 (`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
 
-Before `gfxoff=1` can be the default (review, 2026-12-30), besides a full run with the cure above:
+Before `gfxoff=1` can be the default (review, 2026-12-30), still owed after the full run with the cure above:
 - several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
   over several cold boots, with crash recording on;
-- the idle power it saves, measured: without that there is no reason to switch;
+- the idle power it saves, measured, less what `pg_hold` gives up between jobs: without
+  that there is no reason to switch;
 - the case left open closed: a KIQ that was wedged, unnoticed, before GFX went off
   costs the device at the next wake. A KIQ ping before each allow would find it.
 
