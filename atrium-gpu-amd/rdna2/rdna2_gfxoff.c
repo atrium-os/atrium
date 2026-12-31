@@ -483,8 +483,8 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_at", &sc->ga_at);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_act_d1", &sc->ga_delay[0]);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_act_d2", &sc->ga_delay[1]);
-	sc->ga_delay[0] = MIN(MAX(sc->ga_delay[0], 0), 100000);
-	sc->ga_delay[1] = MIN(MAX(sc->ga_delay[1], 0), 100000);
+	sc->ga_delay[0] = MIN(MAX(sc->ga_delay[0], 0), 200000);
+	sc->ga_delay[1] = MIN(MAX(sc->ga_delay[1], 0), 200000);
 	device_printf(sc->dev, "ga: act %#x at %d delays %d %d us\n", sc->ga_act,
 	    sc->ga_at, sc->ga_delay[0], sc->ga_delay[1]);
 	device_printf(sc->dev, "gfxoff: test %#x cg %d\n", sc->gfxoff_test,

@@ -2380,6 +2380,20 @@ rdna2_gq_ib_probe(struct rdna2_softc *sc, struct rdna2_hq *q)
 	    ok ? "baseline" : "stuck", gc_r(sc, 0x0e27), gc_r(sc, 0x0e28),
 	    gc_r(sc, 0x0e29), gc_r(sc, 0x0e33), gc_r(sc, 0x0f3e),
 	    gc_r(sc, 0x0f3f));
+	/* Five looks 1 ms apart: one alone can't tell a fetch that never began. */
+	for (s = 0; s < 5; s++) {
+		device_printf(sc->dev, "ibprobe: %s: look %u: STALLED %#x %#x "
+		    "%#x CPF %#x busy %#x stalled %#x; IB1 %#x %#x size %#x; HQD "
+		    "RPTR %#x WPTR %#x ACTIVE %#x; PFP header %#x ME %#x\n",
+		    ok ? "baseline" : "stuck", s, gc_r(sc, CP_STALLED_STAT1),
+		    gc_r(sc, 0x0f3e), gc_r(sc, 0x0f3c), gc_r(sc, 0x0e27),
+		    gc_r(sc, 0x0e28), gc_r(sc, 0x0e29), gc1_r(sc, 0x20cd),
+		    gc1_r(sc, 0x20cc), gc1_r(sc, 0x20ce),
+		    gc_r(sc, CP_GFX_HQD_RPTR), gc_r(sc, CP_GFX_HQD_WPTR),
+		    gc_r(sc, CP_GFX_HQD_ACTIVE), gc_r(sc, CP_PFP_HEADER_DUMP),
+		    gc_r(sc, CP_ME_HEADER_DUMP));
+		DELAY(1000);
+	}
 	rdna2_hub_ctx_say(sc, 0, ok ? "baseline" : "stuck");
 	rdna2_hub_ctx_say(sc, v, ok ? "baseline" : "stuck");
 	if (ok) {
