@@ -9,9 +9,15 @@
 //! writable static: nothing needs zeroing.
 //!
 //! At EL2 it writes the values `columen_hal::aarch64::el2` decides and
-//! `ERET`s to EL1h. At EL1 it takes the image's stack and vectors and
-//! calls the image's `columen_aarch64_main(device_tree, entered)`, where
-//! `entered` is `CurrentEL` as the core came in. Every exception goes
+//! `ERET`s to EL1h. At EL1 it makes the boot's tables (the image's
+//! 2 MiB at itself and at its link address in the upper half,
+//! `columen_hal::aarch64::tables::KERNEL`; the first GiB of devices; a
+//! read-only window on the device tree), turns the MMU on, takes the
+//! image's stack and vectors at their link addresses and calls the
+//! image's `columen_aarch64_main(device_tree, entered, image,
+//! tree_bytes)`, where `entered` is `CurrentEL` as the core came in,
+//! `image` where the image is in memory and `tree_bytes` the device
+//! tree's size (0, and `device_tree` 0, where there is none). Every exception goes
 //! to the image's `columen_aarch64_fault(syndrome, at, address, kind,
 //! number)`, `kind` the vector's number (0 to 15), plus 16 for one taken
 //! at EL2, and `number` what `x7` held (a call's number, from EL0).
@@ -22,10 +28,47 @@
 //!
 //! Only the kernel's image has this code.
 
-use columen_hal::aarch64::el2;
+use columen_hal::aarch64::{control, el2, tables};
 use core::arch::global_asm;
 
+/// The byte offset in its table of the entry for `at` at the level
+/// whose index begins at bit `shift`.
+const fn index(at: u64, shift: u32) -> u64 {
+    ((at >> shift) & 0x1ff) * 8
+}
+
+unsafe extern "C" {
+    safe static columen_replace_kernel_root: u8;
+    safe static __columen_boot: u8;
+}
+
+/// Where the routine `Core::load_kernel_root` runs is linked.
+pub(crate) fn replace_kernel_root() -> *const u8 {
+    &raw const columen_replace_kernel_root
+}
+
+/// Where the boot's pages are linked: the eighth is a page of zeros.
+#[must_use]
+pub fn boot_pages() -> *const u8 {
+    &raw const __columen_boot
+}
+
 global_asm!(
+    // No literal pool: every constant and address is made by `MOVZ`
+    // and `MOVK`, so the code holds no word that is not an instruction
+    // but the Image header's (`scripts/columen-vectors-aarch64.py`).
+    ".macro columen_imm reg, value",
+    "movz \\reg, #(((\\value) >> 48) & 0xffff), lsl #48",
+    "movk \\reg, #(((\\value) >> 32) & 0xffff), lsl #32",
+    "movk \\reg, #(((\\value) >> 16) & 0xffff), lsl #16",
+    "movk \\reg, #((\\value) & 0xffff)",
+    ".endm",
+    ".macro columen_addr reg, symbol",
+    "movz \\reg, #:abs_g3:\\symbol",
+    "movk \\reg, #:abs_g2_nc:\\symbol",
+    "movk \\reg, #:abs_g1_nc:\\symbol",
+    "movk \\reg, #:abs_g0_nc:\\symbol",
+    ".endm",
     ".pushsection .text.columen_head, \"ax\"",
     ".global columen_image_start",
     "columen_image_start:",
@@ -48,11 +91,11 @@ global_asm!(
     // where it runs, so what runs next is where it was.
     "cmp x20, #8",
     "b.ne 8f",
-    "ldr x1, ={sctlr_el2}",
+    "columen_imm x1, {sctlr_el2}",
     "msr sctlr_el2, x1",
     "b 9f",
     "8:",
-    "ldr x1, ={sctlr_el1}",
+    "columen_imm x1, {sctlr_el1}",
     "msr sctlr_el1, x1",
     "9:",
     "isb",
@@ -91,28 +134,28 @@ global_asm!(
     "isb",
     // E2H: written 0; where it reads back 1 it is fixed, and the
     // registers below take their VHE layout.
-    "ldr x1, ={hcr}",
+    "columen_imm x1, {hcr}",
     "msr hcr_el2, x1",
     "isb",
     "mrs x2, hcr_el2",
     "tbz x2, #{e2h_bit}, 2f",
-    "ldr x1, ={hcr_e2h}",
+    "columen_imm x1, {hcr_e2h}",
     "msr hcr_el2, x1",
     "isb",
-    "ldr x1, ={cnthctl_e2h}",
+    "columen_imm x1, {cnthctl_e2h}",
     "msr cnthctl_el2, x1",
-    "ldr x1, ={cptr_e2h}",
+    "columen_imm x1, {cptr_e2h}",
     "msr cptr_el2, x1",
     "b 4f",
     "2:",
-    "ldr x1, ={cnthctl}",
+    "columen_imm x1, {cnthctl}",
     "msr cnthctl_el2, x1",
-    "ldr x1, ={cptr}",
+    "columen_imm x1, {cptr}",
     "msr cptr_el2, x1",
     "4:",
-    "ldr x1, ={cntvoff}",
+    "columen_imm x1, {cntvoff}",
     "msr cntvoff_el2, x1",
-    "ldr x1, ={icc_sre}",
+    "columen_imm x1, {icc_sre}",
     "msr icc_sre_el2, x1",
     // MDCR_EL2: HPMN is every counter there is (PMCR_EL0.N), none
     // where there are no performance monitors (DFR0.PMUVer 0 or 0xf),
@@ -126,21 +169,21 @@ global_asm!(
     "mrs x1, pmcr_el0",
     "ubfx x1, x1, #11, #5",
     "7:",
-    "ldr x2, ={mdcr}",
+    "columen_imm x2, {mdcr}",
     "orr x1, x1, x2",
     "msr mdcr_el2, x1",
-    "ldr x1, ={vttbr}",
+    "columen_imm x1, {vttbr}",
     "msr vttbr_el2, x1",
     "mrs x1, midr_el1",
     "msr vpidr_el2, x1",
     "mrs x1, mpidr_el1",
     "msr vmpidr_el2, x1",
-    "ldr x1, ={sctlr_el1}",
+    "columen_imm x1, {sctlr_el1}",
     "msr sctlr_el1, x1",
     "adrp x1, 3f",
     "add x1, x1, :lo12:3f",
     "msr elr_el2, x1",
-    "ldr x1, ={spsr}",
+    "columen_imm x1, {spsr}",
     "msr spsr_el2, x1",
     "isb",
     "eret",
@@ -148,22 +191,169 @@ global_asm!(
     // ERET.
     "dsb nsh",
     "isb",
-    // At EL1, from the firmware or from the step.
+    // At EL1, from the firmware or from the step. Nothing in Rust runs
+    // before the MMU (A64-11): the boot's tables are made here, the MMU
+    // goes on, and the image goes on at its link address in the upper
+    // half. x21: where the image is in memory, 0x80000 into a 2 MiB
+    // block, as its header asks; anywhere else it waits.
     ".balign 4",
     "3:",
-    "adrp x1, __columen_stack_top",
-    "add x1, x1, :lo12:__columen_stack_top",
+    "adrp x21, columen_image_start",
+    "and x1, x21, #0x1fffff",
+    "cmp x1, #0x80000",
+    "b.ne 99f",
+    // The boot's eight pages, zeroed: x10 the lower half's top table,
+    // x11 and x12 below it, x13 the upper half's top table, x14 below
+    // it, x15 the image's 2 MiB, x16 the device tree's, then a page of
+    // zeros for `Core::load_kernel_root`.
+    "adrp x10, __columen_boot",
+    "add x10, x10, :lo12:__columen_boot",
+    "add x2, x10, #0x8000",
+    "mov x1, x10",
+    "11:",
+    "stp xzr, xzr, [x1], #16",
+    "cmp x1, x2",
+    "b.lo 11b",
+    "add x11, x10, #0x1000",
+    "add x12, x10, #0x2000",
+    "add x13, x10, #0x3000",
+    "add x14, x10, #0x4000",
+    "add x15, x10, #0x5000",
+    "add x16, x10, #0x6000",
+    "and x17, x21, #~0x1fffff",
+    "columen_imm x3, {image_block}",
+    "orr x3, x17, x3",
+    // The lower half: the image's 2 MiB at itself, for the few
+    // instructions between the MMU going on and the jump.
+    "ubfx x1, x21, #39, #9",
+    "orr x2, x11, #3",
+    "str x2, [x10, x1, lsl #3]",
+    "ubfx x1, x21, #30, #9",
+    "orr x2, x12, #3",
+    "str x2, [x11, x1, lsl #3]",
+    "ubfx x1, x21, #21, #9",
+    "str x3, [x12, x1, lsl #3]",
+    // The upper half: the image at its link address, the first GiB of
+    // devices, the device tree's window.
+    "orr x2, x14, #3",
+    "str x2, [x13, #{top}]",
+    "orr x2, x15, #3",
+    "str x2, [x14, #{image_index}]",
+    "str x3, [x15, #{image_low}]",
+    "columen_imm x2, {device_block}",
+    "str x2, [x14, #{devices_index}]",
+    // The device tree, if it is one: 8-aligned, its magic, at most
+    // 2 MiB. Read with the MMU off, as device memory: aligned words.
+    // The loader cleaned it to memory (the boot protocol). x22: its
+    // size, 0 for no tree.
+    "mov x22, xzr",
+    "cbz x19, 13f",
+    "tst x19, #7",
+    "b.ne 13f",
+    "ldr w1, [x19]",
+    "rev w1, w1",
+    "movz w4, #0xfeed",
+    "movk w4, #0xd00d, lsl #16",
+    "cmp w1, w4",
+    "b.ne 13f",
+    "ldr w1, [x19, #4]",
+    "rev w1, w1",
+    "mov x5, #0x200000",
+    "cmp x1, x5",
+    "b.hi 13f",
+    "cmp x1, #40",
+    "b.lo 13f",
+    "mov x22, x1",
+    "and x6, x19, #0x1fffff",
+    "add x6, x6, x1",
+    "and x8, x19, #~0x1fffff",
+    "columen_imm x2, {tree_block}",
+    "orr x2, x8, x2",
+    "str x2, [x16]",
+    "cmp x6, x5",
+    "b.ls 14f",
+    "add x2, x2, x5",
+    "str x2, [x16, #8]",
+    "14:",
+    "orr x2, x16, #3",
+    "str x2, [x14, #{tree_index}]",
+    "b 12f",
+    "13:",
+    "mov x19, xzr",
+    "12:",
+    "columen_imm x1, {mair}",
+    "msr mair_el1, x1",
+    "mrs x2, id_aa64mmfr0_el1",
+    "and x2, x2, #0xf",
+    "mov x3, #6",
+    "cmp x2, x3",
+    "csel x2, x2, x3, ls",
+    "columen_imm x1, {tcr}",
+    "orr x1, x1, x2, lsl #32",
+    "msr tcr_el1, x1",
+    "msr ttbr0_el1, x10",
+    "msr ttbr1_el1, x13",
+    "isb",
+    // What was written with the caches off (the tables, the stack) is
+    // forgotten from the caches again before they go on (A64-7), then
+    // every translation and instruction line.
+    "adrp x1, __columen_writable",
+    "add x1, x1, :lo12:__columen_writable",
+    "adrp x2, __columen_image_end",
+    "add x2, x2, :lo12:__columen_image_end",
+    "mrs x3, ctr_el0",
+    "ubfx x3, x3, #16, #4",
+    "mov x4, #4",
+    "lsl x4, x4, x3",
+    "sub x3, x4, #1",
+    "bic x1, x1, x3",
+    "15:",
+    "dc ivac, x1",
+    "add x1, x1, x4",
+    "cmp x1, x2",
+    "b.lo 15b",
+    "dsb sy",
+    "tlbi vmalle1",
+    "dsb nsh",
+    "ic iallu",
+    "dsb nsh",
+    "isb",
+    "columen_imm x1, {sctlr_boot}",
+    "msr sctlr_el1, x1",
+    "isb",
+    // The MMU is on: to the upper half, its stack and vectors, and the
+    // image's `columen_aarch64_main(tree, entered, image, tree_bytes)`.
+    "columen_addr x1, __columen_stack_top",
     "mov sp, x1",
-    "adrp x1, columen_vectors",
-    "add x1, x1, :lo12:columen_vectors",
+    "columen_addr x1, columen_vectors",
     "msr vbar_el1, x1",
     "isb",
     "mov x0, x19",
     "mov x1, x20",
-    "bl columen_aarch64_main",
+    "mov x2, x21",
+    "mov x3, x22",
+    "columen_addr x4, columen_aarch64_main",
+    "blr x4",
     "5:",
     "wfi",
     "b 5b",
+    "99:",
+    "wfi",
+    "b 99b",
+    // `Core::load_kernel_root`: run at its physical address, through
+    // the boot's identity map. x0 the kernel's top table, x1 a page of
+    // zeros. No memory, no stack.
+    ".balign 4",
+    ".global columen_replace_kernel_root",
+    "columen_replace_kernel_root:",
+    "msr ttbr1_el1, x1",
+    "isb",
+    "tlbi vmalle1",
+    "dsb nsh",
+    "isb",
+    "msr ttbr1_el1, x0",
+    "isb",
+    "ret",
     // The vectors. Each of the sixteen reads the syndrome, the
     // address it came from and the fault address, and calls the
     // image's function with its number. Nothing returns.
@@ -269,7 +459,6 @@ global_asm!(
     // ERET.
     "dsb nsh",
     "isb",
-    ".ltorg",
     ".popsection",
     hcr = const el2::hcr(false),
     hcr_e2h = const el2::hcr(true),
@@ -285,6 +474,17 @@ global_asm!(
     sctlr_el1 = const el2::SCTLR_EL1,
     sctlr_el2 = const el2::SCTLR_EL2,
     spsr = const el2::SPSR,
+    image_block = const tables::BOOT_IMAGE_BLOCK,
+    device_block = const tables::BOOT_DEVICE_BLOCK,
+    tree_block = const tables::BOOT_TREE_BLOCK,
+    mair = const tables::MAIR,
+    tcr = const tables::TCR,
+    sctlr_boot = const control::BOOT,
+    top = const 511 * 8,
+    image_index = const index(tables::KERNEL, 30),
+    image_low = const index(tables::KERNEL, 21),
+    devices_index = const index(tables::DEVICES, 30),
+    tree_index = const index(tables::TREE, 30),
     frame = const core::mem::size_of::<crate::Frame>(),
     x30_at = const 30 * 8,
     stack_at = const columen_abi::aarch64::STACK_WORD * 8,

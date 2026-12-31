@@ -83,6 +83,12 @@ pub const fn sctlr(mmu: bool) -> Sctlr {
     Sctlr(LSM | EOS_EIS | ITD_SED | SA | SA0 | DZE | UCT | WXN | TSCXT | on)
 }
 
+/// `SCTLR_EL1` as the entry writes it to turn the MMU on: [`sctlr`]'s
+/// with the MMU, but `WXN`, as the entry's one 2 MiB block of the image
+/// is both written and run until the kernel's own tables are loaded;
+/// then the kernel writes `sctlr(true)`.
+pub const BOOT: u64 = sctlr(true).0 & !WXN;
+
 /// A value of `SCTLR_EL1` made by [`sctlr`], the only one the
 /// architecture crate writes there: a plain write of any value could take
 /// away what the kernel stands on (`WXN`, the MMU; the kernel's thread,
@@ -95,6 +101,11 @@ impl Sctlr {
     #[must_use]
     pub const fn value(self) -> u64 {
         self.0
+    }
+    /// Whether it has the MMU and caches on.
+    #[must_use]
+    pub const fn mmu(self) -> bool {
+        self.0 & MMU == MMU
     }
 }
 

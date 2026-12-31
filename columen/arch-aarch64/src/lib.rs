@@ -17,9 +17,10 @@
 
 use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
+use columen_hal::aarch64::fdt::Ranges;
 use columen_hal::aarch64::order::{self, Forget, Plan};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
-use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
+use columen_hal::aarch64::tables::{KernelRoot, Mair, Memory, Root, Tcr};
 use columen_hal::ram::{Order, Words};
 use core::arch::asm;
 
@@ -276,61 +277,24 @@ impl Core {
         }
     }
 
-    /// Turn the MMU and caches on with `sctlr` (A64-7, review of
-    /// ee86b8b4c). What was written with the caches off went to memory;
-    /// a line the firmware left cached could be read in its place once
-    /// they are on, by the table walker first. So every line of
-    /// `from..to` is forgotten (`DC IVAC`, `DSB SY`), then every
-    /// instruction line (`IC IALLU`, `DSB ISH`, `ISB`), and only then is
-    /// `SCTLR_EL1` written (`ISB`).
-    ///
-    /// # Safety
-    /// The tables loaded map the code running at the address it runs
-    /// at, and `from..to` holds nothing written with the caches on that
-    /// is not yet in memory: with them off, nothing is.
-    pub unsafe fn mmu_on(&mut self, sctlr: Sctlr, from: u64, to: u64) {
-        let sctlr = sctlr.value();
-        // SAFETY: as the caller promises; forgetting a line of what was
-        // written with the caches off loses nothing.
-        unsafe {
-            asm!(
-                "mrs {step}, ctr_el0",
-                "ubfx {step}, {step}, #16, #4",
-                "mov {mask}, #4",
-                "lsl {step}, {mask}, {step}",
-                "sub {mask}, {step}, #1",
-                "bic {at}, {at}, {mask}",
-                "2:",
-                "dc ivac, {at}",
-                "add {at}, {at}, {step}",
-                "cmp {at}, {to}",
-                "b.lo 2b",
-                "dsb sy",
-                "ic iallu",
-                "dsb ish",
-                "isb",
-                "msr sctlr_el1, {sctlr}",
-                "isb",
-                at = inout(reg) from => _,
-                to = in(reg) to,
-                sctlr = in(reg) sctlr,
-                step = out(reg) _,
-                mask = out(reg) _,
-                options(nostack)
-            )
-        }
-    }
-
     /// Write `SCTLR_EL1` with a value the hardware layer made
-    /// (`control::sctlr`), then `ISB`. With the MMU's bits on, only by
-    /// [`Core::mmu_on`].
-    pub fn write_sctlr(&mut self, value: Sctlr) {
+    /// (`control::sctlr`), then `ISB`, and forget every translation, as
+    /// `WXN` may be held with them. Only a value with the MMU on: the
+    /// entry turned it on (`start`) and the kernel runs in the upper
+    /// half, which is nothing with it off. False, and nothing written,
+    /// for one without.
+    #[must_use]
+    pub fn write_sctlr(&mut self, value: Sctlr) -> bool {
+        if !value.mmu() {
+            return false;
+        }
         let value = value.value();
         // SAFETY: a `Sctlr` is made only by `control::sctlr`, whose every
-        // bit is decided; written here with the MMU on only if it was on
-        // already (the boot writes `sctlr(false)` before its tables), so
-        // what runs next runs where it did.
+        // bit is decided; with the MMU on, as it already is, what runs
+        // next runs where it did.
         unsafe { asm!("msr sctlr_el1, {}", "isb", in(reg) value, options(nostack)) }
+        self.tables_changed();
+        true
     }
 
     /// Write `MAIR_EL1` with the hardware layer's attributes, then `ISB`.
@@ -345,18 +309,53 @@ impl Core {
     pub fn write_tcr(&mut self, value: Tcr) {
         let value = value.value();
         // SAFETY: a `Tcr` is made only by `tables::tcr`, the format every
-        // table `tables::make` writes is in; nothing in memory changes.
+        // table `tables::kernel` and `tables::user` write is in, the one
+        // the entry loaded; nothing in memory changes.
         unsafe { asm!("msr tcr_el1, {}", "isb", in(reg) value, options(nostack)) }
     }
 
-    /// Load `TTBR0_EL1` with a top table the hardware layer made
-    /// ([`Root`]: only `tables::make` makes one), ASID 0, then `ISB`.
+    /// Load `TTBR0_EL1` with a program's top table the hardware layer
+    /// made ([`Root`]: only `tables::user` makes one), ASID 0, and forget
+    /// every translation: the boot's identity map goes with it.
     pub fn load_root(&mut self, root: &Root) {
         let value = root.address();
-        // SAFETY: the tables under a `Root` map the image at its own
-        // address with its rights, so the code running goes on running;
-        // nothing else is mapped but what `tables::make` decides.
+        // SAFETY: the kernel runs in the upper half (`TTBR1_EL1`), so
+        // what runs goes on running; the lower half then holds the
+        // program's pages alone, as `tables::user` decides.
         unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) }
+        self.tables_changed();
+    }
+
+    /// Load `TTBR1_EL1` with the kernel's top table ([`KernelRoot`]:
+    /// only `tables::kernel` makes one) in place of the entry's: by the
+    /// entry's `columen_replace_kernel_root`, which runs at its physical
+    /// address through the boot's identity map, loads an empty table,
+    /// forgets every translation, then loads `root`, so the image's
+    /// 2 MiB block and its pages are never in the TLB together.
+    ///
+    /// # Safety
+    /// The boot's identity map is still `TTBR0_EL1`'s (nothing has
+    /// called [`Core::load_root`]), `delta` is the image's link address
+    /// less its physical one, `empty` is the physical address of a page
+    /// of zeros, and `root` maps the image at its link address as the
+    /// entry's tables did.
+    #[cfg(feature = "entry")]
+    pub unsafe fn load_kernel_root(&mut self, root: &KernelRoot, empty: u64, delta: u64) {
+        let place: *const u8 = start::replace_kernel_root();
+        let physical = u64::try_from(place.addr()).unwrap_or(0).wrapping_sub(delta);
+        // SAFETY: as the caller promises: the routine is reached through
+        // the identity map, touches no memory and no stack, and returns
+        // to the upper half, which `root` maps as it was.
+        unsafe {
+            asm!(
+                "blr {at}",
+                at = in(reg) physical,
+                in("x0") root.address(),
+                in("x1") empty,
+                lateout("x30") _,
+                options(nostack)
+            )
+        }
     }
 
     /// Go to EL0 with `registers`, every one of them: the kernel's stack
@@ -508,24 +507,27 @@ impl core::fmt::Write for Pl011 {
     }
 }
 
-/// Memory the image's linker set aside for the boot's tables, which
-/// holds nothing of the running program's.
+/// Memory the image's linker set aside for the tables, by physical
+/// address, reached at its link address: it holds nothing of the
+/// running program's.
 #[derive(Debug)]
 pub struct Frames {
     base: u64,
     end: u64,
+    delta: u64,
 }
 
 impl Frames {
-    /// The bytes from `base` to `end`.
+    /// The bytes from physical `base` to `end`, reached at each address
+    /// plus `delta`.
     ///
     /// # Safety
     /// `base` to `end` is RAM that the image's linker set aside, mapped
-    /// as it is (the MMU off) or to itself, that no Rust value lives in
-    /// and that nothing else writes while this value is used.
+    /// writable at `base + delta` on, that no Rust value lives in and
+    /// that nothing else writes while this value is used.
     #[must_use]
-    pub const unsafe fn reserved(base: u64, end: u64) -> Frames {
-        Frames { base, end }
+    pub const unsafe fn reserved(base: u64, end: u64, delta: u64) -> Frames {
+        Frames { base, end, delta }
     }
 
     /// Where the memory begins.
@@ -540,56 +542,65 @@ impl Frames {
         self.end
     }
 
-    /// Write a word at `at`. False, and nothing written, for an address
-    /// outside the memory or no multiple of 8.
-    pub fn write(&mut self, at: u64, word: u64) -> bool {
+    fn place(&self, at: u64) -> Option<*mut u64> {
         let inside = at >= self.base && at.checked_add(8).is_some_and(|end| end <= self.end);
-        let Some(place) = usize::try_from(at)
+        let place = usize::try_from(at.wrapping_add(self.delta))
             .ok()
-            .filter(|_| inside && at.is_multiple_of(8))
-        else {
-            return false;
-        };
-        let place: *mut u64 = core::ptr::with_exposed_provenance_mut(place);
-        // SAFETY: inside the set-aside memory and aligned, by the checks
-        // above and the contract of `reserved`; nothing else reads or
-        // writes it as a Rust value.
-        unsafe { place.write_volatile(word) };
-        true
+            .filter(|_| inside && at.is_multiple_of(8))?;
+        Some(core::ptr::with_exposed_provenance_mut(place))
     }
 }
 
 impl Memory for Frames {
+    /// False, and nothing written, for an address outside the memory
+    /// or no multiple of 8.
     fn write(&mut self, at: u64, word: u64) -> bool {
-        Frames::write(self, at, word)
+        let Some(place) = self.place(at) else {
+            return false;
+        };
+        // SAFETY: inside the set-aside memory, mapped, and aligned, by
+        // the checks of `place` and the contract of `reserved`; nothing
+        // else reads or writes it as a Rust value.
+        unsafe { place.write_volatile(word) };
+        true
+    }
+
+    fn read(&self, at: u64) -> Option<u64> {
+        let place = self.place(at)?;
+        // SAFETY: as for `write`.
+        Some(unsafe { place.read_volatile() })
     }
 }
 
 /// Physical memory by its address, through a mapping that puts each
-/// physical address `at` below `end` at `at + offset`: the kernel's
-/// direct map (identity, `offset` 0, while the boot's tables are the
-/// ones loaded). What `columen_hal::ram::Ram` reaches memory with.
+/// physical address `at` of the memory's ranges at `at + offset`: the
+/// kernel's direct map (`tables::DIRECT`). What `columen_hal::ram::Ram`
+/// reaches memory with.
 #[derive(Debug)]
 pub struct Direct {
     offset: u64,
-    end: u64,
+    ranges: Ranges,
     refused: core::cell::Cell<u64>,
+    stop: fn(&'static str) -> !,
 }
 
 impl Direct {
-    /// The mapping.
+    /// The mapping. `stop` says why and stops the machine, for what
+    /// cannot be done and must not be skipped.
     ///
     /// # Safety
-    /// Every physical address below `end` is mapped at it plus
-    /// `offset`, readable and writable as normal memory, for as long as
-    /// this value is used; the words the kernel writes through it hold
-    /// no Rust object (as for x86-64's `Direct`).
+    /// Every physical address of `ranges` is mapped at it plus
+    /// `offset`, readable as normal memory, for as long as this value is
+    /// used, and writable but for the image's pages, which the kernel
+    /// does not write through it; the words the kernel writes through it
+    /// hold no Rust object (as for x86-64's `Direct`).
     #[must_use]
-    pub const unsafe fn mapped(offset: u64, end: u64) -> Direct {
+    pub const unsafe fn mapped(offset: u64, ranges: Ranges, stop: fn(&'static str) -> !) -> Direct {
         Direct {
             offset,
-            end,
+            ranges,
             refused: core::cell::Cell::new(0),
+            stop,
         }
     }
 
@@ -609,9 +620,19 @@ impl Direct {
         place
     }
 
+    /// The end of the range `at` is in, if it is in one.
+    fn end_of(&self, at: u64) -> Option<u64> {
+        self.ranges
+            .iter()
+            .find(|&(base, bytes)| {
+                at >= base && base.checked_add(bytes).is_some_and(|end| at < end)
+            })
+            .and_then(|(base, bytes)| base.checked_add(bytes))
+    }
+
     fn inside(&self, at: u64) -> Option<*mut u64> {
         let last = at.checked_add(8)?;
-        if !at.is_multiple_of(8) || last > self.end {
+        if !at.is_multiple_of(8) || last > self.end_of(at)? {
             return None;
         }
         let address = usize::try_from(at.checked_add(self.offset)?).ok()?;
@@ -657,7 +678,11 @@ impl Words for Direct {
                 let ctr: u64;
                 // SAFETY: reading the cache type changes nothing.
                 unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
-                let plan = order::code(ctr, at, bytes, self.offset, self.end);
+                let Ok(plan) =
+                    order::code(ctr, at, bytes, self.offset, self.end_of(at).unwrap_or(0))
+                else {
+                    (self.stop)("code to run lies outside the direct map: not cleaned")
+                };
                 if let Some((from, to)) = plan.clean {
                     // SAFETY: cleaning lines to the point of unification
                     // writes back what is already there and changes no
