@@ -42,7 +42,7 @@ OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-obj
 # No vector or floating-point register in the kernel (A64-11): the image
 # is read whole, and a line planted in what was read must be refused.
 python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" || { echo "  FAIL the kernel names a vector register"; exit 1; }
-for kind in name data class sysreg gap; do
+for kind in name data class sysreg gap outside short; do
     if python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" --planted $kind >/dev/null; then
         echo "  FAIL the vector check passed a planted $kind"
         exit 1
@@ -125,6 +125,7 @@ for cores in 1 4 2-el2; do
         "EL0: a yield came back with nothing wrong" "no thread runs on the core: it waits for its timer" \
         "the core waited, and a thread is ready again" "EL0: a wait of 10 ms timed out, as it was to" \
         "no thread runs on any core, and nothing is to wake one" "the timer is off and no interrupt is pending" \
+        "EL0: vector registers: each thread's its own" \
         "first program done" "guest stopped: TestExit(0)" $others; do
         grep -q "$line" "$WORK/first-$cores.log" || missing="$missing [$line]"
     done
@@ -259,6 +260,27 @@ else
     echo "  FAIL the boot did not say its ASIDs"
     failed=1
 fi
+# A thread's vector registers not saved as it leaves the core (review
+# A64-14): the next thread there sees them, and its own do not come
+# back; the first program's check of two threads on one core must say so.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/no-vector-save" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,no-vector-save
+"$OBJCOPY" -O binary "$TARGET/no-vector-save/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/no-vector-save.img"
+for cores in 1 2; do
+    status=0
+    "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/no-vector-save.img" \
+        --initrd "$WORK/root.elf" >"$WORK/no-vector-save-$cores.log" 2>&1 || status=$?
+    said=$(sed -n 's/.*EL0: vector registers: \(.*\)/\1/p' "$WORK/no-vector-save-$cores.log" | head -1 | tr -d '\r')
+    case "$said" in
+        "the next thread saw ours" | "ours did not come back" | neither)
+            echo "  ok the plant no-vector-save on $cores cores is caught: $said" ;;
+        *)
+            echo "  FAIL the plant no-vector-save on $cores cores was not caught (said '$said', status $status)"
+            failed=1 ;;
+    esac
+done
 # A space that shares ASID 0 is loaded with the empty root in while
 # the number is forgotten; a plant that forgets first must stop the boot.
 RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/forget-first" \

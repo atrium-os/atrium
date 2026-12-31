@@ -38,6 +38,11 @@ nsh = ["test", "columen-hal/plant-nsh"]
 # what it found and goes on, so that the second thread's windows run
 # against the plant (for a KVM host or a board, where they can see it).
 tell-check = ["test"]
+# A plant: a thread's vector registers are not saved when it leaves the
+# core, so the next thread there sees them and its own come back as
+# nought; the first program's check of two threads on one core must
+# fail.
+no-vector-save = ["test"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 # A plant: TCR_EL1.AS read as clear, which the boot must refuse where
 # the ASIDs have sixteen bits.

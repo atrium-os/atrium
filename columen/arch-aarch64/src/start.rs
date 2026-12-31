@@ -42,7 +42,8 @@ use core::arch::global_asm;
 /// The byte offset in its table of the entry for `at` at the level
 /// whose index begins at bit `shift`.
 const fn index(at: u64, shift: u32) -> u64 {
-    ((at >> shift) & 0x1ff) * 8
+    // At most 511 * 8: no overflow.
+    ((at >> shift) & 0x1ff).wrapping_mul(8)
 }
 
 unsafe extern "C" {

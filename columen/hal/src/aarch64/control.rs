@@ -12,7 +12,7 @@
 //! | `CNTKCTL_EL1` | read the virtual counter | the physical counter, either timer, the event stream |
 //! | `PMUSERENR_EL0` | nothing | any performance counter |
 //! | `MDSCR_EL1` | nothing | debug events into the kernel (`KDE`, `MDE`), single step (`SS`), the debug channel (`TDCC`) |
-//! | `CPACR_EL1` | NEON | SVE (`ZEN`), SME (`SMEN`), trace (`TTA`); the kernel itself has no NEON (`FPEN = 01`) |
+//! | `CPACR_EL1` | NEON | SVE (`ZEN`), SME (`SMEN`), trace (`TTA`); EL0 has NEON once the kernel saves it (`FPEN = 11`); the kernel is built without it |
 //!
 //! `SCTLR_EL1` holds more than what EL0 may: [`sctlr`] decides all of
 //! it, the MMU's bits as the boot asks.
@@ -132,16 +132,19 @@ pub const MDSCR: u64 = 1 << 12;
 /// every switch (vectors §8). Until it does, no thread may have them:
 /// one thread's would be the next one's on that core, a leak between
 /// cells (review A64-14).
-pub const SAVES_VECTORS: bool = false;
+pub const SAVES_VECTORS: bool = true;
 
-/// `CPACR_EL1` at rest: `FPEN = 01` (EL0 uses NEON, EL1 traps on it:
-/// the kernel is built without it) once the kernel saves a thread's
-/// vector registers ([`SAVES_VECTORS`]), and `FPEN = 00` until then,
-/// so that NEON at EL0 is a fault the thread's handler hears of;
-/// `ZEN = 00`, `SMEN = 00`, `TTA = 1`. The save and load of a thread's
-/// vector registers open `FPEN` to `11` around themselves and close it
-/// again, with an `ISB` each way.
-pub const CPACR: u64 = if SAVES_VECTORS { 0b01 << 20 } else { 0 } | 1 << 28;
+/// `CPACR_EL1` at rest: `FPEN = 11` once the kernel saves a thread's
+/// vector registers ([`SAVES_VECTORS`]), so that EL0 has NEON, and
+/// `FPEN = 00` until then, so that NEON at EL0 is a fault the thread's
+/// handler hears of; `ZEN = 00`, `SMEN = 00`, `TTA = 1`. `FPEN = 01`
+/// would trap EL0 and leave EL1 alone, the other way round from what
+/// it was once taken for here: no value traps EL1 alone. EL1 having
+/// them changes nothing, since the kernel is built without them and
+/// every word of its image is read to show it
+/// (`scripts/columen-vectors-aarch64.py`), but for the two functions
+/// that save and load a thread's.
+pub const CPACR: u64 = if SAVES_VECTORS { 0b11 << 20 } else { 0 } | 1 << 28;
 // No thread has the vector registers unless the kernel keeps them.
 const _: () = assert!(SAVES_VECTORS || CPACR >> 20 & 0b11 == 0);
 /// `CPACR_EL1.TTA`, which is RES0 where the processor has no trace
@@ -166,8 +169,9 @@ pub const fn has_random(isar0: u64) -> bool {
 }
 
 /// `CPACR_EL1` while the kernel saves or loads a thread's vector
-/// registers.
+/// registers: as at rest, once it does ([`CPACR`]).
 pub const CPACR_SAVING: u64 = 0b11 << 20 | 1 << 28;
+const _: () = assert!(!SAVES_VECTORS || CPACR == CPACR_SAVING);
 
 /// The registers as read back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -304,10 +308,6 @@ mod tests {
                 cpacr: CPACR | 0b11 << 24,
                 ..good
             },
-            Control {
-                cpacr: CPACR_SAVING,
-                ..good
-            },
         ];
         for c in cases {
             assert!(wrong(&c, true, false).is_some(), "{c:x?}");
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_kernel_has_no_neon_at_rest_and_nobody_has_sve_or_sme() {
-        assert_eq!(CPACR >> 20 & 0b11, if SAVES_VECTORS { 0b01 } else { 0 });
+        assert_eq!(CPACR >> 20 & 0b11, if SAVES_VECTORS { 0b11 } else { 0 });
         assert_eq!(CPACR >> 16 & 0b11, 0);
         assert_eq!(CPACR >> 24 & 0b11, 0);
         assert_eq!(CPACR_SAVING >> 16 & 0b11, 0);
@@ -353,7 +353,7 @@ mod tests {
             Some(Wrong::Cpacr(CPACR & !CPACR_TTA))
         );
         // Without one, every other bit still counts.
-        read.cpacr = CPACR_SAVING & !CPACR_TTA;
+        read.cpacr = (CPACR | 0b01 << 16) & !CPACR_TTA;
         assert!(wrong(&read, false, false).is_some());
     }
 }

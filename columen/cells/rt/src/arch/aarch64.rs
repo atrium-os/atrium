@@ -1,8 +1,8 @@
 //! arm64 (`columen_abi::aarch64`, kernel spec §5.2).
 //!
-//! What differs from x86-64's is the trap, the counter, the stops,
-//! `hold` and `held` (which stop: no thread has NEON on arm64 yet),
-//! `touch` and the entry's calling convention; the rest is the same code (to be shared with x86-64's
+//! What differs from x86-64's is the trap, the counter, the stops, the
+//! vector register of `hold`, `touch` and the entry's calling
+//! convention; the rest is the same code (to be shared with x86-64's
 //! once the cells thread agrees where). No `message`: what a device
 //! writes to send an interrupt on arm64 is the board's (an MSI frame,
 //! behind the SMMU), and the kernel does not say it yet.
@@ -118,20 +118,30 @@ pub fn stop_saying(step: u64, why: u64) -> ! {
     }
 }
 
-/// Put `word` into a vector register, for a test of who keeps those.
-/// **Not on arm64 yet**: until the kernel saves and loads a thread's
-/// vector registers, it gives no thread NEON (review A64-14), and this
-/// stops the cell, as the instruction would fault.
+/// Put `word` into a vector register, for a test of who keeps those:
+/// a program for this target (`softfloat`) is built without them, so
+/// that nothing but the kernel's switches changes it before [`held`]
+/// reads it.
 pub fn hold(word: u64) {
-    let _ = word;
-    stop()
+    // SAFETY: `FMOV D7, X0`, as its word because the target has no
+    // vector registers: it changes that one register, which nothing
+    // the compiler writes uses, and the kernel gives programs NEON and
+    // keeps each thread's (`columen_abi::aarch64::NEON`).
+    unsafe {
+        asm!(".inst 0x9e670007", in("x0") word, options(nomem, nostack, preserves_flags));
+    }
 }
 
-/// What the vector register [`hold`] names has in it. **Not on arm64
-/// yet**, as [`hold`]: it stops the cell.
+/// What the vector register [`hold`] names has in it. Only on a target
+/// built without vector registers is that what was put there.
 #[must_use]
 pub fn held() -> u64 {
-    stop()
+    let word: u64;
+    // SAFETY: `FMOV X0, D7`, as its word as above: it changes `x0` alone.
+    unsafe {
+        asm!(".inst 0x9e6600e0", out("x0") word, options(nomem, nostack, preserves_flags));
+    }
+    word
 }
 
 /// Read the word at `address`, wherever that is: for a test's thread

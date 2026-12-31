@@ -232,6 +232,11 @@ pub extern "C" fn _start(at: u64) -> ! {
     let _ = (yielded, timed_out);
     #[cfg(feature = "test")]
     {
+        let step = vectors::run(kernel, &info, (block, bell + 20, thread), hz);
+        vectors::said(kernel, step);
+    }
+    #[cfg(feature = "test")]
+    {
         let mut others = info
             .entries::<boot::Processor>()
             .zip(0u64..)
@@ -250,6 +255,193 @@ pub extern "C" fn _start(at: u64) -> ! {
     // not return while nobody resumes it.
     kernel.method(thread, Method::ThreadSuspend);
     stop()
+}
+
+/// Whose a thread's vector registers are (review A64-14): this thread
+/// puts a pattern in `d0` and `d7`, starts another thread on its own
+/// core and waits; that one must find them nought, puts its own there,
+/// and wakes this one, which must find its pattern again. A kernel that
+/// does not save them (the plant `no-vector-save`) fails both.
+#[cfg(feature = "test")]
+mod vectors {
+    use super::{Info, Kernel, ObjectType, SlotAddr, Trap};
+    use columen_abi::arguments::NO_SLOT;
+    use columen_abi::boot::What;
+    use columen_abi::{Access, Error, Method, ENDLESS, FOREVER};
+    use core::arch::asm;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Where the other thread's stack, its page and this thread's
+    /// message buffer are mapped.
+    const STACK: u64 = 0x4016_0000;
+    const PAGE: u64 = 0x401d_0000;
+    const BUFFER: u64 = 0x401e_0000;
+    /// The patterns, this thread's and the other's.
+    const MINE: [u64; 2] = [0x0123_4567_89ab_cdef, 0x7777_0000_7777_0000];
+    const THEIRS: [u64; 2] = [0x5555_aaaa_5555_aaaa, 0x0f0f_0f0f_0f0f_0f0f];
+
+    fn word(n: u64) -> &'static AtomicU64 {
+        let place: *mut u64 =
+            core::ptr::with_exposed_provenance_mut(usize::try_from(PAGE + n * 8).unwrap_or(0));
+        // SAFETY: the page mapped below for this program, writable,
+        // for the rest of it; its words are used only as atomics.
+        unsafe { AtomicU64::from_ptr(place) }
+    }
+
+    /// Put `[d0, d7]`.
+    fn put(words: [u64; 2]) {
+        // SAFETY: `FMOV D0, X0` and `FMOV D7, X1` as words (the target
+        // has no vector registers, so nothing the compiler writes uses
+        // them): they change those two registers and nothing else.
+        unsafe {
+            asm!(".inst 0x9e670000", ".inst 0x9e670027", in("x0") words[0], in("x1") words[1], options(nomem, nostack, preserves_flags))
+        };
+    }
+
+    /// What `[d0, d7]` hold.
+    fn got() -> [u64; 2] {
+        let (a, b): (u64, u64);
+        // SAFETY: `FMOV X0, D0` and `FMOV X1, D7` as words: they change
+        // `x0` and `x1` alone.
+        unsafe {
+            asm!(".inst 0x9e660000", ".inst 0x9e6600e1", out("x0") a, out("x1") b, options(nomem, nostack, preserves_flags))
+        };
+        [a, b]
+    }
+
+    /// The other thread: what it found, its own put, the bell rung.
+    extern "C" fn other(bell: u64, trap: u64) -> ! {
+        let [a, b] = got();
+        word(0).store(a, Ordering::Relaxed);
+        word(1).store(b, Ordering::Relaxed);
+        put(THEIRS);
+        word(2).store(1, Ordering::Release);
+        let kernel = Kernel { page: trap };
+        let _ = kernel.trap(Trap::Signal.raw(), bell, 0, [0; 5]);
+        loop {
+            let _ = kernel.trap(Trap::Yield.raw(), 0, 0, [0; 5]);
+            let [c, d] = got();
+            // Relaxed: only looked at once this thread is suspended.
+            word(3).store(c ^ d, Ordering::Relaxed);
+        }
+    }
+
+    /// Say how it went.
+    pub fn said(kernel: Kernel, step: u64) {
+        match step {
+            0 => kernel.say("vector registers: each thread's its own"),
+            1 => kernel.say("vector registers: the next thread saw ours"),
+            2 => kernel.say("vector registers: ours did not come back"),
+            3 => kernel.say("vector registers: neither"),
+            n => {
+                let mut line = *b"vector registers: the check failed at     ";
+                let len = line.len();
+                for (k, ten) in [10_000u64, 1000, 100, 10, 1].into_iter().enumerate() {
+                    if let Some(d) = line.get_mut(len - 5 + k) {
+                        *d = b'0' + u8::try_from(n / ten % 10).unwrap_or(0);
+                    }
+                }
+                kernel.say(
+                    core::str::from_utf8(&line).unwrap_or("vector registers: the check failed"),
+                );
+            }
+        }
+    }
+
+    /// The steps; the answer is `0`, `1` to `3` for what was wrong, or
+    /// more for a step that failed.
+    pub fn run(
+        kernel: Kernel,
+        info: &Info<'_>,
+        (block, free, me): (u32, u32, u32),
+        hz: u64,
+    ) -> u64 {
+        let slot = |what| super::object(info, what).map_or(0, |o| o.slot);
+        let (space, root, control) = (
+            slot(What::Space),
+            slot(What::Root),
+            slot(What::SchedControl),
+        );
+        let (thread, sched, stack, page, bell, buffer) =
+            (free, free + 1, free + 2, free + 3, free + 4, free + 5);
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let make = |kind: ObjectType, bits: u64, to: u32| loop {
+            let status = kernel.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), bits, at(to)],
+            );
+            if status != u64::from(Error::Preempted.raw()) {
+                break status;
+            }
+        };
+        let write = u64::from(Access::Write.raw());
+        let steps = [
+            make(ObjectType::Thread, 0, thread),
+            make(ObjectType::SchedContext, 0, sched),
+            make(ObjectType::Frame, 14, stack),
+            make(ObjectType::Frame, 12, page),
+            make(ObjectType::Notification, 0, bell),
+            make(ObjectType::Frame, 12, buffer),
+            kernel.call(
+                stack,
+                Method::FrameMap,
+                &[at(space), STACK | write, NO_SLOT],
+            ),
+            kernel.call(page, Method::FrameMap, &[at(space), PAGE | write, NO_SLOT]),
+            kernel.call(
+                buffer,
+                Method::FrameMap,
+                &[at(space), BUFFER | write, NO_SLOT],
+            ),
+            kernel.call(me, Method::ThreadSetIpcBuffer, &[at(buffer)]),
+            kernel.call(
+                control,
+                Method::SchedControlConfigure,
+                &[at(sched), ENDLESS, 0, 0],
+            ),
+            kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
+            kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
+            kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
+        ];
+        if let Some(n) = steps.iter().position(|s| *s != 0) {
+            let status = steps.get(n).copied().unwrap_or(0);
+            return 10 + u64::try_from(n).unwrap_or(0) + 100 * status;
+        }
+        let image = |n: u64| super::second::buffer_word(BUFFER, n);
+        for n in 0..u64::from(columen_abi::aarch64::REGISTER_IMAGE) {
+            image(n).store(0, Ordering::Relaxed);
+        }
+        let trap = super::object(info, What::TrapPage).map_or(0, |o| o.value);
+        image(0).store(at(bell), Ordering::Relaxed);
+        image(1).store(trap, Ordering::Relaxed);
+        image(columen_abi::aarch64::STACK_WORD as u64).store(STACK + 0x4000, Ordering::Relaxed);
+        let entry = other as extern "C" fn(u64, u64) -> ! as usize;
+        image(columen_abi::aarch64::INSTRUCTION_WORD as u64)
+            .store(u64::try_from(entry).unwrap_or(0), Ordering::Relaxed);
+        if kernel.method(thread, Method::ThreadWriteRegisters) != 0 {
+            return 30;
+        }
+        put(MINE);
+        if kernel.method(thread, Method::ThreadResume) != 0 {
+            return 31;
+        }
+        // Until it rang, on this core: it runs only while this waits.
+        let end = super::now().saturating_add(hz / 10);
+        while word(2).load(Ordering::Acquire) == 0 && super::now() < end {
+            let _ = kernel.trap(Trap::Wait.raw(), at(bell), 0, [0, FOREVER, 0, 0, 0]);
+        }
+        let back = got();
+        let _ = kernel.method(thread, Method::ThreadSuspend);
+        if word(2).load(Ordering::Acquire) == 0 {
+            return 32;
+        }
+        let seen = [
+            word(0).load(Ordering::Relaxed),
+            word(1).load(Ordering::Relaxed),
+        ];
+        u64::from(seen != [0, 0]) | u64::from(back != MINE) << 1
+    }
 }
 
 /// A second thread of this program, on another core (the kernel
@@ -302,23 +494,26 @@ mod second {
     /// table would find them. HVF hides such a walk; the window is for
     /// the first KVM host or board.
     const REUSED: u64 = 5;
-    /// How many times the windows of a move (2), a cut table (4) and its
-    /// memory used again (5) are run in one boot: once alone each held
-    /// under `no-forget` in some boots, a weak control, and each is the
-    /// only net for its path (reviews of 81eb174ae and d763c07f2). A
-    /// window fails if any of its rounds does.
+    /// How many times the windows of a start on its core (1), a move
+    /// (2), a cut table (4) and its memory used again (5) are run in one
+    /// boot: once alone each held under `no-forget` in some boots, a
+    /// weak control, and each is the only net for its path (reviews of
+    /// 81eb174ae and d763c07f2; window 1 held in one of some twenty
+    /// boots on four cores after the vector check was added before it).
+    /// A window fails if any of its rounds does.
     const ROUNDS: u64 = 8;
-    /// The runs of the windows: 0, 1, then `ROUNDS` of 2, 3, `ROUNDS`
+    /// The runs of the windows: 0, `ROUNDS` of 1 and of 2, 3, `ROUNDS`
     /// of 4 and of 5. The window of run `run`, and whether it is a
     /// round after its first.
-    const RUNS: u64 = 3 + 3 * ROUNDS;
+    const RUNS: u64 = 2 + 4 * ROUNDS;
     fn window_of(run: u64) -> (u64, bool) {
         match run {
-            0 | 1 => (run, false),
-            r if r < 2 + ROUNDS => (MOVED, r > 2),
-            r if r == 2 + ROUNDS => (IDLE, false),
-            r if r < 3 + 2 * ROUNDS => (TABLE, r > 3 + ROUNDS),
-            r => (REUSED, r > 3 + 2 * ROUNDS),
+            0 => (0, false),
+            r if r < 1 + ROUNDS => (1, r > 1),
+            r if r < 1 + 2 * ROUNDS => (MOVED, r > 1 + ROUNDS),
+            r if r == 1 + 2 * ROUNDS => (IDLE, false),
+            r if r < 2 + 3 * ROUNDS => (TABLE, r > 2 + 2 * ROUNDS),
+            r => (REUSED, r > 2 + 3 * ROUNDS),
         }
     }
     /// Where the page is mapped for that window, below a table made of
@@ -330,6 +525,11 @@ mod second {
     const THIRD: u64 = 0x401c_0000;
     /// The badge its faults come with.
     const BADGE: u64 = 0x51;
+
+    /// A word of a message buffer mapped at `at`, for another check.
+    pub fn buffer_word(at: u64, n: u64) -> &'static AtomicU64 {
+        word(at, u64::from(columen_abi::buffer::MESSAGE) + n)
+    }
 
     fn word(at: u64, n: u64) -> &'static AtomicU64 {
         let place: *mut u64 =
