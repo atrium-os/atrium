@@ -1088,6 +1088,8 @@ new queue's first job was lost 3 of 3. The hang, kill, reset and turns modes pas
 `gfxoff=1`, and so did a soak of 25 attaches of 10 wakes: 1329 wakes in that guest. The
 power with one queue and a small job each 16 or 500 ms was too noisy (GFX 1.5 to 7.8 W) to
 show what the cure costs.
+The merged driver, with the fix for memory after a failed flush, passed the full set with
+`gfxoff=0` (kit next69: 5, 3 and 55 checks).
 
 What did not work (branch `rdna2-gq-first`): the bit cleared only while a queue starts, and
 an empty kernel IB run on it before the bit is set again. That IB itself never landed, 30
