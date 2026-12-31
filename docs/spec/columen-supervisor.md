@@ -251,3 +251,4 @@ What one thing holds the supervisor up for longer than a second is added to the 
 The time whoever fetches has from one part to the next is moved the same way. Each such step still brings a deadline a second nearer, so a cell that hangs is late in the end whatever others ask for. No other deadline ends a cell.
 One message is heard after each step, so a `Ready` can wait behind others. How many is bounded: whoever calls blocks, so there is at most one for each thread that has a way to the supervisor, and a cell that floods it delays others only within what the plan gives it. To take in all that waits before anybody is judged late is a later step.
 Such a start is told as an event of its own, `Unanswered`, and no longer as one that "could not be started".
+So is one whose time the scheduler refuses (`Wrong::Time`, `3 7 0`): the plan and the scheduler do not agree then, and no retry helps (columen-scheduler.md §14).

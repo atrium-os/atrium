@@ -54,7 +54,7 @@ use columen_rt::record::Given;
 use columen_rt::start::{service_number, shared_number, With};
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
-use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
+use columen_scheduler::{words as scheduler_words, Asker, Class, Manifest, LAST_NUMBER};
 use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
 use fetch::{Fetch, NoFile, Waits};
@@ -537,6 +537,8 @@ enum No {
     /// The loader or the scheduler gave no answer in time. Whether it did
     /// what it was asked is not known.
     Unanswered,
+    /// The scheduler gives no such time.
+    Refused,
     /// All else.
     Failed,
 }
@@ -697,6 +699,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 Err(No::Room) => (row.stage, NO_ROOM),
                 Err(No::Again) => (row.stage, 0),
                 Err(No::Unanswered) => return self.wrong(n, Wrong::Unanswered, now),
+                Err(No::Refused) => return self.wrong(n, Wrong::Time, now),
                 Err(No::Failed) => return self.wrong(n, Wrong::Start, now),
             },
             Stage::Ending(left, then) => match self.end(n, &row, left, then) {
@@ -711,7 +714,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     row.cut &= !bit(usize::try_from(way).unwrap_or(MOST_USES));
                 }
                 let wait = match done {
-                    Err(No::Unanswered | No::Failed | No::Room) => ONCE_MORE,
+                    Err(No::Unanswered | No::Refused | No::Failed | No::Room) => ONCE_MORE,
                     _ => 0,
                 };
                 (row.stage, wait)
@@ -1208,16 +1211,14 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     fn time(&mut self, n: usize, row: &Row, entry: &Entry) -> Result<(), No> {
         let k = self.k;
         let hz = self.own.hz;
-        let micros = |n: u32| {
-            let counts = u128::from(hz).saturating_mul(u128::from(n));
-            u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
-        };
-        let words = (micros(entry.time.budget), micros(entry.time.period));
+        let of = |budget: u32, period: u32| scheduler_words(hz, (budget.into(), period.into()));
+        let words = of(entry.time.budget, entry.time.period);
         let into = [TIME, EARLY].map(|slot| SlotAddr::root(self.slot(n, slot)));
         let [into, early] = into;
         let own = Way(Cap::at(self.way(n, SCHEDULER)));
         let no = |answer| match answer {
             NoTime::Limit => No::Room,
+            NoTime::Refused => No::Refused,
             NoTime::Call(Error::Kernel(Status::TimedOut)) => No::Unanswered,
             _ => No::Failed,
         };
@@ -1242,8 +1243,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             // An end makes it sure.
             Reserve::Unsure => return Err(No::Failed),
         }
-        let (what, slice) = ((FIRST_TIME, Class::Shared), micros(EARLY_SLICE));
-        let answer = own.time(&k, what, (slice, slice), None, early, self.soon());
+        let (what, words) = ((FIRST_TIME, Class::Shared), of(EARLY_SLICE, EARLY_SLICE));
+        let answer = own.time(&k, what, words, None, early, self.soon());
         answer.map(|_| ()).map_err(no)
     }
 

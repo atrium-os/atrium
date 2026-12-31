@@ -647,6 +647,11 @@ impl Bench {
     }
 
     fn with(seed: u64, plan: &'static Plan) -> Bench {
+        Bench::at(seed, plan, Bounds::of(HZ))
+    }
+
+    /// With a scheduler that gives what is within these bounds.
+    fn at(seed: u64, plan: &'static Plan, bounds: Bounds) -> Bench {
         let small: &'static Small = leak(Small::new(seed));
         let words: &'static [AtomicU64; BUFFER_WORDS] =
             leak([const { AtomicU64::new(0) }; BUFFER_WORDS]);
@@ -706,7 +711,7 @@ impl Bench {
             first: 10,
             spoken: &[13, 7],
             front: &[10, 10],
-            bounds: Bounds::of(HZ),
+            bounds,
             now: leak(|| now.get()),
         };
         let scheduler = scheduler::Scheduler::over(
@@ -2171,6 +2176,34 @@ fn whoever_manages_is_told_what_happened() {
     b.down();
 }
 
+/// The least reserve of a plan is given whatever the counter's rate is, and
+/// one the scheduler does not give is told as that.
+#[test]
+fn a_time_that_is_not_given_is_told_as_that() {
+    let mut entries = plan().entries().to_vec();
+    entries[STORE].time.budget = 380;
+    let machine = Machine { spoken: &[23, 17] };
+    let plan = leak(Plan::new(leak(entries), &machine).unwrap());
+    // 380 microseconds are 378.9 counts there, and 190 are 189.4.
+    let hz = 997_000;
+    let mut b = Bench::at(68, plan, Bounds::of(hz));
+    b.supervisor.own.hz = hz;
+    b.all_up();
+    assert!(b.cell(STORE).is_some());
+    b.down();
+    // Of a counter twice as fast: a reserve is half the least one.
+    let mut b = Bench::at(69, plan, Bounds::of(2 * HZ));
+    b.settle();
+    let its = story(&mut b, STORE);
+    assert!(!its.is_empty());
+    for (_, what) in its {
+        assert!(
+            matches!(what, What::Wrong(Wrong::Time) | What::Down(Why::Failed)),
+            "{what:?}"
+        );
+    }
+}
+
 /// What each did last is there, whatever another does.
 #[test]
 fn only_the_last_events_of_each_are_kept() {
@@ -2208,6 +2241,7 @@ fn only_the_last_events_of_each_are_kept() {
         What::Wrong(Wrong::Said(u16::MAX)),
         What::Wrong(Wrong::Silent),
         What::Wrong(Wrong::Unanswered),
+        What::Wrong(Wrong::Time),
         What::CutOff(3, u32::MAX),
         What::Down(Why::Done),
         What::Down(Why::Failed),

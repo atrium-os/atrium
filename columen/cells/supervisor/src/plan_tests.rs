@@ -11,7 +11,7 @@ use crate::plan::*;
 use columen_abi::{ObjectType, Taking};
 use columen_loader::client::Named;
 use columen_rt::badge::ALL_RIGHTS;
-use columen_scheduler::{Bounds, Class, Manifest};
+use columen_scheduler::{words, Bounds, Class, Manifest};
 use std::boxed::Box;
 use std::vec::Vec;
 use std::{assert, assert_eq, vec};
@@ -375,6 +375,39 @@ fn a_time_is_one_the_scheduler_gives() {
         }
     }
     assert!(given > 50, "{given}");
+}
+
+/// What a plan says holds at every rate of the counter, and takes as much
+/// of a core. (Under KVM on a machine at 4,400,018,000 the least reserve was
+/// one count under the least budget, and no service could start.)
+#[test]
+fn a_time_is_one_at_every_rate() {
+    let some = [
+        19_200_000,
+        24_000_000,
+        1_000_000_000,
+        2_999_999_999,
+        4_400_018_000,
+    ];
+    let more = (1..300).map(|n| 19_200_000 + n * 16_661_113);
+    let budgets = [
+        379, 380, 381, 500, 1_000, 2_000, 2_001, 4_000, 4_001, 20_000,
+    ];
+    let periods = [
+        379, 380, 570, 571, 2_000, 2_001, 4_000, 4_001, 10_000, 20_000, 40_000, 100_000, 100_001,
+    ];
+    for rate in some.into_iter().chain(more) {
+        let (as_said, there) = (Bounds::of(1_000_000), Bounds::of(rate));
+        for class in Class::ALL.into_iter().chain([Class::Reserve]) {
+            for budget in budgets {
+                for period in periods {
+                    let parts = there.parts_of(class, words(rate, (budget, period)));
+                    let is = as_said.parts_of(class, (budget, period));
+                    assert_eq!(parts, is, "{class:?} {budget} in {period} at {rate}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
