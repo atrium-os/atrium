@@ -435,7 +435,7 @@ if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--uart2'; then
             grep -q "EL0: for each of 4 Acks; masked, it heard nothing" "$WORK/$plant-$cores.log" && heard=1
             case "$plant" in
             line-device)
-                if [ -n "$heard" ] && [ "$status" = 0 ] && grep -q "1 groups of devices with 1 lines each" "$WORK/$plant-$cores.log" \
+                if [ -n "$heard" ] && [ "$status" = 0 ] && grep -q "group 0 has 1 lines of its own" "$WORK/$plant-$cores.log" \
                     && ! grep -q "STOP" "$WORK/$plant-$cores.log"; then
                     echo "  ok a line's driver on $cores cores heard it once, then once for each of 4 Acks, and nothing masked"
                 else
