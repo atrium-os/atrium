@@ -616,6 +616,85 @@ impl Extended for Machine {
 impl Platform for Machine {
     type Words = Memory;
     type Raw = Wires;
+    fn words(&self) -> Memory {
+        self.memory.clone()
+    }
+    fn devices(&mut self) -> Wires {
+        self.wires.clone()
+    }
+    fn without_iommu(&self) -> bool {
+        self.without_iommu
+    }
+    fn interrupts_on(&self) -> bool {
+        // On from the given look on, counted from nought.
+        let look = self.flag_looks.get();
+        self.flag_looks.set(look + 1);
+        self.interrupts_from.is_some_and(|from| look >= from)
+    }
+    fn direct(&self) -> u64 {
+        self.direct
+    }
+    /// As the processor reads there: through the tables as they are
+    /// now, and only what is mapped to be read and nothing else.
+    fn through_window(&self, at: u64) -> u64 {
+        let tables = Loader {
+            memory: self.memory.clone(),
+            next: 0,
+        };
+        let found = paging::walk(&tables, ROOT_TABLE, paging::WINDOW + at)
+            .unwrap_or_else(|| panic!("{at:#x} read through the window, and nothing is there"));
+        assert_eq!(found.phys, at);
+        assert!(!found.write && !found.run && !found.user && !found.global);
+        self.window_reads.set(self.window_reads.get() + 1);
+        self.memory.load(at)
+    }
+    fn random(&mut self) -> Option<u64> {
+        let r = self.random?;
+        self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
+        self.randoms += 1;
+        let change = self.random_change.get(self.randoms as usize - 1);
+        Some(r ^ change.copied().unwrap_or(0))
+    }
+    fn seed(&mut self) -> Option<u64> {
+        self.seeds += 1;
+        let r = self.seed?;
+        self.seed = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
+        Some(r)
+    }
+    fn time(&self) -> u64 {
+        if let Some((step, _, _)) = self.ticks {
+            self.ticked.set(self.ticked.get() + step);
+            return self.ticked.get();
+        }
+        let n = self.time_reads.get();
+        self.time_reads.set(n + 1);
+        // Those after them are of steps of zeroing.
+        let later = n.saturating_sub(2) as u64 * self.step_takes;
+        self.times[n.min(2)] + later
+    }
+    fn reload_root(&mut self) {
+        self.reloads += 1;
+        self.stores_at_reload = self.memory.stores.borrow().len();
+    }
+    fn entry(&self, vector: u8) -> u64 {
+        ENTRY + u64::from(vector) * ENTRY_EACH
+    }
+    fn spare(&self) -> bool {
+        self.spare
+    }
+    fn state(&self) -> (u64, u64) {
+        self.state
+    }
+    fn counter(&mut self) -> u64 {
+        let Some((_, hz, step)) = self.power else {
+            return 0;
+        };
+        self.clock_looks.set(self.clock_looks.get() + 1);
+        self.nanos.set(self.nanos.get() + step);
+        (u128::from(self.nanos.get()) * u128::from(hz) / 1_000_000_000) as u64
+    }
+}
+impl columen_kernel::x86_64::Platform for Machine {
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         match (number, self.secret) {
             (0x10a, Some((says, _, _))) => return Some(says),
@@ -638,21 +717,6 @@ impl Platform for Machine {
         control::Registers::set_msr(self, which.number(), value);
         true
     }
-    fn words(&self) -> Memory {
-        self.memory.clone()
-    }
-    fn devices(&mut self) -> Wires {
-        self.wires.clone()
-    }
-    fn without_iommu(&self) -> bool {
-        self.without_iommu
-    }
-    fn interrupts_on(&self) -> bool {
-        // On from the given look on, counted from nought.
-        let look = self.flag_looks.get();
-        self.flag_looks.set(look + 1);
-        self.interrupts_from.is_some_and(|from| look >= from)
-    }
     fn old_controllers(&mut self) -> [u8; 2] {
         let stores = self.memory.stores.borrow().len();
         let mut m = self.wires.model.borrow_mut();
@@ -661,23 +725,6 @@ impl Platform for Machine {
     }
     fn opened_pins(&self) -> Option<u8> {
         self.opened
-    }
-    fn direct(&self) -> u64 {
-        self.direct
-    }
-    /// As the processor reads there: through the tables as they are
-    /// now, and only what is mapped to be read and nothing else.
-    fn through_window(&self, at: u64) -> u64 {
-        let tables = Loader {
-            memory: self.memory.clone(),
-            next: 0,
-        };
-        let found = paging::walk(&tables, ROOT_TABLE, paging::WINDOW + at)
-            .unwrap_or_else(|| panic!("{at:#x} read through the window, and nothing is there"));
-        assert_eq!(found.phys, at);
-        assert!(!found.write && !found.run && !found.user && !found.global);
-        self.window_reads.set(self.window_reads.get() + 1);
-        self.memory.load(at)
     }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let mut r = match leaf {
@@ -731,49 +778,12 @@ impl Platform for Machine {
         }
         r
     }
-    fn random(&mut self) -> Option<u64> {
-        let r = self.random?;
-        self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
-        self.randoms += 1;
-        let change = self.random_change.get(self.randoms as usize - 1);
-        Some(r ^ change.copied().unwrap_or(0))
-    }
-    fn seed(&mut self) -> Option<u64> {
-        self.seeds += 1;
-        let r = self.seed?;
-        self.seed = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
-        Some(r)
-    }
-    fn time(&self) -> u64 {
-        if let Some((step, _, _)) = self.ticks {
-            self.ticked.set(self.ticked.get() + step);
-            return self.ticked.get();
-        }
-        let n = self.time_reads.get();
-        self.time_reads.set(n + 1);
-        // Those after them are of steps of zeroing.
-        let later = n.saturating_sub(2) as u64 * self.step_takes;
-        self.times[n.min(2)] + later
-    }
-    fn reload_root(&mut self) {
-        self.reloads += 1;
-        self.stores_at_reload = self.memory.stores.borrow().len();
-    }
-    fn entry(&self, vector: u8) -> u64 {
-        ENTRY + u64::from(vector) * ENTRY_EACH
-    }
     fn flush_caches(&mut self) {
         self.flushes += 1;
     }
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         let stores = self.memory.stores.borrow().len();
         self.loaded.push((segments, interrupts, stores));
-    }
-    fn spare(&self) -> bool {
-        self.spare
-    }
-    fn state(&self) -> (u64, u64) {
-        self.state
     }
     fn power_timer(&mut self, port: u16) -> Option<u32> {
         let (at, _, step) = self.power?;
@@ -787,14 +797,6 @@ impl Platform for Machine {
         // 24 bits, and it goes round inside the first measurement.
         let count = u128::from(self.nanos.get()) * 3_579_545 / 1_000_000_000;
         Some((count as u32).wrapping_add(0x00ff_ffff - 100_000) & 0x00ff_ffff)
-    }
-    fn counter(&mut self) -> u64 {
-        let Some((_, hz, step)) = self.power else {
-            return 0;
-        };
-        self.clock_looks.set(self.clock_looks.get() + 1);
-        self.nanos.set(self.nanos.get() + step);
-        (u128::from(self.nanos.get()) * u128::from(hz) / 1_000_000_000) as u64
     }
     fn calls(&self) -> syscall::Entries {
         CALLS

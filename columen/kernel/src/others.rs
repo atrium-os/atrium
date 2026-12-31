@@ -9,7 +9,6 @@
 //! otherwise by the firmware is left out. It says so itself and
 //! halts; the others go on without it.
 
-use crate::Platform;
 use columen_hal::memory::PAGE;
 use columen_hal::ram::Words;
 use columen_hal::x86_64::alike::{Likeness, TooMany, Unlike};
@@ -271,7 +270,7 @@ pub struct Arrived {
 /// # Errors
 /// [`Left`]: the caller says why and halts the processor, with
 /// nothing of the kernel's touched.
-pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Left> {
+pub fn arrive<P: crate::x86_64::Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Left> {
     p.load_tables(expect.segments, paging::INTERRUPT_TABLE);
     // The timer that is set by a count of the time counter is needed
     // only where the boot processor has it: all cores' timers are

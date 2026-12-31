@@ -28,6 +28,7 @@ use columen_hal::x86_64::paging::{self, HUGE};
 use columen_hal::x86_64::ports::Kept;
 use columen_hal::x86_64::syscall;
 use columen_kernel::others::{self, Arrived, Expect, Left};
+use columen_kernel::x86_64::Platform as _;
 use columen_kernel::{boot, Booted, Platform, Stopped, Timing, MOST_BLOCKS, ROOT_SLOT_BITS};
 use std::collections::BTreeMap;
 
@@ -1056,23 +1057,14 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         fn without_iommu(&self) -> bool {
             self.0.without_iommu()
         }
-        fn old_controllers(&mut self) -> [u8; 2] {
-            self.0.old_controllers()
-        }
         fn interrupts_on(&self) -> bool {
             self.0.interrupts_on()
-        }
-        fn opened_pins(&self) -> Option<u8> {
-            self.0.opened_pins()
         }
         fn direct(&self) -> u64 {
             self.0.direct()
         }
         fn through_window(&self, at: u64) -> u64 {
             self.0.through_window(at)
-        }
-        fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
-            self.0.cpuid(leaf, subleaf)
         }
         fn random(&mut self) -> Option<u64> {
             self.0.random()
@@ -1082,6 +1074,17 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         }
         fn entry(&self, vector: u8) -> u64 {
             self.0.entry(vector)
+        }
+    }
+    impl columen_kernel::x86_64::Platform for Smoke {
+        fn old_controllers(&mut self) -> [u8; 2] {
+            self.0.old_controllers()
+        }
+        fn opened_pins(&self) -> Option<u8> {
+            self.0.opened_pins()
+        }
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+            self.0.cpuid(leaf, subleaf)
         }
         fn load_tables(&mut self, segments: u64, interrupts: u64) {
             self.0.load_tables(segments, interrupts);
@@ -1275,23 +1278,14 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             fn without_iommu(&self) -> bool {
                 self.0.without_iommu()
             }
-            fn old_controllers(&mut self) -> [u8; 2] {
-                self.0.old_controllers()
-            }
             fn interrupts_on(&self) -> bool {
                 self.0.interrupts_on()
-            }
-            fn opened_pins(&self) -> Option<u8> {
-                self.0.opened_pins()
             }
             fn direct(&self) -> u64 {
                 self.0.direct()
             }
             fn through_window(&self, at: u64) -> u64 {
                 self.0.through_window(at)
-            }
-            fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
-                self.0.cpuid(leaf, subleaf)
             }
             fn random(&mut self) -> Option<u64> {
                 Some(self.1)
@@ -1304,6 +1298,17 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             }
             fn entry(&self, vector: u8) -> u64 {
                 self.0.entry(vector)
+            }
+        }
+        impl columen_kernel::x86_64::Platform for Stuck {
+            fn old_controllers(&mut self) -> [u8; 2] {
+                self.0.old_controllers()
+            }
+            fn opened_pins(&self) -> Option<u8> {
+                self.0.opened_pins()
+            }
+            fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+                self.0.cpuid(leaf, subleaf)
             }
             fn load_tables(&mut self, segments: u64, interrupts: u64) {
                 self.0.load_tables(segments, interrupts);
@@ -9486,23 +9491,14 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
         fn without_iommu(&self) -> bool {
             self.0.without_iommu()
         }
-        fn old_controllers(&mut self) -> [u8; 2] {
-            self.0.old_controllers()
-        }
         fn interrupts_on(&self) -> bool {
             self.0.interrupts_on()
-        }
-        fn opened_pins(&self) -> Option<u8> {
-            self.0.opened_pins()
         }
         fn direct(&self) -> u64 {
             self.0.direct()
         }
         fn through_window(&self, at: u64) -> u64 {
             self.0.through_window(at)
-        }
-        fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
-            self.0.cpuid(leaf, subleaf)
         }
         fn random(&mut self) -> Option<u64> {
             self.0.random()
@@ -9512,6 +9508,17 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
         }
         fn entry(&self, vector: u8) -> u64 {
             self.0.entry(vector)
+        }
+    }
+    impl columen_kernel::x86_64::Platform for Deaf {
+        fn old_controllers(&mut self) -> [u8; 2] {
+            self.0.old_controllers()
+        }
+        fn opened_pins(&self) -> Option<u8> {
+            self.0.opened_pins()
+        }
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+            self.0.cpuid(leaf, subleaf)
         }
         fn load_tables(&mut self, segments: u64, interrupts: u64) {
             self.0.load_tables(segments, interrupts);

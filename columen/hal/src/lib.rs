@@ -9,6 +9,7 @@
 //! it is used and nothing in a table can make this code panic.
 #![no_std]
 
+pub mod aarch64;
 pub mod acpi;
 pub mod devices;
 pub mod elf;

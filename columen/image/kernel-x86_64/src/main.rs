@@ -108,29 +108,14 @@ impl Platform for Machine {
     fn without_iommu(&self) -> bool {
         cfg!(feature = "no-iommu")
     }
-    fn old_controllers(&mut self) -> [u8; 2] {
-        columen_hal::x86_64::legacy::quiet(&mut self.core.io())
-    }
     fn interrupts_on(&self) -> bool {
         self.core.interrupts_on()
-    }
-    fn opened_pins(&self) -> Option<u8> {
-        cfg!(feature = "pins").then_some(PIN_VECTOR)
     }
     fn direct(&self) -> u64 {
         self.core.direct()
     }
     fn through_window(&self, at: u64) -> u64 {
         self.core.through_window(at)
-    }
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
-        let said = self.core.cpuid(leaf, subleaf);
-        // An image that makes do with the timer every processor has.
-        if cfg!(feature = "smoke-once") && leaf == 1 {
-            let [a, b, c, d] = said;
-            return [a, b, c & !(1 << 24), d];
-        }
-        said
     }
     fn random(&mut self) -> Option<u64> {
         self.core.random()
@@ -141,17 +126,43 @@ impl Platform for Machine {
     fn entry(&self, vector: u8) -> u64 {
         self.core.entry(vector)
     }
-    fn load_tables(&mut self, segments: u64, interrupts: u64) {
-        self.core.load_tables(segments, interrupts);
-    }
-    fn calls(&self) -> columen_hal::x86_64::syscall::Entries {
-        self.core.calls()
-    }
     fn seed(&mut self) -> Option<u64> {
         self.core.seed()
     }
     fn time(&self) -> u64 {
         self.core.time()
+    }
+    fn spare(&self) -> bool {
+        cfg!(feature = "test")
+    }
+    fn state(&self) -> (u64, u64) {
+        (SHARED_PAGES, LOCAL_PAGES)
+    }
+    fn counter(&mut self) -> u64 {
+        self.core.time()
+    }
+}
+impl columen_kernel::x86_64::Platform for Machine {
+    fn old_controllers(&mut self) -> [u8; 2] {
+        columen_hal::x86_64::legacy::quiet(&mut self.core.io())
+    }
+    fn opened_pins(&self) -> Option<u8> {
+        cfg!(feature = "pins").then_some(PIN_VECTOR)
+    }
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+        let said = self.core.cpuid(leaf, subleaf);
+        // An image that makes do with the timer every processor has.
+        if cfg!(feature = "smoke-once") && leaf == 1 {
+            let [a, b, c, d] = said;
+            return [a, b, c & !(1 << 24), d];
+        }
+        said
+    }
+    fn load_tables(&mut self, segments: u64, interrupts: u64) {
+        self.core.load_tables(segments, interrupts);
+    }
+    fn calls(&self) -> columen_hal::x86_64::syscall::Entries {
+        self.core.calls()
     }
     fn order_otherwise(&mut self) {
         self.core.order_by_rdtscp();
@@ -170,17 +181,8 @@ impl Platform for Machine {
     fn waived(&self) -> &'static [columen_hal::x86_64::features::Feature] {
         &columen_hal::x86_64::features::SMOKE_WAIVED
     }
-    fn spare(&self) -> bool {
-        cfg!(feature = "test")
-    }
-    fn state(&self) -> (u64, u64) {
-        (SHARED_PAGES, LOCAL_PAGES)
-    }
     fn power_timer(&mut self, port: u16) -> Option<u32> {
         Some(self.core.io().read_word(port))
-    }
-    fn counter(&mut self) -> u64 {
-        self.core.time()
     }
     fn flush_caches(&mut self) {
         self.core.flush_caches();
