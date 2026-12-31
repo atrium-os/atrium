@@ -340,6 +340,11 @@ fn what_is_in_the_box_is_told() {
     wrong = words;
     wrong[WORDS - 2 * MOST_GROUPS] ^= 67 << 16;
     assert!(read(wrong).is_none());
+    // A first number that is not a multiple of the entries: a device that
+    // puts its own into the low bits would write into the next group's.
+    wrong = words;
+    wrong[WORDS - 2 * MOST_GROUPS] ^= 32 << 32;
+    assert!(read(wrong).is_none());
     // Without a clock no reset has an end.
     wrong = words;
     wrong[4] = 0;
