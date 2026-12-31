@@ -44,9 +44,15 @@ pub const PMR: u64 = 0xf0;
 /// `ICC_SRE_EL1`: system registers (`SRE`), with `DFB` and `DIB`, which
 /// are fixed at 1 where EL2 or EL3 says so.
 pub const SRE: u64 = 0b111;
-/// `ICC_CTLR_EL1`: `EOImode = 0` (one write ends and deactivates), no
-/// priority drop apart.
-pub const CTLR: u64 = 0;
+/// `ICC_CTLR_EL1`: `EOImode = 1`, the drop of priority and the
+/// deactivation apart (`lines::CTLR_EOI_APART`), so that a line that
+/// arrived can be left active until `Ack` (lines design §3). Everything
+/// else is deactivated at its end ([`WHOLE`]).
+pub const CTLR: u64 = super::lines::CTLR_EOI_APART;
+/// The end of an interrupt that is no line held: its priority dropped,
+/// then deactivated.
+pub const WHOLE: [Option<super::lines::End>; 2] =
+    [Some(super::lines::End::Drop), Some(super::lines::End::Deactivate)];
 /// `ICC_BPR1_EL1`: no preemption groups below the one level.
 pub const BPR1: u64 = 0;
 /// `ICC_IGRPEN1_EL1`: Group 1 on.
@@ -194,16 +200,16 @@ pub const fn sgi(mpidr: u64, number: u32) -> Option<u64> {
 /// `GICR_CTLR.RWP`: a write to `GICR_ICENABLER0` is still taking effect.
 pub const GICR_RWP: u32 = 1 << 3;
 
-/// What ends the timer's interrupt, in order: its line is level and
-/// `EOImode = 0`, so the condition is cleared first (`CNTV_CTL_EL0`
-/// masked or off), then the interrupt is ended; the other way round it
-/// is pending again at once, and comes again as soon as `DAIF` opens
+/// What ends the timer's interrupt, in order: its line is level, so the
+/// condition is cleared first (`CNTV_CTL_EL0` masked or off), then the
+/// interrupt is ended whole ([`WHOLE`]); the other way round it is
+/// pending again at once, and comes again as soon as `DAIF` opens
 /// (review of 771fd82c9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerEnd {
     /// The timer off: its condition gone.
     Clear,
-    /// `ICC_EOIR1_EL1`.
+    /// Its end whole: `ICC_EOIR1_EL1`, then `ICC_DIR_EL1`.
     End,
 }
 

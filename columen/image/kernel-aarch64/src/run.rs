@@ -448,7 +448,8 @@ impl Enters for On<'_> {
     }
     fn handled(&mut self) {
         if let Some(number) = self.held.taken.take() {
-            self.core.ended(number);
+            // No line is given yet: every end is whole.
+            self.core.end(number, gic::WHOLE);
         }
     }
     fn path_stands(&mut self, _: u16) -> bool {

@@ -311,7 +311,7 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
     let taken = core.take_interrupt();
     core.write(Sys::CntvCtl, 0);
     if let Some(number) = taken {
-        core.ended(number);
+        core.end(number, gic::WHOLE);
     }
     // Then with DAIF open: one interrupt, taken once by the vector
     // (`columen_aarch64_irq` counts in TPIDRRO_EL0, written 0 again
@@ -376,7 +376,7 @@ fn probe_gic(core: &mut Core, redistributor: (u64, u64), rate: u64) {
     };
     let first = take(core);
     if let (_, Some(n)) = first {
-        core.ended(n);
+        core.dropped(n);
     }
     let after_end = active(&frame);
     if let (_, Some(n)) = first {
@@ -385,14 +385,14 @@ fn probe_gic(core: &mut Core, redistributor: (u64, u64), rate: u64) {
     let after_dir = active(&frame);
     let second = take(core);
     if let (_, Some(n)) = second {
-        core.ended(n);
+        core.dropped(n);
     }
     let after_end2 = active(&frame);
     let _ = frame.write(ICACTIVER0, bit);
     let after_mmio = active(&frame);
     let third = take(core);
     if let (_, Some(n)) = third {
-        core.ended(n);
+        core.dropped(n);
         core.deactivate(n);
     }
     let last = active(&frame);
@@ -422,14 +422,14 @@ extern "C" fn columen_aarch64_irq() {
             for step in gic::TIMER_END {
                 match step {
                     gic::TimerEnd::Clear => core.write(Sys::CntvCtl, 0),
-                    gic::TimerEnd::End => core.ended(gic::VIRTUAL_TIMER),
+                    gic::TimerEnd::End => core.end(gic::VIRTUAL_TIMER, gic::WHOLE),
                 }
             }
             let count = core.read(Sys::Tpidrro).saturating_add(1);
             core.write(Sys::Tpidrro, count);
         }
         Some(other) => {
-            core.ended(other);
+            core.end(other, gic::WHOLE);
             let conduit = conduit_of(core_word(WORD));
             stop(
                 &mut core,
