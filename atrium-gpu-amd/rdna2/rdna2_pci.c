@@ -701,6 +701,25 @@ priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* flush_fail (root): 1, the next flush of a client's VMID times out. */
+static int
+flush_fail_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (v != 1)
+		return (EINVAL);
+	atomic_set_int(&sc->inject, RDNA2_INJECT_HUB_WEDGE);
+	return (0);
+}
+
 static int
 priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -1002,6 +1021,14 @@ rdna2_attach(device_t dev)
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "vmids_dead", CTLFLAG_RD, &sc->vmids_dead, 0,
+	    "VMIDs kept until a GPU reset: their last flush failed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "cq_parked", CTLFLAG_RD, &sc->cq_nparked, 0,
+	    "copy queues' windows kept until a GPU reset");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,
 	    "wakes after which the KIQ answered");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
@@ -1228,6 +1255,11 @@ rdna2_attach(device_t dev)
 	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    priv_canary_sysctl, "IU", "a dummy register no client IB may "
 	    "write (root may)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_fail", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    flush_fail_sysctl, "IU", "test: 1, the next client TLB flush times "
+	    "out, and a GPU reset follows");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
