@@ -52,7 +52,8 @@ Design, 2026-12-31, for the kernel's first machine that has devices with lines o
 ## 4. Unbinding
 
 As for a message: the handler is unbound, the line is off, and the record holds the handler until every core has answered. A core that had taken the interrupt before finds the vector names nobody and ends it,
-and the line is left not active. The IOMMU has nothing to forget for a line: `irq_forget` is not called and the record does not wait for it, but it waits for every core.
+and the line is left not active. The IOMMU has nothing to forget for a line: `irq_forget` is not called and the record does not wait for it, but it waits for every core. (This is so because a line goes to the GIC past the IOMMU. A pin of a PC's
+I/O APIC goes through the interrupt table of the IOMMU: if x86-64 is ever given lines, unbinding one must ask it to forget and wait, C-LN-10. A record that unbinds a line and a message waits for it already.)
 
 **The wait for the cores is what keeps a late interrupt off the next owner's line (C-LN-7), and must never be narrowed.** A core can have taken the interrupt from the controller and stand at the lock while
 another core unbinds the handler and wants to bind the line again. Three things together make that safe:

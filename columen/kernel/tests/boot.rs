@@ -10255,6 +10255,8 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
         [(0x00, Some(0)), (0x08, None), (0x10, Some(1)), (0x02, None)]
     );
     // Each group that is given is said once, with its whole table.
+    // None has a line: the record that unbinds one would have to wait
+    // for this machine's IOMMU (`Kernel::note_handler`, C-LN-10).
     let sent = groups_told(&b.told);
     assert_eq!(
         sent,
