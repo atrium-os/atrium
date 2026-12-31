@@ -19,6 +19,7 @@ unsafe extern "C" {
     safe static __columen_trap: u8;
     safe static __columen_writable: u8;
     safe static __columen_stack_top: u8;
+    safe static __columen_fault_stack_top: u8;
     safe static __columen_frames: u8;
     safe static __columen_frames_end: u8;
     safe static __columen_image_end: u8;
@@ -27,6 +28,11 @@ unsafe extern "C" {
 /// The boot's stack: from the page above its guard to its top.
 pub fn stack() -> (u64, u64) {
     (at(&__columen_writable).wrapping_add(0x1000), stack_top())
+}
+
+/// The top of the fault stack.
+pub fn fault_stack_top() -> u64 {
+    at(&__columen_fault_stack_top)
 }
 
 /// The top of the boot's stack.

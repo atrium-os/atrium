@@ -45,7 +45,9 @@ done
 # The stack (C48-3, A64-12): no function's frame too large, no
 # recursion, and the deepest path from each entry within three quarters
 # of the stack it runs on; each planted fault refused.
-python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 || { echo "  FAIL the kernel's stack"; exit 1; }
+python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 >"$WORK/frames.txt" || { echo "  FAIL the kernel's stack"; exit 1; }
+cat "$WORK/frames.txt"
+FAULT_DEPTH=$(sed -n 's/.*columen_aarch64_fault \([0-9]*\) of.*/\1/p' "$WORK/frames.txt")
 for kind in frame cycle move probe gap; do
     if python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 --planted $kind >/dev/null 2>&1; then
         echo "  FAIL the stack check passed a planted $kind"
@@ -103,6 +105,15 @@ status=0
 "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/overflow.img" >"$WORK/overflow.log" 2>&1 || status=$?
 if grep -q "STOP: stack overflow: the stack pointer" "$WORK/overflow.log" && grep -q "guest stopped: TestExit(1)" "$WORK/overflow.log"; then
     echo "  ok a stack run over stops: $(grep -o 'the stack pointer 0x[0-9a-f]* ran below the stack.s bottom 0x[0-9a-f]*' "$WORK/overflow.log")"
+    # What the fault's line took of the fault stack, by the marks left
+    # on it, within what the frame check measured of the fault path.
+    used=$(sed -n 's/.*the fault stack was used to \([0-9]*\) bytes.*/\1/p' "$WORK/overflow.log")
+    if [ -n "$used" ] && [ -n "$FAULT_DEPTH" ] && [ "$used" -le "$FAULT_DEPTH" ]; then
+        echo "  ok the fault's line used $used bytes of the fault stack, within the $FAULT_DEPTH measured"
+    else
+        echo "  FAIL the fault's line used [$used] bytes of the fault stack, measured [$FAULT_DEPTH]"
+        failed=1
+    fi
 else
     tail -20 "$WORK/overflow.log"
     echo "  FAIL a stack run over did not stop loudly (status $status)"

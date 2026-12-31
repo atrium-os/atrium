@@ -143,6 +143,8 @@ How the review placed the five choices of §2 and §3: the entry format behind `
 - the boot goes 85.6 KiB deep: `rest::rest` 48.2 KiB (the kernel thread's), `aarch64::boot::boot` 13.9 KiB, `kernel_boot` 14.3 KiB (it holds the 13.5 KiB `Made`), `columen_aarch64_main` 3.4 KiB;
 - the trap path 2.5 KiB, the interrupt path 2.1 KiB, the fault path 2.2 KiB, each with the vectors' frames, against a 16 KiB call stack and the 8 KiB fault stack.
 
+A call through a pointer (`blr`, `br`) is followed by an approximation, not a proof: its callee is taken to be the deepest of the functions whose address the image keeps, nested at most three deep. That covers formatting a line (the writer, a value's formatter, the line itself), and nothing checks that no deeper call through a pointer exists. The fault path's line goes through `dyn Write` and `core::fmt`, so it is also measured where it runs (review of b44cf114a). A test image writes a mark over every word of the fault stack at boot. After the fault's line it reports how much of the stack is no longer marked, and the smoke holds that against the script's measure. For the overflow's line, 528 bytes were used against the 2192 measured. The other line, every field of the exception, is the longer format; the script's measure of the path includes it, but no smoke run takes it yet.
+
 Before the check, `aarch64::boot::boot` took 44.5 KiB and `kernel_boot` 28 KiB. Three changes brought them down: `Booted` is now `rest::Made` itself, `Stopped` is `rest::Refused` (arm64's own reasons are `Refused::Found`), and the root task's empty device list is a constant. With those, what `rest` returns is no longer copied twice.
 
 ## 7. Steps

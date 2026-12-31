@@ -373,6 +373,9 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     // the one core that runs; nothing else made a `Core`.
     let mut core = unsafe { Core::take() };
     let started = core.id(Id::Cntvct);
+    if cfg!(feature = "test") {
+        fault_stack_marked();
+    }
     let level = el2::level(entered);
     let delta = tables::code().wrapping_sub(image);
     say!(
@@ -1020,20 +1023,68 @@ extern "C" fn columen_aarch64_fault(
     let conduit = conduit_of(core.read(Sys::Tpidr));
     let (bottom, _) = tables::stack();
     if trap::overflowed(stack, address, bottom) {
-        stop(
-            &mut core,
-            conduit,
-            format_args!("stack overflow: the stack pointer {stack:#x} ran below the stack's bottom {bottom:#x} (exception {kind} at {at:#x}, address {address:#x})"),
+        say!("columen: STOP: stack overflow: the stack pointer {stack:#x} ran below the stack's bottom {bottom:#x} (exception {kind} at {at:#x}, address {address:#x})");
+    } else {
+        say!(
+            "columen: STOP: exception {kind} (ESR {syndrome:#x}, class {:#x}, at {at:#x}, address {address:#x}, x7 {number:#x}, sp {stack:#x})",
+            syndrome >> 26
         );
     }
-    stop(
-        &mut core,
-        conduit,
-        format_args!(
-            "exception {kind} (ESR {syndrome:#x}, class {:#x}, at {at:#x}, address {address:#x}, x7 {number:#x}, sp {stack:#x})",
-            syndrome >> 26
-        ),
+    // A test image says how deep the line took the fault stack, for the
+    // smoke to hold against what columen-frames-aarch64.py measured.
+    if cfg!(feature = "test") {
+        say!(
+            "columen: TEST IMAGE: the fault stack was used to {} bytes",
+            fault_stack_used()
+        );
+    }
+    end(&mut core, conduit, 1)
+}
+
+/// A word no stack holds by chance, written over the fault stack at
+/// boot in a test image.
+const MARK: u64 = 0x5afe_57ac_c0de_fa17;
+
+/// The fault stack, by its link addresses: from above its guard page
+/// to its top.
+fn fault_stack() -> (u64, u64) {
+    (
+        tables::stack_top().wrapping_add(0x1000),
+        tables::fault_stack_top(),
     )
+}
+
+/// Every word of the fault stack written with [`MARK`].
+fn fault_stack_marked() {
+    let (from, to) = fault_stack();
+    let mut at = from;
+    while at < to {
+        let place: *mut u64 =
+            core::ptr::with_exposed_provenance_mut(usize::try_from(at).unwrap_or(0));
+        // SAFETY: the fault stack, mapped writable by the entry's tables
+        // and the kernel's; no fault is being told of while the boot
+        // runs, so nothing else is on it.
+        unsafe { place.write_volatile(MARK) };
+        at = at.saturating_add(8);
+    }
+}
+
+/// How many bytes of the fault stack, from its top, are no longer all
+/// [`MARK`].
+fn fault_stack_used() -> u64 {
+    let (from, to) = fault_stack();
+    let mut at = from;
+    while at < to {
+        let place: *const u64 =
+            core::ptr::with_exposed_provenance(usize::try_from(at).unwrap_or(0));
+        // SAFETY: the fault stack, below this function's own frame where
+        // it is not yet used; reading it changes nothing.
+        if unsafe { place.read_volatile() } != MARK {
+            break;
+        }
+        at = at.saturating_add(8);
+    }
+    to.saturating_sub(at)
 }
 
 /// What the kernel keeps in `TPIDR_EL1`, its own word that EL0 cannot
