@@ -1,9 +1,12 @@
 //! Columen's kernel image for arm64, first steps (the note on arm64 §7,
 //! step 4): the core comes in at EL2 or EL1, steps down to EL1 if it
-//! must, writes the control registers the review made rules of (A64-1)
-//! and reads each back, checks that PSCI answers from EL1 and that the
-//! counter and the virtual timer work, and ends. Under `test` it ends
-//! the run through Vaahana's test exit with status 0 when all held.
+//! must, and the entry turns the MMU on and jumps to the upper half.
+//! Here it reads the device tree, checks that PSCI answers from EL1 and
+//! that the counter and the virtual timer work, makes the kernel's own
+//! tables and a program's, writes the control registers the review made
+//! rules of (A64-1) and reads each back, runs the program at EL0 and
+//! answers its traps. Under `test` it ends the run through Vaahana's
+//! test exit with status 0 when all held.
 //!
 //! The kernel proper comes in once `columen_kernel::Platform` is made of
 //! `columen-arch-aarch64`'s primitives.
@@ -11,13 +14,13 @@
 #![no_main]
 
 use columen_abi::{aarch64, test_image};
-use columen_arch_aarch64::{Core, Frame, Frames, Id, Pl011, Sys};
+use columen_arch_aarch64::{Core, Direct, Frame, Frames, Id, Pl011, Sys};
 use columen_hal::aarch64::control::{self, Control};
 use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
 use columen_hal::aarch64::tables as rules;
 use columen_hal::aarch64::trap::{self, Entry};
-use columen_hal::aarch64::{board, firmware};
+use columen_hal::aarch64::{board, fdt, firmware};
 use core::arch::global_asm;
 use core::fmt::Write;
 
@@ -46,6 +49,15 @@ global_asm!(
     "b.ne 9f",
     "adr x9, 11f",
     "bl 20f",
+    // Sixteen traps more, each answered: the kernel's stack must be
+    // where it began after every one.
+    "mov x20, #16",
+    "30:",
+    "mov x7, #{yield_}",
+    "blr x19",
+    "cbnz x7, 9f",
+    "subs x20, x20, #1",
+    "b.ne 30b",
     "mov x7, #{wait}",
     "blr x19",
     "9:",
@@ -91,6 +103,7 @@ global_asm!(
     say_high = const test_image::SAY >> 16,
     outside = const test_image::OUTSIDE,
     wait = const WAIT,
+    yield_ = const YIELD,
     svc = const word(0),
     ret = const word(1),
     fill = const u32::from_le_bytes(aarch64::TRAP_PAGE_FILL),
@@ -109,6 +122,8 @@ const _: () = assert!(matches!(
 
 /// `Trap::Wait`'s number.
 const WAIT: u64 = 5;
+/// `Trap::Yield`'s number.
+const YIELD: u64 = 6;
 
 /// The trap page's first and second instruction.
 const fn word(which: u32) -> u32 {
@@ -120,13 +135,19 @@ const fn word(which: u32) -> u32 {
     }
 }
 
+/// The devices this image uses, by the board's constants (no device is
+/// taken from a device tree; the board's own description comes later):
+/// Vaahana's PL011.
+const DEVICES: [(u64, u64); 1] = [(board::VAAHANA_PL011, rules::PAGE)];
+const _: () = assert!(board::VAAHANA_PL011 + rules::PAGE <= rules::DEVICES_BYTES);
+
 /// The serial line of the one machine this image knows.
 fn serial() -> Pl011 {
-    let base = usize::try_from(board::VAAHANA_PL011).unwrap_or(0);
-    // SAFETY: Vaahana's arm64 board has its PL011 there, and the MMU is
-    // off, so the address is reached as it is, as device memory. One
-    // core runs and each line is written whole by one call, so no two
-    // writers are ever at it together.
+    let base = usize::try_from(rules::DEVICES + board::VAAHANA_PL011).unwrap_or(0);
+    // SAFETY: Vaahana's arm64 board has its PL011 there, which the
+    // entry's tables and the kernel's map at `DEVICES` plus it as device
+    // memory. One core runs and each line is written whole by one call,
+    // so no two writers are ever at it together.
     unsafe { Pl011::at(base) }
 }
 
@@ -136,20 +157,40 @@ macro_rules! say {
     }};
 }
 
-/// Where the image's entry goes once at EL1.
+/// The physical address size `ID_AA64MMFR0_EL1.PARange` says, in bits.
+const fn physical_bits(pa_range: u64) -> u32 {
+    match pa_range {
+        0 => 32,
+        1 => 36,
+        2 => 40,
+        3 => 42,
+        4 => 44,
+        5 => 48,
+        _ => 52,
+    }
+}
+
+/// Where the image's entry goes once at EL1 with the MMU on, in the
+/// upper half: `tree` and `tree_bytes` the device tree, physical, `image`
+/// where the image is in memory.
 #[unsafe(no_mangle)]
-extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
+extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_bytes: u64) -> ! {
     // SAFETY: the entry calls this once, at EL1 with DAIF masked, on
     // the one core that runs; nothing else made a `Core`.
     let mut core = unsafe { Core::take() };
     let level = el2::level(entered);
+    let delta = tables::code().wrapping_sub(image);
     say!(
-        "columen: arm64 kernel, entered at {}, device tree at {device_tree:#x}",
+        "columen: arm64 kernel, entered at {}, device tree at {tree:#x}",
         match level {
             Level::One => "EL1",
             Level::Two => "EL2 and stepped down to EL1",
             Level::Other(_) => "an exception level it cannot run at",
         }
+    );
+    say!(
+        "columen: the entry's MMU on; the image at {:#x}, {image:#x} in memory",
+        tables::code()
     );
     if let Level::Other(raw) = level {
         stop(
@@ -158,19 +199,67 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
             format_args!("CurrentEL was {raw:#x}"),
         );
     }
-    // A kernel that entered at EL2 owns it: its PSCI goes by SMC.
-    // Entered at EL2, the step left nothing there that answers, so the
-    // firmware is at EL3 (or a hypervisor that takes `SMC`). Entered at
-    // EL1 the conduit is assumed `HVC` until the description's `/psci`
-    // `method` is read (review of ee86b8b4c, Low); the call below
-    // stops the boot if the assumption is wrong.
-    let conduit = if level == Level::Two {
-        Conduit::Smc
-    } else {
-        Conduit::Hvc
+
+    // The device tree, through the entry's read-only window on it.
+    let bytes = usize::try_from(tree_bytes).unwrap_or(0);
+    if tree == 0 || bytes == 0 {
+        stop(&mut core, Conduit::Hvc, format_args!("no device tree"));
+    }
+    let window = usize::try_from(rules::TREE.wrapping_add(tree & 0x1f_ffff)).unwrap_or(0);
+    let blob: *const u8 = core::ptr::with_exposed_provenance(window);
+    // SAFETY: the entry checked the tree's magic and that it is at most
+    // 2 MiB, and mapped the 2 MiB blocks it is in read-only at `TREE`;
+    // nothing writes it, and it is read here alone, before the kernel's
+    // tables replace the entry's.
+    let blob = unsafe { core::slice::from_raw_parts(blob, bytes) };
+    let read = match fdt::read(blob) {
+        Ok(read) => read,
+        Err(wrong) => stop(
+            &mut core,
+            Conduit::Hvc,
+            format_args!("the device tree is refused: {wrong:?}"),
+        ),
     };
+
+    // The window was made on the firmware's word: the 2 MiB blocks it
+    // shows as normal memory must be memory the tree itself names, or
+    // they could lie over devices (review of c91093604, Low).
+    let block = 0x20_0000u64;
+    let shown = (
+        tree & !(block - 1),
+        tree.saturating_add(tree_bytes).saturating_add(block - 1) & !(block - 1),
+    );
+    let in_memory = read
+        .memory
+        .iter()
+        .any(|(base, length)| shown.0 >= base && shown.1 <= base.saturating_add(length));
+    if !in_memory {
+        stop(
+            &mut core,
+            Conduit::Hvc,
+            format_args!(
+                "the device tree's window {:#x} to {:#x} is not all memory the tree names",
+                shown.0, shown.1
+            ),
+        );
+    }
+
+    // A kernel that entered at EL2 owns it: its PSCI goes by SMC; the
+    // step left nothing there that answers. Entered at EL1, the tree's
+    // `/psci` says, `HVC` where it does not (review of ee86b8b4c).
+    let conduit = match (level, read.smc) {
+        (Level::Two, _) | (_, Some(true)) => Conduit::Smc,
+        _ => Conduit::Hvc,
+    };
+    say!(
+        "columen: device tree: {} ranges of memory, {} reserved, a seed of {} bytes, PSCI by {conduit:?}",
+        read.memory.iter().count(),
+        read.reserved.iter().count(),
+        read.seed.1
+    );
     // Kept for the vectors, in the kernel's own register.
     core.write(Sys::Tpidr, kept(conduit, 0));
+    core.write(Sys::Tpidrro, 0);
     if !el2::conduit_reaches(level, conduit) {
         stop(
             &mut core,
@@ -178,35 +267,6 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
             format_args!("the PSCI conduit does not reach firmware from here"),
         );
     }
-
-    // A64-1 (b) and (c): the control registers written, then read back.
-    core.write_sctlr(control::sctlr(false));
-    core.write(Sys::Cntkctl, control::CNTKCTL);
-    let debug = core.id(Id::Dfr0);
-    let monitors = control::has_pmu(debug);
-    if monitors {
-        core.write(Sys::Pmuserenr, control::PMUSERENR);
-    }
-    core.write(Sys::Mdscr, control::MDSCR);
-    core.write(Sys::Cpacr, control::CPACR);
-    let read = Control {
-        sctlr: core.id(Id::Sctlr),
-        cntkctl: core.read(Sys::Cntkctl),
-        pmuserenr: monitors.then(|| core.read(Sys::Pmuserenr)),
-        mdscr: core.read(Sys::Mdscr),
-        cpacr: core.read(Sys::Cpacr),
-    };
-    if let Some(wrong) = control::wrong(&read, control::has_trace(debug), false) {
-        stop(
-            &mut core,
-            conduit,
-            format_args!("a control register reads back wrong: {wrong:?} ({read:x?})"),
-        );
-    }
-    say!(
-        "columen: control registers as decided (SCTLR_EL1 {:#x})",
-        read.sctlr
-    );
 
     // PSCI, checked by calling it.
     // A conduit that reaches nothing is an undefined instruction, which
@@ -259,39 +319,130 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         after.saturating_sub(before)
     );
 
-    // The tables, the MMU and the caches.
-    let (base, limit) = tables::frames();
-    // SAFETY: the linker set this memory aside after the stack, for the
-    // tables alone; no Rust value lives in it, and the MMU is off.
-    let mut frames = unsafe { Frames::reserved(base, limit) };
-    let root = match rules::make(&mut frames, &tables::layout()) {
-        Ok(root) => root,
+    // The kernel's tables and the program's, in the frames set aside.
+    let bits = physical_bits(core.id(Id::Mmfr0) & 0xf);
+    let ram = match rules::direct(&read.memory, &read.reserved) {
+        Ok(ram) => ram,
         Err(wrong) => stop(
             &mut core,
             conduit,
-            format_args!("the first tables: {wrong}"),
+            format_args!("the direct map's ranges: {wrong:?}"),
         ),
     };
-    core.write_mair(rules::mair());
-    core.write_tcr(rules::tcr(core.id(Id::Mmfr0) & 0xf));
-    core.load_root(&root);
-    core.tables_changed();
-    let (from, to) = tables::writable();
-    // SAFETY: the tables just loaded map the image at its own address
-    // (`tables::make`), and nothing was written with the caches on.
-    unsafe { core.mmu_on(control::sctlr(true), from, to) };
-    let read = core.id(Id::Sctlr);
-    if read != control::sctlr(true).value() {
+    if let Some((base, length)) = ram
+        .iter()
+        .find(|&(base, length)| base.saturating_add(length) > 1u64 << bits)
+    {
         stop(
             &mut core,
             conduit,
-            format_args!("SCTLR_EL1 reads back {read:#x} with the MMU on"),
+            format_args!("memory at {base:#x}, {length:#x} bytes, beyond {bits} bits"),
+        );
+    }
+    let image = tables::image(delta);
+    // What the root task will be given: never the image (its stack,
+    // frames and boot pages among it) or the tree, checked again here.
+    let handed = match rules::handed(&ram, &image, (tree, tree_bytes)) {
+        Ok(handed) => handed,
+        Err(wrong) => stop(
+            &mut core,
+            conduit,
+            format_args!("the memory to hand out: {wrong:?}"),
+        ),
+    };
+    let kept = [
+        (image.physical(image.code), image.physical(image.end)),
+        (tree, tree.saturating_add(tree_bytes)),
+    ];
+    let overlaps = handed.iter().any(|(base, length)| {
+        let end = base.saturating_add(length);
+        kept.iter().any(|&(from, to)| base < to && from < end)
+    });
+    if overlaps {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("memory to hand out holds the image or the tree"),
         );
     }
     say!(
-        "columen: MMU on, 4 KiB pages, 48-bit space, tables at {:#x}",
-        root.address()
+        "columen: {} MiB to hand out, the image and the tree kept out",
+        handed
+            .iter()
+            .map(|(_, n)| n)
+            .fold(0u64, u64::saturating_add)
+            >> 20
     );
+    let (start, end) = tables::frames();
+    let (start, end) = (image.physical(start), image.physical(end));
+    // SAFETY: the linker set this memory aside for the tables alone,
+    // and the entry's tables map it writable at its link address,
+    // `delta` above it; no Rust value lives in it.
+    let mut memory = unsafe { Frames::reserved(start, end, delta) };
+    let mut frames = rules::Frames::new(&mut memory, start, end);
+    let kernel = rules::kernel(&mut frames, &image, ram.iter(), &DEVICES);
+    let program = rules::user(&mut frames, &image, &tables::PROGRAM);
+    let (kernel, program) = match (kernel, program) {
+        (Ok(kernel), Ok(program)) => (kernel, program),
+        (Err(wrong), _) | (_, Err(wrong)) => stop(
+            &mut core,
+            conduit,
+            format_args!("the kernel's tables: {wrong}"),
+        ),
+    };
+    let boot = u64::try_from(columen_arch_aarch64::start::boot_pages().addr()).unwrap_or(0);
+    let empty = image.physical(boot).wrapping_add(7 * rules::PAGE);
+    // SAFETY: nothing has loaded TTBR0_EL1 since the entry, so its
+    // identity map is there; the eighth of the boot's pages is zeros,
+    // never written; the kernel's tables map the image at its link
+    // address as the entry's did, page by page.
+    unsafe { core.load_kernel_root(&kernel, empty, delta) };
+    core.load_root(&program);
+    if !core.write_sctlr(control::sctlr(true)) {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("SCTLR_EL1 without the MMU"),
+        );
+    }
+
+    // A64-1 (b) and (c): the control registers written, then read back.
+    core.write(Sys::Cntkctl, control::CNTKCTL);
+    let debug = core.id(Id::Dfr0);
+    let monitors = control::has_pmu(debug);
+    if monitors {
+        core.write(Sys::Pmuserenr, control::PMUSERENR);
+    }
+    core.write(Sys::Mdscr, control::MDSCR);
+    core.write(Sys::Cpacr, control::CPACR);
+    let control = Control {
+        sctlr: core.id(Id::Sctlr),
+        cntkctl: core.read(Sys::Cntkctl),
+        pmuserenr: monitors.then(|| core.read(Sys::Pmuserenr)),
+        mdscr: core.read(Sys::Mdscr),
+        cpacr: core.read(Sys::Cpacr),
+    };
+    if let Some(wrong) = control::wrong(&control, control::has_trace(debug), true) {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("a control register reads back wrong: {wrong:?} ({control:x?})"),
+        );
+    }
+    say!(
+        "columen: control registers as decided (SCTLR_EL1 {:#x})",
+        control.sctlr
+    );
+    say!(
+        "columen: MMU on, the kernel's tables at {:#x} in the upper half, the program's alone in the lower at {:#x}",
+        kernel.address(),
+        program.address()
+    );
+
+    // The direct map walked over every range it has, and the kernel's
+    // memory as `columen_hal::ram` reaches it, each `Order` kept once.
+    walk(&mut core, conduit, ram);
+    words(&mut core, conduit, ram, &image);
 
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
@@ -315,6 +466,107 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         program.registers().state
     );
     core.to_el0(&program)
+}
+
+/// Every 2 MiB of every range of the direct map read through it, and
+/// each range's last word: a range the tables left out stops here, not
+/// at its first use (as on x86-64).
+fn walk(core: &mut Core, conduit: Conduit, ram: fdt::Ranges) {
+    use columen_hal::ram::Words;
+    // SAFETY: the kernel's tables, loaded, map every page of `ram` at
+    // `DIRECT` plus it as normal memory (`tables::kernel`); nothing is
+    // written through this one.
+    let direct = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let mut bytes: u64 = 0;
+    for (base, length) in ram.iter() {
+        let end = base.saturating_add(length);
+        let mut at = base;
+        while at < end {
+            let _ = direct.load(at);
+            at = at.saturating_add(1 << 21);
+        }
+        let _ = direct.load(end.saturating_sub(8));
+        bytes = bytes.saturating_add(length);
+    }
+    if direct.refused() != 0 {
+        stop(
+            core,
+            conduit,
+            format_args!(
+                "the direct map refused {} of its own words",
+                direct.refused()
+            ),
+        );
+    }
+    say!(
+        "columen: the direct map walked: {} ranges, {} MiB",
+        ram.iter().count(),
+        bytes >> 20
+    );
+}
+
+/// `Direct` over the kernel's direct map: the kernel's top table read
+/// through it, a word beyond the map refused, and every `Order` done
+/// once, the instructions each takes run under Vaahana.
+fn words(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, image: &rules::Image) {
+    use columen_core::{Order, Phys};
+    use columen_hal::ram::Words;
+    let (base, _) = tables::frames();
+    let base = image.physical(base);
+    // SAFETY: the kernel's tables map every page of `ram` at `DIRECT`
+    // plus it as normal memory, writable but for the image's pages, and
+    // nothing is written through this one.
+    let mut direct = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let beyond = ram
+        .iter()
+        .map(|(b, n)| b.saturating_add(n))
+        .max()
+        .unwrap_or(0);
+    // The top table's last entry: the image's, in the upper half.
+    let root = direct.load(base.saturating_add(511 * 8));
+    let missing = direct.load(beyond);
+    let (Some(at), Some(user)) = (Phys::new(base), Phys::new(image.physical(image.user))) else {
+        stop(core, conduit, format_args!("the frames are at no address"));
+    };
+    for what in [
+        Order::BeforeEntries,
+        Order::Stored { at, count: 1 },
+        Order::InTurn,
+        Order::Cleared {
+            at,
+            count: 1,
+            range: Some((0x7000_0000, 12)),
+        },
+        Order::Cleared {
+            at,
+            count: 1,
+            range: None,
+        },
+        Order::Code {
+            at: user,
+            bytes: 4096,
+        },
+    ] {
+        direct.order(what);
+    }
+    // The kernel's top table has entries; the word beyond reads as none.
+    if root == 0 || root == u64::MAX || missing != u64::MAX || direct.refused() != 1 {
+        stop(
+            core,
+            conduit,
+            format_args!("Direct read {root:#x} at the tables, and {missing:#x} beyond the map"),
+        );
+    }
+    say!("columen: Words: the tables through Direct, and each Order kept");
+}
+
+/// Stop loudly from where no `Core` is at hand: what `Direct` is given.
+fn halt(why: &'static str) -> ! {
+    // SAFETY: called with DAIF masked by code that does not run again,
+    // so no other `Core` is in use from here on.
+    let mut core = unsafe { Core::take() };
+    let conduit = conduit_of(core.read(Sys::Tpidr));
+    stop(&mut core, conduit, format_args!("{why}"))
 }
 
 /// Stop loudly: say why, and end the run with a failure.
@@ -391,6 +643,13 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     // made the entry is not running, and no other `Core` is in use.
     let mut core = unsafe { Core::take() };
     let word = core.read(Sys::Tpidr);
+    if !frame.at_top(tables::stack_top()) {
+        stop(
+            &mut core,
+            conduit_of(word),
+            format_args!("an entry's frame is not at the kernel stack's top"),
+        );
+    }
     let conduit = conduit_of(word);
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let mut saved = frame.saved();
@@ -421,7 +680,9 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
                     core.write(Sys::Tpidr, kept(conduit, reg(&saved.general, 0)));
                     0
                 }
+                YIELD => 0,
                 WAIT => {
+                    say!("columen: every entry's frame was at the kernel stack's top");
                     say!("columen: the program waits, and nothing else is to run");
                     say!("columen: trap path done");
                     end(&mut core, conduit, 0)

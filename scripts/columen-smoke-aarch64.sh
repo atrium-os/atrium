@@ -9,7 +9,8 @@
 #
 # Needs an Apple silicon Mac with Vaahana built and signed for the
 # hypervisor (the argument, or VAAHANA, or `vaahana` on the PATH), and
-# the Rust target aarch64-unknown-none for the toolchain the tree pins.
+# the Rust target aarch64-unknown-none-softfloat (the kernel has no NEON: `CPACR_EL1.FPEN`
+# traps it at EL1) for the toolchain the tree pins.
 # Builds from a clean directory, as columen-image.sh does, so the tree's
 # Cargo configuration does not apply.
 set -eu
@@ -25,11 +26,21 @@ cd "$WORK"
 RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET" \
     cargo "+$TOOLCHAIN" build --quiet --release \
     --manifest-path "$ROOT/columen/image/Cargo.toml" \
-    -p columen-image-kernel-aarch64 --target aarch64-unknown-none --features test
-ELF="$TARGET/aarch64-unknown-none/release/columen-kernel-aarch64"
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test
+ELF="$TARGET/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64"
 OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-objcopy 2>/dev/null | head -1)
 [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
 "$OBJCOPY" -O binary "$ELF" "$WORK/columen.img"
+
+# No vector or floating-point register in the kernel (A64-11): the image
+# is read whole, and a line planted in what was read must be refused.
+python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" || { echo "  FAIL the kernel names a vector register"; exit 1; }
+for kind in name data class sysreg gap; do
+    if python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" --planted $kind >/dev/null; then
+        echo "  FAIL the vector check passed a planted $kind"
+        exit 1
+    fi
+done
 
 failed=0
 run() {
@@ -39,9 +50,9 @@ run() {
     "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G "$@" \
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
-    for line in "entered at $name" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "MMU on" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
-        "trap path done" "guest stopped: TestExit(0)"; do
+    for line in "entered at $name" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
+        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+        "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done
     if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/$name.log"; then

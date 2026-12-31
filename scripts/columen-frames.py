@@ -49,7 +49,8 @@ import sys
 BOOT_ONLY = {
     r"^_start$": 45056,
     # With what the root task is told of the devices (three lists).
-    r"^columen_kernel::boot::<": 98304,
+    r"^columen_kernel::x86_64::boot::boot::<": 98304,
+    r"^columen_kernel::rest::rest::<": 65536,
     r"^<columen_hal::memory::Free>::(from_regions|between|mapped|reserved)::<": 8192,
     # The first cell's builder, which `_start` calls before it leaves the
     # loader's stack.

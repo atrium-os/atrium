@@ -16707,6 +16707,26 @@ fn a_trap_is_a_call_only_when_all_of_it_lies_in_the_trap_page() {
                 None => Trapped::Fault,
             };
             assert_eq!(page.dispatch.is_some(), dispatch == Some(true));
+            // The thread that runs reaches the page to run it, and
+            // nobody could make it writable; no page is mapped at the
+            // other end of its space (review finding A64-9).
+            use columen_abi::Access::{Exec, Read, Write};
+            for (at, access, can) in [
+                (first, Exec, true),
+                (first + bytes - 1, Exec, true),
+                (first, Read, true),
+                (first, Write, false),
+                ((1 << 47) - 4096, Read, false),
+            ] {
+                let cored = w.cored.as_deref_mut().unwrap();
+                let mut told = None;
+                let ran = w.kernel.run(1, &mut cored.hw, |k: &mut K| {
+                    told = Some(k.reaches_now(at, access)?);
+                    Ok(CP::Done)
+                });
+                assert!(matches!(ran, Ok(Ran::Done)));
+                assert_eq!(told, Some(can), "{at:#x} {access:?}");
+            }
             for (at, length, call) in [
                 (first, 1, true),
                 (first, bytes, true),

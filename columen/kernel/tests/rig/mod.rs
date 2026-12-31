@@ -634,20 +634,6 @@ impl Platform for Machine {
     fn direct(&self) -> u64 {
         self.direct
     }
-    /// As the processor reads there: through the tables as they are
-    /// now, and only what is mapped to be read and nothing else.
-    fn through_window(&self, at: u64) -> u64 {
-        let tables = Loader {
-            memory: self.memory.clone(),
-            next: 0,
-        };
-        let found = paging::walk(&tables, ROOT_TABLE, paging::WINDOW + at)
-            .unwrap_or_else(|| panic!("{at:#x} read through the window, and nothing is there"));
-        assert_eq!(found.phys, at);
-        assert!(!found.write && !found.run && !found.user && !found.global);
-        self.window_reads.set(self.window_reads.get() + 1);
-        self.memory.load(at)
-    }
     fn random(&mut self) -> Option<u64> {
         let r = self.random?;
         self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
@@ -676,9 +662,6 @@ impl Platform for Machine {
         self.reloads += 1;
         self.stores_at_reload = self.memory.stores.borrow().len();
     }
-    fn entry(&self, vector: u8) -> u64 {
-        ENTRY + u64::from(vector) * ENTRY_EACH
-    }
     fn spare(&self) -> bool {
         self.spare
     }
@@ -695,6 +678,23 @@ impl Platform for Machine {
     }
 }
 impl columen_kernel::x86_64::Platform for Machine {
+    /// As the processor reads there: through the tables as they are
+    /// now, and only what is mapped to be read and nothing else.
+    fn through_window(&self, at: u64) -> u64 {
+        let tables = Loader {
+            memory: self.memory.clone(),
+            next: 0,
+        };
+        let found = paging::walk(&tables, ROOT_TABLE, paging::WINDOW + at)
+            .unwrap_or_else(|| panic!("{at:#x} read through the window, and nothing is there"));
+        assert_eq!(found.phys, at);
+        assert!(!found.write && !found.run && !found.user && !found.global);
+        self.window_reads.set(self.window_reads.get() + 1);
+        self.memory.load(at)
+    }
+    fn entry(&self, vector: u8) -> u64 {
+        ENTRY + u64::from(vector) * ENTRY_EACH
+    }
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         match (number, self.secret) {
             (0x10a, Some((says, _, _))) => return Some(says),

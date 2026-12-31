@@ -1063,20 +1063,20 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         fn direct(&self) -> u64 {
             self.0.direct()
         }
-        fn through_window(&self, at: u64) -> u64 {
-            self.0.through_window(at)
-        }
         fn random(&mut self) -> Option<u64> {
             self.0.random()
         }
         fn reload_root(&mut self) {
             self.0.reload_root();
         }
+    }
+    impl columen_kernel::x86_64::Platform for Smoke {
+        fn through_window(&self, at: u64) -> u64 {
+            self.0.through_window(at)
+        }
         fn entry(&self, vector: u8) -> u64 {
             self.0.entry(vector)
         }
-    }
-    impl columen_kernel::x86_64::Platform for Smoke {
         fn old_controllers(&mut self) -> [u8; 2] {
             self.0.old_controllers()
         }
@@ -1284,9 +1284,6 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             fn direct(&self) -> u64 {
                 self.0.direct()
             }
-            fn through_window(&self, at: u64) -> u64 {
-                self.0.through_window(at)
-            }
             fn random(&mut self) -> Option<u64> {
                 Some(self.1)
             }
@@ -1296,11 +1293,14 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             fn reload_root(&mut self) {
                 self.0.reload_root();
             }
+        }
+        impl columen_kernel::x86_64::Platform for Stuck {
+            fn through_window(&self, at: u64) -> u64 {
+                self.0.through_window(at)
+            }
             fn entry(&self, vector: u8) -> u64 {
                 self.0.entry(vector)
             }
-        }
-        impl columen_kernel::x86_64::Platform for Stuck {
             fn old_controllers(&mut self) -> [u8; 2] {
                 self.0.old_controllers()
             }
@@ -1503,17 +1503,24 @@ fn too_little_memory_and_memory_in_too_many_pieces_stop_the_boot() {
 /// is not something this crate can write by accident.
 #[test]
 fn the_kernel_never_boots_without_the_cores_blocks() {
-    let source = include_str!("../src/lib.rs");
+    let source = include_str!("../src/rest.rs");
     assert!(source.contains("cores: Some(core_memory(core_base)),"));
     assert_eq!(source.matches("cores: Some(").count(), 1);
     assert_eq!(source.matches("cores: None").count(), 0);
     assert_eq!(source.matches("Boot {").count(), 1);
-    // Nor without its half of the top tables, nor without naming the
+    // Nor without its half of the top tables where every one has it
+    // (`rest` takes a page for it on such an architecture), nor without naming the
     // device registers it keeps (which no test of a boot can see:
     // they are out of free memory before the kernel is told).
-    assert_eq!(source.matches("kernel_half: Some(template),").count(), 1);
+    assert_eq!(source.matches("kernel_half: template,").count(), 1);
+    assert_eq!(source.matches("if halved { Some(take(PAGE)?) }").count(), 1);
     assert_eq!(source.matches("kernel_half: None").count(), 0);
-    assert_eq!(source.matches("        owned: fenced,\n    };").count(), 1);
+    assert_eq!(
+        source
+            .matches("        owned: found.fenced,\n    };")
+            .count(),
+        1
+    );
     assert_eq!(source.matches("owned: &[]").count(), 0);
     // The page the half is copied from is closed once it is written.
     assert_eq!(source.matches("mem.seal(template.raw(), PAGE);").count(), 1);
@@ -9497,20 +9504,20 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
         fn direct(&self) -> u64 {
             self.0.direct()
         }
-        fn through_window(&self, at: u64) -> u64 {
-            self.0.through_window(at)
-        }
         fn random(&mut self) -> Option<u64> {
             self.0.random()
         }
         fn reload_root(&mut self) {
             self.0.reload_root();
         }
+    }
+    impl columen_kernel::x86_64::Platform for Deaf {
+        fn through_window(&self, at: u64) -> u64 {
+            self.0.through_window(at)
+        }
         fn entry(&self, vector: u8) -> u64 {
             self.0.entry(vector)
         }
-    }
-    impl columen_kernel::x86_64::Platform for Deaf {
         fn old_controllers(&mut self) -> [u8; 2] {
             self.0.old_controllers()
         }
@@ -9652,7 +9659,8 @@ fn every_line_the_kernel_says_fits_what_is_sent_whole() {
     let dir = env!("CARGO_MANIFEST_DIR");
     let mut lines = 0;
     for file in [
-        "src/lib.rs",
+        "src/rest.rs",
+        "src/x86_64/boot.rs",
         "src/trap.rs",
         "../image/kernel-x86_64/src/main.rs",
     ] {

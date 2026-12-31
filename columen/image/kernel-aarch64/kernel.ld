@@ -1,11 +1,12 @@
-/* Columen's arm64 kernel image, first steps: one piece in RAM where
- * the Image header's offset puts it (Vaahana's RAM begins at
- * 0x40000000). Each part starts on a page, so that the boot's tables
- * give each its own rights: the code, the constants, the program EL0
- * runs, the trap page, then the stack and the tables' memory. */
+/* Columen's arm64 kernel image: linked in the upper half, at
+ * columen_hal::aarch64::tables::KERNEL plus the Image header's offset,
+ * and loaded anywhere in RAM at that offset into a 2 MiB block. Each
+ * part starts on a page, so that the kernel's tables give each its own
+ * rights: the code, the constants, the program EL0 runs, the trap page,
+ * then the stack, the tables' memory and the boot's eight pages. */
 ENTRY(columen_image_start)
 SECTIONS {
-  . = 0x40080000;
+  . = 0xffffffffc0080000;
   __columen_code = .;
   .text : { KEEP(*(.text.columen_head)) *(.text*) }
   . = ALIGN(4096);
@@ -31,9 +32,11 @@ SECTIONS {
   . += 0x10000;
   __columen_stack_top = .;
   __columen_frames = .;
-  . += 0x8000;
+  . += 0x40000;
   __columen_frames_end = .;
+  __columen_boot = .;
+  . += 0x8000;
   __columen_image_end = .;
-  ASSERT(__columen_image_end <= 0x40200000, "the image fits in the first 2 MiB of RAM")
+  ASSERT(__columen_image_end <= 0xffffffffc0200000, "the image fits in its 2 MiB")
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
