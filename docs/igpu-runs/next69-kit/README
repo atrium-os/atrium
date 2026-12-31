@@ -1,0 +1,4 @@
+next69: the short run before main of rdna2-merge-68 fe3bce8c1 (mod-vgq.ko, si-leftover): main 318b23c0f, rdna2-flush-park e2af9439a and rdna2-pg-hold 1877178c4.
+mod-main.ko is main's driver (79f6eb9f0; unmoved since). gfxoff=0 (the default) throughout.
+Guests: quick, park (flushpark on the merged module), full. full repeats a copyspare run that had nothing in flight, up to 5 tries for 3 that count, as follow does.
+Expected: about 35 minutes. Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 90m -- env LIMIT=4800 bash run.sh   (crash recording on)
