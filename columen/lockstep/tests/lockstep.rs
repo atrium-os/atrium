@@ -3446,7 +3446,14 @@ impl World {
                 ObjectType::PageTable => (1024, false),
                 _ => (0, false),
             };
-            let n = rng.below(words + 8) as u64;
+            let mut n = rng.below(words + 8) as u64;
+            // Few entries of a table are in use, and those are the ones
+            // a processor marks: one of them now and then.
+            if kind == ObjectType::PageTable && rng.chance(20) {
+                let used = |i: &u64| mem.load(Phys::new(body + 8 * i).unwrap()).unwrap() != 0;
+                let entries: Vec<u64> = (0..512).filter(used).collect();
+                n = rng.pick(&entries).map_or(n, |i| 8 + i);
+            }
             if n < 8 {
                 (header_name(kind), h.at().raw(), n)
             } else if slots && (n - 8) / SLOT_WORDS < u64::from(h.slots(mem).unwrap()) {
@@ -3485,6 +3492,7 @@ impl World {
             0 if was != 0 => 63 - was.leading_zeros(),
             1 if was != 0 => was.trailing_zeros(),
             2 => rng.below(8) as u32,
+            3 if what == "table" && was != 0 => 5 + rng.below(2) as u32,
             _ => rng.below(64) as u32,
         };
         let changed = was ^ (1 << bit);
@@ -3512,7 +3520,7 @@ impl World {
         // that is the kernel's own.
         let (what, word) = match (what, name / 256) {
             ("table", 0) => ("table entry", 0),
-            ("table", 1) => ("table entry, upper half", 0),
+            ("table", 1) => ("upper half", 0),
             ("table", 2) => ("table below", 0),
             ("table", _) => ("table below, upper half", 0),
             _ => (what, name),
