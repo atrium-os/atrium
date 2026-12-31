@@ -443,7 +443,33 @@ impl Core {
         gic::taken(iar)
     }
 
-    /// End an interrupt this core took (`ICC_EOIR1_EL1`).
+    /// `ICC_CTLR_EL1`, for its `PRIbits` (`gic::priorities_fit`).
+    #[must_use]
+    pub fn interrupt_control(&self) -> u64 {
+        let ctlr: u64;
+        // SAFETY: reading a control register changes nothing.
+        unsafe { asm!("mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nomem, nostack)) };
+        ctlr
+    }
+
+    /// Let interrupts in (`DAIF.I` clear): the vector at EL1 takes them
+    /// as the image says (`columen_aarch64_irq`).
+    pub fn open_interrupts(&mut self) {
+        // SAFETY: the vectors are loaded and the image's handler saves
+        // what it may change; nothing in memory changes here.
+        unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) }
+    }
+
+    /// Keep interrupts out again (`DAIF.I` set).
+    pub fn close_interrupts(&mut self) {
+        // SAFETY: masking interrupts changes nothing else.
+        unsafe { asm!("msr daifset, #2", options(nomem, nostack)) }
+    }
+
+    /// End an interrupt this core took (`ICC_EOIR1_EL1`). With
+    /// `EOImode = 0` this also deactivates it: a level interrupt whose
+    /// condition still holds is pending again at once, so its source is
+    /// quieted first (`gic::TIMER_END` for the timer).
     pub fn ended(&mut self, number: u32) {
         // SAFETY: ends the interrupt this core took; nothing in memory
         // changes.

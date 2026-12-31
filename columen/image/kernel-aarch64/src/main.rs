@@ -241,12 +241,27 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
     for w in gic::redistributor() {
         written &= sgi.write(w.offset, w.value);
     }
+    let settled = until(core, bound, || {
+        control.read(gic::GICR_CTLR) & gic::GICR_RWP == 0
+    });
+    written &= sgi.write(gic::TIMER_ON.offset, gic::TIMER_ON.value);
     core.interrupt_interface_on();
-    if !written {
+    if !written || !settled {
         stop(
             core,
             conduit,
             format_args!("this core's redistributor was not set"),
+        );
+    }
+    let ctlr = core.interrupt_control();
+    if !gic::priorities_fit(ctlr) {
+        stop(
+            core,
+            conduit,
+            format_args!(
+                "the GIC has {} priority bits, fewer than the four used",
+                gic::priority_bits(ctlr)
+            ),
         );
     }
     // The timer, unmasked: its interrupt pends with DAIF masked.
@@ -258,6 +273,26 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
     if let Some(number) = taken {
         core.ended(number);
     }
+    // Then with DAIF open: one interrupt, taken once by the vector
+    // (`columen_aarch64_irq` counts in TPIDRRO_EL0, written 0 again
+    // before EL0 runs), and none again for as long once it ended.
+    core.write(Sys::Tpidrro, 0);
+    core.write(Sys::CntvTval, firmware::timer_ahead(rate));
+    core.write(Sys::CntvCtl, 1);
+    core.open_interrupts();
+    let came = until(core, bound, || core.read(Sys::Tpidrro) != 0);
+    let _ = until(core, bound, || core.read(Sys::Tpidrro) > 1);
+    core.close_interrupts();
+    let times = core.read(Sys::Tpidrro);
+    core.write(Sys::Tpidrro, 0);
+    core.write(Sys::CntvCtl, 0);
+    if !came || times != 1 {
+        stop(
+            core,
+            conduit,
+            format_args!("the timer's interrupt with DAIF open came {times} times"),
+        );
+    }
     if !pending || taken != Some(gic::VIRTUAL_TIMER) {
         stop(
             core,
@@ -266,9 +301,44 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
         );
     }
     say!(
-        "columen: GICv3 on, {lines} shared lines; the virtual timer's interrupt {} came through it",
+        "columen: GICv3 on, {lines} shared lines, {} priority bits; the virtual timer's interrupt {} came through it, and once by the vector",
+        gic::priority_bits(ctlr),
         gic::VIRTUAL_TIMER
     );
+}
+
+/// Where the vector for an interrupt at EL1 goes: the timer's is taken
+/// as `gic::TIMER_END` orders (its condition cleared, then ended) and
+/// counted; any other stops the boot, as none other is enabled.
+#[unsafe(no_mangle)]
+extern "C" fn columen_aarch64_irq() {
+    // SAFETY: the vector calls this with interrupts masked (the
+    // exception masks them) on the one core that runs; the code it
+    // interrupted holds a `Core` but makes no call to it until this
+    // returns, and nothing here changes what it relies on.
+    let mut core = unsafe { Core::take() };
+    match core.take_interrupt() {
+        Some(gic::VIRTUAL_TIMER) => {
+            for step in gic::TIMER_END {
+                match step {
+                    gic::TimerEnd::Clear => core.write(Sys::CntvCtl, 0),
+                    gic::TimerEnd::End => core.ended(gic::VIRTUAL_TIMER),
+                }
+            }
+            let count = core.read(Sys::Tpidrro).saturating_add(1);
+            core.write(Sys::Tpidrro, count);
+        }
+        Some(other) => {
+            core.ended(other);
+            let conduit = conduit_of(core.read(Sys::Tpidr));
+            stop(
+                &mut core,
+                conduit,
+                format_args!("interrupt {other}, which nobody enabled"),
+            );
+        }
+        None => {}
+    }
 }
 
 /// The serial line of the one machine this image knows.

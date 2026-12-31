@@ -105,7 +105,7 @@ pub struct Write {
 
 /// The distributor's writes for its shared interrupts `from..to` (a
 /// multiple of 32 apart, from [`FIRST_SHARED`]): each disabled, its
-/// pending state cleared, in Group 1 non-secure, at [`PRIORITY`],
+/// pending and active states cleared, in Group 1 non-secure, at [`PRIORITY`],
 /// level-triggered. Routing comes when one is given to a cell.
 pub fn distributor(from: u32, to: u32) -> impl Iterator<Item = Write> {
     let words = from.div_euclid(32)..to.div_ceil(32);
@@ -117,8 +117,14 @@ pub fn distributor(from: u32, to: u32) -> impl Iterator<Item = Write> {
         offset: word(0x0180, n),
         value: u32::MAX,
     });
-    let unpend = words.map(|n| Write {
+    let unpend = words.clone().map(|n| Write {
         offset: word(0x0280, n),
+        value: u32::MAX,
+    });
+    // Not active either: a line the firmware left active never comes
+    // again (review of 771fd82c9).
+    let inactive = words.map(|n| Write {
+        offset: word(0x0380, n),
         value: u32::MAX,
     });
     let priorities = (from.div_euclid(4)..to.div_ceil(4)).map(|n| Write {
@@ -132,39 +138,66 @@ pub fn distributor(from: u32, to: u32) -> impl Iterator<Item = Write> {
     groups
         .chain(off)
         .chain(unpend)
+        .chain(inactive)
         .chain(priorities)
         .chain(config)
 }
 
 /// A core's redistributor's SGI frame: its 32 interrupts in Group 1
-/// non-secure, every one disabled and not pending, all at [`PRIORITY`],
-/// then the virtual timer's alone enabled.
+/// non-secure, every one disabled, not pending and not active, all at
+/// [`PRIORITY`]. Then `GICR_CTLR.RWP` is awaited ([`GICR_RWP`]) before
+/// [`TIMER_ON`] (review of 771fd82c9).
 pub fn redistributor() -> impl Iterator<Item = Write> {
-    let head = [
-        Write {
-            offset: 0x0080,
-            value: u32::MAX,
-        },
-        Write {
-            offset: 0x0180,
-            value: u32::MAX,
-        },
-        Write {
-            offset: 0x0280,
-            value: u32::MAX,
-        },
-    ];
+    let head = [0x0080, 0x0180, 0x0280, 0x0380].map(|offset| Write {
+        offset,
+        value: u32::MAX,
+    });
     let priorities = (0..8u32).map(|n| Write {
         offset: word(0x0400, n),
         value: u32::from_ne_bytes([PRIORITY; 4]),
     });
-    let timer = Write {
-        offset: 0x0100,
-        value: 1 << VIRTUAL_TIMER,
-    };
-    head.into_iter()
-        .chain(priorities)
-        .chain(core::iter::once(timer))
+    head.into_iter().chain(priorities)
+}
+
+/// The virtual timer's line enabled at its core (`GICR_ISENABLER0`),
+/// once the rest of the frame is written and settled.
+pub const TIMER_ON: Write = Write {
+    offset: 0x0100,
+    value: 1 << VIRTUAL_TIMER,
+};
+
+/// `GICR_CTLR.RWP`: a write to `GICR_ICENABLER0` is still taking effect.
+pub const GICR_RWP: u32 = 1 << 3;
+
+/// What ends the timer's interrupt, in order: its line is level and
+/// `EOImode = 0`, so the condition is cleared first (`CNTV_CTL_EL0`
+/// masked or off), then the interrupt is ended; the other way round it
+/// is pending again at once, and comes again as soon as `DAIF` opens
+/// (review of 771fd82c9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerEnd {
+    /// The timer off: its condition gone.
+    Clear,
+    /// `ICC_EOIR1_EL1`.
+    End,
+}
+
+/// [`TimerEnd`]'s order.
+pub const TIMER_END: [TimerEnd; 2] = [TimerEnd::Clear, TimerEnd::End];
+
+/// The priority bits the GIC implements, by `ICC_CTLR_EL1.PRIbits`
+/// (bits 10:8, one less than them).
+#[must_use]
+pub const fn priority_bits(ctlr: u64) -> u64 {
+    ((ctlr >> 8) & 0b111).saturating_add(1)
+}
+
+/// Whether the levels used here ([`PRIORITY`], [`PMR`]) are within what
+/// is implemented: four bits, `0xa0` and `0xf0` both kept as they are.
+/// Further levels must be chosen within [`priority_bits`].
+#[must_use]
+pub const fn priorities_fit(ctlr: u64) -> bool {
+    priority_bits(ctlr) >= 4
 }
 
 /// `GICD_IROUTER<n>`'s offset and value to send shared interrupt
@@ -233,17 +266,17 @@ mod tests {
         // ITLinesNumber 2: 96 lines, 64 shared.
         assert_eq!(shared_lines(2), 64);
         assert_eq!(shared_lines(0x1f), SHARED_END - FIRST_SHARED);
-        let writes: [Write; 32] = {
+        let writes: [Write; 34] = {
             let mut all = [Write {
                 offset: 0,
                 value: 0,
-            }; 32];
+            }; 34];
             let mut n = 0;
             for w in distributor(FIRST_SHARED, FIRST_SHARED + 64) {
                 all[n] = w;
                 n += 1;
             }
-            assert_eq!(n, 2 + 2 + 2 + 16 + 4);
+            assert_eq!(n, 2 + 2 + 2 + 2 + 16 + 4);
             all
         };
         // Groups of 32..96: the second and third words, none of the first.
@@ -258,26 +291,31 @@ mod tests {
         // Disabled, not pending.
         assert_eq!(writes[2].offset, 0x184);
         assert_eq!(writes[4].offset, 0x284);
+        // Not active.
+        assert_eq!(writes[6].offset, 0x384);
         // Priorities of 32..96: bytes 32..96, sixteen words from 0x420.
-        assert_eq!(writes[6].offset, 0x420);
-        assert_eq!(writes[21].offset, 0x45c);
-        assert_eq!(writes[6].value, 0xa0a0_a0a0);
+        assert_eq!(writes[8].offset, 0x420);
+        assert_eq!(writes[23].offset, 0x45c);
+        assert_eq!(writes[8].value, 0xa0a0_a0a0);
         // Configuration: two bits each, words 2 to 5.
-        assert_eq!(writes[22].offset, 0xc08);
-        assert_eq!(writes[25].offset, 0xc14);
+        assert_eq!(writes[24].offset, 0xc08);
+        assert_eq!(writes[27].offset, 0xc14);
         // Nothing enabled.
         assert!(!writes.iter().any(|w| (0x100..0x180).contains(&w.offset)));
     }
 
     #[test]
     fn a_core_enables_its_timer_alone() {
-        let enabled: u32 = redistributor()
-            .filter(|w| (0x100..0x180).contains(&w.offset))
-            .map(|w| w.value)
-            .fold(0, |a, b| a | b);
-        assert_eq!(enabled, 1 << 27);
-        let last = redistributor().last().unwrap();
-        assert_eq!(last.offset, 0x100, "enabled after its priority is set");
+        assert!(!redistributor().any(|w| (0x100..0x180).contains(&w.offset)));
+        assert!(redistributor().any(|w| w.offset == 0x380), "made inactive");
+        assert!(redistributor().any(|w| w.offset == 0x180), "disabled");
+        assert_eq!(
+            TIMER_ON,
+            Write {
+                offset: 0x100,
+                value: 1 << 27
+            }
+        );
     }
 
     #[test]
@@ -291,6 +329,24 @@ mod tests {
         assert!(is_last(1 << 4));
         assert_eq!(stride(0), REDISTRIBUTOR_BYTES);
         assert_eq!(stride(2), REDISTRIBUTOR_BYTES_V4);
+    }
+
+    #[test]
+    fn the_timer_s_condition_is_cleared_before_its_end() {
+        let clear = TIMER_END
+            .iter()
+            .position(|s| *s == TimerEnd::Clear)
+            .unwrap();
+        let end = TIMER_END.iter().position(|s| *s == TimerEnd::End).unwrap();
+        assert!(clear < end);
+    }
+
+    #[test]
+    fn priority_bits_are_read_and_checked() {
+        assert_eq!(priority_bits(0b100 << 8), 5);
+        assert!(priorities_fit(0b100 << 8));
+        assert!(priorities_fit(0b011 << 8));
+        assert!(!priorities_fit(0b010 << 8));
     }
 
     #[test]
