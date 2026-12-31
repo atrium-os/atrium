@@ -132,10 +132,12 @@ pub mod fault {
     pub const ADDRESS: usize = 1;
     /// The processor's error code, where it gives one, else 0. For a
     /// page fault at an address no program has, a fixed value
-    /// ([`crate::x86_64::OUTSIDE_ERROR`]): what the kernel has mapped
+    /// ([`crate::x86_64::OUTSIDE_ERROR`],
+    /// [`crate::aarch64::OUTSIDE_ERROR`]): what the kernel has mapped
     /// there is not told.
     pub const ERROR: usize = 2;
-    /// The processor's number for what it raised; 0 for a trap.
+    /// The processor's number for what it raised; 0 for a trap. On
+    /// arm64 the exception class and [`crate::aarch64::CAUSE`].
     pub const CAUSE: usize = 3;
     /// How many faults the thread has had, this one included: it
     /// stops at the largest number and does not wrap.
@@ -1423,6 +1425,7 @@ pub mod pair {
     pub const SECOND: u64 = 2;
 }
 
+pub mod aarch64;
 pub mod arguments;
 pub mod boot;
 pub mod ports;

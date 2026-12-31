@@ -29,9 +29,10 @@
 use columen_abi::ports::Width;
 use columen_abi::ObjectType;
 use columen_core::{
-    ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel,
-    Keys, Mem, MoreMemory, Phys, Published, Ran, Rule, SlotAt, SlotName, Stop, Waiting,
-    BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
+    Architecture, ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware,
+    Header, Kernel, Keys, Mem, MoreMemory, Order, Phys, Published, Ran, Rule, SlotAt, SlotName,
+    Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES,
+    SLOT_WORDS,
 };
 use columen_model::{
     Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
@@ -127,11 +128,165 @@ type K = Kernel<Memory>;
 /// The memory, which counts the words that are read, written and
 /// zeroed in it (review finding C-B-15).
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Memory(ArrayMem<WORDS>);
+struct Memory(ArrayMem<WORDS>, Watch);
 
 impl Memory {
-    const fn new(base: Phys, fill: u64) -> Self {
-        Memory(ArrayMem::new(base, fill))
+    fn new(base: Phys, fill: u64) -> Self {
+        Memory(ArrayMem::new(base, fill), Watch::default())
+    }
+
+    /// Write a word as nobody in the kernel does: a test's damage.
+    fn damage(&mut self, at: Phys, word: u64) {
+        self.0.store(at, word).unwrap();
+    }
+}
+
+/// Whose tables the worlds have: the whole of this file runs for
+/// either, by the crate's feature.
+#[cfg(not(feature = "aarch64"))]
+type Arch = columen_core::X86_64;
+#[cfg(feature = "aarch64")]
+type Arch = columen_core::Aarch64;
+/// Whether the machines under the kernel, which are x86-64's, can load
+/// these tables. Everything else they are asked in either.
+const X86: bool = cfg!(not(feature = "aarch64"));
+
+/// What an entry has beside an address, by the processor's manual and
+/// not by the kernel's own functions: one that points to a table.
+const TABLE_FLAGS: u64 = if X86 { 7 } else { 1 << 59 | 3 };
+
+/// The same of one that maps a page, or a large one.
+fn leaf_flags(access: Access, large: bool, uncached: bool) -> u64 {
+    if X86 {
+        let by = match access {
+            Access::Read => (1u64 << 63) | 5,
+            Access::Write => (1u64 << 63) | 7,
+            Access::Exec => 5,
+        };
+        return by | if uncached { 0x18 } else { 0 } | if large { 0x80 } else { 0 };
+    }
+    // Valid, the memory's kind, EL0, read only, inner shareable, the
+    // access flag, not global, never run by EL1, never run by EL0.
+    let by = match access {
+        Access::Read => 1u64 << 54 | 1 << 7,
+        Access::Write => 1u64 << 54,
+        Access::Exec => 1 << 7,
+    };
+    let kind = u64::from(uncached) << 2;
+    let page = if large { 1 } else { 3 };
+    1 << 53 | 1 << 11 | 1 << 10 | 3 << 8 | 1 << 6 | by | kind | page
+}
+
+/// Holds the kernel to what it says of the order of its stores
+/// ([`columen_core::Order`]): on a processor that keeps no order each
+/// thing it leaves out is a fault that no test on another machine
+/// shows. No part of what a kernel is, so any two are alike.
+#[derive(Clone, Debug, Default)]
+struct Watch {
+    /// The entries that were announced as stored.
+    live: std::collections::HashSet<u64>,
+    /// Those made nought since, and not yet announced as cleared.
+    broken: std::collections::HashSet<u64>,
+    /// The words written since it was said that entries come next and
+    /// before anything was zeroed.
+    since: Option<Vec<u64>>,
+    /// What is about to be run.
+    code: Option<(u64, u64)>,
+    /// Whether the last store to the page the kernel publishes was to
+    /// its version, and none since it was said that what follows is
+    /// seen later.
+    version: Option<bool>,
+}
+
+impl PartialEq for Watch {
+    fn eq(&self, _: &Watch) -> bool {
+        true
+    }
+}
+
+impl Eq for Watch {}
+
+impl Watch {
+    fn stored(&mut self, at: u64, word: u64) {
+        if (PUBLISHED_PAGE..PUBLISHED_PAGE + 0x1000).contains(&at) {
+            let version = at == PUBLISHED_PAGE;
+            let after = self.version.replace(version);
+            assert_ne!(
+                after,
+                Some(!version),
+                "its version and its words in no order"
+            );
+        }
+        assert!(
+            word == 0 || !self.broken.contains(&at),
+            "an entry is written again before its old one is forgotten: {at:#x}"
+        );
+        if self.live.contains(&at) {
+            assert_eq!(word, 0, "a live entry is changed: {at:#x}");
+            self.broken.insert(at);
+        }
+        if let Some(since) = &mut self.since {
+            since.push(at);
+        }
+    }
+
+    fn zeroed(&mut self, from: u64, words: u64) {
+        self.since = None;
+        let gone = |at: &u64| *at >= from && *at < from + words * 8;
+        assert!(
+            !self.broken.iter().any(gone),
+            "zeroed before it is forgotten"
+        );
+        if !self.live.is_empty() {
+            self.live.retain(|at| !gone(at));
+        }
+    }
+
+    fn told(&mut self, mem: &ArrayMem<WORDS>, what: Order) {
+        let places = |at: Phys, count: u64| (0..count).map(move |i| at.raw() + i * 8);
+        match what {
+            Order::InTurn => self.version = None,
+            Order::BeforeEntries => self.since = Some(Vec::new()),
+            Order::Code { at, bytes } => self.code = Some((at.raw(), bytes)),
+            Order::Stored { at, count } => {
+                let since = self.since.take();
+                let since = since.expect("entries were stored and nothing said so before");
+                let code = self.code.take();
+                for (i, place) in places(at, count).enumerate() {
+                    assert!(since.contains(&place), "stored too early: {place:#x}");
+                    let entry = mem.load(Phys::new(place).unwrap()).unwrap();
+                    assert_ne!(entry, 0, "nothing was stored at {place:#x}");
+                    assert!(self.live.insert(place), "stored twice: {place:#x}");
+                    let run = if X86 {
+                        // A table's entry is writable as well.
+                        entry >> 63 == 0 && entry & 2 == 0
+                    } else {
+                        entry >> 54 & 1 == 0 && entry >> 59 & 1 == 0
+                    };
+                    let page = entry & 0xffff_ffff_f000;
+                    let told = code.is_some_and(|(from, bytes)| {
+                        page == from + i as u64 * 4096 && page < from + bytes
+                    });
+                    // (The IOMMU's entries say who may read and write
+                    // in bits 61 and 62, and nothing of running.)
+                    let device = entry >> 61 & 3 != 0;
+                    assert_eq!(run && !device, told, "code at {page:#x}: {entry:#x}");
+                }
+            }
+            Order::Cleared { at, count, range } => {
+                for place in places(at, count) {
+                    assert!(self.broken.remove(&place), "not cleared: {place:#x}");
+                    self.live.remove(&place);
+                }
+                if let Some((vaddr, bits)) = range {
+                    assert!(vaddr & ((1 << bits) - 1) == 0, "{vaddr:#x} of {bits} bits");
+                    // Where the entry lies in its table says the same
+                    // of the address.
+                    let shift = if bits == 21 { 21 } else { 12 };
+                    assert_eq!(at.raw() >> 3 & 511, vaddr >> shift & 511, "another address");
+                }
+            }
+        }
     }
 }
 
@@ -223,6 +378,12 @@ fn works(words: u64) {
 }
 
 impl Mem for Memory {
+    type Arch = Arch;
+
+    fn order(&mut self, what: Order) {
+        self.1.told(&self.0, what);
+    }
+
     fn load(&self, at: Phys) -> Result<u64, columen_core::Fault> {
         works(1);
         self.0.load(at)
@@ -230,11 +391,13 @@ impl Mem for Memory {
 
     fn store(&mut self, at: Phys, word: u64) -> Result<(), columen_core::Fault> {
         works(1);
+        self.1.stored(at.raw(), word);
         self.0.store(at, word)
     }
 
     fn zero(&mut self, from: Phys, words: u64) -> Result<(), columen_core::Fault> {
         works(words);
+        self.1.zeroed(from.raw(), words);
         self.0.zero(from, words)
     }
 }
@@ -1173,7 +1336,7 @@ impl World {
             bits: second_bits,
         }];
         let boot = Boot {
-            kernel_half: Some(template),
+            kernel_half: Arch::KERNEL_HALF.then_some(template),
             irq_control: irq.then(|| Phys::new(IRQ_HEADER).unwrap()),
             io_ports: ports.then(|| Phys::new(PORTS_HEADER).unwrap()),
             published: published.then(|| Published {
@@ -3128,15 +3291,12 @@ impl World {
                 .filter(|(_, w)| w & bit != 0)
                 .collect();
             for (other, w) in &tell {
-                self.kernel
-                    .mem_mut()
-                    .store(waiting(*other), w & !bit)
-                    .unwrap();
+                self.kernel.mem_mut().damage(waiting(*other), w & !bit);
             }
             let boot = self.boot_headers.iter().copied();
             let found = self.kernel.sweep(boot, Count::One(u32::MAX));
             for (other, w) in &tell {
-                self.kernel.mem_mut().store(waiting(*other), *w).unwrap();
+                self.kernel.mem_mut().damage(waiting(*other), *w);
             }
             let found = found.expect_err("a core uses what nothing holds for it");
             assert_eq!(found.rule, Rule::Core);
@@ -3242,7 +3402,7 @@ impl World {
             _ => rng.below(64) as u32,
         };
         let changed = was ^ (1 << bit);
-        self.kernel.mem_mut().store(at, changed).unwrap();
+        self.kernel.mem_mut().damage(at, changed);
         // Half of what a check covers, with the check made to go with
         // the change: then only the rest of the state tells.
         let is_slot = what == "slot";
@@ -3259,9 +3419,9 @@ impl World {
         let boot = self.boot_headers.iter().copied();
         let found = self.kernel.sweep(boot, Count::All);
         if let (Some(c), Some(told)) = (check, told) {
-            self.kernel.mem_mut().store(c, told).unwrap();
+            self.kernel.mem_mut().damage(c, told);
         }
-        self.kernel.mem_mut().store(at, was).unwrap();
+        self.kernel.mem_mut().damage(at, was);
         // The entries of a page table are all alike, but for the half
         // that is the kernel's own.
         let (what, word) = match (what, name / 256) {
@@ -3915,7 +4075,7 @@ impl World {
                     // whole, exactly while the model says so; and a
                     // table without it that holds nothing has nothing
                     // in its upper half either.
-                    let half = self.model.obj_view(me).unwrap().kernel_half;
+                    let half = Arch::KERNEL_HALF && self.model.obj_view(me).unwrap().kernel_half;
                     let empty = h.entries(mem).unwrap() == 0 && tables == 0;
                     if half || empty {
                         assert_eq!(h.has_kernel_half(mem).unwrap(), half, "half: {ctx}");
@@ -3958,7 +4118,7 @@ impl World {
                             // and the number of levels below.
                             let entry = oh.body(mem).unwrap().raw()
                                 | match self.form_of[other] {
-                                    (false, _) => 7,
+                                    (false, _) => TABLE_FLAGS,
                                     (true, level) => (3 << 61) | (u64::from(5 - level) << 9) | 1,
                                 };
                             let old = want.insert(self.index_of[other], (entry, oh.at().raw()));
@@ -3985,23 +4145,14 @@ impl World {
                         let (fh, place) = self.object_of(frame);
                         let body = fh.body(mem).unwrap().raw() + place.map_or(0, |p| p.offset);
                         assert_eq!(mapping.uncached, place.is_some(), "{ctx}");
-                        let mut flags = match (mapping.dma, mapping.access) {
-                            (false, Access::Read) => (1u64 << 63) | 5,
-                            (false, Access::Write) => (1u64 << 63) | 7,
-                            (false, Access::Exec) => 5,
+                        let flags = match (mapping.dma, mapping.access) {
+                            (false, access) => leaf_flags(access, f.bits == 21, mapping.uncached),
                             (true, Access::Read) => (1 << 61) | 1,
                             (true, Access::Write) => (3 << 61) | 1,
                             (true, Access::Exec) => panic!("a device runs nothing: {ctx}"),
                         };
-                        if mapping.uncached {
-                            // The memory type of a device's registers.
-                            assert!(!mapping.dma, "{ctx}");
-                            flags |= 0x18;
-                        }
+                        assert!(!(mapping.uncached && mapping.dma), "{ctx}");
                         let pages = if f.bits == 21 {
-                            if !mapping.dma {
-                                flags |= 0x80;
-                            }
                             1
                         } else {
                             1u64 << (f.bits - 12)
@@ -4022,6 +4173,14 @@ impl World {
                         }
                     }
                     for i in (0..columen_core::TABLE_ENTRIES).filter(|_| !dead) {
+                        // Every entry but the kernel's half was said to
+                        // be there.
+                        let place = h.body(mem).unwrap().word(i).unwrap().raw();
+                        assert_eq!(
+                            mem.1.live.contains(&place),
+                            want.contains_key(&i) && !(half && i >= 256),
+                            "announced: entry {i}: {ctx}"
+                        );
                         assert_eq!(
                             (h.entry(mem, i).unwrap(), h.below(mem, i).unwrap()),
                             want.get(&i).copied().unwrap_or((0, 0)),
@@ -4804,7 +4963,7 @@ struct Hw {
 struct Heard {
     short: bool,
     now: std::cell::Cell<u64>,
-    registers: Option<columen_hal::registers::Registers>,
+    registers: Option<columen_hal::x86_64::registers::Registers>,
     all: Vec<Tell>,
     went: Option<Result<String, columen_core::NotShort>>,
 }
@@ -4813,7 +4972,11 @@ struct Heard {
 enum Tell {
     Root(u32, Option<u64>),
     Load(u32, u64),
-    Unload(u32, Option<u64>, Option<columen_hal::registers::Registers>),
+    Unload(
+        u32,
+        Option<u64>,
+        Option<columen_hal::x86_64::registers::Registers>,
+    ),
     Deliver(
         (u32, u64),
         Result<u64, columen_abi::Error>,
@@ -4911,7 +5074,7 @@ impl columen_kernel::call::Enters for Heard {
     fn counter_stands(&mut self) -> bool {
         true
     }
-    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::x86_64::registers::Registers> {
         self.registers.as_mut()
     }
     fn handled(&mut self) {
@@ -4971,7 +5134,7 @@ std::thread_local! {
 /// that may not. Where the short path is taken the two are the same
 /// after it in every word of the memory, in the kernel itself, in
 /// what the hardware was told and in its order.
-fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Registers) {
+fn both_paths(kernel: &K, core: u32, registers: columen_hal::x86_64::registers::Registers) {
     use columen_abi::{x86_64::TRAP, Trap};
     let trap = Trap::from_raw(registers.general[usize::from(TRAP.raw())]);
     let calls = match trap {
@@ -4985,7 +5148,7 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
             short,
             // Some time went by since the kernel last looked.
             now: std::cell::Cell::new(kernel.now() + 3),
-            registers: Some(columen_hal::registers::Registers {
+            registers: Some(columen_hal::x86_64::registers::Registers {
                 instruction,
                 ..registers
             }),
@@ -5128,7 +5291,7 @@ impl columen_kernel::call::Enters for Hw {
     fn counter_stands(&mut self) -> bool {
         true
     }
-    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::x86_64::registers::Registers> {
         self.under.as_mut()?.machines[self.entering].registers_mut()
     }
     fn handled(&mut self) {
@@ -5295,7 +5458,7 @@ impl Under {
                         kernel_root: UNDER_KERNEL_ROOT,
                         mask: UNDER_MASK,
                         fresh: UNDER_FRESH,
-                        saved_word: columen_hal::extended::FORMAT_WORD,
+                        saved_word: columen_hal::x86_64::extended::FORMAT_WORD,
                         barrier: true,
                         units: &[],
                         functions: None,
@@ -5303,7 +5466,7 @@ impl Under {
                         interrupts: None,
                         once: None,
                         least: 0,
-                        ports: columen_hal::ports::Kept::ALWAYS,
+                        ports: columen_hal::x86_64::ports::Kept::ALWAYS,
                     },
                 )
                 .unwrap()
@@ -5574,7 +5737,8 @@ impl Hardware for Hw {
         let now = root.map(|r| r.at().raw());
         assert!(self.roots[core as usize] != now || now.is_some());
         self.roots[core as usize] = now;
-        if let Some(under) = &mut self.under {
+        // x86-64's machine loads no table of arm64's.
+        if let Some(under) = self.under.as_mut().filter(|_| X86) {
             let mut did = under.told(core as usize, |m| m.load_root(mem, core, root));
             // The table itself, or with none the kernel's own: the
             // last thing told, and told once.
@@ -5643,7 +5807,9 @@ impl Hardware for Hw {
                     let area = Under::area(mem, thread);
                     // The registers of a thread that entered by a
                     // trap go where the thread keeps them.
-                    let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+                    let kept = columen_hal::x86_64::registers::area(mem, thread)
+                        .unwrap()
+                        .raw();
                     let (stores, did): (Vec<Did>, Vec<Did>) =
                         did.into_iter().partition(|d| matches!(d, Did::Store(..)));
                     assert!(stores.is_empty() || stores.len() == 20, "core {core}");
@@ -5717,7 +5883,9 @@ impl Hardware for Hw {
         if let Some(under) = &mut self.under {
             // Into the registers the machine has for the thread, or
             // where the thread keeps them: nowhere else.
-            let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+            let kept = columen_hal::x86_64::registers::area(mem, thread)
+                .unwrap()
+                .raw();
             let did = under.told(core as usize, |m| m.deliver(mem, core, thread, answer));
             for d in did {
                 assert!(
@@ -6254,7 +6422,7 @@ impl World {
             // refused; of the flags a thread keeps those it may set,
             // and has the two that are always set.
             Op::WriteRegisters(thread, words) => {
-                use columen_hal::registers as r;
+                use columen_hal::x86_64::registers as r;
                 let t = self.name(thread);
                 let given = r::from_words(&words).unwrap();
                 let user = |n: usize| words[n] < 1 << 47;
@@ -6848,7 +7016,7 @@ impl World {
         );
         let base = self.trap_base(core);
         let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
-        let mut r = columen_hal::registers::Registers {
+        let mut r = columen_hal::x86_64::registers::Registers {
             general: [0; 16],
             instruction: base + 2,
             flags: 2,
@@ -7624,7 +7792,7 @@ impl World {
     fn fault_trapped(&mut self, core: usize, m: JoinOutcome) -> Result<Ran, Stop> {
         let actor = self.actor.expect("a core that faults runs a thread");
         let base = self.trap_base(core);
-        let r = columen_hal::registers::Registers {
+        let r = columen_hal::x86_64::registers::Registers {
             general: [0; 16],
             instruction: base + FAULT_FROM,
             flags: 2,
@@ -7707,7 +7875,7 @@ impl World {
                 return Ok(Ran::Stopped);
             }
             None => {
-                let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+                let kept = columen_hal::x86_64::registers::area(self.kernel.mem(), thread).unwrap();
                 let cpu = under.machines[core].cpu_mut();
                 let words: Vec<u64> = (0..20u64)
                     .map(|i| {
@@ -7715,7 +7883,7 @@ impl World {
                         *cpu.words.get(&at).expect("registers that were saved")
                     })
                     .collect();
-                columen_hal::registers::from_words(&words).unwrap()
+                columen_hal::x86_64::registers::from_words(&words).unwrap()
             }
         };
         // A thread that was stopped before its trap makes it again.
@@ -8444,7 +8612,7 @@ impl World {
                 }
                 under.barriers_asked += 1;
                 assert!(
-                    under.barriers[core] > under.barriers_then[core],
+                    !X86 || under.barriers[core] > under.barriers_then[core],
                     "core {core} went into another address space with its predictors as they were"
                 );
                 under.barriers_then[core] = under.barriers[core];
@@ -8458,21 +8626,13 @@ impl World {
         let mem = self.kernel.mem();
         let (fh, place) = self.object_of(t.frame);
         let body = fh.body(mem).unwrap().raw() + place.map_or(0, |p| p.offset);
-        let mut flags = match (t.dma, t.access) {
-            (false, Access::Read) => (1u64 << 63) | 5,
-            (false, Access::Write) => (1u64 << 63) | 7,
-            (false, Access::Exec) => 5,
+        let bits = self.model.obj_view(t.frame).unwrap().bits;
+        let flags = match (t.dma, t.access) {
+            (false, access) => leaf_flags(access, bits == 21, t.uncached),
             (true, Access::Read) => (1 << 61) | 1,
             (true, Access::Write) => (3 << 61) | 1,
             (true, Access::Exec) => panic!("a device runs nothing"),
         };
-        if t.uncached {
-            flags |= 0x18;
-        }
-        let bits = self.model.obj_view(t.frame).unwrap().bits;
-        if bits == 21 && !t.dma {
-            flags |= 0x80;
-        }
         // The last page of the frame is the one the harness loads.
         let last = if bits == 21 { 0 } else { (1u64 << bits) - 4096 };
         (body + last) | flags
@@ -8660,7 +8820,7 @@ impl World {
                     .values()
                     .find(|h| h.at().raw() == root)
                     .unwrap();
-                for i in 0..KERNEL_HALF_WORDS {
+                for i in (0..KERNEL_HALF_WORDS).filter(|_| Arch::KERNEL_HALF) {
                     assert_eq!(
                         root.entry(self.kernel.mem(), 256 + i).unwrap(),
                         kernel_entry(i),
@@ -8937,7 +9097,12 @@ impl World {
             let last = if device {
                 entry >> 9 & 7 == 0
             } else {
-                level == 4 || entry & 0x80 != 0
+                level == 4
+                    || if X86 {
+                        entry & 0x80 != 0
+                    } else {
+                        entry & 2 == 0
+                    }
             };
             if last {
                 assert_eq!(
@@ -9651,7 +9816,7 @@ impl World {
             if under.last_space[core] != space {
                 under.barriers_asked += 1;
                 assert!(
-                    Some(under.barriers[core]) > barriers,
+                    !X86 || Some(under.barriers[core]) > barriers,
                     "core {core} went into another address space with its predictors as they were"
                 );
             }
@@ -9710,7 +9875,7 @@ impl World {
         };
         let known = |n: u64| columen_abi::Trap::ALL.iter().any(|t| t.raw() == n);
         let no_trap = if known(number) { 0xdead } else { number };
-        let mut r = columen_hal::registers::Registers {
+        let mut r = columen_hal::x86_64::registers::Registers {
             general: core::array::from_fn(|n| 0x1111 * (n as u64 + 1)),
             instruction: at + 2,
             flags: 2,
@@ -9740,11 +9905,11 @@ impl World {
         let left = if still {
             machine.registers_mut().copied()
         } else if thread.caps(self.kernel.mem()).unwrap() != 0 {
-            let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+            let kept = columen_hal::x86_64::registers::area(self.kernel.mem(), thread).unwrap();
             let cpu = machine.cpu_mut();
             let words = (0..20u64).map(|i| cpu.words.get(&(kept.raw() + i * 8)).copied());
             let words: Option<Vec<u64>> = words.collect();
-            words.and_then(|words| columen_hal::registers::from_words(&words))
+            words.and_then(|words| columen_hal::x86_64::registers::from_words(&words))
         } else {
             None
         };
@@ -9754,7 +9919,8 @@ impl World {
         if matches!(went, Went::Fault(_)) {
             self.kernel.settle_core(core as u32, &mut cored.hw).unwrap();
         }
-        let there = |instruction| Some(columen_hal::registers::Registers { instruction, ..r });
+        let there =
+            |instruction| Some(columen_hal::x86_64::registers::Registers { instruction, ..r });
         let entry = base + u64::from(TRAP_ENTRY);
         let k = match went {
             Went::Fault(Why::NoSuchTrap(n)) if n == no_trap && left == there(at + 2) => {
@@ -9805,7 +9971,7 @@ impl World {
         let by_trap = runs && m && has_page;
         let k = if by_trap {
             let base = self.trap_base(core);
-            let mut r = columen_hal::registers::Registers {
+            let mut r = columen_hal::x86_64::registers::Registers {
                 general: [0; 16],
                 instruction: base + 2,
                 flags: 2,
@@ -10491,7 +10657,7 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
                     words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
                 }
                 if rng.chance(25) {
-                    let which = [16, columen_hal::registers::STACK, 18, 19][rng.below(4)];
+                    let which = [16, columen_hal::x86_64::registers::STACK, 18, 19][rng.below(4)];
                     words[which] = if rng.chance(30) {
                         1 << 47
                     } else {
@@ -12239,7 +12405,10 @@ fn a_table_goes_in_only_at_a_free_user_address_that_starts_an_entry() {
     // offset; in the kernel's half; beyond 48 bits.
     assert_eq!(refused(&w, 4, 1 << 38, 2), E::BadArgument);
     assert_eq!(refused(&w, 4, (1 << 39) | (1 << 12), 2), E::BadArgument);
-    assert_eq!(refused(&w, 4, 256 << 39, 2), E::BadArgument);
+    if Arch::KERNEL_HALF {
+        assert_eq!(refused(&w, 4, 256 << 39, 2), E::BadArgument);
+    }
+    assert_eq!(refused(&w, 4, 1 << 48, 2), E::BadArgument);
     assert_eq!(refused(&w, 4, u64::MAX << 47, 2), E::BadArgument);
     assert_eq!(refused(&w, 4, 1 << 60, 2), E::BadArgument);
     // Two levels down where there is nothing one level down.
@@ -12255,10 +12424,21 @@ fn a_table_goes_in_only_at_a_free_user_address_that_starts_an_entry() {
     let last = w.headers[&w.model.slot_view(root(5)).unwrap().cap.unwrap().obj.0];
     assert_eq!(
         top.entry(k.mem(), 255).unwrap(),
-        last.body(k.mem()).unwrap().raw() | 7
+        last.body(k.mem()).unwrap().raw() | TABLE_FLAGS
     );
+    // Where the kernel has no half, the last entry of all is a user's.
+    if !Arch::KERNEL_HALF {
+        let mut k = w.kernel.clone();
+        k.map_table(w.name(root(5)), space, 511 << 39, 2).unwrap();
+        assert_ne!(top.entry(k.mem(), 511).unwrap(), 0);
+    }
     // The next entry is the kernel's, as it was before.
-    assert_eq!(top.entry(k.mem(), 256).unwrap(), kernel_entry(0));
+    let half = if Arch::KERNEL_HALF {
+        kernel_entry(0)
+    } else {
+        0
+    };
+    assert_eq!(top.entry(k.mem(), 256).unwrap(), half);
 
     // Four levels, in the model and in the kernel; then the table of
     // the second level goes with its only capability. The two below it
@@ -13115,10 +13295,10 @@ fn a_device_frame_is_registers_and_nothing_else() {
         assert!(record.uncached && !record.dma);
         table.entry(mem, record.index + k).unwrap()
     };
-    let nx = 1u64 << 63;
-    assert_eq!(entry(first, 0), nx | DEVICE_BASE | 0x18 | 7);
-    assert_eq!(entry(pair, 0), nx | (DEVICE_BASE + 0x2000) | 0x18 | 5);
-    assert_eq!(entry(pair, 1), nx | (DEVICE_BASE + 0x3000) | 0x18 | 5);
+    let by = |access| leaf_flags(access, false, true);
+    assert_eq!(entry(first, 0), DEVICE_BASE | by(Access::Write));
+    assert_eq!(entry(pair, 0), (DEVICE_BASE + 0x2000) | by(Access::Read));
+    assert_eq!(entry(pair, 1), (DEVICE_BASE + 0x3000) | by(Access::Read));
 
     // Never sealed, so never vouched for; and not run through a grant
     // bound to the space either.
@@ -17037,7 +17217,8 @@ fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: boo
         // given back, pages forgotten. (No frame of these worlds is
         // large enough to be forgotten by loading the root again;
         // that is the hardware layer's own test.)
-        assert!(under[..5].iter().all(|n| *n > 0), "{under:?}");
+        let loads = usize::from(!X86);
+        assert!(under[loads..5].iter().all(|n| *n > 0), "{under:?}");
         if ready {
             assert_eq!(total.dispatched, 0);
             assert!(total.looked_again > 0 && total.halted > 0 && total.woken > 0);
@@ -18343,6 +18524,10 @@ fn a_core_stops_a_thread_whose_top_table_was_taken_out() {
 /// below a top, which it cannot while any core has yet to answer.
 /// (After every step of every world the harness also checks that
 /// whatever a core has loaded has the kernel's half, entry by entry.)
+#[cfg_attr(
+    feature = "aarch64",
+    ignore = "of the kernel's half, or of x86-64's machine"
+)]
 #[test]
 fn a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere() {
     let (mut w, a, b, _, d) = run_world();
@@ -18397,6 +18582,10 @@ fn a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere() {
 /// kernel's half: asked to load one that has not, it loads the
 /// kernel's own and gives up (hardware layer design §2, C-H-5). The
 /// kernel never asks; this asks in its place.
+#[cfg_attr(
+    feature = "aarch64",
+    ignore = "of the kernel's half, or of x86-64's machine"
+)]
 #[test]
 fn the_machine_never_loads_a_table_without_the_kernels_half() {
     let (mut w, _, b, _, d) = run_world();
@@ -18430,6 +18619,10 @@ fn the_machine_never_loads_a_table_without_the_kernels_half() {
 /// the same address space: what its predictors learned in the first
 /// is thrown away (hardware layer design §3, §10b). The check is the
 /// one in `dispatch`; this is the sequence that needs it.
+#[cfg_attr(
+    feature = "aarch64",
+    ignore = "of the kernel's half, or of x86-64's machine"
+)]
 #[test]
 fn a_table_that_moves_to_another_address_space_is_not_the_same_place_to_a_core() {
     let (mut w, a, b, _, d) = run_world();
@@ -20127,7 +20320,7 @@ fn the_machine_gives_the_trap_code_what_it_asks() {
     let m = &mut under.machines[1];
     assert_eq!(Enters::time(m), 0);
     assert!(Enters::registers_mut(m).is_none());
-    let r = columen_hal::registers::Registers {
+    let r = columen_hal::x86_64::registers::Registers {
         general: [7; 16],
         instruction: 0x1000,
         flags: 2,
@@ -20141,7 +20334,10 @@ fn the_machine_gives_the_trap_code_what_it_asks() {
     assert_eq!(Enters::steps(m), 32);
     m.cpu_mut().did.clear();
     Enters::handled(m);
-    assert_eq!(m.cpu_mut().did, [Did::Msr(columen_hal::apic::msr::END, 0)]);
+    assert_eq!(
+        m.cpu_mut().did,
+        [Did::Msr(columen_hal::x86_64::apic::msr::END, 0)]
+    );
 }
 
 /// The walk with long messages, by traps: the header counts words
@@ -20420,7 +20616,7 @@ fn the_short_path_sees_what_changed_since_the_receive() {
             // The new space has no trap page, so the harness makes no
             // trap there; the thread is in the old one still.
             use columen_abi::x86_64::{CAPABILITY, INFO, TIMEOUT, TRAP};
-            let mut r = columen_hal::registers::Registers {
+            let mut r = columen_hal::x86_64::registers::Registers {
                 general: [0; 16],
                 instruction: w.trap_base(0) + 2,
                 flags: 2,
@@ -26689,6 +26885,10 @@ fn a_changed_word_of_the_state_is_noticed_by_the_sweep() {
         }
     }
     for ((why, words, ..), _) in UNJUDGED.iter().zip(met).filter(|(_, met)| !met) {
+        // A processor that marks nothing leaves nothing unjudged.
+        if Arch::USED == 0 && *why == "the processor marks what it used" {
+            continue;
+        }
         wrong.push(format!("listed and always noticed: {why} {words:?}"));
     }
     println!("{rules:?}");

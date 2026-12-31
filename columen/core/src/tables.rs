@@ -17,7 +17,7 @@
 
 use crate::handle::Header;
 use crate::kernel::{has, Kernel, SlotName, Stop, LEAF_ROUNDS};
-use crate::mem::{Fault, Mem};
+use crate::mem::{Fault, Mem, Order};
 use crate::object::Place;
 use crate::pte;
 use columen_abi::{Error, ObjectType, Rights, MAX_TABLE_LEVELS};
@@ -150,6 +150,8 @@ impl<M: Mem> Kernel<M> {
                     index: 0,
                 }),
             )?;
+            // Processors walk from it from now on.
+            self.mem.order(Order::BeforeEntries);
             s.set_top(&mut self.mem, Some((t, born)))?;
             self.top_changed(s)?;
             return Ok(());
@@ -158,7 +160,7 @@ impl<M: Mem> Kernel<M> {
         // A DMA domain's tables are the IOMMU's: another range of
         // addresses and another entry.
         let format = pte::Format::of(scap.kind == ObjectType::DmaDomain);
-        if !format.starts_entry(vaddr, upper) {
+        if !format.starts_entry::<M::Arch>(vaddr, upper) {
             return Err(Error::BadArgument.into());
         }
         // Walk to the table of the level above, by the kernel's own
@@ -174,7 +176,7 @@ impl<M: Mem> Kernel<M> {
             .ok_or(Fault::Corrupt(at.at()))?;
         let above_born = at.born(&self.mem)?;
         let entry = format
-            .table_entry(t.body(&self.mem)?, level)
+            .table_entry::<M::Arch>(t.body(&self.mem)?, level)
             .ok_or(corrupt)?;
         // Commit.
         if has_half {
@@ -191,7 +193,13 @@ impl<M: Mem> Kernel<M> {
             }),
         )?;
         at.set_tables(&mut self.mem, tables)?;
+        let place = at.entry_place(&self.mem, index)?;
+        self.mem.order(Order::BeforeEntries);
         at.set_entry(&mut self.mem, index, entry, t.at().raw())?;
+        self.mem.order(Order::Stored {
+            at: place,
+            count: 1,
+        });
         Ok(())
     }
 
@@ -267,7 +275,15 @@ impl<M: Mem> Kernel<M> {
             .checked_sub(1)
             .ok_or(Fault::Corrupt(p.at()))?;
         p.set_tables(&mut self.mem, left)?;
-        p.set_entry(&mut self.mem, place.index, 0, 0)
+        p.set_entry(&mut self.mem, place.index, 0, 0)?;
+        // The table may hold mappings still, which go with it.
+        let at = p.entry_place(&self.mem, place.index)?;
+        self.mem.order(Order::Cleared {
+            at,
+            count: 1,
+            range: None,
+        });
+        Ok(())
     }
 
     /// Cut a page table loose from where it is installed, or an

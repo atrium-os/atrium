@@ -152,13 +152,15 @@ assert "dev.atrium_gpu_amd.0.broker_lease" in policy, "missing broker_lease in j
 assert "dev.atrium_gpu_amd.0.compositor_lease" in policy, "missing compositor_lease in jaild.policy.toml"
 PYEOF
 
-# 11. Gate B1-B5 shell script syntax check
-run_check "Gate B1-B5 shell scripts pass sh -n" \
+# 11. Gate B1-B6 & fuzz shell script syntax check
+run_check "Gate B1-B6 and fuzz shell scripts pass sh -n" \
     sh -eu -c "
         sh -n '$ROOT/scripts/gpu-brokerd-host-check.sh'
         sh -n '$ROOT/scripts/gpu-brokerd-boot-vm-check.sh'
         sh -n '$ROOT/scripts/gpu-brokerd-crash-vm-check.sh'
         sh -n '$ROOT/scripts/gpu-brokerd-federation-vm-check.sh'
+        sh -n '$ROOT/scripts/gpu-brokerd-persona-cache-vm-check.sh'
+        sh -n '$ROOT/scripts/native-gpu-fuzz-host-check.sh'
     "
 
 gate_end

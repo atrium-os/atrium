@@ -5083,12 +5083,22 @@ impl atrium_gpu_native_executor::Backend for Pm4HostBackend {
 fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
     let seed = std::env::var("ATRIUM_FUZZ_SEED")
         .ok()
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        })
         .unwrap_or(0x57A7_EF01_F022_C0DE);
     let sessions_per_backend = std::env::var("ATRIUM_FUZZ_ITERS")
         .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(200);
+    eprintln!(
+        "stateful_wire_fuzz: ATRIUM_FUZZ_SEED={seed:#018x} ATRIUM_FUZZ_ITERS={sessions_per_backend}"
+    );
 
     let aot_1036 = build_test_aot(ShaderTarget::Gfx1036);
     let aot_12 = build_test_aot(ShaderTarget::Gfx12);
@@ -5232,7 +5242,8 @@ fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
         assert!(backend.emitted_pm4_dwords >= 16);
     }
 
-    // Stateful multi-message fuzzing against BOTH CpuBackend and Pm4HostBackend.
+    // Stateful multi-message fuzzing against BOTH CpuBackend and Pm4HostBackend
+    // across both Gfx1036 (RDNA2) and Gfx12 (RDNA4).
     let mut rng = SplitMix64(seed);
     let vb_bytes = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.5);
     let ib_bytes = pack_quad_indices();
@@ -5247,17 +5258,36 @@ fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
         77,
     );
     let sh_pipe_1036 = shadow_pipeline_desc(ShaderTarget::Gfx1036, false, 78);
+    let sc_pipe_12 = scene_pipeline_desc(
+        ShaderTarget::Gfx12,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        79,
+    );
+    let sh_pipe_12 = shadow_pipeline_desc(ShaderTarget::Gfx12, false, 80);
 
-    let ctx = SessionContext {
-        aot: Some(&aot_1036),
-        cache: &cache,
-        log_cache_stats: false,
-        attestation_key: None,
-        attestation_key_gen: 0,
-        require_attestation: false,
-    };
+    let mut total_fuzz_pm4_subpasses = 0u64;
+    let mut total_fuzz_pm4_dwords = 0u64;
 
     for iter in 0..sessions_per_backend {
+        let (target, aot, sc_pipe, sh_pipe) = if (iter & 2) == 0 {
+            (ShaderTarget::Gfx1036, &aot_1036, &sc_pipe_1036, &sh_pipe_1036)
+        } else {
+            (ShaderTarget::Gfx12, &aot_12, &sc_pipe_12, &sh_pipe_12)
+        };
+        let ctx = SessionContext {
+            aot: Some(aot),
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+
         let mut stream = Vec::new();
         write_request(
             &mut stream,
@@ -5281,11 +5311,117 @@ fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
         let mut live_scene_pipes = Vec::new();
         let mut live_shadow_pipes = Vec::new();
 
+        // Even sessions bootstrap a valid scene setup first so stateful fuzzing reaches
+        // live PM4 RenderPass emission before injecting adversarial mutations; odd sessions
+        // start completely unbootstrapped to fuzz arbitrary out-of-order streams from byte 0.
+        let bootstrapped = (iter & 1) == 0;
+        if bootstrapped {
+            write_request(&mut stream, &Request::CreateShadowTarget { id: 1, side: 16 }).unwrap();
+            live_shadows.push(1);
+            next_sh = 2;
+            write_request(
+                &mut stream,
+                &Request::CreateBuffer {
+                    id: 1,
+                    usage: BufferUse::Vertex,
+                    total_bytes: vb_bytes.len() as u64,
+                    data: vb_bytes.clone(),
+                },
+            )
+            .unwrap();
+            live_vbs.push(1);
+            write_request(
+                &mut stream,
+                &Request::CreateBuffer {
+                    id: 2,
+                    usage: BufferUse::Index,
+                    total_bytes: ib_bytes.len() as u64,
+                    data: ib_bytes.clone(),
+                },
+            )
+            .unwrap();
+            live_ibs.push(2);
+            next_buf = 3;
+            write_request(
+                &mut stream,
+                &Request::CreateTexture {
+                    id: 1,
+                    plain: true,
+                    levels: vec![(2, 2), (1, 1)],
+                    data: vec![0xaa; 20],
+                },
+            )
+            .unwrap();
+            live_texs.push(1);
+            next_tex = 2;
+            write_request(
+                &mut stream,
+                &Request::LoadCompiledPipeline {
+                    id: 1,
+                    desc: Box::new(sh_pipe.clone()),
+                },
+            )
+            .unwrap();
+            live_shadow_pipes.push(1);
+            write_request(
+                &mut stream,
+                &Request::LoadCompiledPipeline {
+                    id: 2,
+                    desc: Box::new(sc_pipe.clone()),
+                },
+            )
+            .unwrap();
+            live_scene_pipes.push(2);
+            next_pipe = 3;
+            // Mark shadow target 1 drawn via a valid shadow pass so subsequent scene
+            // RenderPasses pass SessionValidator and exercise live PM4 emission.
+            write_request(
+                &mut stream,
+                &Request::RenderPass {
+                    pass: Box::new(PassDesc {
+                        pipeline: 1,
+                        shadow: 1,
+                        clear: [0.0, 0.0, 0.0, 1.0],
+                        frame_constants: vec![],
+                        draws: vec![DrawDesc {
+                            vertices: 1,
+                            indices: 2,
+                            index_count: 6,
+                            constants: vec![0u8; 64],
+                            texture: None,
+                            pipeline: None,
+                            rows: None,
+                            joints: None,
+                            own: None,
+                        }],
+                        show: None,
+                        lights: None,
+                        far_shadows: [None, None],
+                        depth_prepass: vec![],
+                    }),
+                },
+            )
+            .unwrap();
+        }
+
         let msg_count = 4 + (rng.next_u64() % 14) as usize;
-        let fault_step = (rng.next_u64() as usize) % msg_count;
+        let fault_step = if bootstrapped {
+            // Let at least 2 valid/stateful steps (often RenderPass / SetRenderScale / SetVisbuf)
+            // run on Pm4HostBackend before injecting the fault.
+            2 + (rng.next_u64() as usize) % (msg_count.saturating_sub(2).max(1))
+        } else {
+            (rng.next_u64() as usize) % msg_count
+        };
 
         for step in 0..msg_count {
-            let mut frame = match rng.next_u64() % 12 {
+            let choice = if bootstrapped && step == 0 {
+                // Force an early RenderPass on bootstrapped sessions so stateful PM4 emission
+                // is actively exercised under randomized preceding/following state transitions.
+                10
+            } else {
+                rng.next_u64() % 12
+            };
+            let mut frame = match choice {
                 0 => {
                     let id = next_buf;
                     next_buf += 1;
@@ -5339,7 +5475,7 @@ fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
                     live_shadow_pipes.push(id);
                     Request::LoadCompiledPipeline {
                         id,
-                        desc: Box::new(sh_pipe_1036.clone()),
+                        desc: Box::new(sh_pipe.clone()),
                     }
                     .encode_frame()
                     .unwrap()
@@ -5350,14 +5486,14 @@ fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
                     live_scene_pipes.push(id);
                     Request::LoadCompiledPipeline {
                         id,
-                        desc: Box::new(sc_pipe_1036.clone()),
+                        desc: Box::new(sc_pipe.clone()),
                     }
                     .encode_frame()
                     .unwrap()
                 }
                 6 => Request::SetRenderScale {
-                    render_width: ((rng.next_u64() % 20) as u32),
-                    render_height: ((rng.next_u64() % 20) as u32),
+                    render_width: 4 + ((rng.next_u64() % 13) as u32),
+                    render_height: 4 + ((rng.next_u64() % 13) as u32),
                 }
                 .encode_frame()
                 .unwrap(),
@@ -5461,15 +5597,26 @@ fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
         {
             let mut r = Cursor::new(&stream);
             let mut w = Vec::new();
-            let mut cpu = CpuBackend::new(ShaderTarget::Gfx1036);
+            let mut cpu = CpuBackend::new(target);
             let _ = serve_rw(&mut r, &mut w, None, &mut cpu, &ctx);
         }
         {
             let mut r = Cursor::new(&stream);
             let mut w = Vec::new();
-            let mut pm4 = Pm4HostBackend::new(ShaderTarget::Gfx1036);
+            let mut pm4 = Pm4HostBackend::new(target);
             let _ = serve_rw(&mut r, &mut w, None, &mut pm4, &ctx);
+            total_fuzz_pm4_subpasses += pm4.emitted_pm4_subpasses;
+            total_fuzz_pm4_dwords += pm4.emitted_pm4_dwords;
         }
+    }
+    eprintln!(
+        "stateful_wire_fuzz: completed sessions_per_backend={sessions_per_backend} fuzz_pm4_subpasses={total_fuzz_pm4_subpasses} fuzz_pm4_dwords={total_fuzz_pm4_dwords}"
+    );
+    if sessions_per_backend >= 2 {
+        assert!(
+            total_fuzz_pm4_subpasses > 0 && total_fuzz_pm4_dwords > 0,
+            "stateful fuzz must exercise live PM4 subpass emission (got subpasses={total_fuzz_pm4_subpasses}, dwords={total_fuzz_pm4_dwords})"
+        );
     }
 }
 

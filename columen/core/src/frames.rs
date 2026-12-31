@@ -24,7 +24,7 @@
 
 use crate::handle::{GrantFor, Header, MapRecord, SlotAt};
 use crate::kernel::{has, Kernel, SlotName, Stop, PAGE_BITS};
-use crate::mem::{Fault, Mem};
+use crate::mem::{Fault, Mem, Order, Phys};
 use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, Error, ObjectType, Rights, MAX_FRAME_BITS, MAX_TABLE_LEVELS};
@@ -145,7 +145,7 @@ impl<M: Mem> Kernel<M> {
         // translate).
         let size = 1u64.checked_shl(u32::from(bits)).ok_or(corrupt)?;
         let format = pte::Format::of(dma);
-        if !format.starts_entry(vaddr, MAX_TABLE_LEVELS)
+        if !format.starts_entry::<M::Arch>(vaddr, MAX_TABLE_LEVELS)
             || vaddr & size.wrapping_sub(1) != 0
             || !format.may_hold(vaddr, size)
         {
@@ -300,6 +300,17 @@ impl<M: Mem> Kernel<M> {
         }
         fs.set_mapping(&mut self.mem, Some(record))?;
         table.set_entries(&mut self.mem, entries)?;
+        let at = table.entry_place(&self.mem, index)?;
+        if exec {
+            // Each time, not once: a frame that is not sealed may
+            // have been written again since it was run last.
+            let from = Phys::new(body).ok_or(corrupt)?;
+            self.mem.order(Order::Code {
+                at: from,
+                bytes: size,
+            });
+        }
+        self.mem.order(Order::BeforeEntries);
         for k in 0..pages {
             let i = index.checked_add(k).ok_or(corrupt)?;
             let page = k
@@ -309,10 +320,11 @@ impl<M: Mem> Kernel<M> {
             table.set_entry(
                 &mut self.mem,
                 i,
-                format.leaf_entry(page, level, write, exec, device),
+                format.leaf_entry::<M::Arch>(page, level, write, exec, device),
                 0,
             )?;
         }
+        self.mem.order(Order::Stored { at, count: pages });
         Ok(())
     }
 
@@ -434,7 +446,7 @@ impl<M: Mem> Kernel<M> {
         let (_, pages) = shape(bits).ok_or(corrupt)?;
         // Before anything changes: whoever may still hold the
         // translation is told, and the frame stays until they answer.
-        self.note_mapping(&cap, &r, bits)?;
+        let live = self.note_mapping(&cap, &r, bits)?;
         node.set_mapping(&mut self.mem, None)?;
         if let Some(through) = node.peer(&self.mem, self.keys)? {
             through.set_peer(&mut self.mem, None)?;
@@ -456,6 +468,12 @@ impl<M: Mem> Kernel<M> {
                 }
                 t.set_entry(&mut self.mem, i, 0, 0)?;
             }
+            let at = t.entry_place(&self.mem, r.index)?;
+            self.mem.order(Order::Cleared {
+                at,
+                count: pages,
+                range: live.map(|vaddr| (vaddr, bits)),
+            });
         }
         // Nothing is counted on a frame of device memory, which is
         // mapped for data into an address space and in no other way.
@@ -587,9 +605,14 @@ impl<M: Mem> Kernel<M> {
         let first = page.word(0).ok_or(corrupt)?;
         let odd = self.mem.load(first)? | 1;
         self.mem.store(first, odd)?;
+        // No word of the new before the version that says "wait", and
+        // no version that says "whole" before the words. The reader's
+        // side of it is in `columen_abi::rate`.
+        self.mem.order(Order::InTurn);
         for (n, word) in (from..room).zip(words) {
             self.mem.store(page.word(n).ok_or(corrupt)?, *word)?;
         }
+        self.mem.order(Order::InTurn);
         self.mem.store(first, odd.wrapping_add(1))?;
         Ok(())
     }

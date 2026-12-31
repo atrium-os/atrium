@@ -17,20 +17,20 @@ use columen_core::{
     BOOT_UNTYPED_INDEX, HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
-use columen_hal::amdvi;
-use columen_hal::apic;
 use columen_hal::devices;
-use columen_hal::extended::{self, Extended};
-use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
-use columen_hal::ioapic;
-use columen_hal::legacy;
 use columen_hal::memory::{self, Block, Free, PAGE};
-use columen_hal::paging;
-use columen_hal::ports::Kept;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
-use columen_hal::syscall;
 use columen_hal::time;
+use columen_hal::x86_64::amdvi;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::extended;
+use columen_hal::x86_64::features::{self, control};
+use columen_hal::x86_64::ioapic;
+use columen_hal::x86_64::legacy;
+use columen_hal::x86_64::paging;
+use columen_hal::x86_64::ports::Kept;
+use columen_hal::x86_64::syscall;
 use columen_hal::x86_64::HANDLER_VECTORS;
 use core::cell::RefCell;
 use core::fmt::Write;
@@ -44,9 +44,10 @@ pub mod others;
 pub mod own;
 pub mod trap;
 pub mod window;
+pub mod x86_64;
 
 /// What the kernel needs of the machine it runs on, beyond memory.
-pub trait Platform: Extended {
+pub trait Platform {
     /// Physical memory by word.
     type Words: Words + Clone;
     /// The registers of devices, through the kernel's device region.
@@ -63,23 +64,11 @@ pub trait Platform: Extended {
     fn without_iommu(&self) -> bool {
         false
     }
-    /// Set the two old interrupt controllers up and mask every line
-    /// of both (`columen_hal::legacy::quiet`): what the mask of each
-    /// reads afterwards.
-    fn old_controllers(&mut self) -> [u8; 2];
     /// Whether this processor takes interrupts now. It must not
     /// while the kernel boots: what a device's interrupt may do is
     /// not judged until every IOMMU has answered (review finding
     /// C-H5-26).
     fn interrupts_on(&self) -> bool;
-    /// For a test image alone: the vector to which pins 16 to 23 of
-    /// the first I/O interrupt controller are unmasked once the
-    /// IOMMUs are on and have answered, so that a device's pin
-    /// interrupt is seen to be refused. The kernel proper uses no
-    /// pin and says `None`.
-    fn opened_pins(&self) -> Option<u8> {
-        None
-    }
     /// Physical memory, below the bound the loader mapped.
     fn words(&self) -> Self::Words;
     /// How many bytes of physical memory can be reached.
@@ -88,8 +77,6 @@ pub trait Platform: Extended {
     /// the window ([`paging::WINDOW`]). The boot asks only for words
     /// of pages it has mapped there.
     fn through_window(&self, at: u64) -> u64;
-    /// What the processor says of itself.
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4];
     /// A random number from the processor's generator (`RDRAND`), if
     /// one is ready. Called only when the processor says it has it.
     fn random(&mut self) -> Option<u64>;
@@ -108,68 +95,10 @@ pub trait Platform: Extended {
     fn reload_root(&mut self);
     /// Where the entry code of an interrupt table's vector is.
     fn entry(&self, vector: u8) -> u64;
-    /// Tell the processor of its tables: the segment table at
-    /// `segments`, with the task state segment it names, and the
-    /// interrupt table at `interrupts`. From here on a fault is an
-    /// entry and not a reset.
-    fn load_tables(&mut self, segments: u64, interrupts: u64);
-    /// Where the entry code of `SYSCALL` is, from 64-bit code and
-    /// from 32-bit code.
-    fn calls(&self) -> syscall::Entries;
-    /// The features this build runs without. Empty for the kernel
-    /// proper; a smoke build for an emulator names what the emulator
-    /// lacks, and the boot says so on every run.
-    fn waived(&self) -> &'static [features::Feature] {
-        &[]
-    }
-    /// From now on this core reads its time counter by `RDTSCP`
-    /// and not between two `LFENCE`s: on it `LFENCE` does not
-    /// order ([`Fence::Other`]). Every core finds that out for
-    /// itself.
-    fn order_otherwise(&mut self) {}
-    /// What a model-specific register holds, or `None` where the
-    /// processor refuses the read (it has none, or a hypervisor
-    /// does not let it be read): a fault the kernel goes on from
-    /// ([`trap::Places::registers`]). Asked only once the kernel's
-    /// interrupt table is loaded.
-    /// A platform that cannot go on from the fault says `None`
-    /// to everything, which is the default.
-    fn msr_if_there(&self, number: u32) -> Option<u64> {
-        let _ = number;
-        None
-    }
-    /// Write one of the registers the kernel may write and be
-    /// refused, or `false` where the processor refuses the write.
-    ///
-    /// The register is one of a closed list (review finding C-K-3):
-    ///
-    /// ```
-    /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
-    ///     p.set_msr_if_taken(columen_hal::features::Refusable::FenceSetting, 0)
-    /// }
-    /// ```
-    ///
-    /// and no number stands in for one, the entry of `SYSCALL` here:
-    ///
-    /// ```compile_fail,E0308
-    /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
-    ///     p.set_msr_if_taken(0xc000_0082_u32, 0)
-    /// }
-    /// ```
-    fn set_msr_if_taken(&mut self, which: features::Refusable, value: u64) -> bool {
-        let _ = (which, value);
-        false
-    }
     /// Whether the boot sets one page aside for the image's own
     /// tests. Never in the kernel proper.
     fn spare(&self) -> bool {
         false
-    }
-    /// The power management timer's count, read at `port`, or none
-    /// where the platform reads no ports.
-    fn power_timer(&mut self, port: u16) -> Option<u32> {
-        let _ = port;
-        None
     }
     /// The processor's time counter, for measuring its rate. Apart
     /// from [`Platform::time`], which is read at fixed places for
@@ -185,10 +114,6 @@ pub trait Platform: Extended {
     fn state(&self) -> (u64, u64) {
         (0, 0)
     }
-    /// Empty this processor's caches, writing back what they hold.
-    /// Asked only around a change of how memory is cached, on a
-    /// processor that is being started.
-    fn flush_caches(&mut self) {}
 }
 
 /// How many looks at the power management timer one wait of the
@@ -290,7 +215,7 @@ pub fn fence(
     // The register is there from family 10h on, and a hypervisor
     // may refuse it on any: the read and the write are ones the
     // kernel goes on from when the processor refuses them
-    // ([`Platform::msr_if_there`]).
+    // ([`x86_64::Platform::msr_if_there`]).
     let Some(held) = read() else {
         return Fence::Other;
     };
@@ -305,8 +230,8 @@ pub fn fence(
 }
 
 /// [`fence`] on a platform, which is told where the counter must be
-/// read another way ([`Platform::order_otherwise`]).
-pub fn fenced<P: Platform>(p: &mut P) -> Fence {
+/// read another way ([`x86_64::Platform::order_otherwise`]).
+pub fn fenced<P: x86_64::Platform>(p: &mut P) -> Fence {
     let cell = core::cell::RefCell::new(&mut *p);
     let how = fence(
         |leaf, subleaf| cell.borrow().cpuid(leaf, subleaf),
@@ -350,7 +275,7 @@ pub enum Timing {
 /// secrets cannot turn it on for itself, and could not be told apart
 /// from one that need not. Every processor does this for itself; the
 /// kernel goes on where it is refused and says so.
-pub fn secret_timing<P: Platform>(p: &mut P) -> Timing {
+pub fn secret_timing<P: x86_64::Platform>(p: &mut P) -> Timing {
     let [highest, ..] = p.cpuid(0, 0);
     let [.., seventh] = if highest >= 7 { p.cpuid(7, 0) } else { [0; 4] };
     if seventh & 1 << 29 == 0
@@ -386,7 +311,7 @@ pub fn tell_processors<W: Words>(
     cpuid: impl Fn(u32, u32) -> [u32; 4],
     can: u64,
 ) -> Result<columen_abi::processors::Processors, columen_core::Stop> {
-    let told = columen_hal::common::told(cpuid, can, booted.facts.extended.mask);
+    let told = columen_hal::x86_64::common::told(cpuid, can, booted.facts.extended.mask);
     if booted.kernel.published()?.is_some() {
         let from = u64::try_from(columen_abi::processors::AT).unwrap_or(0);
         booted.kernel.publish_from(from, &told.words())?;
@@ -400,7 +325,7 @@ pub fn tell_processors<W: Words>(
 ///
 /// # Errors
 /// What the controller did not take.
-pub fn timer_on<P: Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused> {
+pub fn timer_on<P: x86_64::Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused> {
     if once {
         return apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, false);
     }
@@ -415,7 +340,7 @@ pub fn timer_on<P: Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused>
 /// One reading of a timer that counts down, between two readings of
 /// the time counter: the counter before, the counter after, and the
 /// timer's count.
-fn once_look<P: Platform>(p: &mut P) -> (u64, u64, u32) {
+fn once_look<P: x86_64::Platform>(p: &mut P) -> (u64, u64, u32) {
     let before = p.time();
     let count = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
     (before, p.time(), count)
@@ -425,7 +350,7 @@ fn once_look<P: Platform>(p: &mut P) -> (u64, u64, u32) {
 /// counter, the first of [`ONCE_TRIES`] at most: one that a
 /// hypervisor, or an emulator's own work, came into the middle of
 /// says little of when the timer had that count.
-fn once_tight<P: Platform>(p: &mut P, tight: u64) -> Option<(u64, u64, u32)> {
+fn once_tight<P: x86_64::Platform>(p: &mut P, tight: u64) -> Option<(u64, u64, u32)> {
     (0..ONCE_TRIES)
         .map(|_| once_look(p))
         .find(|(before, after, _)| after.wrapping_sub(*before) <= tight)
@@ -448,7 +373,7 @@ fn once_tight<P: Platform>(p: &mut P, tight: u64) -> Option<(u64, u64, u32)> {
 /// out for it (review finding C-F-4). The whole is never longer than
 /// one part in [`ONCE_MOST`] of a second. `None` for a timer that
 /// ran down or did not count, or where no reading was short.
-fn once_measure<P: Platform>(p: &mut P, hz: u64) -> Option<u64> {
+fn once_measure<P: x86_64::Platform>(p: &mut P, hz: u64) -> Option<u64> {
     p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
     let shortest = (0..ONCE_TRIES)
         .map(|_| once_look(p))
@@ -495,7 +420,7 @@ fn once_agree(a: u64, b: u64) -> bool {
 ///
 /// # Errors
 /// What the controller did not take.
-pub fn once_measured<P: Platform>(
+pub fn once_measured<P: x86_64::Platform>(
     p: &mut P,
     hz: u64,
 ) -> Result<Option<core::num::NonZeroU64>, apic::Refused> {
@@ -527,7 +452,7 @@ pub fn once_measured<P: Platform>(
 ///
 /// # Errors
 /// What the controller did not take.
-pub fn once_alike<P: Platform>(
+pub fn once_alike<P: x86_64::Platform>(
     p: &mut P,
     hz: u64,
     rate: core::num::NonZeroU64,
@@ -795,7 +720,7 @@ pub struct Facts {
     /// they are saved.
     pub extended: extended::State,
     /// What the processor that boots can do of what programs are
-    /// told ([`columen_hal::common`]).
+    /// told ([`columen_hal::x86_64::common`]).
     pub can: u64,
     /// Whether the processor can be told to forget what its branch
     /// predictor learned. `false` only where a smoke build waived it.
@@ -935,7 +860,7 @@ pub const LEAST_AHEAD_WRITES: u64 = 8;
 /// counts of the time counter: from the middle one of a few writes
 /// that leave the timer off, since a hypervisor may take the processor
 /// in one, and the first is met cold.
-fn least_ahead<P: Platform>(p: &mut P, once: bool, hz: u64) -> u64 {
+fn least_ahead<P: x86_64::Platform>(p: &mut P, once: bool, hz: u64) -> u64 {
     let register = if once {
         apic::msr::INITIAL
     } else {
@@ -975,7 +900,7 @@ fn step_takes<P: Platform>(
 ///
 /// # Errors
 /// [`Stopped`], after a line that says why.
-pub fn boot<P: Platform>(
+pub fn boot<P: x86_64::Platform>(
     p: &mut P,
     log: &mut impl Write,
     at: u64,
@@ -1240,7 +1165,7 @@ pub fn boot<P: Platform>(
     let measured = match (said, power) {
         (None, Some(timer)) => {
             struct Two<'a, P>(&'a mut P, u16);
-            impl<P: Platform> time::Clocks for Two<'_, P> {
+            impl<P: x86_64::Platform> time::Clocks for Two<'_, P> {
                 fn timer(&mut self) -> u32 {
                     self.0.power_timer(self.1).unwrap_or(0)
                 }
@@ -2265,7 +2190,7 @@ pub fn boot<P: Platform>(
         page: made.segments,
         own: made.pages,
         extended: state,
-        can: columen_hal::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
+        can: columen_hal::x86_64::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
         barrier,
         once,
         least,

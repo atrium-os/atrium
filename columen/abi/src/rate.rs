@@ -117,6 +117,10 @@ impl Rate {
     /// What the page says, by whatever loads its word `n`: nothing
     /// if the kernel was writing it at each of [`MOST_READS`]
     /// readings, or if its words are none a kernel writes.
+    ///
+    /// Each load must keep every later one after it (`Acquire`): on a
+    /// processor that reads ahead, the second reading of the version
+    /// could else be older than the words before it.
     pub fn read(mut load: impl FnMut(usize) -> u64) -> Option<Rate> {
         for _ in 0..MOST_READS {
             let version = load(at::VERSION);

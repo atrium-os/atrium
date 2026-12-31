@@ -14,7 +14,7 @@
 //! reset to be started). One that differs in anything else, or still
 //! differs, is left out.
 
-use crate::features::control::{Registers, PAT};
+use crate::x86_64::features::control::{Registers, PAT};
 
 /// The registers, by number.
 pub mod msr {

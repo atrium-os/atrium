@@ -123,6 +123,15 @@ cp "$WORK/out.log" "$WORK/all.log"
 run "the model's cores test, alone and one test at a time" \
     cargo test --manifest-path "$MANIFEST" -p columen-model --test cores -- --test-threads=1
 cat "$WORK/out.log" >>"$WORK/all.log"
+# The kernel proper over arm64's translation tables, in the worlds that
+# map, unmap and take tables out. (All of the crate runs that way with
+# the same feature; it takes ten minutes.)
+arm_tables() {
+    cargo test --manifest-path "$MANIFEST" -p columen-lockstep --features aarch64 --test lockstep -- \
+        page_tables executable a_table_goes three_cores_remove free::programs || return 1
+    grep -q '^test result: ok. [1-9][0-9]* passed' "$WORK/out.log"
+}
+run "the kernel over arm64's tables" arm_tables
 
 # A green run can hide tests that never ran. Every function marked #[test]
 # in the sources must show up by name as passed.
@@ -131,7 +140,7 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 1425 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 1448 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"

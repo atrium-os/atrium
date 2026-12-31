@@ -23,7 +23,7 @@ export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-/tmp/atrium-build-fuzz}"
 export CARGO_UNSTABLE_BUILD_STD=""
 export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 
-gate_begin tcb-fuzz-smoke 14
+gate_begin tcb-fuzz-smoke 16
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -77,5 +77,6 @@ run_target aqueduct envelope
 run_target aqueduct cas_upload
 run_target atrium-ksig envelope
 run_target atrium-liveupd boot_manifest
+run_target atrium-gpu-native-proto wire_stateful
 
 gate_end

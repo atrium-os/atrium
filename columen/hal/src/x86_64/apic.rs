@@ -4,7 +4,7 @@
 //! Q-7). What is written where and in which order; the registers and
 //! the waiting are the caller's.
 
-use crate::features::control::Registers;
+use crate::x86_64::features::control::Registers;
 
 /// The registers, by number.
 pub mod msr {
@@ -33,7 +33,7 @@ pub mod msr {
     /// interrupts, in the mode [`super::timer`] puts it in; nought
     /// for never. Not one of the controller's own registers: the
     /// processor has it where it says so
-    /// ([`crate::features::Feature::TscDeadline`]).
+    /// ([`crate::x86_64::features::Feature::TscDeadline`]).
     pub const DEADLINE: u32 = 0x6e0;
     /// The count the timer counts down from, in the mode
     /// [`super::timer_once`] puts it in: writing it starts the
@@ -154,7 +154,7 @@ const BY_DEADLINE: u64 = 0b10 << 17;
 /// Set the controller's timer to interrupt at `vector` when the time
 /// stamp counter reaches a count that is written later, and to no
 /// count yet. After [`on`], on a processor that has the mode
-/// ([`crate::features::Feature::TscDeadline`]).
+/// ([`crate::x86_64::features::Feature::TscDeadline`]).
 ///
 /// # Errors
 /// [`Refused::Local`] where the register does not hold what was
