@@ -764,6 +764,18 @@ impl<D: Disk> Volume for Tessera<'_, D> {
     ) -> Result<bool, Wrong> {
         self.collects(held)
     }
+
+    fn frees<'a>(
+        &mut self,
+        since: Option<u64>,
+        held: impl Iterator<Item = Held<'a, Node, Draft>>,
+    ) -> Result<Option<u64>, Wrong> {
+        self.collects_for(since, held)
+    }
+
+    fn room(&self) -> u64 {
+        self.desk.as_ref().map_or(0, |desk| desk.room())
+    }
 }
 
 impl<D: Disk> Tessera<'_, D> {

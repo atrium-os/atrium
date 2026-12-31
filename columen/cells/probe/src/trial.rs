@@ -373,12 +373,16 @@ mod program {
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
                 quiet(&k, witness, (nobody, reply));
                 let (mut rounds, mut lost, mut wrong) = (0u64, 0u64, 0);
+                let mut least = u64::MAX;
                 loop {
                     let mut more = false;
                     if wrong == 0 {
                         match tidies(&k, to(TO_FILES)?) {
-                            Ok(true) => more = true,
-                            Ok(false) => rounds = rounds.saturating_add(1),
+                            Ok(tended) => {
+                                least = least.min(tended.room.unwrap_or(u64::MAX));
+                                more = tended.more;
+                                rounds = rounds.saturating_add(u64::from(!more));
+                            }
                             Err(0) => lost = lost.saturating_add(1),
                             Err(is) => wrong = is,
                         }
@@ -386,7 +390,7 @@ mod program {
                     if more {
                         continue;
                     }
-                    tell([rounds, lost, wrong, 0])?;
+                    tell([rounds, lost, wrong, least])?;
                     let pause = witness.patience.checked_div(50)?;
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
                 }

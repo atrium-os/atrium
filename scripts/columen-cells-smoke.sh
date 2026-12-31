@@ -346,6 +346,10 @@ fi
 # epochs, and the last; and every other as it was made.
 check "on the disk is what was written, and nothing else" "written 100-102,201-203,2047; neither none; 0 bytes more" \
     "$(python3 "$ROOT/scripts/columen-cells-disk.py" look "$RUN/test.log.disk")"
+# The third line of these is of who tidies up, and its last number the least
+# room that was ever seen free: near nought the writers were close to waiting.
+least=$(sed -n 's/^COLUMEN-TEST root files \(.*\)$/\1/p' "$RUN/test.log" | sed -n '3s/.* //p')
+echo "the least room on the volume was $((0x${least:-0} / 1024)) KiB"
 check "the volume of files is good, with every change that was answered and no other" whole "$(kept "$RUN/test.log")"
 check "what the short path takes for granted was so at every call" 1 \
     "$(grep -a -c "^columen: TEST short path: no: the kernel's own 0\$" "$LOG" || true)"

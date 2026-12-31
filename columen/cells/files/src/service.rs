@@ -84,6 +84,9 @@ pub struct Client<N, D> {
     /// in it.
     since: u64,
     spent: u32,
+    /// It was told that there are no free blocks, and what
+    /// [`Volume::frees`] gave for it.
+    full: Option<u64>,
 }
 
 impl<N: Copy, D: Copy> Client<N, D> {
@@ -100,6 +103,7 @@ impl<N: Copy, D: Copy> Client<N, D> {
         writes: None,
         since: 0,
         spent: 0,
+        full: None,
     };
 
     /// How often it may read from the disk in this second.
@@ -232,7 +236,7 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
             Err(No::Wrong(Wrong::NotThat)) => NOT_THAT,
             Err(No::Wrong(Wrong::Failed)) => FAILED,
             Err(No::Wrong(Wrong::TooMuch)) => TOO_MUCH,
-            Err(No::Wrong(Wrong::NoRoom)) => NO_ROOM,
+            Err(No::Wrong(Wrong::NoRoom | Wrong::NoBlocks)) => NO_ROOM,
             Err(No::Wrong(Wrong::Later)) => LATER,
             Err(No::Wrong(Wrong::Fixed)) => READ_ONLY,
             Err(No::Wrong(Wrong::There)) => THERE,
@@ -288,6 +292,7 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
                 open.what = None;
             }
             client.writes = None;
+            client.full = None;
             pen = client.pen.take();
         }
         Ok((index, pen))
@@ -334,7 +339,52 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
             client,
             volume,
         };
-        one.does(shares, request, room)
+        let done = one.does(shares, request, room);
+        match done {
+            Err(No::Wrong(Wrong::NoBlocks)) => Err(self.frees(volume, row, now)),
+            Ok(_) | Err(No::Wrong(Wrong::NoRoom)) => {
+                if let Some(client) = self.clients.get_mut(row) {
+                    client.full = None;
+                }
+                done
+            }
+            _ => done,
+        }
+    }
+
+    /// This client's call found no free blocks. It pays for one step of
+    /// freeing some, and asks again, until all is free that nobody needed
+    /// when it was first told so. The answer: what it is told.
+    fn frees<V: Volume<Node = N, Draft = D>>(
+        &mut self,
+        volume: &mut V,
+        row: usize,
+        now: u64,
+    ) -> No {
+        let second = self.second;
+        let Some(client) = self.clients.get_mut(row) else {
+            return No::Full;
+        };
+        if client.left(now, second) < READS_A_STEP {
+            return Wrong::TooMuch.into();
+        }
+        let since = client.full;
+        volume.begins(Allowed {
+            reads: READS_A_STEP,
+            until: now.saturating_add(second / 2),
+        });
+        let next = volume.frees(since, self.clients.iter().flat_map(Client::held));
+        if let Some(client) = self.clients.get_mut(row) {
+            client.spent = client.spent.saturating_add(volume.reads());
+            if let Ok(next) = next {
+                client.full = next;
+            }
+        }
+        No::Wrong(match next {
+            Ok(Some(_)) => Wrong::Later,
+            Ok(None) => Wrong::NoBlocks,
+            Err(wrong) => wrong,
+        })
     }
 
     /// One step of freeing what nobody has.
@@ -366,10 +416,10 @@ impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
         if let Some(client) = self.clients.get_mut(row) {
             client.spent = client.spent.saturating_add(volume.reads());
         }
-        if let Some(word) = room.get_mut(1) {
-            *word = more?.into();
+        if let Some([word, free]) = room.get_mut(1..3) {
+            (*word, *free) = (more?.into(), volume.room());
         }
-        Ok(2)
+        Ok(3)
     }
 }
 

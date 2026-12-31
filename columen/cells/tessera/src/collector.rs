@@ -91,7 +91,18 @@ pub(crate) struct Collector {
     life: u64,
     /// The step at hand has come further.
     moved: bool,
+    /// The number of the round that was begun last, and of the last one
+    /// that came to its end.
+    begun: u64,
+    swept: u64,
 }
+
+/// For whoever waits for a round: it has ended, and what it freed can be
+/// used.
+const ENDED: u64 = u64::MAX;
+/// How many rounds may begin and be broken off, for whatever others do,
+/// before who waits for one is told that there is no room.
+const BROKEN_OFF: u64 = 4;
 
 impl Collector {
     pub(crate) const NONE: Collector = Collector {
@@ -113,6 +124,8 @@ impl Collector {
         single: false,
         life: 0,
         moved: false,
+        begun: 0,
+        swept: 0,
     };
 
     /// There is no round any more.
@@ -258,6 +271,47 @@ impl<D: Disk> Tessera<'_, D> {
         }
     }
 
+    /// Go on for one step for somebody who found no room. `since` is what
+    /// this gave them last. The answer: nothing if a whole round has ended
+    /// that began after they first asked, and they have asked again since.
+    ///
+    /// # Errors
+    /// [`Wrong`].
+    pub(crate) fn collects_for<'a>(
+        &mut self,
+        since: Option<u64>,
+        held: impl Iterator<Item = Held<'a, Node, Draft>>,
+    ) -> Result<Option<u64>, Wrong> {
+        if since == Some(ENDED) {
+            return Ok(None);
+        }
+        // A round that is under way may have passed what is not needed
+        // any more by now.
+        let since = match since {
+            Some(since) => since,
+            None => self.collector()?.begun,
+        };
+        match self.collects(held) {
+            Ok(_) => {}
+            Err(wrong @ (Wrong::Failed | Wrong::Unsure(_) | Wrong::TooMuch | Wrong::Later)) => {
+                return Err(wrong)
+            }
+            // Nothing is ever freed on this volume, or there is no room
+            // even for that.
+            Err(_) => return Ok(None),
+        }
+        let is = self.collector()?;
+        if is.swept <= since {
+            let is_over = is.begun > since.saturating_add(BROKEN_OFF);
+            return Ok((!is_over).then_some(since));
+        }
+        // What a commit gives up can be used after the next.
+        if self.desk.as_ref().is_some_and(|desk| desk.gave_up()) {
+            self.commits(true, |_| Ok(()))?;
+        }
+        Ok(Some(ENDED))
+    }
+
     fn goes_on<'a>(
         &mut self,
         held: impl Iterator<Item = Held<'a, Node, Draft>>,
@@ -354,6 +408,7 @@ impl<D: Disk> Tessera<'_, D> {
         is.deep = 0;
         is.least = desk.nodes.free() / 2;
         is.stage = Stage::Held(0);
+        is.begun = is.begun.saturating_add(1);
         desk.nodes.keeps();
         Ok(())
     }
@@ -619,7 +674,9 @@ impl<D: Disk> Tessera<'_, D> {
     fn frees(&mut self, last: Option<[u8; 16]>, from: u32) -> Result<bool, Wrong> {
         let Some(first) = self.next_dead(last, u32::MAX)? else {
             self.stops_collecting();
-            self.collector()?.whole = false;
+            let is = self.collector()?;
+            is.whole = false;
+            is.swept = is.begun;
             return Ok(false);
         };
         let is = self.collector()?;

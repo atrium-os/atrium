@@ -493,6 +493,10 @@ struct Tree {
     wrong: Option<Wrong>,
     /// What somebody had at the last step of tidying up: files and drafts.
     held: (Vec<usize>, Vec<u64>),
+    /// What whoever found no room gets, the next one last, and what they
+    /// came with.
+    frees: Vec<Result<Option<u64>, Wrong>>,
+    since: Vec<Option<u64>>,
 }
 
 /// Of something in the tree, or of nothing.
@@ -525,6 +529,8 @@ impl Tree {
             drafts: 0,
             wrong: None,
             held: (vec![], vec![]),
+            frees: vec![],
+            since: vec![],
         };
         // /own is what the first place names, and /secret is beside it.
         let own = tree.add(0, "own", thing(Kind::Directory));
@@ -772,6 +778,22 @@ impl Volume for Tree {
         }
         self.fails()?;
         Ok(self.held.0.len() > 1)
+    }
+
+    fn frees<'a>(
+        &mut self,
+        since: Option<u64>,
+        held: impl Iterator<Item = crate::Held<'a, usize, Draft>>,
+    ) -> Result<Option<u64>, Wrong> {
+        self.since.push(since);
+        let gives = self.frees.pop().unwrap();
+        self.reads += 4 * self.cost;
+        let _ = self.tends(held);
+        gives
+    }
+
+    fn room(&self) -> u64 {
+        77
     }
 
     fn begins(&mut self, allowed: Allowed) {

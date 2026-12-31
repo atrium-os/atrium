@@ -1,7 +1,7 @@
 //! The client over a store that says what the test wants.
 
 use crate::calls::{DONE, FAILED, LATER};
-use crate::client::{Files, No, HERE};
+use crate::client::{Files, No, Tended, HERE};
 use columen_abi::{MessageInfo, SlotAddr};
 use columen_rt::buffer::{Buffer, WORDS};
 use columen_rt::cap::{Cap, Kernel};
@@ -43,13 +43,14 @@ fn later_is_no_fault() {
     });
     let answers = |all: &[(u16, u64)]| {
         assert!(says.answers.borrow().is_empty());
-        let all = all.iter().map(|(label, n)| (*label, [1, *n, 0, 0, 0, 0]));
+        let all = all.iter().map(|(label, n)| (*label, [1, *n, 50, 0, 0, 0]));
         says.answers.borrow_mut().extend(all);
     };
     answers(&[(LATER, 0), (DONE, 1), (DONE, 0), (FAILED, 0)]);
-    assert_eq!(files.tend(&k, 1), Ok(true));
-    assert_eq!(files.tend(&k, 1), Ok(true));
-    assert_eq!(files.tend(&k, 1), Ok(false));
+    let tended = |more, room| Ok(Tended { more, room });
+    assert_eq!(files.tend(&k, 1), tended(true, None));
+    assert_eq!(files.tend(&k, 1), tended(true, Some(50)));
+    assert_eq!(files.tend(&k, 1), tended(false, Some(50)));
     assert_eq!(files.tend(&k, 1), Err(No::Failed));
     answers(&[(LATER, 0), (LATER, 0), (DONE, 7)]);
     assert!(files.draft(&k, None, || 1).is_ok());

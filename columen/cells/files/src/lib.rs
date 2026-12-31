@@ -24,8 +24,12 @@ pub enum Wrong {
     Failed,
     /// It took more than it may.
     TooMuch,
-    /// There is no room on the disk for that.
+    /// There is no room for that, and freeing what nobody needs gives none:
+    /// a file, or this file system, can't have as much.
     NoRoom,
+    /// The disk has no free blocks for that, as far as is known. The same
+    /// can be asked again after [`Volume::frees`].
+    NoBlocks,
     /// Nothing on this volume can be changed here, and why.
     ReadOnly(Damage),
     /// This one thing can't be changed here, by what it is.
@@ -310,6 +314,32 @@ pub trait Volume {
         Self::Draft: 'a,
     {
         Err(ONLY_READ)
+    }
+
+    /// Go on for one step as [`Volume::tends`] does, for somebody who was
+    /// told [`Wrong::NoBlocks`]: `since` is what this gave them the last
+    /// time, if they are asking for the same thing again. The answer is
+    /// something as long as it may help to ask once more. It is nothing
+    /// when all has been freed that nobody needed when they first asked.
+    ///
+    /// # Errors
+    /// [`Wrong`].
+    fn frees<'a>(
+        &mut self,
+        _since: Option<u64>,
+        _held: impl Iterator<Item = Held<'a, Self::Node, Self::Draft>>,
+    ) -> Result<Option<u64>, Wrong>
+    where
+        Self::Node: 'a,
+        Self::Draft: 'a,
+    {
+        Ok(None)
+    }
+
+    /// How many bytes can be written now, as far as is known, without
+    /// anything being freed before.
+    fn room(&self) -> u64 {
+        0
     }
 }
 
