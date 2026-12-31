@@ -32,6 +32,14 @@ OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-obj
 [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
 "$OBJCOPY" -O binary "$ELF" "$WORK/columen.img"
 
+# No vector or floating-point register in the kernel (A64-11): the image
+# is read whole, and a line planted in what was read must be refused.
+python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" || { echo "  FAIL the kernel names a vector register"; exit 1; }
+if python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" --planted >/dev/null; then
+    echo "  FAIL the vector check passed a planted one"
+    exit 1
+fi
+
 failed=0
 run() {
     name=$1
@@ -41,7 +49,7 @@ run() {
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
     for line in "entered at $name" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "the program's alone in the lower" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
         "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done

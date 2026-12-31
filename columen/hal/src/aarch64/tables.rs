@@ -432,6 +432,29 @@ use super::fdt::{self, Ranges};
 /// [`fdt::Wrong::TooMany`] where more ranges would come of it than are
 /// kept.
 pub fn direct(memory: &Ranges, reserved: &Ranges) -> Result<Ranges, fdt::Wrong> {
+    less(memory, reserved.iter())
+}
+
+/// What memory goes to the root task, as untyped: the direct map's
+/// ranges less the image (its code, the stack, the tables' frames, the
+/// boot's pages: `image.code` to `image.end`) and the device tree's
+/// bytes, each page they touch (review of c91093604, Low).
+///
+/// # Errors
+/// As [`direct`]'s.
+pub fn handed(direct: &Ranges, image: &Image, tree: (u64, u64)) -> Result<Ranges, fdt::Wrong> {
+    let image = (
+        image.physical(image.code),
+        image.end.wrapping_sub(image.code),
+    );
+    less(direct, [image, tree].into_iter())
+}
+
+/// `memory`'s whole pages less every page a range of `cuts` touches.
+fn less(
+    memory: &Ranges,
+    cuts: impl Iterator<Item = (u64, u64)> + Clone,
+) -> Result<Ranges, fdt::Wrong> {
     let mut out = Ranges::none();
     for (base, bytes) in memory.iter() {
         let from = base.saturating_add(PAGE - 1) & !(PAGE - 1);
@@ -440,8 +463,8 @@ pub fn direct(memory: &Ranges, reserved: &Ranges) -> Result<Ranges, fdt::Wrong> 
         // range after the last cut is kept too.
         let mut at = from;
         while at < to {
-            let next = reserved
-                .iter()
+            let next = cuts
+                .clone()
                 .map(|(r, n)| {
                     (
                         r & !(PAGE - 1),
@@ -817,6 +840,26 @@ mod tests {
             ]
         );
         assert_eq!(d.iter().count(), 3);
+    }
+
+    #[test]
+    fn the_image_and_the_tree_are_never_handed_out() {
+        let mut memory = Ranges::none();
+        memory.push(0x4000_0000, 0x4000_0000).unwrap();
+        let i = image();
+        let tree = (0x7fe0_0010, 0x10_0000);
+        let free = handed(&memory, &i, tree).unwrap();
+        let (from, to) = (i.physical(i.code), i.physical(i.end));
+        for (base, bytes) in free.iter() {
+            let end = base + bytes;
+            assert!(end <= from || base >= to, "{base:#x} holds the image");
+            assert!(
+                end <= 0x7fe0_0000 || base >= 0x7ff0_1000,
+                "{base:#x} holds the tree"
+            );
+        }
+        let total: u64 = free.iter().map(|(_, n)| n).sum();
+        assert_eq!(total, 0x4000_0000 - (to - from) - 0x10_1000);
     }
 
     #[test]

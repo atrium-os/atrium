@@ -221,6 +221,29 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         ),
     };
 
+    // The window was made on the firmware's word: the 2 MiB blocks it
+    // shows as normal memory must be memory the tree itself names, or
+    // they could lie over devices (review of c91093604, Low).
+    let block = 0x20_0000u64;
+    let shown = (
+        tree & !(block - 1),
+        tree.saturating_add(tree_bytes).saturating_add(block - 1) & !(block - 1),
+    );
+    let in_memory = read
+        .memory
+        .iter()
+        .any(|(base, length)| shown.0 >= base && shown.1 <= base.saturating_add(length));
+    if !in_memory {
+        stop(
+            &mut core,
+            Conduit::Hvc,
+            format_args!(
+                "the device tree's window {:#x} to {:#x} is not all memory the tree names",
+                shown.0, shown.1
+            ),
+        );
+    }
+
     // A kernel that entered at EL2 owns it: its PSCI goes by SMC; the
     // step left nothing there that answers. Entered at EL1, the tree's
     // `/psci` says, `HVC` where it does not (review of ee86b8b4c).
@@ -317,6 +340,39 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         );
     }
     let image = tables::image(delta);
+    // What the root task will be given: never the image (its stack,
+    // frames and boot pages among it) or the tree, checked again here.
+    let handed = match rules::handed(&ram, &image, (tree, tree_bytes)) {
+        Ok(handed) => handed,
+        Err(wrong) => stop(
+            &mut core,
+            conduit,
+            format_args!("the memory to hand out: {wrong:?}"),
+        ),
+    };
+    let kept = [
+        (image.physical(image.code), image.physical(image.end)),
+        (tree, tree.saturating_add(tree_bytes)),
+    ];
+    let overlaps = handed.iter().any(|(base, length)| {
+        let end = base.saturating_add(length);
+        kept.iter().any(|&(from, to)| base < to && from < end)
+    });
+    if overlaps {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("memory to hand out holds the image or the tree"),
+        );
+    }
+    say!(
+        "columen: {} MiB to hand out, the image and the tree kept out",
+        handed
+            .iter()
+            .map(|(_, n)| n)
+            .fold(0u64, u64::saturating_add)
+            >> 20
+    );
     let (start, end) = tables::frames();
     let (start, end) = (image.physical(start), image.physical(end));
     // SAFETY: the linker set this memory aside for the tables alone,

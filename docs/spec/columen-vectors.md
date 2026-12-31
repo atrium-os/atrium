@@ -206,3 +206,18 @@ On that machine under KVM the kernel's smoke passed 289 of 289 three times at 7b
 
 Read at 2c257a2a1: nothing High in it as written. What came of it is in the text: C-VX-1 (who writes a saved form), the common part in place of leaving a processor out, what the save relies on, the list that nobody can add to, the look by function, and §9.
 The kernel's thread chose the rate page where the review had each cell ask its own processor as well: that answers for one core, and here the kernel has asked them all.
+
+## arm64
+
+The same rule holds on arm64: the kernel names no vector, floating-point,
+SVE or SME register, nor `FPCR` or `FPSR`. `CPACR_EL1.FPEN = 01` traps them at
+EL1 (`columen_hal::aarch64::control::CPACR`), so one would fault where it runs;
+the save and load of a thread's registers will open `FPEN` around themselves
+alone. The kernel is built for `aarch64-unknown-none-softfloat`: the
+hard-float target lets the compiler use NEON for copies, which the first
+upper-half boot found (2026-12-31). `scripts/columen-vectors-aarch64.py`
+reads the image's whole disassembly and refuses any instruction that names
+such a register; `scripts/columen-smoke-aarch64.sh` runs it on every image it
+boots, with a planted line it must refuse. It is a list of what is refused,
+not of what is allowed as the x86-64 check is; the allow-list comes with the
+thread switch, which is the first code that may use them.

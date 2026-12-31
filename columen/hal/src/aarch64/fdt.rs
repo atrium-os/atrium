@@ -46,7 +46,7 @@ impl Ranges {
     }
 
     /// The ranges.
-    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
         self.ranges.iter().take(self.count).copied()
     }
 }
