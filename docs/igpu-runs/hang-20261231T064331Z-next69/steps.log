@@ -1,0 +1,47 @@
+06:44:31.765 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+06:44:31.785 guest 0: quick: start
+06:44:58.621 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:44:59.381 guest 0: reboot into the atrium kernel
+06:45:27.683 guest 0: the run
+REPORT queues by the KIQ, run 1: 29 maps, slowest 8144 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 1289 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 4858 us; 29 unmaps, slowest 31 us
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+06:47:47.126 guest 0: quick: rc 0
+06:47:47.140 guest 0: its results are on disk (41 files)
+06:47:54.308 down; iGPU driver: vfio-pci
+06:47:54.322 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:47:54.335 host healthy after guest 0
+06:47:54.340 guest 1: park: start
+06:48:21.457 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:48:21.838 guest 1: reboot into the atrium kernel
+06:48:48.659 guest 1: the run
+REPORT arm fp run 1: RESULT: flushpark: setup 0; window kept 1 (before the reset 1), given back 1; VMIDs kept 0x2 (before the reset 1), given back 1; then a copy 0, a job 0; gpu_resets +2, good +1 and +2, gpu_dead 0; then 0 flushes by the KIQ, 0 pings
+REPORT arm fp run 2: RESULT: flushpark: setup 0; window kept 1 (before the reset 1), given back 1; VMIDs kept 0x2 (before the reset 1), given back 1; then a copy 0, a job 0; gpu_resets +2, good +1 and +2, gpu_dead 0; then 0 flushes by the KIQ, 0 pings
+REPORT arm fp run 3: RESULT: flushpark: setup 0; window kept 1 (before the reset 1), given back 1; VMIDs kept 0x2 (before the reset 1), given back 1; then a copy 0, a job 0; gpu_resets +2, good +1 and +2, gpu_dead 0; then 0 flushes by the KIQ, 0 pings
+VGQ park: PASS, 3 of 3 checks ran, 0 failed
+06:48:59.680 guest 1: park: rc 0
+06:48:59.692 guest 1: its results are on disk (21 files)
+06:49:06.856 down; iGPU driver: vfio-pci
+06:49:06.871 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:49:06.883 host healthy after guest 1
+06:49:06.888 guest 2: full: start
+06:49:33.480 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+06:49:34.191 guest 2: reboot into the atrium kernel
+06:50:00.446 guest 2: the run
+REPORT copies, try 1: counts: RESULT: copyspare: setup 0, child 0; 41 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 2: counts: RESULT: copyspare: setup 0, child 0; 41 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 3: counts: RESULT: copyspare: setup 0, child 0; 42 and 43 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +3, B's mint 0
+REPORT compute stops, this module, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+VGQ full (next44): PASS, 55 of 55 checks ran, 0 failed
+07:16:20.655 guest 2: full: rc 0
+07:16:20.668 guest 2: its results are on disk (1215 files)
+07:16:27.838 down; iGPU driver: vfio-pci
+07:16:27.852 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+07:16:27.865 host healthy after guest 2
+07:16:27.869 finished and the host did not freeze; every part passed
