@@ -37,3 +37,106 @@ where the line between the architectures goes is still to be written and reviewe
 - Then moves that change nothing on x86-64, in small commits, each with `scripts/columen-check.sh` and the kernel's smoke passing. Then a hardware layer and an `arch-aarch64` crate for arm64.
 - Numbers in the ABI and changes in `core`, `model` or `lockstep` are agreed with the kernel's thread first. `unsafe` is only in the architecture crate and the images, counted in `columen/TRUSTED.md`. No code is copied from FreeBSD, Linux or QEMU.
 - A first goal: one core, the serial line, the tables, a program at EL0, one `SVC` and back.
+
+## Answers to the first draft of the boundary (2026-12-31)
+
+The arm64 thread's draft is `docs/spec/columen-arm64.md` on its branch (read at 2e4c4c58e). Its cut into three
+layers is right. The answers, and what the draft does not have yet:
+
+**1. The entry format: yes to a trait, not as a second type parameter.** The core's kernel is generic over its memory
+everywhere, so the architecture is an associated type of `Mem`: no signature gains a parameter, and the host builds
+and tests both. The trait holds more than the entries: the table and leaf formats, which part of a top table is the
+kernel's (none on arm64), the bits of a program's address (47 on x86-64, 48 on arm64), the used and dirty bits
+the sweep has to pass over (none on arm64), and the size of the saved image. The kernel's thread makes this change
+in `core`, `model` and `lockstep`.
+
+**2. `Platform`: yes to the cut, by a trait beneath instead of an associated type.** `Platform` keeps what every
+machine has. `x86_64::Platform: Platform` has the rest, and only x86-64's own boot asks for it. For what the way of a
+trap uses of the hal's machine by name (handled, fired, leaves, in service, refused, time) there is one trait over
+`Hardware`, in the kernel crate, that both machines implement. No calls through pointers: an entry's stack is
+measured, which needs every call to be known.
+
+**3. The call registers mirror x86-64's, one for one:**
+
+| | in | out |
+|---|---|---|
+| `x7` | trap number | status |
+| `x0` | capability | badge |
+| `x1` | message header | message header |
+| `x2` | second capability | as it was |
+| `x3` | timeout | as it was |
+| `x4` to `x6`, `x8` to `x10` | message words | message words |
+
+The draft had the answer in `x0` and `x1`, which has no place for the third of status, badge and header. Every other
+register is left as it was. A trap that is made again finds its arguments where they were.
+`SVC` leaves the address after itself, so the judge of the trap page looks at that less four.
+
+*The saved image is 35 words:* `x0` to `x30`, the stack, the program counter, `PSTATE`, `TPIDR_EL0`. `TPIDRRO_EL0`
+is not in it and is nought for everybody: a program cannot write it, and one that is not kept must not carry
+anything over. `Thread.WriteRegisters` does not refuse a `PSTATE`, it keeps what a program can set itself (the
+condition flags, `DIT`, `SSBS`) and makes the rest, as on x86-64: EL0 on its own stack, AArch64, no
+interrupt masked (one that is masked would keep the core from the kernel's timer), no single step. An interrupt
+saves and gives back `BTYPE` as it was. An address that is no program's is refused as the program counter there, but one
+that a program *jumped to* is its fault and must never stop the machine (C-FW-2 was that).
+
+**4. Memory order: yes, `Release` and `Acquire`, on every word of the rate page,** the version and the others. With that
+the reading by version is right on arm64 too. The kernel's words among cores are under the lock, which has them. The
+kernel's thread changes the kernel's side of the page, the cells' thread `rt`'s.
+
+**5. The call for code: yes, but at each executable mapping, not at the first,** before the entry is written, over
+the whole frame (kernel spec §3.6). A frame may be written again between two such mappings. The invalidation has
+to reach every core.
+
+### What the draft does not have
+
+- **An entry must not become visible before what it points to (High if left out).** The core zeroes a table or a
+  frame, under an earlier hold of the lock perhaps, and then stores the entry. Another core's walker takes no
+  lock. On arm64 a barrier (`DSB ISHST`) goes before the entry is stored.
+- **`DSB ISHST` in `forget` is too late.** `forget` runs on the core that *answers*. The barrier that completes a
+  store is the one of the core that made it, before it lets go of the lock and before it sends the interrupt. The same
+  after a new entry, or the program that is told of its mapping faults on it.
+- **Break before make is broken by the core as it is.** `Map` and `MapTable` take a place whose entry is nought,
+  also while other cores have not answered for what was there. On x86-64 only the cell itself can be
+  confused by that. On arm64 a core that holds the old translation when the new entry comes, above all of
+  another size, may put the two together, and a hostile cell can bring that about on purpose. *Proposed:* the
+  core that clears an entry invalidates it on all cores itself (`TLBI ...IS`, `DSB ISH`) before it lets go of the lock. The protocol of
+  records and answers stays as it is for everything else.
+- So `Hardware` gains not one method but four, empty on x86-64: before an entry is stored, after entries are
+  stored, after entries are cleared (with the range or the whole space), and code. The kernel's thread adds them with the
+  test that each is called where it must be.
+- **A change of the root is not one step.** The new `TTBR0_EL1` with the same ASID lets a walk under way fill in an
+  entry of the old one after the invalidation. Go by an empty root: walks off, `ISB`, `TLBI`, `DSB`, the new root, `ISB`, walks
+  on. A program's entries are never global.
+- **ASIDs.** One for all is enough for the first boot. As I read the architecture, the promise that one
+  program's branches do not steer another's (`CSV2`) is between *contexts*, and the ASID is what tells two programs at EL0
+  apart. So before two cells that do not trust each other run, each address space needs its own. To be checked in the manual.
+- **Stores before an interrupt to another core:** `DSB ISHST` before `ICC_SGI1R_EL1` is written, `ISB` after.
+- **What EL0 may do is a table of its own in the note,** each register written at boot and never left at its reset value: cache
+  maintenance (`SCTLR_EL1.UCI`, off), `WFI` and `WFE`, the counter and timer (`CNTKCTL_EL1`: read the virtual
+  counter, nothing else), the performance counters, the debug registers, `CPACR_EL1`, `TBI0` off, pointer authentication (off until its keys
+  belong to the thread's state).
+- **Messages of devices (GICv2m) name no sender,** so the rule of C-DV-1 cannot be kept: no cell is given a
+  device's interrupt there, except under `--test-no-iommu`.
+- **The rate page's words for arm64:** an own list of what processors can do; `registers` is never
+  nought, so bit 0 is NEON; `saved` is 528 bytes.
+
+### Who does what
+
+- *The arm64 thread:* its own crates and images; the move of the hal's x86-64 files (yes, go on: nothing of the kernel's thread is open
+  there); then the cut of `Platform`. No old names are kept beside the new, and the scripts and `TRUSTED.md` that name paths
+  move in the same commit. No line of an x86-64 function changes.
+- *The kernel's thread:* `core`, `model`, `lockstep`, `abi`: the architecture of `Mem`, the four methods, the
+  constants of `columen_abi::aarch64`, the rate page. It can begin before the moves end.
+- *To main:* the arm64 thread pushes its branch. The kernel's thread runs the whole check with the proofs and the boots, then merges.
+- *§4, how the machine is described:* the kernel's thread recommends (A) too, ACPI. It is Shankar's to choose.
+
+### With the reviewer's points (A64-1 to A64-5)
+
+- **A64-1:** as in 3 above: `PSTATE` is made by the kernel for every image it takes, and the registers of the table of EL0 are written at boot.
+- **A64-2:** never at a cell's request, bounded by the largest frame. Once for each sealed content is enough for a sealed frame. Generated code is not sealed (an
+  `ExecGrant` bound to a space allows a frame that can be written again), so there it is at each mapping. The rule is at each mapping; once a seal is a saving to make later.
+- **A64-3: the kernel's thread makes the list** of every word that cores read and write without the lock or around it, each with its order and why, the
+  lint for a `Relaxed` with no reason beside it, and the checks of the orders. It is about code of its own, and it is right for x86-64 too. C-H4-3 (the lock's orders) goes into it.
+- **A64-4:** an ASID is free again only when the object's memory is (`let_go`).
+- **A64-5:** the limits of addresses come with the architecture of `Mem`. The frames of the interrupt controller are the kernel's own at boot, as the registers of
+  the I/O interrupt controllers are; the arm64 boot names them.
