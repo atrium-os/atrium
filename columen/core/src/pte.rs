@@ -335,6 +335,29 @@ impl Architecture for Aarch64 {
 mod tests {
     use super::*;
 
+    /// An entry that is not of one address space alone would outlive
+    /// the forgetting of that space and be found from another
+    /// (review finding A64-4).
+    #[test]
+    fn every_entry_of_a_program_on_arm64_is_of_one_space_and_never_the_kernels_to_run() {
+        for flags in 0u8..8 {
+            let [write, exec, uncached] = [1, 2, 4].map(|bit| flags & bit != 0);
+            for level in 2..=4 {
+                let entry = Aarch64::leaf_entry(0x4000_0000, level, write, exec, uncached);
+                assert_eq!(entry & (1 << 11), 1 << 11, "of every space");
+                assert_eq!(entry & (1 << 10), 1 << 10, "faults at its first use");
+                assert_eq!(entry & (1 << 53), 1 << 53, "the kernel may run it");
+                assert_eq!(entry & (1 << 6), 1 << 6, "not the program's");
+                assert_eq!(entry & (1 << 7) == 0, write);
+                assert_eq!(entry & (1 << 54) == 0, exec);
+                assert_eq!(entry & (1 << 2) != 0, uncached);
+                assert_eq!(entry & 3, if level == 4 { 3 } else { 1 });
+            }
+        }
+        let table = Aarch64::table_entry(Phys::new(0x7000).unwrap());
+        assert_eq!(table, 0x7003 | 1 << 59);
+    }
+
     #[test]
     fn an_address_splits_into_four_indexes_and_only_user_addresses_start_an_entry() {
         let v = (5u64 << 39) | (6 << 30) | (7 << 21) | (8 << 12);

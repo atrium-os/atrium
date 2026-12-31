@@ -112,7 +112,11 @@ to reach every core.
 - **ASIDs.** One for all is enough for the first boot. As I read the architecture, the promise that one
   program's branches do not steer another's (`CSV2`) is between *contexts*, and the ASID is what tells two programs at EL0
   apart. So before two cells that do not trust each other run, each address space needs its own. To be checked in the manual.
+  Freeing the ASID at `let_go` is enough (the reviewer, 2026-12-31) on three conditions. Every entry of a program is of one space (`nG`): held by a test in `core/src/pte.rs`. What forgets a
+  removed table uses the forms that drop the walk's own cache too: `TLBI ASIDE1` or `VAE1`, never `VALE1`. And the size is read, not assumed: `ASIDBits` of `ID_AA64MMFR0_EL1`, with `TCR_EL1.AS`
+  to match; where there are more spaces than numbers, a number is given again only after `let_go` and a flush of it on every core, without generations.
 - **Stores before an interrupt to another core:** `DSB ISHST` before `ICC_SGI1R_EL1` is written, `ISB` after.
+- **Before `CPU_ON`:** what the started core reads with its caches off is cleaned to memory ([columen-orders.md](columen-orders.md)).
 - **What EL0 may do is a table of its own in the note,** each register written at boot and never left at its reset value: cache
   maintenance (`SCTLR_EL1.UCI`, off), `WFI` and `WFE`, the counter and timer (`CNTKCTL_EL1`: read the virtual
   counter, nothing else), the performance counters, the debug registers, `CPACR_EL1`, `TBI0` off, pointer authentication (off until its keys

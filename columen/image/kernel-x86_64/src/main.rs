@@ -17,16 +17,16 @@ use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
 use columen_core::{Fault, Header};
+use columen_hal::lock::{Lost, Patience};
+#[cfg(feature = "test")]
+use columen_hal::uart::Ports;
+use columen_hal::uart::{Log, Serial, COM1};
 use columen_hal::x86_64::alike::Likeness;
 use columen_hal::x86_64::apic;
 use columen_hal::x86_64::descriptors::{flag, vector, Early, Frame};
 use columen_hal::x86_64::features::control::Registers;
-use columen_hal::lock::{Lost, Patience};
 use columen_hal::x86_64::registers;
 use columen_hal::x86_64::stopping::{Step, Stopping};
-#[cfg(feature = "test")]
-use columen_hal::uart::Ports;
-use columen_hal::uart::{Log, Serial, COM1};
 use columen_hal::x86_64::{Cpu, Depart, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
@@ -159,7 +159,11 @@ impl Platform for Machine {
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         self.core.msr_if_there(number)
     }
-    fn set_msr_if_taken(&mut self, which: columen_hal::x86_64::features::Refusable, value: u64) -> bool {
+    fn set_msr_if_taken(
+        &mut self,
+        which: columen_hal::x86_64::features::Refusable,
+        value: u64,
+    ) -> bool {
         self.core.set_msr_if_taken(which, value)
     }
     #[cfg(feature = "smoke")]
@@ -251,6 +255,10 @@ struct Shared {
     /// The most interrupts of one core's timer that a host took back.
     #[cfg(feature = "test")]
     taken_back: u64,
+    /// The first interrupt of a timer that came much too early: what
+    /// its core had done with the timer (review finding C-T-20).
+    #[cfg(feature = "test")]
+    hasty: Option<Hasty>,
     /// The most accesses to ports the kernel keeps that programs asked
     /// for on one core.
     #[cfg(feature = "test")]
@@ -721,8 +729,9 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
     if let Some(own_id) = own_id {
         stopping().runs(local.number, own_id);
     }
-    let hosted =
-        columen_hal::x86_64::features::hypervisor(|leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf));
+    let hosted = columen_hal::x86_64::features::hypervisor(|leaf, subleaf| {
+        local.hw.cpu().cpuid(leaf, subleaf)
+    });
     let code = start::code();
     let mut memory = local.hw.cpu().memory();
     let kernel_root = local.hw.cpu().root();
@@ -745,7 +754,8 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
             .and_then(|pages| pages.checked_mul(columen_hal::x86_64::paging::PAGE))
             .and_then(|bytes| facts.locals.checked_add(bytes))
             .filter(|_| facts.locals != 0);
-        let after = own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::x86_64::paging::PAGE));
+        let after =
+            own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::x86_64::paging::PAGE));
         let (Some(own), Some(after)) = (own, after) else {
             continue;
         };
@@ -786,7 +796,8 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
         };
         let wake: &'static Wake = wake;
         let argument = u64::try_from(core::ptr::from_ref(wake).addr()).unwrap_or(0);
-        let stack = columen_hal::x86_64::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
+        let stack =
+            columen_hal::x86_64::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
         let Some(stack) = stack else { continue };
         let begin = columen_hal::x86_64::start::Start {
             page,
@@ -916,7 +927,8 @@ const _: () = assert!(columen_hal::x86_64::features::REFUSABLE_TEST == cfg!(feat
 
 fn watch(hw: &mut Hw) -> Watch {
     let [_, has, ..] = hw.cpu().cpuid(7, 0);
-    let hosted = columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let hosted =
+        columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let forced = cfg!(any(
         feature = "smoke-forward",
         feature = "smoke-forward-adjust"
@@ -1790,7 +1802,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 "a write of the time counter is not watched for: the processor has no register for it",
         }
     );
-    let hosted = columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let hosted =
+        columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let patience = Patience::new(
         match booted.told.time_hz {
             0 => None,
@@ -1830,6 +1843,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 kinds: [[0; 5]; 8],
                 #[cfg(feature = "test")]
                 taken_back: 0,
+                #[cfg(feature = "test")]
+                hasty: None,
                 #[cfg(feature = "test")]
                 kept_asked: 0,
                 #[cfg(feature = "test")]
@@ -2434,6 +2449,10 @@ fn user(
     #[cfg(feature = "test")]
     let done_at = local.hw.cpu().time();
     #[cfg(feature = "test")]
+    if matches!(entry, Entry::Interrupt(columen_hal::x86_64::TIMER_VECTOR)) {
+        keep_hasty(local, &mut shared, came);
+    }
+    #[cfg(feature = "test")]
     let straight = !matches!(went, Ok(Went::Waiting(_)));
     #[cfg(feature = "test")]
     if of_device {
@@ -2764,6 +2783,78 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
     waiting(local, serial)
 }
 
+/// An interrupt of a timer that came long before its count.
+#[cfg(feature = "test")]
+#[derive(Clone, Copy)]
+struct Hasty {
+    core: u32,
+    /// When it was taken, by the processor's counter.
+    came: u64,
+    by: u64,
+    /// What the timer's register said then.
+    register: Option<u64>,
+    doings: columen_hal::x86_64::Doings,
+}
+
+/// Keep what this core did with its timer, if the interrupt it took
+/// at `came` is the first that came long before its count. A frame of
+/// its own: the record is large.
+#[cfg(feature = "test")]
+#[inline(never)]
+fn keep_hasty(local: &Local, shared: &mut Shared, came: u64) {
+    let much = local.facts.time.map_or(0, |(hz, _)| hz / 50_000);
+    let by = shared.booted.kernel.early_far(local.number).unwrap_or(0);
+    if by > much && shared.hasty.is_none() {
+        shared.hasty = Some(Hasty {
+            core: local.number,
+            came,
+            by,
+            register: local.hw.timer_register(),
+            doings: local.hw.doings(),
+        });
+    }
+}
+
+#[cfg(feature = "test")]
+impl Hasty {
+    /// One line for each thing the core did, the oldest first.
+    fn say(&self, serial: &mut Serial<Io>) {
+        serial.text("columen: TEST the first such came on core ");
+        serial.decimal(self.core.into());
+        serial.text(" at ");
+        serial.decimal(self.came);
+        serial.text(", early by ");
+        serial.decimal(self.by);
+        if let Some(register) = self.register {
+            serial.text(", the register held ");
+            serial.decimal(register);
+        }
+        serial.text("\n");
+        let room = self.doings.last.len();
+        let oldest =
+            usize::try_from(self.doings.count).map_or(0, |n| n.checked_rem(room).unwrap_or(0));
+        let (newer, older) = self
+            .doings
+            .last
+            .split_at_checked(oldest)
+            .unwrap_or_default();
+        for &(now, at) in older.iter().chain(newer).filter(|(now, _)| *now != 0) {
+            let handled = at == columen_hal::x86_64::Doings::HANDLED;
+            serial.text(if handled {
+                "columen: TEST  an interrupt was handled at "
+            } else {
+                "columen: TEST  the timer was set at "
+            });
+            serial.decimal(now);
+            if !handled {
+                serial.text(" for ");
+                serial.decimal(at);
+            }
+            serial.text("\n");
+        }
+    }
+}
+
 /// The first program has left the core for good.
 fn finish(local: &mut Local) -> ! {
     let mut serial = local.serial();
@@ -2838,6 +2929,8 @@ fn finish(local: &mut Local) -> ! {
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
+    #[cfg(feature = "test")]
+    let hasty = local.lock().ok().and_then(|shared| shared.hasty);
     #[cfg(feature = "test")]
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
@@ -3082,6 +3175,9 @@ fn finish(local: &mut Local) -> ! {
                 serial.text("columen: TEST FAILED a timer came early by ");
                 serial.decimal(far);
                 serial.text(" counts, more than a 1024th of its wait\n");
+                if let Some(hasty) = hasty {
+                    hasty.say(&mut serial);
+                }
             } else {
                 serial.text(
                     "columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second\n",
@@ -3408,7 +3504,10 @@ fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
     // No processor loads this: in the compacted form the word lacks
     // its mark, in the standard form it must be zero.
     let mut memory = core.memory();
-    memory.store(spare.wrapping_add(columen_hal::x86_64::extended::FORMAT_WORD), 1);
+    memory.store(
+        spare.wrapping_add(columen_hal::x86_64::extended::FORMAT_WORD),
+        1,
+    );
     let refused = !core.restore(spare, mask);
     let after = core.restore(facts.first_state, mask);
     first && again && refused && after
@@ -3570,9 +3669,9 @@ mod test {
     use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
     use columen_core::{Kernel, Mem, SlotName};
+    use columen_hal::uart::{Log, Serial};
     use columen_hal::x86_64::descriptors::flag;
     use columen_hal::x86_64::registers::Registers;
-    use columen_hal::uart::{Log, Serial};
     use columen_kernel::call::Why;
     use columen_kernel::given;
 
