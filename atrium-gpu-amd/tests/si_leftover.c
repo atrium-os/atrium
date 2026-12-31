@@ -983,6 +983,56 @@ dev_sysctl(const char *leaf)
 	return ((long)v);
 }
 
+/*
+ * SI_WAIT_OFF=1 (kenv gfxoff 1): off_wait waits until the driver has let GFX
+ * off, off_ran tells how often it was woken since then. With GFX up all along a
+ * pass says nothing about power saving: GATE gated fails if one wait timed out or
+ * no wake followed it, or if there was none to count.
+ */
+static int off_n, off_bad;
+static long off_w0 = -1;
+
+static void
+off_wait(void)
+{
+	int i;
+
+	off_w0 = -1;
+	if (getenv("SI_WAIT_OFF") == NULL)
+		return;
+	for (i = 0; i < 1000; i++) {
+		long w = dev_sysctl("gfxoff_wakes");
+
+		if (w >= 0 && dev_sysctl("gfxoff_allows") > w) {
+			usleep(100000);		/* time to go down */
+			off_w0 = w;
+			return;
+		}
+		usleep(10000);
+	}
+}
+
+static void
+off_ran(const char *what)
+{
+	long d = off_w0 < 0 ? -1 : dev_sysctl("gfxoff_wakes") - off_w0;
+
+	if (getenv("SI_WAIT_OFF") == NULL)
+		return;
+	off_n++;
+	off_bad += d < 1;
+	printf("RESULT: gated: %s: %ld wakes since GFX was off%s\n", what, d,
+	    d < 0 ? " (it never went off)" : "");
+}
+
+static void
+off_report(void)
+{
+	printf("RESULT: gated: %d of %d places had GFX off first\n",
+	    off_n - off_bad, off_n);
+	printf("GATE gated %s\n", off_n > 0 && off_bad == 0 ? "PASS" : "FAIL");
+}
+
 static int
 sysctl_u64(const char *leaf, uint64_t *v)
 {
@@ -1231,7 +1281,9 @@ hang_close(int fd, uint32_t family, const char *what)
 	    "gpu_resets %ld -> %ld", r == 0 ? "DONE" : strerror(r), r0,
 	    dev_sysctl("gpu_resets"));
 	cl_close(&c);
+	off_wait();
 	r = cl_open(&c, fd, family) != 0 ? errno : cl_pass(&c, 0, 0, 1);
+	off_ran("the next queue after the close");
 	check(r == 0, "hangclose: the next queue runs a job", "%s: %s", what,
 	    r == 0 ? "ok" : strerror(r));
 	cl_close(&c);
@@ -1770,6 +1822,8 @@ kill_siblings(void)
 		memset(&a, 0, sizeof(a));
 		a.vm = a.q = a.so = a.code = a.ib = a.dst = -1;
 		b = early = a;
+		if (i > 0)
+			off_wait();	/* the last case closed its queues */
 		r = (fd = mint_uid(60041 + i)) < 0 ? errno : 0;
 		if (r == 0 && cl_open(&a, fd, t[i].ga ?
 		    ATRIUM_GPU_QUEUE_FAMILY_GFX :
@@ -1810,6 +1864,8 @@ kill_siblings(void)
 			if (cl_new_so(&b) == 0)
 				after = cl_pass(&b, 1, 0x51b00002u, 1);
 		}
+		if (i > 0)
+			off_ran(t[i].tok);
 		if (b.q >= 0)
 			close(b.q);
 		if (b.so >= 0)
@@ -2115,7 +2171,9 @@ turn_wrong(const char *how, uint32_t uid)
 		jb = cl_wait(&b, 10000);
 		ms = ms_since(&t0);
 		ja = cl_wait(&a, 5000);
+		off_wait();
 		jn = cl_pass(&b, 1, 0x7a220004u, 1);
+		off_ran("the other's next job");
 	}
 	r1 = dev_sysctl("gpu_resets");
 	c1 = dev_sysctl("kill_charges") + dev_sysctl("reset_charges");
@@ -5682,12 +5740,15 @@ gfx_job(void)
 		if (w == 0 && cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
 			r = errno;
 		for (i = 0; i < n; i++) {
-			if (w != 1)
+			if (w != 1) {
 				usleep(1000000);
+				off_wait();
+			}
 			if (w == 1 && c.vm >= 0) {
 				close(c.q);
 				c.q = -1;
 				usleep(1000000);
+				off_wait();
 				memset(&qc, 0, sizeof(qc));
 				qc.struct_size = sizeof(qc);
 				qc.family_id = ATRIUM_GPU_QUEUE_FAMILY_GFX;
@@ -5703,6 +5764,7 @@ gfx_job(void)
 				    errno : 0;
 			if (r == 0)
 				r = cl_pass(&c, 1, 0x1ecc0000u, 1);
+			off_ran(how[w]);
 			if (w == 2)
 				cl_close(&c);
 			if (r != 0) {
@@ -6593,9 +6655,11 @@ gfx_turn_modes(const char *mode)
 {
 	K = &kinds[2];			/* gx_count goes by it: not an LDS kind */
 	mark_mask = ~0x1fu;		/* a 'q' word's low bits: the parameter */
-	if (strcmp(mode, "turndraw") == 0)
+	if (strcmp(mode, "turndraw") == 0) {
+		off_wait();
 		turn_draw();
-	else if (strcmp(mode, "turnstate") == 0)
+		off_ran("the draws");
+	} else if (strcmp(mode, "turnstate") == 0)
 		turn_state();
 	else if (strcmp(mode, "turnce") == 0)
 		turn_ce();
@@ -6677,6 +6741,8 @@ main(void)
 	size_t i;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (getenv("SI_WAIT_OFF") != NULL)
+		atexit(off_report);
 	wg_env = nwg = env_int("SI_LEFT_WG", 8);
 	ncus = env_int("SI_LEFT_SIMDS", 4);
 	if (getenv("SI_LEFT_ONLY") != NULL &&
