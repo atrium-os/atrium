@@ -47,6 +47,8 @@ pub struct Given<'a> {
 /// Why the boot stopped, after a line that says so.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stopped {
+    /// What was found cannot be (`rest::Found::check`).
+    Found(&'static str),
     /// The counter's rate is not set.
     NoRate,
     /// The free memory could not be counted.
@@ -67,6 +69,7 @@ pub enum Stopped {
 impl From<Refused> for Stopped {
     fn from(r: Refused) -> Stopped {
         match r {
+            Refused::Found(why) => Stopped::Found(why),
             Refused::NoMemory => Stopped::NoMemory,
             Refused::Lost(bytes) => Stopped::Lost(bytes),
             Refused::NoRandom => Stopped::NoRandom,

@@ -50,8 +50,8 @@ run() {
     "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G "$@" \
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
-    for line in "entered at $name" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "core 0x0 boots alone" "the kernel proper booted on arm64" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+    for line in "entered at ${name%-again}" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
+        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "seed folds to" "core 0x0 boots alone" "the kernel proper booted on arm64" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
         "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done
@@ -70,5 +70,15 @@ if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--el2'; then
     run EL2 --el2
 else
     echo "  skipped entered at EL2: this vaahana has no --el2"
+fi
+# Every start of the machine gives its tree a new rng-seed: two boots,
+# two folds of it.
+run EL1-again
+fold() { sed -n 's/.*seed folds to \(0x[0-9a-f]*\).*/\1/p' "$WORK/$1.log"; }
+if [ -n "$(fold EL1)" ] && [ "$(fold EL1)" != "$(fold EL1-again)" ]; then
+    echo "  ok two boots, two seeds ($(fold EL1), $(fold EL1-again))"
+else
+    echo "  FAIL two boots gave one seed: '$(fold EL1)' and '$(fold EL1-again)'"
+    failed=1
 fi
 exit $failed

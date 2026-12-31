@@ -65,6 +65,31 @@ pub struct Tree {
     pub smc: Option<bool>,
     /// `/chosen`'s `rng-seed`, its first [`SEED`] bytes, and how many.
     pub seed: ([u8; SEED], usize),
+    /// Where `rng-seed`'s value lies in the tree, from its start, and
+    /// its length: all of it is written over with zeros once read
+    /// ([`wipe`]), so that nothing after the boot finds the key's
+    /// bytes there. `(0, 0)` where there is none.
+    pub seed_at: (u64, u64),
+}
+
+/// The aligned words to write to clear `bytes` bytes at `offset` from
+/// a tree's start, itself 8-aligned: each word's offset and the mask
+/// of its bits to keep (`word & keep`), in order.
+pub fn wipe(offset: u64, bytes: u64) -> impl Iterator<Item = (u64, u64)> {
+    let end = offset.saturating_add(bytes);
+    let first = offset & !7;
+    let words = end.saturating_sub(first).div_ceil(8);
+    (0..words).map(move |n| {
+        let at = first.saturating_add(n.saturating_mul(8));
+        let mut keep = 0u64;
+        for byte in 0..8u64 {
+            let place = at.saturating_add(byte);
+            if place < offset || place >= end {
+                keep |= 0xff << byte.saturating_mul(8);
+            }
+        }
+        (at, keep)
+    })
 }
 
 /// The most bytes of `rng-seed` kept.
@@ -206,6 +231,7 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
     let (mut reserved_address, mut reserved_size) = (2, 1);
     let mut smc = None;
     let mut seed = ([0u8; SEED], 0);
+    let mut seed_at = (0, 0);
     let mut at = structure;
     loop {
         let token = word(blob, at)?;
@@ -269,6 +295,10 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
                         to.copy_from_slice(from);
                     }
                     seed.1 = kept;
+                    seed_at = (
+                        u64::try_from(from).map_err(|_| Wrong::Shape)?,
+                        u64::try_from(length).map_err(|_| Wrong::Shape)?,
+                    );
                 } else if depth == 2 && node == Node::Reserved && name == b"#address-cells" {
                     reserved_address = cells(value)?;
                 } else if depth == 2 && node == Node::Reserved && name == b"#size-cells" {
@@ -306,6 +336,7 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
         reserved,
         smc,
         seed,
+        seed_at,
     })
 }
 
@@ -464,6 +495,10 @@ mod tests {
         assert_eq!(t.smc, Some(true));
         assert_eq!(t.seed.1, 5);
         assert_eq!(t.seed.0[..5], [1, 2, 3, 4, 5]);
+        let (at, length) = t.seed_at;
+        assert_eq!(length, 5);
+        let at = usize::try_from(at).unwrap();
+        assert_eq!(blob[at..at + 5], [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -475,6 +510,21 @@ mod tests {
             2,
         );
         assert_eq!(read(&blob[..n]), Err(Wrong::Shape));
+    }
+
+    #[test]
+    fn a_wipe_clears_those_bytes_alone() {
+        let mut bytes = [0xffu8; 32];
+        for (at, keep) in wipe(5, 13) {
+            let at = usize::try_from(at).unwrap();
+            let word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) & keep;
+            bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        for (n, b) in bytes.iter().enumerate() {
+            assert_eq!(*b == 0, (5..18).contains(&n), "byte {n}");
+        }
+        assert!(wipe(8, 8).eq([(8, 0)]));
+        assert_eq!(wipe(0, 0).count(), 0);
     }
 
     #[test]

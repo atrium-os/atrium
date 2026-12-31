@@ -652,6 +652,12 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     walk(&mut core, conduit, ram);
     words(&mut core, conduit, ram, &image);
 
+    // The firmware's random bytes, kept in `read`, are written over in
+    // the tree before anything else runs (the kernel's thread's review
+    // of the cut): through the direct map, as the boot's own window on
+    // the tree is read-only.
+    wipe_seed(&mut core, conduit, ram, tree, &read);
+
     // The kernel proper, over the general half of the boot.
     let mapped = core.id(Id::Cntvct);
     kernel_boot(
@@ -686,6 +692,42 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         program.registers().state
     );
     core.to_el0(&program)
+}
+
+/// `rng-seed`'s value in the tree at physical `tree` written over with
+/// zeros, read back as zeros. A test image also says a fold of what
+/// was there, so that two boots are seen to be given two seeds.
+fn wipe_seed(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, tree: u64, read: &fdt::Tree) {
+    use columen_hal::ram::Words;
+    // SAFETY: the kernel's tables map every page of `ram`, the tree's
+    // among them (checked against `/memory` above), at `DIRECT` plus it
+    // as writable normal memory; nothing else reads the tree from here.
+    let mut direct = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let (offset, bytes) = read.seed_at;
+    for (at, keep) in fdt::wipe(offset, bytes) {
+        let place = tree.saturating_add(at);
+        let word = direct.load(place);
+        direct.store(place, word & keep);
+    }
+    let left = fdt::wipe(offset, bytes)
+        .any(|(at, keep)| direct.load(tree.saturating_add(at)) & !keep != 0);
+    if left || direct.refused() != 0 {
+        stop(
+            core,
+            conduit,
+            format_args!("the firmware's seed could not be wiped"),
+        );
+    }
+    if cfg!(feature = "test") {
+        let (seed, count) = &read.seed;
+        let fold = seed
+            .iter()
+            .take(*count)
+            .fold(0u16, |f, b| f.rotate_left(5) ^ u16::from(*b));
+        say!("columen: TEST IMAGE: the firmware's seed folds to {fold:#06x}, and is wiped");
+    } else {
+        say!("columen: the firmware's seed wiped from the tree");
+    }
 }
 
 /// The machine as the kernel's boot sees it: physical memory through

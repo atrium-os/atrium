@@ -111,6 +111,7 @@ fn tree(seed: usize) -> Tree {
         reserved: Ranges::none(),
         smc: Some(true),
         seed: (bytes, seed),
+        seed_at: (0x40, seed as u64),
     }
 }
 
