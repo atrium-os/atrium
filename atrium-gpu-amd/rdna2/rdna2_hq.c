@@ -48,6 +48,7 @@ CTASSERT(HQ_NPAGES == nitems(((struct rdna2_hq *)0)->page));
 #define WB_RPTR			0x000		/* rptr report, dwords */
 #define WB_WPTR			0x100		/* wptr poll, 64-bit */
 #define WB_FENCE		0x200		/* last fence seq */
+#define WB_FIRST		0x280		/* 1: a graphics queue's first IB ran */
 
 static uint64_t
 hq_gart(const struct rdna2_hq *q, u_int page)
@@ -332,7 +333,7 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 static int	hq_create(struct rdna2_softc *, struct rdna2_hq *, u_int, u_int,
 		    u_int);
 static void	gq_me_halt(struct rdna2_softc *);
-static int	gq_program(struct rdna2_softc *, struct rdna2_hq *);
+static int	gq_start(struct rdna2_softc *, struct rdna2_hq *);
 static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *);
 static int	hq_map(struct rdna2_softc *, struct rdna2_hq *);
 static int	hq_unmap(struct rdna2_softc *, struct rdna2_hq *);
@@ -651,9 +652,11 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 		rdna2_ga_act(sc, 0);
 		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
 			(void)rdna2_rlc_safe_mode(sc, true);
-		err = gq_program(sc, q);
+		err = gq_start(sc, q);
 		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
 			(void)rdna2_rlc_safe_mode(sc, false);
+		q->fresh = err == 0;
+		q->ready_t = sbinuptime();
 		if (err == 0 && sc->gfxoff_on &&
 		    (sc->gfxoff_test & RDNA2_GT_OFF_UNMAPPED) != 0)
 			rdna2_gating_locked(sc, true);
@@ -677,6 +680,8 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (tries > 1)
 		device_printf(sc->dev, "hq: pipe %u queue %u: programmed in "
 		    "%d tries (%d)\n", q->pipe, q->queue, tries, err);
+	q->fresh = err == 0;
+	q->ready_t = sbinuptime();
 	return (err);
 }
 
@@ -1083,6 +1088,20 @@ hq_put_as(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	for (i = 0; i < n; i++)
 		ring[(q->wptr + i) & (HQ_RING_DW - 1)] = dw[i];
+	if (q->fresh && !q->kiq && !ping) {
+		sbintime_t at = q->ready_t + sc->first_us * SBT_1US;
+		u_int us;
+
+		q->fresh = false;
+		if (sc->first_us > 0 && sbinuptime() > at + 20 * SBT_1US)
+			sc->first_late++;
+		while (sc->first_us > 0 && sbinuptime() < at)
+			DELAY(1);
+		us = (u_int)((sbinuptime() - q->ready_t) / SBT_1US);
+		sc->first_min = sc->first_n == 0 ? us : MIN(sc->first_min, us);
+		sc->first_max = MAX(sc->first_max, us);
+		sc->first_n++;
+	}
 	if (vq != NULL) {
 		hq_fence_pkt(f, vq, ++vq->seq, false);
 		nf = HQ_FENCE_DW;
@@ -1856,7 +1875,10 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 #define MQD_GFX_MQD_CONTROL	162
 #define MQD_DWORDS		512
 CTASSERT(MQD_DWORDS * 4 <= PAGE_SIZE);
-CTASSERT(sizeof(gfx10_csb) <= PAGE_SIZE);
+/* gq_first_ib's IB: NOPs in the free end of the clear-state page. */
+#define GQ_FIRST_IB		(PAGE_SIZE - 64)
+#define GQ_FIRST_IB_DW		16
+CTASSERT(sizeof(gfx10_csb) <= GQ_FIRST_IB);
 CTASSERT(nitems(gfx10_csb) + 4 + 16 < HQ_RING_DW);
 
 static struct rdna2_hq hq_kiq;
@@ -2508,6 +2530,75 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	return (EIO);
 }
 
+/*
+ * An empty IB of the kernel's (VMID 0) on a queue whose preamble was read,
+ * waited for. Its fence has a word of its own: the queue's numbers are its
+ * user's.
+ */
+static int
+gq_first_ib(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint64_t done = hq_gart(q, HQ_WB) + WB_FIRST;
+	volatile uint32_t *wb = hq_wb(q);
+	uint32_t p[ACQUIRE_MEM_DW + 4 + HQ_FENCE_DW];
+	uint32_t *f = p + ACQUIRE_MEM_DW + 4, *ring = q->page[HQ_RING];
+	u_int i;
+
+	rdna2_pkt_acquire_all(p);
+	(void)rdna2_pkt_ib(p + ACQUIRE_MEM_DW, HQ_CSB_GART + GQ_FIRST_IB,
+	    GQ_FIRST_IB_DW, 0);
+	/* The ME's INDIRECT_BUFFER has no VALID bit. */
+	p[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
+	hq_fence_pkt(f, q, 1, false);
+	f[3] = (uint32_t)done;
+	f[4] = (uint32_t)(done >> 32);
+	wb[WB_FIRST / 4] = 0;
+	/* The CP has read all before this, so the ring has room. */
+	for (i = 0; i < nitems(p); i++)
+		ring[q->wptr++ & (HQ_RING_DW - 1)] = p[i];
+	if (sc->gq_first == RDNA2_GQ_FIRST_LOST)
+		sc->gq_first = 1;	/* once: the CP is not told */
+	else
+		hq_kick(sc, q, false);
+	for (i = 0; i < 100000; i += 10) {
+		if (atomic_load_acq_32(&wb[WB_FIRST / 4]) == 1) {
+			sc->gq_firsts++;
+			return (0);
+		}
+		DELAY(10);
+	}
+	device_printf(sc->dev, "hq: the graphics queue's first IB did not land "
+	    "(rptr %u of %u)\n", wb[WB_RPTR / 4], q->wptr);
+	return (EIO);
+}
+
+/*
+ * Every graphics HQD is programmed here. With GFXOFF in use, the RLC's power
+ * gating stays off until the queue's first IB has landed: one that comes while
+ * GFX is clock-gated, with power gating due but not done, is lost (the CP takes
+ * the packet and never fetches the IB). Seen 130 to 325 us after the preamble,
+ * and later with a longer RLC_PG_DELAY_3; 0 of 8400 later IBs were lost. Why
+ * only the first is not known. A queue that fails here may still be mapped, with
+ * nobody to unmap it: a GPU reset is asked for. hq_mtx held, GFX held on.
+ */
+static int
+gq_start(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	bool paused;
+	int err;
+
+	if (sc->gfxoff_want == 0 || sc->gq_first == 0)
+		return (gq_program(sc, q));
+	if ((err = rdna2_pg_pause(sc, &paused)) == 0 &&
+	    (err = gq_program(sc, q)) == 0)
+		err = gq_first_ib(sc, q);
+	if (paused)
+		rdna2_pg_resume(sc);
+	if (err != 0)
+		hq_mark_bad(sc, q, "would not start", false);
+	return (err);
+}
+
 static void
 gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 {
@@ -2551,6 +2642,7 @@ gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 int
 rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	u_int i;
 	int err, waited;
 
 	if (!sc->gmc_on || sc->ip.gc.nbase < 2)
@@ -2571,6 +2663,9 @@ rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 		sc->csb_page = contigmalloc(PAGE_SIZE, M_DEVBUF,
 		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
 		memcpy(sc->csb_page, gfx10_csb, sizeof(gfx10_csb));
+		for (i = 0; i < GQ_FIRST_IB_DW; i++)
+			((uint32_t *)sc->csb_page)[GQ_FIRST_IB / 4 + i] =
+			    PACKET3(PACKET3_NOP, 0x3fff);	/* one dword */
 		wmb();
 		if ((err = rdna2_gart_map(sc, HQ_CSB_GART,
 		    vtophys(sc->csb_page))) != 0)

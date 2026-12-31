@@ -59,8 +59,10 @@ Commands:
       tables named worker:x or core:x in Cargo.toml, with function =
       mylib::f). Stops at the first crash; the
       input is saved in fuzz/crashes/<target>/. --json: one event a line.
-  level [--json]
+  level [--json [--draft | --art]]
       Cook a game's level.toml into assets/level/, as run and bundle do.
+      For an editor: --draft cooks the one level it is given as text, and
+      --art tells the glTF files here and what a level can place of each.
   registry verify <folder or https URL> [--keys <dir or .pem>]
       Check the SDK registry's index against the platform keys
       (default /etc/atrium/platform-keys): index.sig over index.files,
@@ -100,25 +102,32 @@ fn main() -> ExitCode {
 }
 
 /// Cook the project's level and nothing else: what an editor shows is what
-/// `run` and `bundle` would carry.
+/// `run` and `bundle` would carry. With `--draft` it is one level, of the
+/// text that is given, cooked beside them; `--art` cooks nothing and tells
+/// what there is to place.
 fn cmd_level(args: &[String]) -> ExitCode {
-    let json = match args {
-        [] => false,
-        [only] if only == "--json" => true,
+    use cargo_atrium::level;
+    let here = Path::new(".");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (json, done) = match args.as_slice() {
+        [] | ["--json"] => {
+            let cooked = level::cook(here).and_then(|said| said.ok_or_else(|| format!("no {} here", level::SOURCE)));
+            (!args.is_empty(), cooked.map(|said| ("said", serde_json::Value::from(said))))
+        }
+        ["--json", "--draft"] => (true, level::draft(here, std::io::stdin()).map(|said| ("said", said.into()))),
+        ["--json", "--art"] => (true, level::art(here).map(|art| ("art", art))),
         _ => {
-            eprintln!("cargo atrium level [--json]: run it in the project folder");
+            eprintln!("cargo atrium level [--json [--draft | --art]]: run it in the project folder");
             return ExitCode::from(2);
         }
     };
-    let cooked = cargo_atrium::level::cook(Path::new("."))
-        .and_then(|said| said.ok_or_else(|| format!("no {} here", cargo_atrium::level::SOURCE)));
-    match &cooked {
-        Ok(said) if json => println!("{}", serde_json::json!({"ok": true, "said": said})),
+    match &done {
+        Ok((key, said)) if json => println!("{}", serde_json::json!({"ok": true, *key: said})),
         Err(e) if json => println!("{}", serde_json::json!({"ok": false, "error": e})),
-        Ok(said) => println!("{said}"),
+        Ok((_, said)) => println!("{}", said.as_str().unwrap_or_default()),
         Err(e) => eprintln!("cargo atrium level: {e}"),
     }
-    if cooked.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if done.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn cmd_icon(args: &[String]) -> ExitCode {

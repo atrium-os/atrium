@@ -3,20 +3,40 @@
 //!
 //! Cooks a glTF scene, or a level (`ludus_level`), into `OUT/assets/` and `OUT/scene.ludus`.
 //! The files a level is made of are beside it, or in FOLDER.
+//!
+//! ludus-cook --art FOLDER
+//!
+//! Tells, as JSON, the glTF files of a project and what a level can place
+//! of each.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use ludus_cook::{cook, cook_level, Options};
+use ludus_cook::{art, cook, cook_level, Options};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ludus-cook SCENE.gltf|SCENE.glb OUT [--environment R,G,B]\n       ludus-cook LEVEL.toml OUT [--beside FOLDER]");
+    eprintln!("usage: ludus-cook SCENE.gltf|SCENE.glb OUT [--environment R,G,B]\n       ludus-cook LEVEL.toml OUT [--beside FOLDER]\n       ludus-cook --art FOLDER");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options::default();
+    if let [flag, folder] = args.as_slice() {
+        if flag == "--art" {
+            let said = art(Path::new(folder)).map_err(|e| e.to_string());
+            return match said.and_then(|all| serde_json::to_string(&all).map_err(|e| e.to_string())) {
+                Ok(said) => {
+                    println!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ludus-cook: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let (source, out) = match args.as_slice() {
         [source, out] => (source, out),
         [source, out, flag, value] if flag == "--environment" => {

@@ -369,6 +369,9 @@ struct rdna2_softc {
 	u_int			ga_n, ga_us[2];
 	int			ga_hyst;	/* RLC_PG_DELAY_3, 0: the default */
 	sbintime_t		gq_read_t;	/* the CP had read a preamble */
+	/* Trial: every fresh HQD's first submission comes first_us after it was ready. */
+	int			first_us;	/* kenv and sysctl; 0: as it comes */
+	u_int			first_n, first_late, first_min, first_max;
 	u_int			pg_ons, pg_offs;	/* RDNA2_GT_PG_HOLD */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
@@ -385,6 +388,11 @@ struct rdna2_softc {
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
+	int			gfxoff_want;	/* kenv gfxoff, at attach */
+	int			gq_first;	/* kenv gq_first, default 1 */
+#define RDNA2_GQ_FIRST_LOST	2	/* the first such IB is lost, once */
+	u_int			pg_pauses;	/* for a graphics queue's start */
+	u_int			gq_firsts;	/* first IBs that landed */
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
@@ -648,6 +656,7 @@ void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 #define RDNA2_GT_PROBE		0x8	/* a graphics ring not read is probed */
 #define RDNA2_GT_SAFE		0x10	/* a graphics queue changes in RLC safe mode */
 #define RDNA2_GT_PG_HOLD	0x100	/* RLC power gating only while nobody holds GFX */
+#define RDNA2_GT_RING_ANEW	0x400	/* the shared ring is made anew once unused */
 #define RDNA2_GT_GAP		0x200	/* say when a graphics queue's first job came */
 #define RDNA2_GT_OFF_UNMAPPED	0x20	/* no gating while none is mapped */
 /* gfxoff_act: what is done before a graphics map (gfxoff_at 1) and before a
@@ -674,6 +683,8 @@ bool	rdna2_reset_owed(struct rdna2_softc *sc);
 bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
 int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
 uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
+int	rdna2_pg_pause(struct rdna2_softc *sc, bool *paused);	/* hq_mtx */
+void	rdna2_pg_resume(struct rdna2_softc *sc);	/* hq_mtx */
 void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
@@ -738,6 +749,8 @@ struct rdna2_hq {
 	void		*page[4];	/* ring, EOP, MQD, writeback */
 	uint32_t	wptr;		/* dwords written, wraps */
 	uint32_t	seq;		/* last fence issued */
+	bool		fresh;		/* trial: nothing submitted since ready_t */
+	sbintime_t	ready_t;	/* trial: programmed, or gating on since */
 	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */

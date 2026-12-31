@@ -404,6 +404,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
 | M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
 | M9 | More of Lamplighter: text and menus over the scene (§9.50), then levels one after another, changed while the game runs (§9.51) | In a guest the title page and the pause stand over the scene at its full size; a play goes from one level to the next in one window, without a black frame or a click |
+| M10 | Easier level building (§9.52): new levels, pieces from the project's art, several things at once, a Run from the level shown | Tests build a level so and compare it with its cook; in a guest it is done by the pointer and the keys, saved, and Run |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -4078,8 +4079,8 @@ byte for byte. (30 Dec 2026, in the cloud on an emulated processor: jails 50 of 
 the pictures' verdicts; the script outside still expected 48 and is put right.)
 
 **Left out.** Lights inside a piece's glTF file do not follow a copy or a removal
-until the next cook. Placing a new piece from art not yet in the level is typed in
-the text, and drawn after a cook. One thing is chosen at a time. Setting down
+until the next cook. Placing a new piece from art and choosing several things came with
+§9.52. Setting down
 can miss a gap narrower than a grid cell.
 
 ### 9.43 M5.2: characters, second pass (design)
@@ -4388,7 +4389,67 @@ of 19 at 960c3107b. There the next level was on the screen, and the last one's w
 the jump.
 
 **Left out.** No picture between two levels but the last one's own; a game that wants one draws it as text.
-Artifex starts a game at its first level and not at the one on show, and makes no new level file by itself.
+
+### 9.52 M10: easier level building
+
+Shankar's pick, 2026-12-30: "Artifex makes new levels, places pieces from new art, selects several things
+at once and starts the game at the level shown."
+
+**A new level.** The plus beside the level's name asks for a name, offers the next number (`4-new`), and
+writes `levels/NAME.toml`, never over a file that is there nor through a link. It begins empty, with the
+sky, the sun and the values of the level on show, which the game's rules read; or as a copy of that level
+as it stands, unsaved changes too. What a level must have for the game's rules is the game's own affair: the
+template's look for a `ball`, so an empty level of it is shown but not played until one stands in it.
+
+**The project's art.** Add a piece puts the project's glTF files, and what stands in each, in the list's
+place, and stays open. `ludus-cook --art` tells of them without cooking: names, how they stand in one
+another, and the box each fills about its own origin, which a glTF says beside its positions. A press puts
+the piece where the middle of the picture looks, on what is there, by the steps things move in; without a
+picture, in the middle of the level. It is named after its node or its file, and where a piece stands
+already it steps aside. It has no body until the panel gives it one, unless its file does.
+
+**A level that is not saved** is cooked as it stands. `cargo atrium level --json --draft` takes its text on
+its input and cooks that one level into `assets/.level.draft`, beside the cooked ones and never in a bundle;
+the picture is of that. Artifex asks for it whenever the level on show has unsaved changes, and by itself
+when a piece was placed that the picture has nothing like. A change made while a cook runs has another one
+follow it. One that is refused says why and leaves the last picture.
+
+**Several things at once.** Shift with a click takes a thing in or out, Shift with a drag draws a frame and
+takes in what lies wholly inside it, Ctrl+A takes everything; in the list, the plus and the tick at the end of a
+row. The last one chosen leads: the handles stand at its place, its place takes the steps, and the panel is
+of it alone. The others keep their place to it, moved, turned and sized about it; an uneven size is for one thing.
+Moving, copying, setting down and removing are one change of the text and one step to undo, all or none. At
+most 128 are chosen at once: a change of the text costs time for each, and that many take about a third of a
+second on Lamplighter's level.
+
+**Run at the level shown.** Artifex says which level is on show as the first word on the link to a game it
+started (`Ask::Level`, atrium-inspect). A dev build waits for that word for at most half a second, begins
+there, and has every level in its menu. Said later, the game goes there as by `Levels::go`. A level that is
+newer than the running build is answered with `Tell::Kept`.
+
+**Whom it trusts.** What a workspace says of its art is checked and bounded like all it says: 4,096 rows,
+plain names, finite boxes. A draft's text is bounded by what a level may be, on both sides.
+
+**Checks** (`ludus-m2-check.sh`). Several things moved, turned and sized are the cooked level's picture
+within 12 pixels; the art's list is compared with what the files hold; a draft leaves the cooked levels
+alone; the buttons are pressed in a drawn window. In the guest gate, by pointer and keys: a new level is made and
+shown empty, two pieces come from the art unsaved, both are chosen, copied and saved, and a copy of the
+first level is Run and begins there.
+
+**The keys after a game ends.** The guest showed a name typed into the picture instead of its field: when a
+window that has the focus goes, frescod gave the focus to whatever was topmost, which could be a scene in a
+slot of another window, and no press on that window took it back. It now falls to the topmost window that is
+in no slot, is not hidden, no pop-up and no notification (`Compositor::next_focus`). The guest showed two
+things more: the line that says a level isn't saved stood above the lists and moved them as a piece was
+placed, so the next press met another row (it is at the foot now); and a new level's file and folder were
+not the workspace's group's to write, so another tool of the same person could not change them.
+
+Checked 2026-12-30: the host gate 46 of 46 (`ludus-m2-check.sh`) at cbdbc2f0a, and a guest in the cloud (an
+emulated processor, no real GPU) 68 and 19 of 19 at f5bcbf8c5. The renderer is unchanged, so
+`ludus-m1-check.sh` was not run again.
+
+**Left out.** The panel changes the leading thing alone. A piece is not dragged out of the list into the
+picture. Levels are not renamed, moved in their order or removed in Artifex: that is done to their files.
 
 ## 10. Where it will not work
 

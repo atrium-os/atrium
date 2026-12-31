@@ -22,6 +22,8 @@ pub struct Proc {
     out: Option<File>,
     /// What is waiting to go to stdin.
     pending: Vec<u8>,
+    /// Stdin ends once that is written.
+    last: bool,
 }
 
 impl Drop for Proc {
@@ -47,7 +49,7 @@ impl Proc {
     fn new(pd: Option<OwnedFd>, child: Option<std::process::Child>, stdin: File, out: File) -> Proc {
         nonblocking(&stdin);
         nonblocking(&out);
-        Proc { _pd: pd, child, stdin: Some(stdin), out: Some(out), pending: Vec::new() }
+        Proc { _pd: pd, child, stdin: Some(stdin), out: Some(out), pending: Vec::new(), last: false }
     }
 
     /// Queue bytes for stdin (written as the pipe takes them).
@@ -76,11 +78,16 @@ impl Proc {
                 }
             }
         }
+        if self.last && self.pending.is_empty() {
+            self.stdin = None;
+        }
     }
 
-    /// No more input (the command sees end of file).
+    /// No more input: the command sees end of file once it has read what is
+    /// still waiting, which goes to it in [`Proc::flush`].
     pub fn close_stdin(&mut self) {
-        self.stdin = None;
+        self.last = true;
+        self.flush();
     }
 
     /// What the command wrote since the last call (stdout and stderr), and
@@ -368,6 +375,21 @@ mod tests {
         assert!(s.contains("through stdin"), "{s}");
         assert!(s.contains("err"), "{s}");
         assert!(l.spawn("ws", &["true".into()], "../x").is_err());
+        // More than a pipe holds, closed before it is through.
+        let mut p = l.spawn("ws", &["sh".into(), "-c".into(), "sleep 0.1; wc -c".into()], "").unwrap();
+        p.write(&vec![b'x'; 1 << 20]);
+        p.close_stdin();
+        let mut all = Vec::new();
+        for _ in 0..500 {
+            p.flush();
+            let (b, done) = p.read(1 << 20);
+            all.extend(b);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(String::from_utf8_lossy(&all).trim(), "1048576");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

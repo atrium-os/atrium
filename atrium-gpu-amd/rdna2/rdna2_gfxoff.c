@@ -269,6 +269,9 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 {
 	mtx_lock(&sc->hq_mtx);
 	rdna2_gating_locked(sc, on);
+	for (u_int i = 0; on && i < nitems(sc->hq_live); i++)
+		if (sc->hq_live[i] != NULL)
+			sc->hq_live[i]->ready_t = sbinuptime();
 	mtx_unlock(&sc->hq_mtx);
 }
 
@@ -309,6 +312,62 @@ uint32_t
 rdna2_pg_cntl(struct rdna2_softc *sc)
 {
 	return (gc1_r(sc, RLC_PG_CNTL));
+}
+
+/* RLC power gating's enable bit alone, read back. hq_mtx; GFX held on. */
+static int
+pg_enable(struct rdna2_softc *sc, bool on)
+{
+	uint32_t v;
+	int err;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	err = rdna2_rlc_safe_mode(sc, true);
+	v = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_GFX_PG_ENABLE;
+	if (on)
+		v |= RLC_PG_CNTL_GFX_PG_ENABLE;
+	if (err == 0) {
+		gc1_w(sc, RLC_PG_CNTL, v);
+		if (((gc1_r(sc, RLC_PG_CNTL) ^ v) &
+		    RLC_PG_CNTL_GFX_PG_ENABLE) != 0)
+			err = EIO;
+	}
+	(void)rdna2_rlc_safe_mode(sc, false);
+	return (err);
+}
+
+/*
+ * No power gating while a graphics queue starts (gq_start). Where it is off
+ * already nothing is touched and *paused is false. An error: it may still be
+ * on, so the queue must not start.
+ */
+int
+rdna2_pg_pause(struct rdna2_softc *sc, bool *paused)
+{
+	int err;
+
+	*paused = false;
+	if ((gc1_r(sc, RLC_PG_CNTL) & RLC_PG_CNTL_GFX_PG_ENABLE) == 0)
+		return (0);
+	if ((err = pg_enable(sc, false)) != 0) {
+		device_printf(sc->dev, "power gating: not paused for a "
+		    "graphics queue (%d)\n", err);
+		return (err);
+	}
+	*paused = true;
+	sc->pg_pauses++;
+	return (0);
+}
+
+/* A failure costs power, not work: it stays off until a GPU reset. */
+void
+rdna2_pg_resume(struct rdna2_softc *sc)
+{
+	int err;
+
+	if ((err = pg_enable(sc, true)) != 0)
+		device_printf(sc->dev, "power gating: not on again after a "
+		    "graphics queue started (%d)\n", err);
 }
 
 /*

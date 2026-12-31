@@ -1053,21 +1053,30 @@ fails alike), and resubmitting innocent work.
 
 ### GFXOFF (2026-12-25)
 
-**Unsafe: leave `gfxoff=1` off. It loses graphics work in normal use** (kit next59,
-2026-12-31, `docs/igpu-runs/hang-20261230T214513Z-next59` on branch
-`rdna2-hang-trail`): once an app's graphics queue has closed, the next one made does
-not run its jobs. The CP reads the ring, then PFP and ME stay on the job's
-INDIRECT_BUFFER packet, and only a GPU reset helps. No kill is needed. It takes clock
-gating and RLC power gating together: 0 of 3 runs passed with both on, also when
-`AllowGfxOff` was never sent, and 3 of 3 with either one left out (`gfxoff_cg=0`, or
-no `GFX_PG_ENABLE`). A queue that stays open keeps working, idle gaps included. The
-cause is not known yet. In kit next62 (`hang-20261230T222344Z-next62`) one of three
-cures held, 6 of 6: every VMID's hub context written again and the TLB flushed before
-the queue is mapped and before its first job. Changing the queue in RLC safe mode, and
-no gating while no graphics queue is mapped, did not help. At the stall those contexts
-read right and no fault is latched, and writing and flushing then no longer helps.
-Which part of the cure works is still to be split. (Trial code on branch
-`rdna2-gate-probe`.)
+**Leave `gfxoff=1` off until the fix below has passed on the iGPU.** Without it
+graphics work is lost in normal use (kits next59 to next66, 2026-12-31,
+`docs/igpu-runs` on branch `rdna2-hang-trail`):
+- What is lost is the first job of a graphics queue just made, when it comes while GFX
+  is clock-gated and RLC power gating is due but not done. The CP takes the
+  INDIRECT_BUFFER packet, no fetch of the IB is under way, and only a GPU reset helps.
+- Lost first jobs came 127 to 325 us after the clear-state preamble; at 430 us and
+  later none was lost. With `RLC_PG_DELAY_3` at 0xffff first jobs up to 873 us after it
+  were lost too. The map and the preamble always came together, so which of them counts
+  is not known, nor why only the first job.
+- A queue that has run a job lost none of 8400 more, after gaps of 0 to 3 ms.
+- It takes clock gating and RLC power gating together: either one left out, 3 of 3
+  passed. No TLB flush or context rewrite cures it (next63); next62's cure held
+  because it took time.
+
+The fix (`gq_start`): with `gfxoff=1`, wherever a graphics HQD is programmed (a client's,
+the shared ring's, a restore after a reset) `GFX_PG_ENABLE` is cleared in RLC safe mode,
+an empty kernel IB runs after the preamble and its fence is waited for, and only then is
+the bit set again. If the bit will not clear, or the queue or its IB fails, a GPU reset is
+asked for. A wake from GFXOFF maps nothing and sends no preamble, so it needs none. With
+`gfxoff=0` nothing changes. sysctls `pg_pauses`, `gq_firsts`; kenv `gq_first`: 0 is the
+old way (the negative control), 2 loses the first such IB once. Not run on the iGPU yet.
+The other cure, no power gating at all while GFX is held (branch `rdna2-gate-probe`,
+`gfxoff_test` 0x100), passed 3 of 3 in next66; the two are to be compared, power included.
 
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the

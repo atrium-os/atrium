@@ -508,6 +508,8 @@ cl_wait(struct cl *c, int ms)
  * (into the client's dst). The IB starts with the careful client's
  * ACQUIRE_MEM. With `wait`, 0 or an errno once it landed.
  */
+static int cl_step;	/* 1: cl_pass only writes the IB; 2: only submits it */
+
 static int
 cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
 {
@@ -531,8 +533,10 @@ cl_pass(struct cl *c, int writer, uint32_t mark, int wait)
 	ib[IB_RSRC3_DW] = k->rsrc3;
 	ib[IB_INIT_DW] = k->init;
 	ib[IB_DIM_X_DW] = (uint32_t)nwg;
-	if (bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
+	if (cl_step != 2 && bo_xfer(c->dev, c->ib, ib, sizeof(ib), 0, 1) != 0)
 		return (errno);
+	if (cl_step == 1)
+		return (0);
 	memset(&s, 0, sizeof(s));
 	memset(&pt, 0, sizeof(pt));
 	s.struct_size = sizeof(s);
@@ -5853,6 +5857,169 @@ gfx_gap(void)
 	gate("gfxgap", setup == 0 && lost == 0);
 }
 
+static int
+set_sysctl(const char *leaf, int v)
+{
+	char name[96];
+
+	snprintf(name, sizeof(name), "dev.atrium_gpu_amd_rdna2.0.%s", leaf);
+	return (sysctlbyname(name, NULL, NULL, &v, sizeof(v)) != 0 ? errno : 0);
+}
+
+/*
+ * newfirst: a new queue's first job SI_FIRST_US after the driver had the queue
+ * ready (the driver waits; trial builds only; 0: 100 to 300 in turn), SI_FIRST_N
+ * (30) queues of each made, used once and closed. SI_FIRST_CS=1: compute.
+ * SI_FIRST_RESET=n: one queue kept, and its first job after each of n GPU
+ * resets. SI_FIRST_LOST=1: before all that a queue's empty first IB is lost, so
+ * making it fails, and a GPU reset follows. Ends at the first loss: the reset
+ * for it is owed. "newfirst-on-time": at most 1 job in 5 came 20 us late.
+ */
+static int
+first_reset(long r0)
+{
+	int k;
+
+	for (k = 0; k < 1000 && dev_sysctl("gpu_resets") == r0; k++)
+		usleep(10000);
+	return (k == 1000 ? ETIMEDOUT : 0);
+}
+
+static int
+first_queue(struct cl *c, uint32_t fam)
+{
+	struct atrium_gpu_queue_create qc;
+
+	memset(&qc, 0, sizeof(qc));
+	qc.struct_size = sizeof(qc);
+	qc.family_id = fam;
+	if (ioctl(c->vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+		return (errno);
+	c->q = qc.out_queue_fd;
+	return (0);
+}
+
+static void
+new_first(void)
+{
+	int one = env_int("SI_FIRST_US", 0), n = env_int("SI_FIRST_N", 30);
+	int resets = env_int("SI_FIRST_RESET", 0), cs = env_int("SI_FIRST_CS", 0);
+	int i, us, e = 0, lost = 0, setup = 0, ran = 1, ontime = 1;
+	uint32_t fam = cs ? ATRIUM_GPU_QUEUE_FAMILY_COMPUTE :
+	    ATRIUM_GPU_QUEUE_FAMILY_GFX;
+	long late, tot, r0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	if (cl_open(&c, fd, fam) != 0)
+		setup = 1;
+	/* The IB is written now: a round is a queue made and a submit. */
+	cl_step = 1;
+	if (setup == 0 && cl_pass(&c, 1, 0x6b100000u, 0) != 0)
+		setup = 1;
+	cl_step = 2;
+	if (resets > 0) {
+		n = resets;
+		usleep(10000);
+		if (setup == 0 && cl_pass(&c, 1, 0, 1) != 0)
+			setup = 1;
+	} else if (c.q >= 0) {
+		close(c.q);
+		c.q = -1;
+	}
+	if (setup == 0 && env_int("SI_FIRST_LOST", 0) != 0) {
+		r0 = dev_sysctl("gpu_resets");
+		if (set_sysctl("gq_first", 2) != 0)
+			setup = 6;
+		e = setup == 0 ? first_queue(&c, fam) : 0;
+		if (setup == 0 && (e == 0 || first_reset(r0) != 0))
+			setup = 7;
+		printf("RESULT: newfirst: with its first IB lost a queue was "
+		    "refused with %d; gpu_resets +%ld, gq_first %ld\n", e,
+		    dev_sysctl("gpu_resets") - r0, dev_sysctl("gq_first"));
+		gate("newfirst-refused", setup == 0);
+		e = 0;
+	}
+	for (us = one != 0 ? one : 100; us <= (one != 0 ? one : 300) &&
+	    setup == 0 && lost == 0; us += 50) {
+		if (set_sysctl("first_us", us) != 0 ||
+		    set_sysctl("first_n", 0) != 0 ||
+		    set_sysctl("first_late", 0) != 0 ||
+		    set_sysctl("first_max", 0) != 0)
+			setup = 2;
+		for (i = 0; i < n && setup == 0 && lost == 0; i++) {
+			if (resets > 0) {
+				r0 = dev_sysctl("gpu_resets");
+				if (set_sysctl("recover", 1) != 0 ||
+				    first_reset(r0) != 0)
+					setup = 3;
+			} else if (first_queue(&c, fam) != 0)
+				setup = 5;
+			if (setup != 0)
+				break;
+			if ((e = cl_pass(&c, 1, 0, 1)) != 0)
+				lost++;
+			if (resets == 0) {
+				close(c.q);
+				c.q = -1;
+			}
+		}
+		late = dev_sysctl("first_late");
+		tot = dev_sysctl("first_n");
+		printf("RESULT: newfirst: %s%s, %d us: %d of %d lost (%d), setup "
+		    "%d; first jobs %ld, %ld late, %ld to %ld us\n", cs ?
+		    "compute" : "graphics", resets > 0 ? " after a reset" : "",
+		    us, lost, i, e, setup, tot, late, dev_sysctl("first_min"),
+		    dev_sysctl("first_max"));
+		ran = ran && i > 0 && tot >= 1;
+		ontime = ontime && late * 5 <= tot;
+	}
+	cl_step = 0;
+	cl_close(&c);
+	(void)set_sysctl("first_us", 0);
+	check(setup == 0 && lost == 0, "newfirst: no first job lost", NULL);
+	gate("newfirst-ran", setup == 0 && ran);
+	gate("newfirst-on-time", ontime);
+	gate("newfirst", setup == 0 && lost == 0);
+}
+
+/*
+ * gfxpace: one kept graphics queue, a small job each SI_PACE_US (16000) for
+ * SI_PACE_S (6) seconds, asleep between: the driver logs the power once a second.
+ */
+static void
+gfx_pace(void)
+{
+	int us = env_int("SI_PACE_US", 16000), s = env_int("SI_PACE_S", 6);
+	int sec = 0, jobs = 0, e = 0;
+	struct timespec t0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	if ((e = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX)) == 0)
+		usleep(10000);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (e == 0 && us_since(&t0) < s * 1e6) {
+		if ((e = cl_pass(&c, 1, 0x6b200000u, 1)) != 0)
+			break;
+		jobs++;
+		if (us_since(&t0) >= (sec + 1) * 1e6) {
+			sec++;
+			(void)set_sysctl("power_sample", 1);
+		}
+		usleep(us);
+	}
+	cl_close(&c);
+	printf("RESULT: gfxpace: %d jobs, one each %d us, %d samples (%d)\n",
+	    jobs, us, sec, e);
+	check(e == 0 && sec > 0, "gfxpace: every job ran", NULL);
+	gate("gfxpace", e == 0 && sec > 0);
+}
+
 /*
  * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
  * first compute job since the attach. Prints 0, or 60 if it never landed.
@@ -6753,6 +6920,10 @@ gfx_turn_modes(const char *mode)
 		turn_dummy();
 	else if (strcmp(mode, "drawexcl") == 0)
 		draw_excl();
+	else if (strcmp(mode, "newfirst") == 0)
+		new_first();
+	else if (strcmp(mode, "gfxpace") == 0)
+		gfx_pace();
 	else if (strcmp(mode, "gfxgap") == 0)
 		gfx_gap();
 	else if (strcmp(mode, "gfxjob") == 0)

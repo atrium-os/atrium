@@ -904,7 +904,8 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 	while (sc->gq_making)
 		(void)mtx_sleep(&sc->gq_making, &sc->hq_mtx, 0, "rdna2vq", 0);
 	/* One a GPU reset lost is made again once its last client is gone. */
-	if (sc->gq_ring == NULL || (!sc->gq_ring->live && !sc->gq_bad &&
+	if (sc->gq_ring == NULL || ((!sc->gq_ring->live ||
+	    (sc->gfxoff_test & RDNA2_GT_RING_ANEW) != 0) && !sc->gq_bad &&
 	    sc->gq_vslots == 0)) {
 		sc->gq_making = true;
 		mtx_unlock(&sc->hq_mtx);
@@ -1444,7 +1445,7 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	    (sc->gfxoff_test & RDNA2_GT_GAP) != 0) {
 		/* RLC_GPM_STAT just before; said after, or its time would count. */
 		uint32_t st = gc1_r(sc, 0x4e6e);
-		sbintime_t t = sbinuptime() - sc->gq_read_t;
+		sbintime_t t = sbinuptime() - q->ready_t;
 
 		err = rdna2_hq_submit_locked(sc, q, ib, n, seq, NULL);
 		device_printf(sc->dev, "gqgap: first job %ju us after its "

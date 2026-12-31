@@ -21,8 +21,8 @@ use std::time::Duration;
 use limen::client::Parent;
 use limen::proto::{EmbedId, ParentEvent, WindowToken};
 use ludus::system;
-use ludus::prelude::Transform;
-use ludus_edit::{Ask, Did, Editor, Eye, Folder, Tool, Which};
+use ludus::prelude::{Transform, Vec3};
+use ludus_edit::{Ask, Bounds, Did, Editor, Eye, Folder, Tool, Which};
 use ludus_level::{Level, Surfaces};
 use pergola::slot::{SlotBinder, SlotKey};
 
@@ -36,10 +36,16 @@ const FURTHER: &str = "levels";
 const MORE: &str = "more";
 /// The most further ones, and the longest name of one, as `cargo atrium
 /// level` takes them.
-const MOST: usize = 31;
+pub const MOST: usize = 31;
 const LONGEST: usize = 32;
-/// Where `cargo atrium level` puts it, in the project.
+/// Where `cargo atrium level` puts it, in the project; and where it puts
+/// the one it cooks of a text that is not saved.
 const COOKED: [&str; 2] = ["assets", "level"];
+const DRAFT: [&str; 2] = ["assets", ".level.draft"];
+/// The most files and nodes that are offered to be placed.
+const MAX_ART: usize = 4096;
+/// The longest path of a file, and name of a node, as a level takes them.
+const MAX_PATH: usize = 1024;
 /// The slot the picture is shown in.
 pub const SLOT: SlotKey = 0x6172_7466_6c65_766c;
 /// Between two looks at what the person does over the picture.
@@ -82,8 +88,12 @@ pub struct LevelView {
     /// `level.toml` is open with changes that aren't saved.
     pub unsaved: bool,
     pub cooking: bool,
+    /// The cook that runs is not of what is on show by now: another one
+    /// follows it.
+    pub again: bool,
     pub picture: Picture,
-    pub chosen: Option<String>,
+    /// What is chosen, by name; the last one leads.
+    pub chosen: Vec<String>,
     /// What the handles in the picture do.
     pub tool: Tool,
     /// The project's game is running, and whether the picture shows it.
@@ -97,25 +107,60 @@ pub struct LevelView {
     /// The row being typed in, and what stands there so far.
     pub editing: Option<Key>,
     pub typed: String,
+    /// A new level is being named, in the same field; and whether it is to
+    /// begin as a copy of this one.
+    pub naming: Option<bool>,
+    /// The project's art, in place of the list, while something of it is
+    /// being placed.
+    pub art: Option<Art>,
 }
+
+/// What of the project's files a level can place.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Art {
+    pub asking: bool,
+    pub error: Option<String>,
+    pub rows: Vec<Offer>,
+    /// The first row in view.
+    pub top: usize,
+}
+
+/// A glTF file, or a node in one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub file: String,
+    pub node: Option<String>,
+    /// How many it stands under, in the list.
+    pub depth: usize,
+    /// Why it can't be placed.
+    pub problem: Option<String>,
+}
+
+/// The place an offer takes about its own origin, when that is known.
+pub type Sizes = std::collections::HashMap<(String, Option<String>), Bounds>;
 
 /// Rows a chosen thing is kept within, below the list's first.
 const NEAR: usize = 5;
 
 impl LevelView {
-    pub fn chosen(&self) -> Option<&Thing> {
-        let name = self.chosen.as_deref()?;
+    /// The name of the thing chosen last, which leads the others.
+    pub fn leads(&self) -> Option<&str> {
+        self.chosen.last().map(String::as_str)
+    }
+
+    pub fn lead(&self) -> Option<&Thing> {
+        let name = self.leads()?;
         self.things.iter().find(|t| t.name == name)
     }
 
-    /// Choose `name`, and bring it into the list's view.
-    pub fn choose(&mut self, name: Option<String>) {
-        let name = name.filter(|n| self.things.iter().any(|t| t.name == *n));
-        if self.chosen != name {
+    /// Choose these, and no others, and bring the last into the list's view.
+    pub fn choose(&mut self, mut names: Vec<String>) {
+        names.retain(|n| self.things.iter().any(|t| t.name == *n));
+        if self.leads() != names.last().map(String::as_str) {
             self.panel_top = 0;
         }
-        self.chosen = name;
-        let at = self.chosen.as_deref().and_then(|n| self.things.iter().position(|t| t.name == n));
+        self.chosen = names;
+        let at = self.leads().and_then(|n| self.things.iter().position(|t| t.name == n));
         if let Some(at) = at.filter(|at| *at < self.top || *at - self.top > NEAR) {
             self.top = at.saturating_sub(NEAR / 2);
         }
@@ -151,6 +196,29 @@ pub fn file(at: &str) -> String {
     if at.is_empty() { SOURCE.into() } else { format!("{FURTHER}/{at}.toml") }
 }
 
+/// Can a further level be called this?
+fn plain(name: &str) -> bool {
+    (1..=LONGEST).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A name for a new level that is played after the `further` ones there are.
+pub fn next_name(further: &[String]) -> String {
+    // The number a name begins with, where it has one; the first level is 1.
+    let number = |name: &String| name.split('-').next().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n < 1000);
+    let last = further.iter().filter_map(number).max().unwrap_or(1);
+    format!("{}-new", last + 1)
+}
+
+/// Write a new level called `name`, of this `text`, into `project` in
+/// `work`.
+pub fn make(work: &Path, project: &str, name: &str, text: &str) -> Result<(), String> {
+    if !plain(name) {
+        return Err(format!("a level's name is 1 to {LONGEST} of a to z, 0 to 9 and -"));
+    }
+    let folder = folder(work, project)?.make(FURTHER)?;
+    folder.write_new(&format!("{name}.toml"), text.as_bytes())
+}
+
 /// The further levels of the project in `dir`, in the order they are
 /// played. What is wrong with one is for the cook to say.
 pub fn further(dir: &Path) -> Vec<String> {
@@ -159,11 +227,10 @@ pub fn further(dir: &Path) -> Vec<String> {
         return Vec::new();
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let plain = |name: &&str| (1..=LONGEST).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     let mut names: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".toml").filter(plain)?.to_owned()))
+        .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".toml").filter(|name| plain(name))?.to_owned()))
         .collect();
     names.sort();
     names.truncate(MOST);
@@ -177,6 +244,75 @@ pub fn has(dir: &Path) -> bool {
 
 pub fn cook_argv() -> Vec<String> {
     ["cargo", "atrium", "level", "--json"].iter().map(|a| a.to_string()).collect()
+}
+
+/// The same for a text that is not saved, which goes to its input.
+pub fn draft_argv() -> Vec<String> {
+    ["cargo", "atrium", "level", "--json", "--draft"].iter().map(|a| a.to_string()).collect()
+}
+
+pub fn art_argv() -> Vec<String> {
+    ["cargo", "atrium", "level", "--json", "--art"].iter().map(|a| a.to_string()).collect()
+}
+
+/// `cargo atrium level --json --art`'s answer. It comes out of a workspace:
+/// what a level could not name is left out, and so is what is too much.
+pub fn read_art(buf: &[u8]) -> Result<(Vec<Offer>, Sizes), String> {
+    let v = crate::assets::json(buf)?;
+    let files = match (v.get("ok").and_then(|ok| ok.as_bool()), v.get("art").and_then(|art| art.as_array())) {
+        (Some(true), Some(files)) => files,
+        _ => return Err(crate::assets::error_of(&v).unwrap_or_else(|| "cargo atrium level gave no reason".into())),
+    };
+    let named = |v: &serde_json::Value, key: &str, longest: usize| {
+        let name = v.get(key)?.as_str()?;
+        ((1..=longest).contains(&name.len()) && !name.chars().any(char::is_control)).then(|| name.to_owned())
+    };
+    let corner = |v: &serde_json::Value, key: &str| -> Option<Vec3> {
+        let all: Vec<f32> = v.get(key)?.as_array()?.iter().take(4).filter_map(|x| x.as_f64()).map(|x| x as f32).collect();
+        <[f32; 3]>::try_from(all).ok().map(Vec3::from)
+    };
+    let size = |v: &serde_json::Value| Bounds::round([corner(v.get("size")?, "low")?, corner(v.get("size")?, "high")?]);
+    let (mut rows, mut sizes) = (Vec::new(), Sizes::new());
+    for one in files {
+        let Some(file) = named(one, "file", MAX_PATH) else { continue };
+        let mut offer = |node: Option<String>, depth: usize, of: &serde_json::Value, problem: Option<String>| {
+            if rows.len() < MAX_ART {
+                if let Some(size) = size(of) {
+                    sizes.insert((file.clone(), node.clone()), size);
+                }
+                rows.push(Offer { file: file.clone(), node, depth, problem });
+            }
+        };
+        let said = one.get("error").and_then(|e| e.as_str()).map(|e| e.chars().filter(|c| !c.is_control()).take(300).collect::<String>());
+        offer(None, 0, one, said.or_else(|| size(one).is_none().then(|| "nothing in it can be seen".into())));
+        for node in one.get("nodes").and_then(|nodes| nodes.as_array()).into_iter().flatten() {
+            let Some(name) = named(node, "name", MAX_PATH) else { continue };
+            let depth = node.get("depth").and_then(|d| d.as_u64()).map_or(0, |d| d.min(8) as usize);
+            offer(Some(name), depth + 1, node, None);
+        }
+    }
+    Ok((rows, sizes))
+}
+
+/// What a piece of `file`, or of `node` in it, is called at first.
+pub fn called(file: &str, node: Option<&str>) -> String {
+    let stem = file.rsplit('/').next().unwrap_or(file);
+    let stem = stem.rsplit_once('.').map_or(stem, |(stem, _)| stem);
+    let mut name: String = node.unwrap_or(stem).chars().filter(|c| !c.is_control()).collect();
+    while name.len() > ludus_level::MAX_NAME {
+        name.pop();
+    }
+    if name.trim().is_empty() { "piece".into() } else { name }
+}
+
+/// Where a new piece goes that is to be at `at`: there, or the first place
+/// beside it where no piece is.
+pub fn beside(level: &Level, at: [f32; 3], wide: f32) -> [f32; 3] {
+    const CLOSE: f32 = 0.125;
+    let step = if wide.is_finite() { (wide * 4.0).ceil().clamp(4.0, 400.0) / 4.0 } else { 1.0 };
+    let taken = |at: [f32; 3]| level.pieces.iter().any(|p| level.placing(&p.name).is_some_and(|is| Vec3::from(is.at).distance(at.into()) < CLOSE));
+    // Each piece takes one place at most.
+    (0..=level.pieces.len()).map(|n| [at[0] + n as f32 * step, at[1], at[2]]).find(|at| !taken(*at)).unwrap_or(at)
 }
 
 /// A project's folder, `project` beneath the workspace's `work`.
@@ -225,11 +361,13 @@ pub struct Project {
 #[derive(Debug, PartialEq)]
 pub enum Tell {
     /// Show the level cooked in this project, in place of any other. What
-    /// is answered of it bears its `id`.
-    Show { id: u64, of: Project, level: Box<Level> },
+    /// is answered of it bears its `id`. `draft`: it is the one cooked of
+    /// a text that is not saved.
+    Show { id: u64, of: Project, draft: bool, level: Box<Level> },
     /// The slot's place in the window, in its surface pixels.
     Place(Option<[f32; 4]>),
-    Choose(Option<String>),
+    /// Choose these; the last one leads.
+    Choose(Vec<String>),
     /// Look at the whole of what is chosen, or of the level.
     Frame,
     /// Back to the level's own view.
@@ -244,6 +382,9 @@ pub enum Tell {
     Follow(Option<Vec<(Which, Transform)>>),
     /// Ask for something that depends on what is on show.
     Ask(Ask),
+    /// Say where a new piece goes, of this file and node in it, which is
+    /// this large about its own origin.
+    Stand { file: String, node: Option<String>, size: Bounds },
     /// End the picture; the eye is kept for the next [`Tell::Show`].
     Close,
 }
@@ -263,6 +404,8 @@ pub enum Told {
     Failed(String),
     /// What the person did in the picture.
     Did(Did),
+    /// The answer to [`Tell::Stand`].
+    Stands { file: String, node: Option<String>, at: [f32; 3] },
 }
 
 /// The window's side of the thread.
@@ -318,13 +461,13 @@ struct On {
 }
 
 impl On {
-    fn open(window: WindowToken, own: &Path, of: &Project, level: &Level, rect: [f32; 4]) -> Result<Self, String> {
+    fn open(window: WindowToken, own: &Path, of: &Project, draft: bool, level: &Level, rect: [f32; 4]) -> Result<Self, String> {
         let taken = {
             let mut cooked = folder(&of.work, &of.folder)?;
-            for name in COOKED {
+            for name in if draft { DRAFT } else { COOKED } {
                 cooked = cooked.folder(name)?;
             }
-            if !of.level.is_empty() {
+            if !draft && !of.level.is_empty() {
                 cooked = cooked.folder(MORE)?.folder(&of.level)?;
             }
             ludus_edit::take(&cooked, own)?
@@ -363,11 +506,11 @@ impl On {
 /// The thread: until the window's side is gone.
 fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<Answer>) {
     let mut on: Option<On> = None;
-    let mut wanted: Option<(u64, Project, Box<Level>)> = None;
+    let mut wanted: Option<(u64, Project, bool, Box<Level>)> = None;
     // The last one asked for that was tried.
     let mut id = 0;
     let mut rect = None;
-    let mut chosen: Option<String> = None;
+    let mut chosen: Vec<String> = Vec::new();
     let mut tool = Tool::default();
     let mut arranged: Option<Box<Level>> = None;
     // Whose level was seen last, and from where.
@@ -389,8 +532,8 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
         let mut asked = Vec::new();
         while let Some(tell) = next {
             match tell {
-                Tell::Show { id, of, level } => {
-                    wanted = Some((id, of, level));
+                Tell::Show { id, of, draft, level } => {
+                    wanted = Some((id, of, draft, level));
                     arranged = None;
                 }
                 Tell::Place(to) => {
@@ -399,11 +542,11 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                         said = said.and(on.place(to));
                     }
                 }
-                Tell::Choose(name) => {
+                Tell::Choose(names) => {
                     if let Some(on) = &mut on {
-                        said = said.and(on.editor.choose(name.as_deref()));
+                        said = said.and(on.editor.choose(names.iter().map(String::as_str)));
                     }
-                    chosen = name;
+                    chosen = names;
                 }
                 Tell::Frame => {
                     if let Some(on) = &mut on {
@@ -439,6 +582,20 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                         said = said.and_then(|()| on.editor.ask(ask)).map(|did| asked.extend(did));
                     }
                 }
+                Tell::Stand { file, node, size } => {
+                    // Each is answered, with no picture too.
+                    let did = match &mut on {
+                        Some(on) => on.editor.stand_new(size),
+                        None => Ok(Did::Not("the picture isn't there to say where it goes".into())),
+                    };
+                    match did {
+                        Ok(Did::Piece(at)) => {
+                            let _ = answer.send(Answer { id, told: Told::Stands { file, node, at } });
+                        }
+                        Ok(did) => asked.push(did),
+                        Err(e) => said = said.and(Err(e)),
+                    }
+                }
                 Tell::Close => {
                     wanted = None;
                     leave(&mut on, &mut seen);
@@ -447,14 +604,14 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
             next = tells.try_recv().ok();
         }
         // A level waits until its place is known, for the picture's size.
-        if let (Some(at), Some((new_id, of, level))) = (rect, wanted.take_if(|_| rect.is_some())) {
+        if let (Some(at), Some((new_id, of, draft, level))) = (rect, wanted.take_if(|_| rect.is_some())) {
             leave(&mut on, &mut seen);
             id = new_id;
-            said = On::open(window, own, &of, &level, at).and_then(|mut new| {
+            said = On::open(window, own, &of, draft, &level, at).and_then(|mut new| {
                 let eye = seen.take().filter(|(last, _)| *last == of).and_then(|(_, eye)| eye);
                 new.editor.see_from(eye);
                 new.editor.take_tool(tool)?;
-                new.editor.choose(chosen.as_deref())?;
+                new.editor.choose(chosen.iter().map(String::as_str))?;
                 if let Some(level) = arranged.take() {
                     new.editor.arrange(&level)?;
                 }
@@ -475,7 +632,7 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
             Ok(did) => {
                 for did in asked.into_iter().chain(did) {
                     match &did {
-                        Did::Chose(name) => chosen.clone_from(name),
+                        Did::Chose(names) => chosen.clone_from(names),
                         Did::Took(took) => tool = *took,
                         _ => (),
                     }
@@ -563,6 +720,66 @@ mod tests {
     }
 
     #[test]
+    fn a_new_level_is_a_new_file_and_nothing_is_written_over_or_through() {
+        let d = std::env::temp_dir().join(format!("artifex-level-make-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("game")).unwrap();
+        make(&d, "game", "2-b", "one").unwrap();
+        assert!(make(&d, "game", "2-b", "two").is_err());
+        let mode = |path: &str| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(d.join(path)).unwrap().permissions()) & 0o777;
+        assert_eq!((mode("game/levels"), mode("game/levels/2-b.toml")), (0o775, 0o664), "the workspace's own to change");
+        assert_eq!(std::fs::read_to_string(d.join("game/levels/2-b.toml")).unwrap(), "one");
+        let long = "x".repeat(LONGEST + 1);
+        for name in ["", ".", "..", "a/b", "A", "a b", "a.toml", long.as_str()] {
+            assert!(make(&d, "game", name, "x").is_err(), "{name}");
+        }
+        std::os::unix::fs::symlink(d.join("theirs"), d.join("game/levels/3-c.toml")).unwrap();
+        assert!(make(&d, "game", "3-c", "x").is_err() && !d.join("theirs").exists());
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        std::os::unix::fs::symlink(d.join("game/levels"), d.join("other/levels")).unwrap();
+        assert!(make(&d, "other", "4-d", "x").is_err() && !d.join("game/levels/4-d.toml").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+        let names = |all: &[&str]| next_name(&all.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!((names(&[]), names(&["2-marsh", "9-top", "end"]), names(&["99999999999-x"])), ("2-new".into(), "10-new".into(), "2-new".into()));
+    }
+
+    #[test]
+    fn the_art_a_workspace_tells_of_is_bounded_and_a_piece_of_it_gets_a_plain_name_and_its_own_place() {
+        let said = r#"{"ok":true,"art":[
+            {"file":"art/a.glb","size":{"low":[0,0,0],"high":[1,2,3]},"nodes":[
+                {"name":"box","depth":0,"size":{"low":[0,0,0],"high":[1,1,1]}},
+                {"name":"lid","depth":99999,"size":{"low":[0,0],"high":[1,1,1]}},
+                {"name":"b\u001b[1m","depth":0},{"name":7},{"name":""}]},
+            {"file":"b.gltf","size":null,"nodes":[],"error":"no\nJSON"},
+            {"file":"c.gltf","size":null,"nodes":[]},{"nodes":[]},7]}"#;
+        let (rows, sizes) = read_art(said.replace('\n', " ").as_bytes()).unwrap();
+        let row = |file: &str, node: Option<&str>, depth, problem: Option<&str>| Offer { file: file.into(), node: node.map(Into::into), depth, problem: problem.map(Into::into) };
+        assert_eq!(rows, [
+            row("art/a.glb", None, 0, None),
+            row("art/a.glb", Some("box"), 1, None),
+            row("art/a.glb", Some("lid"), 9, None),
+            row("b.gltf", None, 0, Some("noJSON")),
+            row("c.gltf", None, 0, Some("nothing in it can be seen")),
+        ]);
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(sizes[&("art/a.glb".to_owned(), None)].high, Vec3::new(1.0, 2.0, 3.0));
+        let many: Vec<String> = (0..MAX_ART + 9).map(|n| format!("{{\"file\":\"{n}.glb\"}}")).collect();
+        assert_eq!(read_art(format!("{{\"ok\":true,\"art\":[{}]}}", many.join(",")).as_bytes()).unwrap().0.len(), MAX_ART);
+        assert_eq!(read_art(b"{\"ok\":false,\"error\":\"why\"}").unwrap_err(), "why");
+        assert!(read_art(b"{\"ok\":true}").is_err() && read_art(b"error: no such command\n").is_err());
+
+        assert_eq!((called("art/a.b.glb", None), called("a.glb", Some("lid"))), ("a.b".into(), "lid".into()));
+        assert_eq!(called("a.glb", Some("\u{1}\u{2}")), "piece");
+        let long = called("a.glb", Some(&"\u{e9}".repeat(50)));
+        assert_eq!(long, "\u{e9}".repeat(ludus_level::MAX_NAME / 2));
+
+        let level = Level::parse("format = 1\n[[piece]]\nname = \"a\"\nfile = \"a.glb\"\nat = [0, 0, 0]\n[[piece]]\nname = \"b\"\nfile = \"a.glb\"\nat = [1.75, 0, 0]\n").unwrap();
+        assert_eq!(beside(&level, [0.0, 0.0, 1.0], 9.0), [0.0, 0.0, 1.0]);
+        assert_eq!(beside(&level, [0.05, 0.0, 0.0], 1.7), [3.55, 0.0, 0.0]);
+        assert_eq!(beside(&level, [0.0; 3], f32::NAN), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn the_cooks_answer_is_its_last_line() {
         assert_eq!(read_cook(b"cooked it before\n{\"ok\":true,\"said\":\"cooked 5 models\"}\n"), Ok(()));
         assert_eq!(read_cook(b"{\"ok\":false,\"error\":\"piece x\"}\n"), Err("piece x".into()));
@@ -603,7 +820,7 @@ mod tests {
         std::fs::create_dir_all(d.join("game/assets/level")).unwrap();
         let thread = std::thread::spawn(move || run([0; 16], &own, &tells, &answer));
         let level = Level::parse("format = 1").unwrap();
-        tell.send(Tell::Show { id: 7, of: Project { work: d.clone(), folder: "game".into(), level: String::new() }, level: Box::new(level) }).unwrap();
+        tell.send(Tell::Show { id: 7, of: Project { work: d.clone(), folder: "game".into(), level: String::new() }, draft: false, level: Box::new(level) }).unwrap();
         assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "no place yet");
         tell.send(Tell::Place(Some([0.0, 0.0, 300.0, 200.0]))).unwrap();
         let said = told.recv_timeout(Duration::from_secs(10)).unwrap();
