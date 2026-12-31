@@ -55,16 +55,19 @@ BOOT_ONLY = {
 }
 # Code that sets the stack pointer itself: the entry, and the vectors,
 # which make room for a frame of registers before they call in.
-ENTRY_CODE = {"columen_image_start", "columen_vectors", "columen_replace_kernel_root"}
+ENTRY_CODE = {"columen_image_start", "columen_vectors", "columen_replace_kernel_root", "columen_secondary_start",
+              "columen_el2_step"}
 # Code that, at its end, sets the stack pointer to the stack's top
 # again and leaves for EL0 (`Core::to_el0`, inlined): read for its
 # frame, with that one setting allowed.
-TO_EL0 = {"columen_aarch64_main", "columen_aarch64_trap", "columen_kernel_aarch64::run::begin", "columen_kernel_aarch64::run::waits"}
+TO_EL0 = {"columen_aarch64_main", "columen_aarch64_trap", "columen_kernel_aarch64::run::begin", "columen_kernel_aarch64::run::waits", "columen_kernel_aarch64::run::arrives"}
 # The places the kernel is entered at, and which stack each runs on.
 ENTRIES = {
     "columen_aarch64_main": "boot",
     "columen_aarch64_trap": "call",
     "columen_aarch64_irq": "call",
+    # A core PSCI started, on its own 16 KiB call stack.
+    "columen_aarch64_secondary": "call",
     "columen_aarch64_fault": "fault",
 }
 INDIRECT_LEVELS = 3
@@ -175,6 +178,13 @@ def frame(name, body):
     for _, op, args in body:
         if op == "adr" and "<__columen_stack_top>" in args:
             top = args.split(",")[0]
+            continue
+        # The core's call stack by its state page: `TPIDR_EL1` less
+        # `CALL_BELOW` (`Core::to_el0`).
+        if op == "mrs" and args.lower().endswith("tpidr_el1"):
+            top = args.split(",")[0]
+            continue
+        if top and op == "sub" and args.startswith(f"{top}, {top}, #"):
             continue
         if name in TO_EL0 and top and op == "sub" and args.startswith(f"sp, {top}, "):
             continue

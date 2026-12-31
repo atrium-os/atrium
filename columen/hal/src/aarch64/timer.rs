@@ -1,5 +1,5 @@
 //! A core's virtual timer, as the kernel asks for it and as the core
-//! writes it (`CNTV_CTL_EL0`, `CNTV_TVAL_EL0`): what is asked is only
+//! writes it (`CNTV_CTL_EL0`, `CNTV_CVAL_EL0`): what is asked is only
 //! noted, and written as the last thing before the core leaves for a
 //! program or waits (review finding C-B-16, as x86-64's
 //! `Machine::leaves`), never nearer than the least lead.
@@ -19,9 +19,13 @@ pub const ISTATUS: u64 = 1 << 2;
 pub enum Write {
     /// `CNTV_CTL_EL0` with `ENABLE` clear.
     Off,
-    /// `CNTV_TVAL_EL0` with this many counts, then `CNTV_CTL_EL0` with
-    /// `ENABLE` set and nothing masked.
-    In(u64),
+    /// `CNTV_CVAL_EL0` with this count, then `CNTV_CTL_EL0` with
+    /// `ENABLE` set and nothing masked. The count itself, 64 bits, not a
+    /// lead from the write as `CNTV_TVAL_EL0` takes: that is a signed
+    /// 32-bit value, 2.1 s at the 1 GHz of Armv8.6 on, so a longer wait
+    /// would wake the core every 2 s as early (kernel thread's review of
+    /// a62e0c9f9, Low).
+    At(u64),
 }
 
 /// Where the timer is.
@@ -73,6 +77,16 @@ impl Timer {
         matches!(self.state, State::Set(_))
     }
 
+    /// Whether it will be set once the core leaves: what the kernel
+    /// asked last, or as it is if it asked nothing since.
+    #[must_use]
+    pub const fn will_be_set(&self) -> bool {
+        match self.asked {
+            Some(at) => at.is_some(),
+            None => self.set(),
+        }
+    }
+
     /// How often a count the kernel asked for was nearer than the
     /// least lead when the core left, so that it was set for the least
     /// lead instead and fires at once after the program's first
@@ -98,11 +112,9 @@ impl Timer {
                 if ahead < self.least {
                     self.raised = self.raised.saturating_add(1);
                 }
-                let ahead = ahead
-                    .max(self.least)
-                    .min(u64::from(i32::MAX.unsigned_abs()));
-                self.state = State::Set(now.saturating_add(ahead));
-                Some(Write::In(ahead))
+                let at = now.saturating_add(ahead.max(self.least));
+                self.state = State::Set(at);
+                Some(Write::At(at))
             }
         }
     }
@@ -113,19 +125,20 @@ mod tests {
     use super::*;
 
     /// Never nearer than the least lead from the moment the core
-    /// leaves, and never further than the register holds.
+    /// leaves, and as far as asked: no cut at 32 bits.
     #[test]
     fn a_timer_leaves_the_program_the_least_time() {
-        for (asked, ahead, raised) in [
-            (100, 30, 1),
-            (1_029, 30, 1),
-            (1_030, 30, 0),
-            (5_000, 4_000, 0),
-            (u64::MAX, 0x7fff_ffff, 0),
+        for (asked, at, raised) in [
+            (100, 1_030, 1),
+            (1_029, 1_030, 1),
+            (1_030, 1_030, 0),
+            (5_000, 5_000, 0),
+            (1 << 40, 1 << 40, 0),
+            (u64::MAX, u64::MAX, 0),
         ] {
             let mut t = Timer::new(30);
             t.ask(Some(asked));
-            assert_eq!(t.leaves(1_000), Some(Write::In(ahead)), "{asked}");
+            assert_eq!(t.leaves(1_000), Some(Write::At(at)), "{asked}");
             assert!(t.set());
             assert_eq!(t.raised(), raised, "{asked}");
             // Nothing asked since: nothing written.
@@ -139,9 +152,12 @@ mod tests {
     fn a_timer_not_wanted_is_written_off() {
         let mut t = Timer::new(30);
         t.ask(None);
+        assert!(!t.will_be_set());
         assert_eq!(t.leaves(0), None, "off already");
         t.ask(Some(500));
-        assert_eq!(t.leaves(0), Some(Write::In(500)));
+        assert!(t.will_be_set() && !t.set());
+        assert_eq!(t.leaves(0), Some(Write::At(500)));
+        assert!(t.will_be_set());
         t.ask(None);
         assert_eq!(t.leaves(600), Some(Write::Off), "even past its count");
         assert!(!t.set());

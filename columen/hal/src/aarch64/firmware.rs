@@ -8,6 +8,12 @@
 pub const PSCI_VERSION: u64 = 0x8400_0000;
 /// PSCI `SYSTEM_OFF`.
 pub const SYSTEM_OFF: u64 = 0x8400_0008;
+/// PSCI `CPU_ON`, 64-bit: start the core whose `MPIDR_EL1` affinity
+/// is `x1` at the physical address `x2`, with `x3` in its `x0`. It
+/// answers 0 for started; [`ALREADY_ON`] and the rest are negative.
+pub const CPU_ON: u64 = 0xc400_0003;
+/// `CPU_ON`'s answer for a core that runs already.
+pub const ALREADY_ON: u64 = 0xffff_ffff_ffff_fffc;
 /// Vaahana's test exit (`vaahana run --test-exit`): a fast call in the
 /// vendor hypervisor range, `x1` the run's status. Only test images
 /// make it.

@@ -1,32 +1,95 @@
 //! The first program, built and run by the kernel proper's own calls
 //! (`columen_kernel::first`, `columen_kernel::call`), when the loader
 //! left its file (`/chosen`'s `linux,initrd-*`): this machine's half of
-//! what an entry asks of the hardware ([`On`]), kept between entries in
-//! the memory the linker set aside for it (`tables::kernel_state`).
+//! what an entry asks of the hardware ([`On`]). The kernel is kept
+//! between entries in the memory the linker set aside for it
+//! (`tables::kernel_state`), behind one lock for every core; what is a
+//! core's own ([`Held`]) is in its state page, which only it writes
+//! once it runs.
 
-use crate::{end, keep_core_word, stop, tables, MODE, MODE_KERNEL};
+use crate::{
+    end, keep_core_word, keep_word_of, stop, tables, ARRIVED, CORE, DELTA, MODE, MODE_KERNEL,
+    RETRY, WORD,
+};
 use columen_abi::test_image;
-use columen_arch_aarch64::{Core, Direct, Frame, Id, Sys, INTERRUPTED};
+use columen_arch_aarch64::{
+    own, Core, Direct, Frame, Id, Sys, INTERRUPTED, STATE_ROOT, STATE_SELF,
+};
 use columen_core::{Answered, GroupSet, Hardware, Header, Irq, Mem, Phys, THREAD_REGISTERS};
 use columen_hal::aarch64::el2::Conduit;
+use columen_hal::aarch64::fdt::CPUS;
+use columen_hal::aarch64::firmware;
 use columen_hal::aarch64::gic;
 use columen_hal::aarch64::registers::{self, Features, Registers, USER_END, WORDS};
 use columen_hal::aarch64::timer::{self, Timer, Write as TimerWrite};
 use columen_hal::aarch64::trap::{self, Again};
 use columen_hal::ram::Words;
-use columen_kernel::aarch64::boot::{Booted, Stopped};
+use columen_kernel::aarch64::boot::{Booted, Processors, Stopped};
 use columen_kernel::call::{self, Enters, Entry, Interrupt, Went};
 use columen_kernel::first;
 use columen_kernel::user::{Place, Registers as _};
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// What the kernel keeps between entries.
 pub struct Kept {
+    /// What one core at a time has.
+    shared: Shared,
+    /// Which core that is.
+    lock: Lock,
+}
+
+/// What a core has while it holds the lock.
+struct Shared {
     /// The kernel proper and what it was told at the boot, or why the
     /// boot stopped.
     booted: Result<Booted<Direct>, Stopped>,
-    /// This core's half of an entry.
-    held: Held,
+    /// Whether each core's timer is set, or will be as it leaves: told
+    /// under the lock, for the test image's end.
+    armed: [bool; CPUS],
+}
+
+/// A ticket lock: a core takes the next number and waits for it to be
+/// served. With `DAIF` masked in the kernel, a core holds it only for
+/// the entry it runs.
+struct Lock {
+    next: AtomicU32,
+    serving: AtomicU32,
+}
+
+/// The lock, held: the shared state, until dropped.
+struct Guard {
+    shared: &'static mut Shared,
+    lock: &'static Lock,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.lock.serving.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Take the lock.
+fn lock() -> Guard {
+    let place = place();
+    // SAFETY: the linker's memory for `Kept`; only the field's place
+    // is taken.
+    let lock = unsafe { &raw const (*place).lock };
+    // SAFETY: `keep` wrote the lock before any core could take it, and
+    // only its atomics are used through this reference.
+    let lock = unsafe { &*lock };
+    // Relaxed: the number orders nothing; what the holder before
+    // wrote is seen through `serving`, read with Acquire.
+    let mine = lock.next.fetch_add(1, Ordering::Relaxed);
+    while lock.serving.load(Ordering::Acquire) != mine {
+        core::hint::spin_loop();
+    }
+    // SAFETY: as above.
+    let shared = unsafe { &raw mut (*place).shared };
+    // SAFETY: the lock is held: no other core has this reference until
+    // the guard is dropped, and `keep` wrote what it refers to.
+    let shared = unsafe { &mut *shared };
+    Guard { shared, lock }
 }
 
 /// The bytes the linker sets aside for [`Kept`] (`kernel.ld`).
@@ -34,8 +97,19 @@ pub const KEPT_BYTES: usize = 0x2_0000;
 const _: () = assert!(core::mem::size_of::<Kept>() <= KEPT_BYTES);
 const _: () = assert!(core::mem::align_of::<Kept>() <= 4096);
 
+/// Where [`Held`] is in a core's state page: after its words, before
+/// what a core started by PSCI reads with its MMU off.
+const HELD: u64 = 0x100;
+const _: () = assert!(HELD == 0x100 && STATE_SELF == 0xff0);
+const _: () = assert!(core::mem::size_of::<Held>() <= 0xff0 - 0x100);
+const _: () = assert!(core::mem::align_of::<Held>() <= 0x100);
+
 /// The core's own between entries.
 struct Held {
+    /// Its number in the kernel's numbering.
+    core: u32,
+    /// Every core's affinity, for the software interrupts.
+    processors: Processors,
     /// The kernel's memory, written as the processor would (the
     /// registers a thread leaves the core with).
     words: Direct,
@@ -66,8 +140,8 @@ fn leaves(core: &mut Core, held: &mut Held) {
     match held.timer.leaves(now) {
         None => {}
         Some(TimerWrite::Off) => core.write(Sys::CntvCtl, 0),
-        Some(TimerWrite::In(ahead)) => {
-            core.write(Sys::CntvTval, ahead);
+        Some(TimerWrite::At(at)) => {
+            core.write(Sys::CntvCval, at);
             core.write(Sys::CntvCtl, timer::ENABLE);
         }
     }
@@ -79,13 +153,31 @@ struct On<'a> {
     held: &'a mut Held,
 }
 
-/// The kept state, once written.
-fn kept() -> &'static mut Kept {
-    let place = place();
-    // SAFETY: `keep` and `begin` wrote a `Kept` there before it set the mode that
-    // sends entries here; the memory is the linker's for it alone,
-    // mapped writable, and aligned (`kernel.ld`). One core, with DAIF
-    // masked in the kernel: only the entry running now holds it.
+impl On<'_> {
+    /// The serve interrupt to each core whose bit is set, this one
+    /// too if it asks it of itself.
+    fn serve(&mut self, cores: u64) {
+        for n in 0..u32::try_from(CPUS).unwrap_or(0) {
+            if cores >> n & 1 == 0 {
+                continue;
+            }
+            let to = self.held.processors.mpidr(n);
+            if let Some(value) = to.and_then(|mpidr| gic::sgi(mpidr, gic::SERVE)) {
+                self.core.sgi(value);
+            }
+        }
+    }
+}
+
+/// This core's own, once written: by `begin` on the boot core, by
+/// `start_others` for the others before they start.
+fn held() -> &'static mut Held {
+    let place: *mut Held = core::ptr::with_exposed_provenance_mut(
+        usize::try_from(own().wrapping_add(HELD)).unwrap_or(0),
+    );
+    // SAFETY: the core's state page, which only this core uses once it
+    // runs, mapped writable and aligned (asserted above); its entries
+    // take this once each, with DAIF masked.
     unsafe { &mut *place }
 }
 
@@ -98,14 +190,15 @@ fn area<M: Mem>(mem: &M, thread: Header) -> Option<u64> {
 }
 
 impl Hardware for On<'_> {
-    // One core: there is no other to interrupt or to wake.
-    fn interrupt(&mut self, _: u64) {}
-    // No ASIDs yet: every translation is forgotten each time.
+    fn interrupt(&mut self, cores: u64) {
+        self.serve(cores);
+    }
+    // No ASIDs yet: every translation is forgotten, on every core.
     fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {
-        self.core.tables_changed();
+        self.core.forget_everywhere();
     }
     fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {
-        self.core.tables_changed();
+        self.core.forget_everywhere();
     }
     // No IOMMU on this board: no device is given to a program.
     fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet, _: u64, _: u8) {}
@@ -145,7 +238,9 @@ impl Hardware for On<'_> {
                 .store(at.wrapping_add(n.wrapping_mul(8)), word);
         }
     }
-    fn wake(&mut self, _: u64) {}
+    fn wake(&mut self, cores: u64) {
+        self.serve(cores);
+    }
     fn deliver<M: Mem>(
         &mut self,
         mem: &M,
@@ -173,7 +268,9 @@ impl Hardware for On<'_> {
     fn timer(&mut self, _: u32, at: Option<u64>) {
         self.held.timer.ask(at);
     }
-    fn retime(&mut self, _: u64) {}
+    fn retime(&mut self, cores: u64) {
+        self.serve(cores);
+    }
     // The stack and the instruction are a program's addresses. The
     // state is not looked at here: `registers::resume` (and `clean`, on
     // the first way out) cuts it to what a program may set every time a
@@ -286,54 +383,203 @@ fn place() -> *mut Kept {
 /// What the boot makes, made where entries find it: written there by
 /// the boot itself (its result is returned into this place), never
 /// through a frame of the stack, where it would take a second 13 KiB.
+/// The lock with it, free. Before any other core starts.
 pub fn keep(
     made: impl FnOnce() -> Result<Booted<Direct>, Stopped>,
 ) -> Result<&'static Booted<Direct>, Stopped> {
     let place = place();
     // SAFETY: the linker's memory for `Kept` alone (`kernel.ld`):
     // mapped, aligned, at least as large (asserted above); only the
-    // field's place is taken, nothing is read.
-    let field = unsafe { &raw mut (*place).booted };
+    // fields' places are taken, nothing is read.
+    let booted = unsafe { &raw mut (*place).shared.booted };
+    // SAFETY: as above.
+    let armed = unsafe { &raw mut (*place).shared.armed };
+    // SAFETY: as above.
+    let lock = unsafe { &raw mut (*place).lock };
     // SAFETY: as above, and writable; written once, at the boot,
-    // before anything reads it.
-    unsafe { field.write(made()) };
+    // before anything reads it, and before a second core runs.
+    unsafe { booted.write(made()) };
+    // SAFETY: as above.
+    unsafe { armed.write([false; CPUS]) };
+    // SAFETY: as above.
+    unsafe {
+        lock.write(Lock {
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
+        })
+    };
     // SAFETY: as above, and written just now.
-    match unsafe { &(*place).booted } {
+    match unsafe { &*booted } {
         Ok(booted) => Ok(booted),
         Err(why) => Err(*why),
     }
 }
 
+/// What every core's [`Held`] starts from.
+#[derive(Clone)]
+pub struct Start {
+    /// The kernel's memory.
+    pub words: Direct,
+    /// What the processor has.
+    pub able: Features,
+    /// The page of zeros.
+    pub empty: u64,
+    /// The timer's least lead.
+    pub least: u64,
+    /// The firmware's conduit.
+    pub conduit: Conduit,
+    /// The processors.
+    pub processors: Processors,
+}
+
+impl Start {
+    fn held(&self, core: u32) -> Held {
+        Held {
+            core,
+            processors: self.processors,
+            words: self.words.clone(),
+            able: self.able,
+            registers: None,
+            empty: self.empty,
+            taken: None,
+            retry: trap::Retry::default(),
+            timer: Timer::new(self.least),
+            conduit: self.conduit,
+        }
+    }
+}
+
+/// The image's slot of core `n` (`tables::state_of`): the boot core's
+/// is the first, the others' follow in the kernel's numbering.
+fn slot(n: u32, boot: u8) -> usize {
+    let n = usize::try_from(n).unwrap_or(usize::MAX);
+    match n.cmp(&usize::from(boot)) {
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Less => n.saturating_add(1),
+        core::cmp::Ordering::Greater => n,
+    }
+}
+
+/// Every core but this one started by PSCI's `CPU_ON`, one after
+/// another, each awaited until the kernel has it: its state page
+/// written first (its words, its [`Held`], and for its entry with the
+/// MMU off its own link address and the kernel's top table) and cleaned
+/// to memory, as what it reads before its MMU is on is read from there.
+/// How many started.
+pub fn start_others(core: &mut Core, start: &Start, delta: u64, rate: u64) -> usize {
+    let conduit = start.conduit;
+    let boot = start.processors.boot();
+    let root = core.id(Id::Ttbr1) & 0x0000_ffff_ffff_f000;
+    let entry = columen_arch_aarch64::start::secondary_start().wrapping_sub(delta);
+    let mut started = 0;
+    for n in 0..u32::try_from(start.processors.count()).unwrap_or(0) {
+        if n == u32::from(boot) {
+            continue;
+        }
+        let (Some(state), Some(mpidr)) =
+            (tables::state_of(slot(n, boot)), start.processors.mpidr(n))
+        else {
+            stop(
+                core,
+                conduit,
+                format_args!("no place for core {n}'s stacks"),
+            );
+        };
+        for (word, value) in [
+            (RETRY, 0),
+            (RETRY + 1, 0),
+            (RETRY + 2, 0),
+            (RETRY + 3, 0),
+            (DELTA, delta),
+            (MODE, MODE_KERNEL),
+            (WORD, crate::kept(conduit, 0)),
+            (CORE, u64::from(n)),
+            (ARRIVED, 0),
+        ] {
+            keep_word_of(state, word, value);
+        }
+        keep_word_of(state, STATE_SELF / 8, state);
+        keep_word_of(state, STATE_ROOT / 8, root);
+        let place: *mut Held = core::ptr::with_exposed_provenance_mut(
+            usize::try_from(state.wrapping_add(HELD)).unwrap_or(0),
+        );
+        // SAFETY: that core's state page, mapped writable and aligned;
+        // the core does not run yet, so nothing else uses it.
+        unsafe { place.write(start.held(n)) };
+        core.clean(state, 0x1000);
+        let answer = core.firmware(
+            conduit,
+            [firmware::CPU_ON, mpidr, entry, state.wrapping_sub(delta)],
+        );
+        if answer != 0 {
+            stop(
+                core,
+                conduit,
+                format_args!("CPU_ON for core {n} ({mpidr:#x}) answered {answer:#x}"),
+            );
+        }
+        let arrived = crate::until(core, firmware::timer_bound(rate).saturating_mul(16), || {
+            crate::word_of(state, ARRIVED) != 0
+        });
+        if !arrived {
+            stop(
+                core,
+                conduit,
+                format_args!("core {n} ({mpidr:#x}) did not arrive"),
+            );
+        }
+        started += 1;
+    }
+    started
+}
+
+/// A core started by PSCI, its control registers and its part of the
+/// GIC set (`columen_aarch64_secondary`): the kernel told it has
+/// started, its queue looked at, found empty, its idle word set, all
+/// under the lock; then it waits.
+pub fn arrives(core: &mut Core) -> ! {
+    let held = held();
+    let (n, conduit) = (held.core, held.conduit);
+    // SAFETY: the boot's page of zeros, which maps nothing.
+    unsafe { core.load_program_root(held.empty) };
+    let guard = lock();
+    let Ok(booted) = guard.shared.booted.as_mut() else {
+        stop(core, conduit, format_args!("a core arrived with no kernel"));
+    };
+    let k = &mut booted.kernel;
+    let mut on = On {
+        core: &mut *core,
+        held: &mut *held,
+    };
+    let idle = k
+        .start_core(n)
+        .and_then(|()| k.look_again(n, &mut on))
+        .and_then(|_| k.is_idle(n));
+    match idle {
+        Ok(true) => say!("columen: core {n} started by PSCI: the kernel has it, and it is idle"),
+        other => stop(core, conduit, format_args!("core {n}'s start: {other:?}")),
+    }
+    drop(guard);
+    keep_core_word(ARRIVED, 1);
+    waits(core, held)
+}
+
 /// The first cell built from the loader's file, and its thread run at
 /// EL0. Entries from it go to [`entered`] from now on.
-pub fn begin(
-    core: &mut Core,
-    conduit: Conduit,
-    words: Direct,
-    direct: u64,
-    empty: u64,
-    able: Features,
-    least: u64,
-) -> ! {
-    let place = place();
-    let held = Held {
-        words: words.clone(),
-        able,
-        registers: None,
-        empty,
-        taken: None,
-        retry: trap::Retry::default(),
-        timer: Timer::new(least),
-        conduit,
-    };
-    // SAFETY: as for `keep`: only the field's place is taken.
-    let field = unsafe { &raw mut (*place).held };
-    // SAFETY: as for `keep`, which wrote the rest of it: `Kept` is
-    // whole from here on.
-    unsafe { field.write(held) };
+pub fn begin(core: &mut Core, start: &Start, direct: u64) -> ! {
+    let n = u32::from(start.processors.boot());
+    let conduit = start.conduit;
+    let place: *mut Held = core::ptr::with_exposed_provenance_mut(
+        usize::try_from(own().wrapping_add(HELD)).unwrap_or(0),
+    );
+    // SAFETY: this core's state page, mapped writable and aligned; no
+    // entry has taken its `Held` yet.
+    unsafe { place.write(start.held(n)) };
+    keep_core_word(CORE, u64::from(n));
     keep_core_word(MODE, MODE_KERNEL);
-    let kept = kept();
-    let Ok(booted) = kept.booted.as_mut() else {
+    let held = held();
+    let guard = lock();
+    let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(
             core,
             conduit,
@@ -342,9 +588,9 @@ pub fn begin(
     };
     let mut on = On {
         core: &mut *core,
-        held: &mut kept.held,
+        held: &mut *held,
     };
-    match first::build_from(&mut *booted, words, direct, &mut on) {
+    match first::build_from(&mut *booted, start.words.clone(), direct, &mut on) {
         Ok(cell) => say!(
             "columen: first cell built: {} capabilities, {} words of boot information, entry {:#x}",
             cell.objects,
@@ -359,9 +605,9 @@ pub fn begin(
     }
     let mut on = On {
         core: &mut *core,
-        held: &mut kept.held,
+        held: &mut *held,
     };
-    match booted.kernel.look_again(0, &mut on) {
+    match booted.kernel.look_again(n, &mut on) {
         Ok(true) => {}
         Ok(false) => stop(
             core,
@@ -370,20 +616,36 @@ pub fn begin(
         ),
         Err(fault) => stop(core, conduit, format_args!("the kernel's look: {fault:?}")),
     }
-    let Some(first) = kept.held.registers else {
+    // A test image sends every other core the serve interrupt once, as
+    // a core that gave it something to look at would: it takes it in
+    // its wait, looks, and finds nothing.
+    if cfg!(feature = "test") {
+        let others = (0..start.processors.count())
+            .filter(|&c| c != usize::from(start.processors.boot()))
+            .fold(0u64, |bits, c| {
+                bits | 1u64
+                    .checked_shl(u32::try_from(c).unwrap_or(64))
+                    .unwrap_or(0)
+            });
+        on.serve(others);
+    }
+    let Some(first) = held.registers else {
         stop(
             core,
             conduit,
             format_args!("no registers for the first thread"),
         );
     };
-    match registers::clean(&first, able) {
+    match registers::clean(&first, start.able) {
         Ok(clean) => {
+            // Said under the lock, as every line of a core is once
+            // others run.
             say!(
                 "columen: the first program to EL0 at {:#x}, its tables loaded",
                 clean.registers().instruction
             );
-            leaves(core, &mut kept.held);
+            drop(guard);
+            leaves(core, held);
             core.to_el0(&clean)
         }
         Err(refused) => stop(
@@ -395,26 +657,28 @@ pub fn begin(
 }
 
 /// An entry from EL0 while the kernel proper runs the program: told to
-/// `call::entered`, and what it made of it done.
+/// `call::entered` under the lock, and what it made of it done.
 pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) {
-    let kept = kept();
-    let conduit = kept.held.conduit;
-    let Ok(booted) = kept.booted.as_mut() else {
-        stop(core, conduit, format_args!("an entry with no kernel"));
-    };
-    kept.held.registers = Some(frame.saved());
+    let held = held();
+    let (n, conduit) = (held.core, held.conduit);
+    let cores = u32::try_from(held.processors.count()).unwrap_or(1);
+    held.registers = Some(frame.saved());
     let entry = if syndrome == INTERRUPTED {
         match core.take_interrupt() {
             Some(gic::VIRTUAL_TIMER) => {
                 // The timer's condition cleared first, then the end
                 // told as the kernel handled it (`gic::TIMER_END`).
                 core.write(Sys::CntvCtl, 0);
-                kept.held.timer.fired();
-                kept.held.taken = Some(gic::VIRTUAL_TIMER);
+                held.timer.fired();
+                held.taken = Some(gic::VIRTUAL_TIMER);
                 Entry::Interrupt(Interrupt::Timer)
             }
+            Some(gic::SERVE) => {
+                held.taken = Some(gic::SERVE);
+                Entry::Interrupt(Interrupt::Serve)
+            }
             Some(number) => {
-                kept.held.taken = Some(number);
+                held.taken = Some(number);
                 Entry::Interrupt(Interrupt::Unknown)
             }
             None => Entry::Interrupt(Interrupt::Gone),
@@ -435,18 +699,24 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
             trap::Entry::Outside { .. } | trap::Entry::Trap => Entry::Call,
         }
     };
+    let guard = lock();
+    let Ok(booted) = guard.shared.booted.as_mut() else {
+        stop(core, conduit, format_args!("an entry with no kernel"));
+    };
     let mut on = On {
         core: &mut *core,
-        held: &mut kept.held,
+        held: &mut *held,
     };
-    let went = call::entered(&mut booted.kernel, &mut on, 0, 1, entry, |_, r| other(r));
+    let went = call::entered(&mut booted.kernel, &mut on, n, cores, entry, |_, r| {
+        other(r)
+    });
     let went = match went {
         Ok(Went::Fault(why)) => {
             let mut on = On {
                 core: &mut *core,
-                held: &mut kept.held,
+                held: &mut *held,
             };
-            match call::faulted(&mut booted.kernel, &mut on, 0, why) {
+            match call::faulted(&mut booted.kernel, &mut on, n, why) {
                 Ok(told) => {
                     if told.unheard.is_some() {
                         say!("columen: the program's fault, which nobody hears: {why:?}");
@@ -463,11 +733,19 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
         Ok(went) => went,
         Err(fault) => stop(core, conduit, format_args!("the kernel's entry: {fault:?}")),
     };
+    if let Some(armed) = guard
+        .shared
+        .armed
+        .get_mut(usize::try_from(n).unwrap_or(usize::MAX))
+    {
+        *armed = held.timer.will_be_set();
+    }
+    drop(guard);
     match went {
-        Went::Back => match kept.held.registers {
+        Went::Back => match held.registers {
             Some(r) => {
-                frame.set(&registers::resume(&r, kept.held.able));
-                leaves(core, &mut kept.held);
+                frame.set(&registers::resume(&r, held.able));
+                leaves(core, held);
             }
             None => stop(
                 core,
@@ -475,7 +753,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
                 format_args!("back to a thread with no registers"),
             ),
         },
-        Went::Idle => waits(core),
+        Went::Idle => waits(core, held),
         other => stop(
             core,
             conduit,
@@ -484,58 +762,94 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
     }
 }
 
+/// What a look at the core found.
+enum Next {
+    /// A thread is on it: leave for it.
+    Runs,
+    /// Look again.
+    Looks,
+    /// Nothing for it: wait. Whether every core is idle with no timer
+    /// set, as the test image ends.
+    Halts(bool),
+}
+
 /// What a core that runs no thread does: it waits for an interrupt,
 /// and tells the kernel of what came, in x86-64's order (`waits` in
-/// its image): whether the timer fired, then the time, `advance`,
-/// `expire`, the controller told, `serve_saying`, `retimed`. Then it
-/// leaves for the thread the kernel put on it, looks again, or waits.
-/// Interrupts stay masked from the last look to `WFI`, which a pending
-/// one ends all the same: none is lost between the two. One core: the
-/// idle word needs no lock yet.
+/// its image): what was taken (the timer's, the serve interrupt), then
+/// the time, `advance`, `expire`, the controller told, `serve_saying`,
+/// `retimed`, all under the lock. Then it leaves for the thread the
+/// kernel put on it, looks again, or waits. Interrupts stay masked from
+/// the last look to `WFI`, which a pending one ends all the same: none
+/// is lost between the two, and the idle word was set under the lock
+/// by that last look, so a core that makes a thread ready for this one
+/// after it sends the serve interrupt.
 #[inline(never)]
-fn waits(core: &mut Core) -> ! {
-    let kept = kept();
-    let conduit = kept.held.conduit;
-    let Ok(booted) = kept.booted.as_mut() else {
-        stop(core, conduit, format_args!("a wait with no kernel"));
-    };
+fn waits(core: &mut Core, held: &mut Held) -> ! {
+    let (n, conduit) = (held.core, held.conduit);
+    let boot = n == u32::from(held.processors.boot());
+    let cores = u32::try_from(held.processors.count()).unwrap_or(1);
     let mut said = false;
     loop {
-        // Asked before the time is read: one that fires between the
+        // Taken before the time is read: one that fires between the
         // two is not early.
-        let fired = kept.held.timer.set() && core.read(Sys::CntvCtl) & timer::ISTATUS != 0;
+        let taken = core.take_interrupt();
+        let fired = taken == Some(gic::VIRTUAL_TIMER);
         if fired {
-            // The condition cleared, then the interrupt taken from the
-            // controller so that its end can be told.
+            // The condition cleared, then the interrupt ended once the
+            // kernel has handled it.
             core.write(Sys::CntvCtl, 0);
-            kept.held.timer.fired();
-            kept.held.taken = core.take_interrupt();
+            held.timer.fired();
         }
+        held.taken = taken;
         let now = core.id(Id::Cntvct);
+        let guard = lock();
+        let shared = &mut *guard.shared;
+        let Ok(booted) = shared.booted.as_mut() else {
+            stop(core, conduit, format_args!("a wait with no kernel"));
+        };
         let k = &mut booted.kernel;
         k.advance(now);
         let mut on = On {
             core: &mut *core,
-            held: &mut kept.held,
+            held: &mut *held,
         };
         let looked = (|| {
             if fired {
-                k.expire(0, &mut on)?;
-                on.handled();
-                let spent = on.core.id(Id::Cntvct).saturating_sub(now);
-                k.interrupt_cost(0, None, spent)?;
+                k.expire(n, &mut on)?;
             }
-            k.serve_saying(0, &mut on)?;
-            k.retimed(0, &mut on)?;
-            match k.thread_on(0)? {
-                Some(_) => Ok(Some(true)),
-                None if k.is_idle(0)? => Ok(None),
-                None => k.look_again(0, &mut on).map(|_| Some(false)),
+            on.handled();
+            if fired {
+                let spent = on.core.id(Id::Cntvct).saturating_sub(now);
+                k.interrupt_cost(n, None, spent)?;
+            }
+            k.serve_saying(n, &mut on)?;
+            k.retimed(n, &mut on)?;
+            match k.thread_on(n)? {
+                Some(_) => Ok(Next::Runs),
+                None if k.is_idle(n)? => {
+                    let mut all = true;
+                    for c in 0..cores {
+                        all &= k.is_idle(c)?;
+                    }
+                    Ok(Next::Halts(all))
+                }
+                None => k.look_again(n, &mut on).map(|_| Next::Looks),
             }
         })();
+        if taken == Some(gic::SERVE) && cfg!(feature = "test") {
+            say!("columen: core {n} took the serve interrupt in its wait, looked, and went on");
+        }
+        let armed = held.timer.will_be_set();
+        if let Some(mine) = shared
+            .armed
+            .get_mut(usize::try_from(n).unwrap_or(usize::MAX))
+        {
+            *mine = armed;
+        }
+        let none_armed = !shared.armed.iter().any(|a| *a);
         match looked {
-            Ok(Some(true)) => {
-                let Some(r) = kept.held.registers else {
+            Ok(Next::Runs) => {
+                let Some(r) = held.registers else {
                     stop(
                         core,
                         conduit,
@@ -545,17 +859,20 @@ fn waits(core: &mut Core) -> ! {
                 if said {
                     say!("columen: the core waited, and a thread is ready again");
                 }
-                leaves(core, &mut kept.held);
-                core.to_el0(&registers::resume(&r, kept.held.able))
+                drop(guard);
+                leaves(core, held);
+                core.to_el0(&registers::resume(&r, held.able))
             }
-            Ok(Some(false)) => {}
-            Ok(None) => {
-                leaves(core, &mut kept.held);
-                if !kept.held.timer.set() {
-                    // Nothing will wake the core: one core, and no
-                    // device's interrupt is handed out yet. Once the
-                    // GIC hands out SPIs, such a core waits too.
-                    say!("columen: no thread runs on the core, and nothing is to wake it");
+            Ok(Next::Looks) => drop(guard),
+            Ok(Next::Halts(all)) => {
+                if boot && all && none_armed {
+                    // Nothing will wake any core: no thread anywhere,
+                    // no timer set, and no device's interrupt is handed
+                    // out yet. Once the GIC hands out SPIs, a core waits
+                    // here too.
+                    say!("columen: no thread runs on any core, and nothing is to wake one");
+                    drop(guard);
+                    leaves(core, held);
                     // Off, and nothing left asserted (review of
                     // 04bfe1a43, Low): a WFI here would not spin.
                     if core.read(Sys::CntvCtl) & timer::ENABLE != 0 || core.interrupt_pending() {
@@ -567,17 +884,19 @@ fn waits(core: &mut Core) -> ! {
                     }
                     say!(
                         "columen: the timer is off and no interrupt is pending; it was raised to its least lead {} times",
-                        kept.held.timer.raised()
+                        held.timer.raised()
                     );
                     if cfg!(feature = "test") {
                         say!("columen: first program done");
                     }
                     end(core, conduit, 0)
                 }
-                if !said {
+                if boot && !said && armed {
                     say!("columen: no thread runs on the core: it waits for its timer");
                     said = true;
                 }
+                drop(guard);
+                leaves(core, held);
                 core.wait();
             }
             Err(fault) => stop(

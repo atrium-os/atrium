@@ -104,27 +104,40 @@ fi
 
 # The first program, from the loader's file: built into the first cell
 # and run by the kernel proper's own calls (first.rs, call.rs), its
-# lines said through the test image's call, until it stops itself.
-status=0
-"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/columen.img" \
-    --initrd "$WORK/root.elf" >"$WORK/first.log" 2>&1 || status=$?
-missing=""
-for line in "the loader left the first program's file at" "the kernel proper booted on arm64" "first cell built:" \
-    "the first program to EL0 at" "EL0: the first program runs on arm64" "EL0: it was told of its trap page, thread and more" \
-    "EL0: a yield came back with nothing wrong" "no thread runs on the core: it waits for its timer" \
-    "the core waited, and a thread is ready again" "EL0: a wait of 10 ms timed out, as it was to" \
-    "no thread runs on the core, and nothing is to wake it" "the timer is off and no interrupt is pending" \
-    "first program done" "guest stopped: TestExit(0)"; do
-    grep -q "$line" "$WORK/first.log" || missing="$missing [$line]"
+# lines said through the test image's call, until it stops itself. On
+# one core, on four (the others started by PSCI, each sent the serve
+# interrupt once), and on two entered at EL2.
+for cores in 1 4 2-el2; do
+    case "$cores" in
+    1) flags="--smp 1"; others="" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt" ;;
+    esac
+    status=0
+    # shellcheck disable=SC2086
+    "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G $flags --kernel "$WORK/columen.img" \
+        --initrd "$WORK/root.elf" >"$WORK/first-$cores.log" 2>&1 || status=$?
+    missing=""
+    old_ifs=$IFS
+    IFS='|'
+    for line in "the loader left the first program's file at" "the kernel proper booted on arm64" "first cell built:" \
+        "the first program to EL0 at" "EL0: the first program runs on arm64" "EL0: it was told of its trap page, thread and more" \
+        "EL0: a yield came back with nothing wrong" "no thread runs on the core: it waits for its timer" \
+        "the core waited, and a thread is ready again" "EL0: a wait of 10 ms timed out, as it was to" \
+        "no thread runs on any core, and nothing is to wake one" "the timer is off and no interrupt is pending" \
+        "first program done" "guest stopped: TestExit(0)" $others; do
+        grep -q "$line" "$WORK/first-$cores.log" || missing="$missing [$line]"
+    done
+    IFS=$old_ifs
+    if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/first-$cores.log"; then
+        echo "  ok the first program ran in the first cell, by the kernel's calls ($flags)"
+        if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/first-$cores.log"; fi
+    else
+        cat "$WORK/first-$cores.log"
+        echo "  FAIL the first program, $flags (status $status, missing$missing)"
+        failed=1
+    fi
 done
-if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/first.log"; then
-    echo "  ok the first program ran in the first cell, by the kernel's calls"
-    if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/first.log"; fi
-else
-    cat "$WORK/first.log"
-    echo "  FAIL the first program (status $status, missing$missing)"
-    failed=1
-fi
 # A stack run over on purpose stops loudly, on the fault stack, and
 # not in silence (A64-12).
 RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/overflow" \

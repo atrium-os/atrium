@@ -159,12 +159,37 @@ pub fn redistributor() -> impl Iterator<Item = Write> {
     head.into_iter().chain(priorities)
 }
 
-/// The virtual timer's line enabled at its core (`GICR_ISENABLER0`),
-/// once the rest of the frame is written and settled.
+/// The software interrupt one core sends another to have it look at
+/// its records, its queue and its deadlines (`Hardware::interrupt`,
+/// `wake`, `retime` alike): the kernel's `Interrupt::Serve`.
+pub const SERVE: u32 = 1;
+
+/// The virtual timer's line and [`SERVE`] enabled at their core
+/// (`GICR_ISENABLER0`), once the rest of the frame is written and
+/// settled.
 pub const TIMER_ON: Write = Write {
     offset: 0x0100,
-    value: 1 << VIRTUAL_TIMER,
+    value: 1 << VIRTUAL_TIMER | 1 << SERVE,
 };
+
+/// `ICC_SGI1R_EL1` for software interrupt `number` to the one core
+/// whose `MPIDR_EL1` affinity is `mpidr`: its `Aff3`, `Aff2` and `Aff1`
+/// name the cluster, and the target list one bit of the sixteen for
+/// its `Aff0`. None for an `Aff0` of 16 or more, which takes the range
+/// selector this kernel does not use, or a number that is no SGI.
+#[must_use]
+pub const fn sgi(mpidr: u64, number: u32) -> Option<u64> {
+    let aff0 = mpidr & 0xff;
+    if aff0 >= 16 || number >= FIRST_PER_CORE {
+        return None;
+    }
+    let aff1 = (mpidr >> 8) & 0xff;
+    let aff2 = (mpidr >> 16) & 0xff;
+    let aff3 = (mpidr >> 32) & 0xff;
+    #[allow(clippy::as_conversions)]
+    let number = number as u64;
+    Some(aff3 << 48 | aff2 << 32 | number << 24 | aff1 << 16 | 1 << aff0)
+}
 
 /// `GICR_CTLR.RWP`: a write to `GICR_ICENABLER0` is still taking effect.
 pub const GICR_RWP: u32 = 1 << 3;
@@ -262,6 +287,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_software_interrupt_names_one_core_by_its_affinity() {
+        assert_eq!(sgi(0x8000_0001, SERVE), Some(1 << 24 | 0b10));
+        assert_eq!(
+            sgi(0x0000_0042_0003_0205, 7),
+            Some(0x42 << 48 | 3 << 32 | 7 << 24 | 2 << 16 | 1 << 5)
+        );
+        assert_eq!(sgi(0x10, SERVE), None, "Aff0 of 16 takes a range");
+        assert_eq!(sgi(0, FIRST_PER_CORE), None);
+    }
+
+    #[test]
     fn the_distributor_s_writes_cover_its_shared_lines_alone() {
         // ITLinesNumber 2: 96 lines, 64 shared.
         assert_eq!(shared_lines(2), 64);
@@ -305,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_core_enables_its_timer_alone() {
+    fn a_core_enables_its_timer_and_the_serve_interrupt_alone() {
         assert!(!redistributor().any(|w| (0x100..0x180).contains(&w.offset)));
         assert!(redistributor().any(|w| w.offset == 0x380), "made inactive");
         assert!(redistributor().any(|w| w.offset == 0x180), "disabled");
@@ -313,7 +349,7 @@ mod tests {
             TIMER_ON,
             Write {
                 offset: 0x100,
-                value: 1 << 27
+                value: 1 << 27 | 1 << 1
             }
         );
     }
