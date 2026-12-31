@@ -854,6 +854,9 @@ rdna2_attach(device_t dev)
 	sx_init(&sc->gds_sx, "rdna2 gds");
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff", &sc->gfxoff_want);
+	sc->gq_first = 1;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.gq_first", &sc->gq_first);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);
@@ -1000,6 +1003,14 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_pauses", CTLFLAG_RD, &sc->pg_pauses, 0,
+	    "times power gating was paused for a graphics queue's start");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gq_firsts", CTLFLAG_RD, &sc->gq_firsts, 0,
+	    "graphics queues whose first, empty IB landed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,

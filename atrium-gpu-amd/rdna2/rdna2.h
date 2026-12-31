@@ -378,6 +378,11 @@ struct rdna2_softc {
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
+	int			gfxoff_want;	/* kenv gfxoff, at attach */
+	int			gq_first;	/* kenv gq_first, default 1 */
+#define RDNA2_GQ_FIRST_LOST	2	/* the first such IB is lost, once */
+	u_int			pg_pauses;	/* for a graphics queue's start */
+	u_int			gq_firsts;	/* first IBs that landed */
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
@@ -640,6 +645,8 @@ bool	rdna2_reset_owed(struct rdna2_softc *sc);
 bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
 int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
 uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
+int	rdna2_pg_pause(struct rdna2_softc *sc, bool *paused);	/* hq_mtx */
+void	rdna2_pg_resume(struct rdna2_softc *sc);	/* hq_mtx */
 void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
