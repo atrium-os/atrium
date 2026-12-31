@@ -1,0 +1,17 @@
+next75 (cold boot 1 of 3): mod-vgq.ko = rdna2-gfxoff-default 39ea88a8f, si-leftover = 2ecbfa010 (the tool did not change). Kernel ATRIUM. 39ea88a8f differs from next74's
+2ecbfa010 only inside the inject 0x80000000 condition (and a comment, and the spec). mod-armed.ko: next72's module (97f075343), the soak's control.
+Three guests, about 1 h 30 min: power 60 min, soak 20 min, lost 2 min. It runs without anyone: started with box submit, it does not need the app or a terminal.
+Before: a FULL POWER-OFF since next74; crash recording on; sudo bash powerlog.sh > power.log   in this folder, left running (3 h).
+Start: /data/booking/box submit --who atrium-igpu --mem 14 -q alone --gpu --time 3h -- bash ~/atrium-vm-amd64/igpu-tools/next75/run.sh
+Then the owner closes every app but the terminal of the power log. run.sh waits up to 20 min for claude-desktop, Antigravity, browsers, Unreal, Steam and Heroic to be gone,
+then up to 10 min for a quiet minute (0.4 core). Neither: "not started", never a looser rule. They stay closed for the first 70 minutes.
+STATUS (here, and in the run's folder) says in a line how it ended.
+Ends at the first of: a lost first job, a wake or its ping unanswered, the device given up, a GPU reset nobody planned, pg_found or allow_ping_fails above 0, a GC access refused,
+a witness, assert or panic line in the guest (all looked at after each client run; the soak itself ends at its first loss), an AER, vfio, MCE, IOMMU, lockup or CPU stall
+line on the host (looked at every 10 s; the guest then ends before its next step). No retries. LIMIT 170 min.
+ - power: next74's script and rule, unchanged (power.py's rule in its top). NO SAVING ends the run; NO RESULT does not.
+ - soak: 850 wakes with turns off and 850 on, seeds 3 and 4, none lost; then the control, which must lose one.
+ - lost: the ping before the allow must be answered, the one after the wake lost: the device given up at once, no GPU reset.
+AFTER IT: A FULL POWER-OFF. Before lost starts, run.sh writes ../POWER-CYCLE-OWED with this boot's id (our kits then refuse until a new boot) and books the GPU for a week
+with `book` (box then starts nobody else's GPU job). atrium-igpu releases the booking once the owner says the machine was powered off. The kit cannot tell a warm reboot from a
+power-off: that rests on the owner's word.

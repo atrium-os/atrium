@@ -1,0 +1,50 @@
+18:32:12.116 guest 1: the run
+STOP: ix0: gpu_dead= gpu_resets= pg_found= allow_ping_fails= gfx_refused= exit 2 
+REPORT power: an off arm of pair 0 did not run or was not off
+gate FAIL: every arm what it says: off for 90 % of the time in b, never in the others, gating never found on; all 12 places run after
+gate FAIL: all 20 runs finished
+VGQ power: FAIL, 3 of 3 checks ran, 2 failed
+18:32:17.777 guest 1: power: rc 1
+cp: cannot stat '/home/user/atrium-vm-amd64/igpu-tools/next75/power.log': No such file or directory
+Traceback (most recent call last):
+  File "/home/user/atrium-vm-amd64/igpu-tools/next75/power.py", line 14, in <module>
+    for l in open(sys.argv[1]):
+             ~~~~^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/home/user/atrium-vm-amd64/hang-20261231T183115Z/1/power.log'
+18:32:17.848 guest 1: its results are on disk (18 files)
+18:32:25.183 down; iGPU driver: vfio-pci
+18:32:25.343 iGPU after guest 1: D0 driver vfio-pci; last reset lines: 
+18:32:25.484 host healthy after guest 1
+18:32:25.534 guest 2: soak: start
+18:32:51.631 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: 
+18:32:52.358 guest 2: reboot into the atrium kernel
+18:33:18.722 guest 2: the run
+STOP: ws1: gpu_dead= gpu_resets= pg_found= allow_ping_fails= gfx_refused= exit 2 
+REPORT wakes of this module: 0 in        0 runs, slowest ping  us, slowest map  us
+REPORT power saving in ws1: wakes , pings , gating found on , refused , dead , allow pings unanswered 
+gate FAIL: the soak: 1700 wakes, none lost, no give-up, no reset, every ping before an allow answered, gating never found on, turns off and on
+gate FAIL: power saving was on in both: GFX let off and woken, every wake answered
+gate FAIL: the control: with gating set for each allow a first job is lost
+gate FAIL: all 3 runs finished, none refused by its guard, each after 12 slots took a queue
+VGQ soak: FAIL, 5 of 5 checks ran, 4 failed
+18:33:22.378 guest 2: soak: rc 1
+18:33:22.459 guest 2: its results are on disk (14 files)
+18:33:29.633 down; iGPU driver: vfio-pci
+18:33:29.646 iGPU after guest 2: D0 driver vfio-pci; last reset lines: 
+18:33:29.658 host healthy after guest 2
+18:33:29.665 guest 3: lost: start
+18:33:56.318 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: 
+18:33:57.785 guest 3: reboot into the atrium kernel
+18:34:22.541 guest 3: the run
+gate FAIL: the lost ping was seen: one wake, no answer, the device given up
+gate FAIL: it was the ping after a wake: the one before the allow was answered
+gate FAIL: and no GPU reset was tried
+VGQ lost: FAIL, 3 of 3 checks ran, 3 failed
+18:34:31.375 guest 3: lost: rc 1
+18:34:31.388 guest 3: its results are on disk (8 files)
+18:34:38.617 down; iGPU driver: vfio-pci
+18:34:38.624 THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)
+18:34:38.637 iGPU after guest 3: D0 driver vfio-pci; last reset lines: 
+18:34:38.650 host healthy after guest 3
+18:34:38.654 finished and the host did not freeze;  power:no-result power:1 soak:1 lost:1
+/home/user/atrium-vm-amd64/hang-20261231T183115Z

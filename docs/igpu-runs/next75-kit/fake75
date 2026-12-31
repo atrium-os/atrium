@@ -1,0 +1,54 @@
+#!/bin/bash
+# A pretend driver for next58's guest scripts. State is in $MK: k_* (kenv), g<attach>/ (counters of one attach), msg (dmesg).
+A=$(cat $MK/attach); C=$MK/g$A
+c() { cat $C/$1 2>/dev/null || echo 0; }; s() { echo $2 > $C/$1; }; inc() { s $1 $(( $(c $1) + 1 )); }; mo() { cat $MK/boot/atrium/atrium_gpu_amd_rdna2.ko; }; k() { local x=$(cat $MK/k_$1 2>/dev/null); [ -n "$x" ] || { x=0; [ $1 != gfxoff ] || [ "$(mo)" != vgq ] || x=1; }; echo $x; }
+m() { echo "atrium: $*" >> $MK/msg; }
+wake() { [ $(k gfxoff) = 1 ] || return 0; [ "$(c gfxoff_allows)" != 0 ] || return 1; inc gfxoff_wakes
+  if [ $(( $(k inject) )) = 2147483648 ]; then s gpu_dead 1; m "gfxoff: PING LOST: no answer from the KIQ after a wake (60, 100000 us)"; return 1; fi
+  [ "$BAD" = ping ] && [ $(c gfxoff_wakes) = 5 ] || inc pings; inc gfxoff_allows; s gfxoff_ms $([ "$BAD" = noresid ] && echo 9 || echo 330000); [ "$(cat $MK/k_pg_hold 2>/dev/null || echo 1)" = 0 -o $(k pg_never) = 1 ] || { inc pg_ons; [ "$BAD" = pgoff ] && [ $(c gfxoff_wakes) = 3 ] || inc pg_offs; }; }
+rs() { inc gpu_resets; m "recover: done in 900 ms"; }
+G() { for g; do echo "GATE $g PASS"; done; }
+case $(basename $0) in
+si-privreg) rs; rs; x=0; [ "$BAD" = priv ] && [ $2 = 3 ] && x=1; echo "canary reg 0x1: in use"; echo "PASS: direct"; [ $x = 1 ] && echo "FAIL: nested" || echo "PASS: nested"; exit $x;;
+kenv) [ "$1" != -u ] || { : > $MK/k_${2#hw.atrium_rdna2.}; exit 0; }; kv=${1#hw.atrium_rdna2.}; echo ${kv#*=} > $MK/k_${kv%%=*};;
+kldload|kldunload|sleep) ;;
+md5) echo same;;
+dmesg) cat $MK/msg; [ "$1" = -c ] && : > $MK/msg; exit 0;;
+devctl) [ "$BAD" = stop ] && [ $A = 3 ] && : > $MK/stop; case "$*" in *vgapci0*atrium*) A=$((A+1)); C=$MK/g$A; mkdir $C; echo $A > $MK/attach
+  n=12; [ "$(cat $MK/boot/atrium/atrium_gpu_amd_rdna2.ko)" = main ] && n=12; m "hq: slot check: $n compute slots took a queue; q"; [ $(k turns) = 1 ] && m "turns: on, 250 ms a job"; m "gfxoff: RLC_PG_DELAY_3 $(printf %#x $(k pg_delay))); x"; m "gds: attach: zeroed (0)"
+  for x in flush_kiq:9 flush_ring:7 flush_us_max:12 hq_maps:30 hq_unmaps:30 hq_map_us:900 hq_unmap_us:300 ping_max_us:1000 gfxoff_allows:$(k gfxoff) pg_ons:$([ "$(cat $MK/k_pg_hold 2>/dev/null)" = 0 -o $(k pg_never) = 1 ] && [ "$BAD" != armed ] && echo 0 || k gfxoff) allow_pings:$(k gfxoff); do s ${x%:*} ${x#*:}; done; [ "$BAD" != armfound ] || [ $A != 4 ] || s pg_found 1
+  [ "$BAD" != allowlost ] || [ $(( $(k inject) )) != 2147483648 ] || { s allow_pings 0; s allow_ping_fails 4; s gfxoff_allows 0; s gpu_dead 1; rs; rs; rs; };;  esac;;
+sysctl) if [ "$1" = -n ]; then o=${2##*.}
+    case $o in turns|clean_gds|gfx_share|excl) k $o;; watch) echo 1;;
+    gds_word) [ "$BAD" = nowake ] || wake || { echo "sysctl: Device not configured" >&2; exit 1; }
+      [ "$BAD" = job ] && [ $(c gfxoff_wakes) = 7 ] && { echo EIO >&2; exit 1; }; c gds;;
+    *) c $o;; esac
+  else for a in "$@"; do case $a in *recover=1) wake; rs;; *gds_word=*) wake; s gds $((${a#*=}));; *smu_poll_us=*) s smu_poll_us ${a#*=};; *=*) ;; *) echo "$a: $(c ${a##*.})";; esac; done; fi;;
+si-leftover) M=$SI_LEFT_ONLY
+  case $M in
+  idlejob) echo "RESULT: idlejob: (a"; G idlejob-off idlejob-landed; if [ "${SI_IDLE_BAD:-0}" = 1 ] && [ "$BAD" != ctl ]; then echo "GATE idlejob-kept FAIL"; else G idlejob-kept; fi;;
+  wakejob) for x in 1 2 3 4 5; do for y in $(seq 1 ${SI_WAKES:-1}); do wake; done; f=0; [ "$BAD" = wj ] && [ $x = 3 ] && f=1; echo "RESULT: wakejob: first job after GFX was off, k$x: $f of 8 failed"; done; G wakejob-ran;;
+  wakefirst) wake; [ $(( $(k turns_test) )) = 131072 ] && { m "hq: turns_test: the KIQ is silent until a GPU reset"; if [ "$BAD" = idledead ]; then s gpu_dead 1; elif [ "$BAD" != noask ]; then inc allow_ping_fails; rs; else rs; fi; }; echo "RESULT: wakefirst: 0"; [ $(( $(k turns_test) )) = 65536 ] && { m "hq: turns_test: the KIQ is silent for this unmap"; m "hq: KIQ fence 9 missing (rptr"; rs; [ "$BAD" = kiqdead ] && s gpu_dead 1; };;
+  turndraw) wake; G turndraw-exact turndraw-order turndraw-switches;;
+  turnlimit|turnfault|turnhang|turnreset) wake; h=${M#turn}; G turn$h-b turn$h-a turn$h-charge;;
+  gfxhang) wake; G gfxhang-eio gfxhang-noreset gfxhang-other gfxhang-next;;
+  turntime) x=95; [ "$(cat $MK/boot/atrium/atrium_gpu_amd_rdna2.ko)" = vgq ] && [ "$BAD" = slow ] && x=120; echo "RESULT: turntime two accounts: error 0, $x.1 us a job (submit to landed); clean 1"; G turntime-one turntime-two;;
+  handtime) y=900 z=9000; [ "$(cat $MK/boot/atrium/atrium_gpu_amd_rdna2.ko)" = vgq ] && { [ "$BAD" = cost ] && y=10901; [ "$BAD" = stall ] && z=100000; }; echo "RESULT: handtime: 100 changes of owner, 0 waits; opening 500 us median, 9 longest; open, job and close $y us median, $z longest"; G handtime;;
+  killbusy|stopmany) wake; G $M-ran;;
+  copyspare) i=$(cat $MK/csp 2>/dev/null || echo 0); echo $((i+1)) > $MK/csp; if [ $i = 1 -a "$BAD" != csp ]; then echo "RESULT: copyspare: setup 0, child 0; 40 and 40 submissions sent; the culprit's copies 5, B's 60, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +0, B's mint 0"; echo "GATE copyspare FAIL"; elif [ $i = 1 ]; then echo "RESULT: copyspare: setup 0, child 0; 40 and 40 submissions sent; the culprit's copies 5, B's 5, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +1, B's mint 0"; echo "GATE copyspare FAIL"; else G copyspare; fi;;
+  deadcheck) G deadcheck;;
+  gfxjob|hangclose) wake; good=1; [ $(( $(k inject) )) = 268435456 ] && { s flush_ring 0; [ "$BAD" = ctlok ] || good=0; }; [ "$BAD" = $M ] && good=0; [ $(k gfxoff) = 1 ] && [ "$(cat $MK/k_pg_hold 2>/dev/null || echo 1)" = 0 ] && [ "$BAD" != ctlok ] && { good=0; echo "RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done"; }
+    if [ $good = 0 ]; then echo "RESULT: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error"; echo "si_leftover $M: FAIL"; echo "GATE $M FAIL"; else echo "RESULT: gfxjob: a new VM and queue: 2 of 2 ran, then done"; echo "si_leftover $M: PASS"; G $M; fi;;
+  kiqlost|flushpark|copywake) wake; [ $M = copywake ] || { rs; rs; }; if [ $M = copywake ] && [ -n "$SI_COPY_SKIP" ] && [ "$BAD" != skip ]; then echo "RESULT: copywake: 1 of 4 copies"; echo "GATE copywake FAIL"; exit 0; fi; echo "RESULT: $M: 4 of 4 copies"; if [ "$BAD" = $M ]; then echo "GATE $M FAIL"; else G $M; fi;;
+  wakenew) for x in $(seq 1 91); do wake; done; f=0; [ "$BAD" = wn ] && [ $(k turns) = 0 ] && f=1; [ "$BAD" = wt ] && [ $(k turns) = 1 ] && f=1; echo "RESULT: wakenew: setup 0; made by the wake: $f of 30 lost; back to back: 0 of 200 lost (0); queue made to job done 300 to 900 us"; G wakenew-ran; [ $f = 0 ] && G wakenew || echo "GATE wakenew FAIL";;
+  gpuload) echo "RESULT: gpuload: 2000 jobs in 65.0 s, 32.0 ms each (0)"; [ "$BAD" = load ] && echo "GATE gpuload FAIL" || G gpuload;;
+  wakeat) z=2000; wake; tot=0; for t in -1 0 50 100 200 300 500 1000 2000 5000 10000; do l=0; lo=$((t < 0 ? 40 : t + 90)); [ $z = 0 ] && [ $t -lt 100 ] && [ "$BAD" != noloss ] && l=2; [ $z = 0 ] && [ "$BAD" = late ] && lo=$((lo + 1500)); [ $z != 0 ] && { [ $lo -lt 2000 ] && [ "$BAD" != nowait ] && lo=2000; [ "$BAD" = cure ] && [ $t = 50 ] && l=1; }; tot=$((tot+l)); echo "RESULT: wakeat: $t us: $l of 20 lost, off $lo to $((lo+30)) us"; done; echo "RESULT: wakeat: $tot of 220 lost, setup 0"; s off_waits $([ $z = 0 ] && echo 0 || echo 160); [ $tot = 0 ] || rs; G wakeat-ran; [ $tot = 0 ] && G wakeat || { echo "GATE wakeat FAIL"; exit 1; };;
+  wakesoak) for x in $(seq 1 60); do wake; done; l=0; [ "$(mo)" = armed ] && [ "$BAD" != ctlok ] && l=1; [ "$BAD" = lose ] && [ "$(mo)" = vgq ] && [ $(k turns) = 1 ] && l=1; [ "$BAD" = found ] && [ "$(mo)" = vgq ] && s pg_found 2
+    [ $l = 0 ] || rs; echo "RESULT: wakesoak: $l lost, 850 wakes of ours, 0 left out, setup 0"; G wakesoak-ran; [ $l = 0 ] && G wakesoak || { echo "GATE wakesoak FAIL"; exit 1; };;
+  wakegap) if :; then wake; tot=0; n=$SI_WA; [ "$BAD" = few ] && n=$((n - n / 50)); [ "$BAD" = short ] && [ $A = 3 ] && n=300
+    for t in $(echo $SI_GAPS | tr , ' '); do l=0; [ $(k pg_never) = 1 ] || [ "$BAD" = ctl ] || [ $n = 300 ] || l=4; [ "$BAD" = lose ] && [ $A = 3 ] && [ $t = 300 ] && l=1; tot=$((tot+l)); echo "RESULT: wakegap: $t us: $l of $n lost, cleared 20 to 60 us after the OK"; done
+    s gfxoff_allows 1201; echo "RESULT: wakegap: $tot of $((n * $(echo $SI_GAPS | tr , "\n" | wc -l))) lost, 0 left out, setup 0"; G wakegap-ran; [ $tot = 0 ] && G wakegap || echo "GATE wakegap FAIL"; exit 0; fi; pd=$(k pg_delay); wake; tot=0; for t in $(echo $SI_GAPS | tr , ' '); do l=0; d=$SI_WA; lo=200 hi=330; [ $pd = 65535 ] && [ "$BAD" != nomove ] && { lo=655; hi=850; }; [ "$BAD" = nocause ] || { [ $t -ge $lo ] && [ $t -le $hi ] && { l=3; d=9; }; }; [ "$BAD" = base ] && [ $t = 0 ] && l=6; tot=$((tot+l)); echo "RESULT: wakegap: $t us: $l of $d lost, cleared $((t+60)) to $((t+900)) us after the OK"; done; echo "RESULT: wakegap: $tot of 999 lost, 0 left out, setup 0"; [ "$BAD" = norun ] && [ $pd = 65535 ] && { echo "GATE wakegap-ran FAIL"; exit 0; }; G wakegap-ran; [ $tot = 0 ] && G wakegap || echo "GATE wakegap FAIL";;
+  gfxpace) [ $(k gfxoff) = 1 ] || { G gfxpace; exit 0; }; wake; [ "$BAD" = thrash ] && s gfxoff_ms 13; m "smu: metrics (sysctl): gfx 400 MHz busy 1.00%, soc 1 MHz, mem 1 MHz; VDD 700 mV 1 mA 2001 mW, SOC 1 mV 1 mA 1 mW; gfx 1.00 C, soc 1.00 C; socket 21 mW; throttle 0"; [ "$BAD" = pace ] && echo "GATE gfxpace FAIL" || G gfxpace;;
+  slots|turnasked) wake; G $M;;
+  *) wake; echo "si_leftover $M: PASS";; esac; exit 0;;
+esac
