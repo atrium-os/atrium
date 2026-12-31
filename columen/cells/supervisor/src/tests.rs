@@ -518,7 +518,7 @@ fn plan() -> &'static Plan {
         app,
         Entry {
             name: "honest",
-            file: file(1, 200),
+            file: file(1, 2500),
             account: false,
             memory: true,
             uses: uses(&[("store", 1 << 7, 12)]),

@@ -6,7 +6,7 @@
 use crate::calls::{NONE, PART, WANTED};
 use crate::events::{What, Wrong};
 use crate::manage::Told;
-use crate::{Do, No, Part, Row, Said, Stage, Supervisor, Then, Why};
+use crate::{Do, No, Part, Said, Stage, Supervisor, Then, Why};
 use columen_abi::{SlotAddr, FOREVER};
 use columen_loader::calls::MOST_PART;
 use columen_loader::client::No as NotStarted;
@@ -87,7 +87,8 @@ struct Asked {
 pub(crate) struct Fetch {
     /// It is at that, or it is held, or never asked.
     asked: Option<Asked>,
-    /// Which entry's turn it is.
+    /// Which entry's turn it is: that of the one it was told of last, to the
+    /// end of its file, and then of those behind it.
     turn: usize,
 }
 
@@ -151,10 +152,13 @@ impl<G: Gate> Supervisor<'_, G> {
                 Err(No::Room)
             }
             // Whoever can't do without it is given up with it.
-            There::Never => Ok(Some(Stage::Ending(
-                crate::Left::Device,
-                Then::Down(Why::Failed),
-            ))),
+            There::Never => {
+                if let Some(row) = self.rows.get_mut(n) {
+                    row.waits = Waits::NOT;
+                }
+                let then = Then::Down(Why::Failed);
+                Ok(Some(Stage::Ending(crate::Left::Device, then)))
+            }
         }
     }
 
@@ -283,11 +287,9 @@ impl<G: Gate> Supervisor<'_, G> {
         match self.fetch.asked.take() {
             // It says for the first time that it is there.
             None => {
-                let row = self.rows.get_mut(f)?;
-                if row.asks || said != Said::Call(crate::calls::NEXT, 0, 0) {
+                if said != Said::Call(crate::calls::NEXT, 0, 0) {
                     return None;
                 }
-                row.asks = true;
             }
             // For an instance that is no more: nothing of it is the next
             // one's, though that may want the same byte.
@@ -325,7 +327,6 @@ impl<G: Gate> Supervisor<'_, G> {
             Ok(0) => Part::Memory,
             Ok(_) => Part::File(from.saturating_add(part.len().saturating_mul(8))),
             Err(not) => {
-                self.fetch.turn = n.saturating_add(1);
                 self.wrong(
                     n,
                     match not {
@@ -342,7 +343,6 @@ impl<G: Gate> Supervisor<'_, G> {
             if next == Part::Memory {
                 row.due = now;
                 row.waits = Waits::NOT;
-                self.fetch.turn = n.saturating_add(1);
             }
         }
         Some(())
@@ -350,7 +350,6 @@ impl<G: Gate> Supervisor<'_, G> {
 
     /// Entry `n`'s file can't be had.
     fn no_file(&mut self, n: usize, not: NoFile, now: u64) {
-        self.fetch.turn = n.saturating_add(1);
         if not != NoFile::Later {
             return self.wrong(n, Wrong::File(not), now);
         }
@@ -382,14 +381,5 @@ impl<G: Gate> Supervisor<'_, G> {
             }
             _ => None,
         }
-    }
-}
-
-impl Row {
-    /// It has nothing to do with whoever fetched for the last instance, or
-    /// was that.
-    pub(crate) fn fetches_anew(&mut self) {
-        self.waits = Waits::NOT;
-        self.asks = false;
     }
 }

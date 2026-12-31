@@ -369,8 +369,6 @@ pub struct Row {
     early: bool,
     /// How it waits for its file.
     waits: Waits,
-    /// It fetches files, and has asked which.
-    asks: bool,
     failures: Failures,
     /// When one stopped at a call of this one's.
     harms: [Times<HARMS>; MOST_ENTRIES],
@@ -395,7 +393,6 @@ impl Row {
         lost: 0,
         early: false,
         waits: Waits::NOT,
-        asks: false,
         failures: Failures::NONE,
         harms: [Times::NONE; MOST_ENTRIES],
         through: [Through::NONE; MOST_ENTRIES],
@@ -1107,7 +1104,6 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         self.starts = start;
         row.number = start << ENTRY_BITS | entry;
         row.epoch = row.epoch.saturating_add(1);
-        row.fetches_anew();
         Ok(())
     }
 
@@ -1269,7 +1265,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             self.fetch = Fetch::NEW;
         }
         if let Some(row) = self.rows.get_mut(n) {
-            row.fetches_anew();
+            row.waits = Waits::NOT;
             row.stage = Stage::Ending(Left::Device, then);
             row.due = now;
             row.cut = 0;

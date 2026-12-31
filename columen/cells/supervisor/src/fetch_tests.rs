@@ -196,7 +196,7 @@ fn programs_come_from_the_store() {
         shop.b.settle();
     }
     let size = MOST_PART * 8;
-    assert_eq!(parts, [(0, 0), (0, size), (1, 0)]);
+    assert_eq!(parts, [(0, 0), (0, size), (1, 0), (1, size)]);
     shop.all_up();
     assert_eq!(shop.b.cells().len(), 5);
     for n in 0..5 {
@@ -266,10 +266,23 @@ fn what_can_not_be_had_is_told() {
     }
 }
 
-/// One entry's file that can't be had now keeps nobody else's.
+/// One entry's file that can't be had now keeps nobody else's, and a file
+/// that is begun comes to its end first.
 #[test]
 fn everybodys_turn_comes() {
     let mut shop = Shop::new(4);
+    shop.until(|shop| shop.wants() == Some((0, 0)));
+    shop.say(Said::NoFile(NoFile::Later));
+    shop.until(|shop| shop.wants() == Some((1, 0)));
+    let parts = shop.files[1].len().div_ceil(MOST_PART * 8);
+    assert!(parts > 1);
+    for n in 0..parts {
+        // The first one can be asked for again by now.
+        shop.b.world.now.set(shop.b.now() + 2_000 * MILLI);
+        assert_eq!(shop.wants(), Some((1, n * MOST_PART * 8)));
+        shop.turn();
+    }
+    assert_eq!(shop.wants(), Some((0, 0)));
     for _ in 0..5 {
         shop.until(|shop| shop.wants().is_some_and(|(n, _)| n == 0));
         let done = shop.say(Said::NoFile(NoFile::Later));
@@ -440,6 +453,11 @@ fn nobody_waits_unseen() {
         }
         assert_eq!(shop.b.managed(STATE, 0).unwrap()[4], since);
         assert!(matches!(shop.stage(0), Stage::Starting(_)));
+        // One that is stopped does not wait.
+        assert!(shop.b.managed(STOP, 1).is_some());
+        shop.b.settle();
+        assert_eq!(shop.b.managed(STATE, 1).unwrap()[4], 0);
+        assert!(shop.b.managed(START, 1).is_some());
         assert!(shop.b.managed(START, FETCHES).is_some());
         shop.all_up();
         assert_eq!(shop.b.managed(STATE, 0).unwrap()[4], 0);
@@ -483,6 +501,35 @@ fn without_anybody_who_fetches_they_are_down() {
     }
     shop.all_up();
     assert_eq!(shop.b.cells().len(), 5);
+    shop.b.down();
+}
+
+/// Also one that has waited so long in the middle of its file that it is
+/// not looked at any more by time.
+#[test]
+fn who_waits_already_is_down_with_whoever_fetches() {
+    let mut shop = Shop::new(8);
+    shop.until(|shop| shop.wants() == Some((0, MOST_PART * 8)));
+    assert!(shop.b.managed(STOP, FETCHES).is_some());
+    for _ in 0..80 {
+        shop.b.settle();
+        shop.b.all_ready();
+        shop.b.world.now.set(shop.b.now() + 500 * MILLI);
+    }
+    assert_eq!(shop.waits(0), 1);
+    assert!(matches!(shop.stage(0), Stage::Starting(_)));
+    assert!(shop.b.managed(START, FETCHES).is_some());
+    for _ in 0..=FREE {
+        shop.until(|shop| shop.free().is_some());
+        shop.b.fault(FETCHES, None);
+    }
+    let now = shop.b.now();
+    shop.b.settle();
+    assert!(shop.b.now() < now + MILLI);
+    assert_eq!(shop.stage(FETCHES), Stage::Down(Why::Failed));
+    assert_eq!(shop.stage(0), Stage::Down(Why::Failed));
+    // Nor does its state say that it waits.
+    assert_eq!(shop.b.managed(STATE, 0).unwrap()[4], 0);
     shop.b.down();
 }
 
