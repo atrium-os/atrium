@@ -7037,9 +7037,15 @@ impl World {
             }
             Op::Ack(handler) => {
                 let h = self.name(handler);
+                let storm = self.model.clone().ack(handler).ok();
                 (
                     KernelCall::Ack { handler },
-                    Box::new(move |k: &mut K, hw: &mut Hw| k.ack(hw, h).map(|_| CP::Done)),
+                    Box::new(move |k: &mut K, hw: &mut Hw| {
+                        k.ack(hw, h).map(|was| {
+                            assert_eq!(Some(was), storm, "whether it had been a storm");
+                            CP::Done
+                        })
+                    }),
                     Note::Nothing,
                 )
             }
@@ -20137,8 +20143,7 @@ fn interrupts_reach_their_handlers_alike_in_both() {
                 dst: line,
             })
             .unwrap();
-            w.apply(&Op::SetNotification(line, slot(first, 1)))
-                .unwrap();
+            w.apply(&Op::SetNotification(line, slot(first, 1))).unwrap();
         }
         w.cored_mut().serve_first = seed % 4 < 2;
         for _ in 0..PER_WORLD {

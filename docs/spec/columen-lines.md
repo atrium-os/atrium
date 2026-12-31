@@ -84,7 +84,7 @@ device manager gives a driver its handler from the plan, as for messages.
 3. A boot case with a device whose level stays up until its register is written: the driver gets exactly as many signals as it acknowledged, plus one, while another thread on that core keeps its time. Then one that
    never acknowledges: one signal, and the core goes on. And one whose `Ack` comes from another core than the one that took the interrupt: the next arrival comes.
 
-Step 1 is the kernel thread's, step 2 the ARM thread's. It needs a device with a line on Vaahana's machine: the serial port (PL011) has one.
+Step 1 is the kernel thread's, step 2 the ARM thread's. Of step 1, seven planted faults were tried and seven found; the last of them, `Ack` calling an ordinary arrival a storm, only after the walks compared that answer at all. It needs a device with a line on Vaahana's machine: the serial port (PL011) has one.
 
 ## 8. Open
 
