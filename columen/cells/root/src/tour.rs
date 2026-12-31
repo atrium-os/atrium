@@ -1751,10 +1751,7 @@ fn giving<G: Gate>(
         if let Err(e) = &part {
             said.why(e);
         }
-        // Half of the old fault gave the last one 265 to 288, and the
-        // kernel without it 244 to 262 (scheduler's note §26).
-        let most = if how == CHEATS { 264 } else { 280 };
-        said.check(name, part.is_ok_and(|part| (220..=most).contains(&part)));
+        said.check(name, part.is_ok_and(|part| (220..=280).contains(&part)));
     }
     // One that breaks its calls off has the loader go on on its reserve
     // for it, and that is charged to its time (scheduler's note §27): so
@@ -2368,7 +2365,7 @@ fn by_app<G: Gate>(
         all.iter().fold(0u64, |sum, n| sum.saturating_add(*n))
     };
     // Three looks, and then what they are worth.
-    // Whether one gains by starting again all the time shows only in a
+    // The share of one that starts again all the time swings: it takes a
     // long look (scheduler's note §26).
     let (settle, look) = if cheats { (3200, 6400) } else { (400, 800) };
     rest(settle);

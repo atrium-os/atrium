@@ -21,7 +21,7 @@ use columen_scheduler::client::Way;
 use columen_scheduler::LAST_NUMBER;
 use columen_supervisor::calls::{MANAGER, READY};
 use columen_supervisor::client::{Manager, No, State};
-use columen_supervisor::events::{Event as Happened, What, Wrong};
+use columen_supervisor::events::{Event as Happened, What, Wrong, EVENTS};
 use columen_supervisor::fetch::NoFile;
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
@@ -306,6 +306,16 @@ fn comes_to<G: Gate>(
     None
 }
 
+/// Of so many starts of one that says each time what it had not to say
+/// and is given up, how many of those words the supervisor still tells.
+/// Each start is two events, that it runs and what it said, and the end is
+/// one more; of more than [`EVENTS`] the oldest are gone.
+fn still_told(starts: u64) -> u64 {
+    let all = starts.saturating_mul(2).saturating_add(1);
+    let gone = all.saturating_sub(u64::try_from(EVENTS).unwrap_or(0));
+    starts.saturating_sub(gone / 2)
+}
+
 /// What the supervisor says that happened to the store and the loud one.
 #[derive(Default, PartialEq, Eq)]
 struct Happens {
@@ -400,7 +410,7 @@ fn manages<G: Gate>(
     let all = Happens {
         stopped: BROKEN,
         cut: 1,
-        spoke,
+        spoke: still_told(spoke),
         given_up: 1,
         odd: 0,
     };
