@@ -1139,7 +1139,10 @@ fn stop(core: &mut Core, conduit: Conduit, why: core::fmt::Arguments<'_>) -> ! {
 /// End the run: by the test exit in a test image, by `SYSTEM_OFF`
 /// otherwise. Waits if neither returns.
 fn end(core: &mut Core, conduit: Conduit, status: u64) -> ! {
-    if cfg!(feature = "test") {
+    if cfg!(feature = "qemu") {
+        say!("columen: test status {status}");
+        let _ = core.firmware(conduit, [firmware::SYSTEM_OFF, 0, 0, 0]);
+    } else if cfg!(feature = "test") {
         let _ = core.firmware(conduit, [firmware::VAAHANA_TEST_EXIT, status, 0, 0]);
     } else {
         let _ = core.firmware(conduit, [firmware::SYSTEM_OFF, 0, 0, 0]);

@@ -48,6 +48,10 @@ tell-check = ["test"]
 no-vector-save = ["test"]
 # A plant: only q0 to q15 are saved; the same check must fail.
 half-vector-save = ["test", "columen-arch-aarch64/plant-half-vector-save"]
+# A test image for QEMU's `virt` machine under TCG (a reference only):
+# its serial line, and the end said and then `SYSTEM_OFF`, as QEMU has
+# no test exit.
+qemu = ["test", "columen-hal/qemu-virt"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 # A plant: TCR_EL1.AS read as clear, which the boot must refuse where
 # the ASIDs have sixteen bits.

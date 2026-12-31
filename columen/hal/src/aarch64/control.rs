@@ -216,10 +216,11 @@ pub enum Wrong {
 /// every bit of them is EL0's or the debugger's; `CNTKCTL_EL1` and
 /// `CPACR_EL1` whole too, since a bit this layer does not know is one
 /// it did not mean to set, but for `TTA` where there is no trace unit
-/// ([`has_trace`]).
+/// ([`has_trace`]): RES0 there, it may read back 0 (Vaahana's HVF
+/// guest) or as written (QEMU's `virt` under TCG).
 #[must_use]
 pub const fn wrong(read: &Control, trace: bool, mmu: bool) -> Option<Wrong> {
-    let cpacr = if trace { CPACR } else { CPACR & !CPACR_TTA };
+    let tta = if trace { 0 } else { CPACR_TTA };
     if read.sctlr != sctlr(mmu).value() {
         return Some(Wrong::Sctlr(read.sctlr));
     }
@@ -234,7 +235,7 @@ pub const fn wrong(read: &Control, trace: bool, mmu: bool) -> Option<Wrong> {
     if read.mdscr != MDSCR {
         return Some(Wrong::Mdscr(read.mdscr));
     }
-    if read.cpacr != cpacr {
+    if read.cpacr & !tta != CPACR & !tta {
         return Some(Wrong::Cpacr(read.cpacr));
     }
     None
@@ -359,6 +360,9 @@ mod tests {
             wrong(&read, true, false),
             Some(Wrong::Cpacr(CPACR & !CPACR_TTA))
         );
+        // Or as written.
+        read.cpacr = CPACR;
+        assert_eq!(wrong(&read, false, false), None);
         // Without one, every other bit still counts.
         read.cpacr = (CPACR | 0b01 << 16) & !CPACR_TTA;
         assert!(wrong(&read, false, false).is_some());

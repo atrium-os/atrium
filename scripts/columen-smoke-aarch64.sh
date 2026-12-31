@@ -9,8 +9,9 @@
 #
 # Needs an Apple silicon Mac with Vaahana built and signed for the
 # hypervisor (the argument, or VAAHANA, or `vaahana` on the PATH), and
-# the Rust target aarch64-unknown-none-softfloat (the kernel has no NEON: `CPACR_EL1.FPEN`
-# traps it at EL1) for the toolchain the tree pins.
+# the Rust target aarch64-unknown-none-softfloat (the kernel has no NEON:
+# the image check below, and in a test image `CPACR_EL1.FPEN = 00` while
+# the kernel runs) for the toolchain the tree pins.
 # Builds from a clean directory, as columen-image.sh does, so the tree's
 # Cargo configuration does not apply.
 set -eu
