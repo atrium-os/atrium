@@ -50,7 +50,7 @@ while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
   [ $rc = 0 ] || [ $w = go ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }
   state "after guest $n"; health $n
 done 3< <(cat ${TABLE:-/dev/stdin} <<'L'
-0 keep 1000 stop
+0 keep 1200 stop
 L
 )
 say "finished and the host did not freeze; ${FAILED:-every part passed}"; echo $D
