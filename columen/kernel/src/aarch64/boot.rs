@@ -13,12 +13,10 @@
 
 use crate::aarch64::Platform;
 use crate::handed::Handed;
-use crate::rest::Told;
 use crate::rest::{self, Found, Notes, Refused, Seeds};
-use columen_core::{Fault, Header, Kernel, Owned};
+use columen_core::Owned;
 use columen_hal::aarch64::fdt::{Ranges, Tree, SEED};
 use columen_hal::memory::{self, Free, Region, CONVENTIONAL, WRITE_BACK};
-use columen_hal::ram::Ram;
 use core::fmt::Write;
 
 /// What the image found, each part checked there.
@@ -44,62 +42,20 @@ pub struct Given<'a> {
     pub times: [u64; 2],
 }
 
-/// Why the boot stopped, after a line that says so.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Stopped {
-    /// What was found cannot be (`rest::Found::check`).
-    Found(&'static str),
-    /// The counter's rate is not set.
-    NoRate,
-    /// The free memory could not be counted.
-    Map(memory::Error),
-    /// Not enough free memory for the kernel's own objects.
-    NoMemory,
-    /// Too much free memory would be handed to nobody: this many bytes.
-    Lost(u64),
-    /// No random numbers: neither the processor's nor enough of the
-    /// firmware's.
-    NoRandom,
-    /// The page tables could not be reached.
-    Tables,
-    /// The kernel proper refused its boot.
-    Kernel(Fault),
-}
+/// Why the boot stopped, after a line that says so: the general half's
+/// reasons, arm64's own among them as [`Refused::Found`]. The same
+/// type, so that what [`rest::rest`] returns is returned as it is, with
+/// no copy of the kernel on the boot's stack.
+pub type Stopped = Refused;
 
-impl From<Refused> for Stopped {
-    fn from(r: Refused) -> Stopped {
-        match r {
-            Refused::Found(why) => Stopped::Found(why),
-            Refused::NoMemory => Stopped::NoMemory,
-            Refused::Lost(bytes) => Stopped::Lost(bytes),
-            Refused::NoRandom => Stopped::NoRandom,
-            Refused::Tables => Stopped::Tables,
-            Refused::Kernel(f) => Stopped::Kernel(f),
-        }
-    }
-}
+/// What the boot made: what the general half makes (the kernel, the
+/// root task's first objects, what it is told), returned as it is,
+/// without a copy on a stack that holds it already.
+pub type Booted<W> = rest::Made<W>;
 
-/// What the boot made.
-#[derive(Debug)]
-pub struct Booted<W: columen_hal::ram::Words> {
-    /// The kernel.
-    pub kernel: Kernel<Ram<W>>,
-    /// The root task's CNode.
-    pub root: Header,
-    /// Random words for the root task. They share no input with the
-    /// kernel's key.
-    pub seed: [u64; 4],
-    /// What the root task will be told.
-    pub told: Told,
-    /// Bytes of free memory there were.
-    pub free: u64,
-    /// Bytes the kernel took for its own objects.
-    pub taken: u64,
-    /// Blocks of memory handed to the root task, and their bytes.
-    pub handed: (usize, u64),
-    /// Bytes of free memory in no block.
-    pub lost: u64,
-}
+/// No device memory for the root task yet: a constant, not a frame's
+/// worth of the boot's stack.
+const NO_DEVICES: Handed = Handed::none();
 
 /// The least time ahead for which a core's timer is set, in
 /// microseconds, as on x86-64: more than the way from that write to a
@@ -187,11 +143,11 @@ pub fn boot<P: Platform>(
     }
     if given.rate == 0 {
         say!("columen: STOP the counter's rate is not set");
-        return Err(Stopped::NoRate);
+        return Err(Refused::Found("the counter's rate is not set"));
     }
     let free = free(given.free).map_err(|e| {
         say!("columen: STOP the free memory cannot be counted: {e:?}");
-        Stopped::Map(e)
+        Refused::Found("the free memory cannot be counted")
     })?;
     let free_bytes = free.bytes();
     let least = least_ahead(p, given.rate);
@@ -203,7 +159,6 @@ pub fn boot<P: Platform>(
         given.rate,
         least
     );
-    let handed = Handed::none();
     let found = Found {
         words: p.words(),
         free,
@@ -215,7 +170,7 @@ pub fn boot<P: Platform>(
         least,
         vectors: 0,
         groups: 0,
-        handed: &handed,
+        handed: &NO_DEVICES,
         fenced: given.fenced,
         task: None,
         seeds: seeds(&given.tree.seed),
@@ -223,17 +178,7 @@ pub fn boot<P: Platform>(
         generator: given.generator.then_some("generator (rndr)"),
         times: given.times,
     };
-    let made = rest::rest(p, log, found, |_, _, _| Err(Refused::Tables))?;
-    Ok(Booted {
-        kernel: made.kernel,
-        root: made.root,
-        seed: made.seed,
-        told: made.told,
-        free: free_bytes,
-        taken: made.taken,
-        handed: (made.blocks, made.handed),
-        lost: made.lost,
-    })
+    rest::rest(p, log, found, |_, _, _| Err(Refused::Tables))
 }
 
 #[cfg(test)]

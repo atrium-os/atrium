@@ -286,8 +286,11 @@ pub struct Image {
     /// The trap page (`columen_abi::aarch64::TRAP_PAGE_CODE`, the rest
     /// `BRK`).
     pub trap: u64,
-    /// What the kernel writes: its stack and the tables' frames.
+    /// What the kernel writes: its stacks and the tables' frames.
     pub writable: u64,
+    /// The pages of it no table maps, one below each stack (A64-12): a
+    /// stack that runs over faults there, and is stopped as such.
+    pub guards: [u64; 2],
     /// The image's end.
     pub end: u64,
     /// Link address less physical address.
@@ -534,6 +537,11 @@ pub fn kernel<M: Memory>(
             }
         }
     }
+    for guard in image.guards {
+        if !guard.is_multiple_of(PAGE) || guard < image.writable || guard >= image.end {
+            return Err(Wrong::Entry(guard));
+        }
+    }
     let parts = [
         (image.code, image.constants, Kind::KernelCode),
         (image.constants, image.user, Kind::KernelConstant),
@@ -543,6 +551,10 @@ pub fn kernel<M: Memory>(
     for (start, end, kind) in parts {
         let mut at = start;
         while at < end {
+            if image.guards.contains(&at) {
+                at = at.checked_add(PAGE).ok_or(Wrong::Room)?;
+                continue;
+            }
             frames.page(root, at, image.physical(at), kind)?;
             at = at.checked_add(PAGE).ok_or(Wrong::Room)?;
         }
@@ -645,6 +657,7 @@ mod tests {
             user: code + 0x6000,
             trap: code + 0x7000,
             writable: code + 0x8000,
+            guards: [code + 0x8000, code + 0xa000],
             end: code + 0x2f000,
             delta: code - 0x4008_0000,
         }
@@ -732,7 +745,11 @@ mod tests {
         assert_eq!(at(i.constants), Some(leaf(Kind::KernelConstant)));
         assert_eq!(at(i.user), Some(leaf(Kind::KernelConstant)));
         assert_eq!(at(i.trap), Some(leaf(Kind::KernelConstant)));
-        assert_eq!(at(i.writable), Some(leaf(Kind::KernelData)));
+        for guard in i.guards {
+            assert_eq!(at(guard), None, "the page below a stack is never mapped");
+            assert_eq!(at(guard + PAGE), Some(leaf(Kind::KernelData)));
+        }
+        assert_eq!(at(i.writable + PAGE), Some(leaf(Kind::KernelData)));
         assert_eq!(at(i.end - PAGE), Some(leaf(Kind::KernelData)));
         assert_eq!(at(i.end), None);
         assert_eq!(at(i.code - PAGE), None);
@@ -805,6 +822,13 @@ mod tests {
         let mut frames = Frames::new(&mut m, BASE, end);
         let far = [(0x4000_0000, 0x1000)];
         assert!(kernel(&mut frames, &image(), core::iter::empty(), &far).is_err());
+        // A guard page outside what is written.
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let unguarded = Image {
+            guards: [image().writable - PAGE, image().writable],
+            ..image()
+        };
+        assert!(kernel(&mut frames, &unguarded, RAM.into_iter(), &[]).is_err());
         // A program in the upper half, or at 0.
         let mut frames = Frames::new(&mut m, BASE, end);
         let high = Program {

@@ -17,6 +17,9 @@ bench = false
 # status of what it found. It says what it is, and the image script
 # refuses it as a kernel.
 test = []
+# A test image that runs its stack over on purpose once the kernel has
+# booted: it must stop on the fault stack and say so (A64-12).
+overflow = ["test"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

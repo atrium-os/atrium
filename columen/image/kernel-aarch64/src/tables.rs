@@ -24,7 +24,12 @@ unsafe extern "C" {
     safe static __columen_image_end: u8;
 }
 
-/// The top of the kernel's stack.
+/// The boot's stack: from the page above its guard to its top.
+pub fn stack() -> (u64, u64) {
+    (at(&__columen_writable).wrapping_add(0x1000), stack_top())
+}
+
+/// The top of the boot's stack.
 pub fn stack_top() -> u64 {
     at(&__columen_stack_top)
 }
@@ -53,6 +58,7 @@ pub fn image(delta: u64) -> Image {
         user: at(&__columen_user),
         trap: at(&__columen_trap),
         writable: at(&__columen_writable),
+        guards: [at(&__columen_writable), at(&__columen_stack_top)],
         end: at(&__columen_image_end),
         delta,
     }

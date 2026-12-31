@@ -28,11 +28,20 @@ SECTIONS {
   ASSERT(__columen_user_end - __columen_user == 4096, "the program EL0 runs is one page")
   ASSERT(__columen_trap_end - __columen_trap == 4096, "the trap page is one page")
   . = ALIGN(4096);
-  /* The stack: 256 KiB. 64 KiB were too few once the kernel proper
-   * booted (2026-12-31): it ran down into the read-only pages below. */
+  /* What is written, each stack above a page no table maps (A64-12):
+   * a stack that runs over faults there and is stopped as such. */
   __columen_writable = .;
-  . += 0x40000;
+  . += 0x1000;
+  /* The boot's stack, 128 KiB: how deep the boot goes is measured by
+   * columen-frames-aarch64.py on every build and must fit in three
+   * quarters of it. */
+  . += 0x20000;
   __columen_stack_top = .;
+  . += 0x1000;
+  /* The fault stack, 8 KiB: the vectors move to it for an exception at
+   * EL1, so that a stack that ran over can still be told of. */
+  . += 0x2000;
+  __columen_fault_stack_top = .;
   __columen_frames = .;
   . += 0x40000;
   __columen_frames_end = .;

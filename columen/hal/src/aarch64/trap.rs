@@ -75,6 +75,15 @@ pub const fn entry(syndrome: u64, at: u64, address: u64, trap_page: u64) -> Entr
     }
 }
 
+/// Whether a fault at EL1 was the stack running over (A64-12): the
+/// stack pointer it came with is below the stack's `bottom`, or the
+/// address it faulted at is in the guard page just below it.
+#[must_use]
+pub const fn overflowed(stack: u64, address: u64, bottom: u64) -> bool {
+    let guard = bottom.saturating_sub(super::tables::PAGE);
+    stack < bottom || (address >= guard && address < bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +162,14 @@ mod tests {
                 address: 0x8000_0010
             }
         );
+    }
+
+    #[test]
+    fn a_stack_that_ran_over_is_told_from_another_fault() {
+        let bottom = 0xffff_ffff_c009_8000;
+        assert!(overflowed(bottom - 0x10, bottom - 0x8, bottom));
+        assert!(overflowed(bottom + 0x10, bottom - 0x1000, bottom));
+        assert!(!overflowed(bottom + 0x10, bottom - 0x1008, bottom));
+        assert!(!overflowed(bottom, 0x4000_0000, bottom));
     }
 }

@@ -42,6 +42,17 @@ for kind in name data class sysreg gap; do
     fi
 done
 
+# The stack (C48-3, A64-12): no function's frame too large, no
+# recursion, and the deepest path from each entry within three quarters
+# of the stack it runs on; each planted fault refused.
+python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 || { echo "  FAIL the kernel's stack"; exit 1; }
+for kind in frame cycle move probe gap; do
+    if python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 --planted $kind >/dev/null 2>&1; then
+        echo "  FAIL the stack check passed a planted $kind"
+        exit 1
+    fi
+done
+
 failed=0
 run() {
     name=$1
@@ -79,6 +90,22 @@ if [ -n "$(fold EL1)" ] && [ "$(fold EL1)" != "$(fold EL1-again)" ]; then
     echo "  ok two boots, two seeds ($(fold EL1), $(fold EL1-again))"
 else
     echo "  FAIL two boots gave one seed: '$(fold EL1)' and '$(fold EL1-again)'"
+    failed=1
+fi
+# A stack run over on purpose stops loudly, on the fault stack, and
+# not in silence (A64-12).
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/overflow" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,overflow
+"$OBJCOPY" -O binary "$TARGET/overflow/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/overflow.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/overflow.img" >"$WORK/overflow.log" 2>&1 || status=$?
+if grep -q "STOP: stack overflow: the stack pointer" "$WORK/overflow.log" && grep -q "guest stopped: TestExit(1)" "$WORK/overflow.log"; then
+    echo "  ok a stack run over stops: $(grep -o 'the stack pointer 0x[0-9a-f]* ran below the stack.s bottom 0x[0-9a-f]*' "$WORK/overflow.log")"
+else
+    tail -20 "$WORK/overflow.log"
+    echo "  FAIL a stack run over did not stop loudly (status $status)"
     failed=1
 fi
 exit $failed

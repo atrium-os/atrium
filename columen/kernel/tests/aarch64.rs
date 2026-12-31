@@ -115,7 +115,7 @@ fn tree(seed: usize) -> Tree {
     }
 }
 
-fn run(seed: usize, random: bool, rate: u64) -> (Result<(u64, u64, u32), Stopped>, String, u32) {
+fn run(seed: usize, random: bool, rate: u64) -> (Result<(u64, u32), Stopped>, String, u32) {
     let mut m = Machine {
         memory: Memory::default(),
         next: random.then_some(0x1234_5678_9abc_def1),
@@ -141,13 +141,8 @@ fn run(seed: usize, random: bool, rate: u64) -> (Result<(u64, u64, u32), Stopped
         times: [3, 4],
     };
     let mut log = String::new();
-    let made = boot(&mut m, &mut log, &given).map(|b| {
-        (
-            b.free,
-            b.taken + b.handed.1 + b.lost,
-            b.told.processors[0].apic,
-        )
-    });
+    let made = boot(&mut m, &mut log, &given)
+        .map(|b| (b.taken + b.handed + b.lost, b.told.processors[0].apic));
     (made, log, m.offs)
 }
 
@@ -156,8 +151,8 @@ fn run(seed: usize, random: bool, rate: u64) -> (Result<(u64, u64, u32), Stopped
 #[test]
 fn arm64_s_half_boots_one_core_on_the_firmware_s_seed() {
     let (made, log, offs) = run(SEED, false, 24_000_000);
-    let (free, accounted, core) = made.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
-    assert_eq!(free, accounted);
+    let (accounted, core) = made.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert_eq!(accounted, (64 << 20) - (2 << 20) - 0x1000);
     assert_eq!(core, 1, "the GIC's number for MPIDR 0x80000001");
     assert_eq!(offs, 5, "the least lead is timed over five writes");
     assert!(
@@ -182,5 +177,8 @@ fn what_cannot_make_a_kernel_stops_the_boot() {
     let (made, log, _) = run(SEED - 1, false, 24_000_000);
     assert_eq!(made.map(|_| ()), Err(Stopped::NoRandom), "{log}");
     let (made, _, _) = run(SEED, false, 0);
-    assert_eq!(made.map(|_| ()), Err(Stopped::NoRate));
+    assert_eq!(
+        made.map(|_| ()),
+        Err(Stopped::Found("the counter's rate is not set"))
+    );
 }

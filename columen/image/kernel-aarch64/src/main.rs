@@ -669,6 +669,11 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         rate,
         [started, mapped],
     );
+    #[cfg(feature = "overflow")]
+    {
+        say!("columen: TEST IMAGE: the stack is run over on purpose");
+        let _ = deeper(0);
+    }
 
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
@@ -728,6 +733,15 @@ fn wipe_seed(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, tree: u64, rea
     } else {
         say!("columen: the firmware's seed wiped from the tree");
     }
+}
+
+/// Calls itself until the stack runs over (the `overflow` test image).
+#[cfg(feature = "overflow")]
+#[allow(unconditional_recursion)]
+fn deeper(depth: u64) -> u64 {
+    let mut room = [0u8; 512];
+    core::hint::black_box(&mut room);
+    deeper(depth.wrapping_add(1)).wrapping_add(u64::from(room[0]))
 }
 
 /// The machine as the kernel's boot sees it: physical memory through
@@ -855,12 +869,12 @@ fn kernel_boot(
         generator,
     };
     let booted = boot::boot(&mut machine, &mut serial(), &given);
-    match booted {
+    match &booted {
         Ok(b) => say!(
             "columen: the kernel proper booted on arm64: {} KiB taken for its objects, {} blocks of {} MiB to the root task, {} KiB in none, {} processor",
             b.taken >> 10,
-            b.handed.0,
-            b.handed.1 >> 20,
+            b.blocks,
+            b.handed >> 20,
             b.lost >> 10,
             b.told.processor_count
         ),
@@ -998,17 +1012,28 @@ extern "C" fn columen_aarch64_fault(
     address: u64,
     kind: u64,
     number: u64,
+    stack: u64,
 ) -> ! {
     // SAFETY: the vectors call this with DAIF masked; the code that was
     // interrupted never runs again, so no other `Core` is in use.
     let mut core = unsafe { Core::take() };
-    say!(
-        "columen: STOP: exception {kind} (ESR {syndrome:#x}, class {:#x}, at {at:#x}, address {address:#x}, x7 {number:#x})",
-        syndrome >> 26
-    );
-    loop {
-        core.wait();
+    let conduit = conduit_of(core.read(Sys::Tpidr));
+    let (bottom, _) = tables::stack();
+    if trap::overflowed(stack, address, bottom) {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("stack overflow: the stack pointer {stack:#x} ran below the stack's bottom {bottom:#x} (exception {kind} at {at:#x}, address {address:#x})"),
+        );
     }
+    stop(
+        &mut core,
+        conduit,
+        format_args!(
+            "exception {kind} (ESR {syndrome:#x}, class {:#x}, at {at:#x}, address {address:#x}, x7 {number:#x}, sp {stack:#x})",
+            syndrome >> 26
+        ),
+    )
 }
 
 /// What the kernel keeps in `TPIDR_EL1`, its own word that EL0 cannot

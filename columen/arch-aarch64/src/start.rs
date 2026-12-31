@@ -365,6 +365,17 @@ global_asm!(
     "mov x3, #\\kind",
     // x7: the number of a call from EL0.
     "mov x4, x7",
+    // x5: the stack pointer it came with, which may have run over.
+    "mov x5, sp",
+    // At EL1 the fault is told of on a stack of its own (A64-12), unless
+    // it is that stack's: a fault while one is told of stops here.
+    ".ifc \\level, el1",
+    "columen_addr x6, __columen_fault_stack_top",
+    "sub x7, x6, x5",
+    "cmp x7, #{fault_stack}",
+    "b.lo 6f",
+    "mov sp, x6",
+    ".endif",
     "bl columen_aarch64_fault",
     "6:",
     "wfi",
@@ -530,6 +541,7 @@ global_asm!(
     tree_index = const index(tables::TREE, 30),
     frame = const core::mem::size_of::<crate::Frame>(),
     irq_frame = const 192,
+    fault_stack = const 0x3000,
     x30_at = const 30 * 8,
     stack_at = const columen_abi::aarch64::STACK_WORD * 8,
     instruction_at = const columen_abi::aarch64::INSTRUCTION_WORD * 8,
