@@ -37,6 +37,18 @@ name = "columen-elf"
 version = "0.0.1"
 
 [[package]]
+name = "columen-fetch"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-files",
+ "columen-loader",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
 name = "columen-files"
 version = "0.0.1"
 dependencies = [

@@ -33,6 +33,7 @@ pub mod calls;
 pub mod client;
 pub mod devices;
 pub mod events;
+pub mod fetch;
 pub mod manage;
 pub mod places;
 pub mod plan;
@@ -42,8 +43,9 @@ mod plan_tests;
 mod tests;
 pub mod trial;
 
-use calls::{DONE, HEARD, READY, REFUSED};
+use calls::{DONE, HEARD, NEXT, READY, REFUSED};
 use columen_abi::{Error as Status, Rights, SlotAddr, FOREVER, NO_WAIT};
+use columen_loader::calls::MOST_PART;
 use columen_loader::client::{Asker as Loader, New, No as NotStarted, PART};
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
@@ -55,6 +57,7 @@ use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
 use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
+use fetch::{Fetch, NoFile, Waits};
 use plan::{bit, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
 /// How many failures there can be within a minute, of which each is
@@ -178,7 +181,7 @@ enum Part {
     Device,
     /// The loader is told of it.
     Begin,
-    /// Its file, from here on.
+    /// Its file, from here on: the plan's bytes, or what is fetched.
     File(usize),
     /// Memory of its own.
     Memory,
@@ -364,6 +367,10 @@ pub struct Row {
     lost: u32,
     /// The time it had until it was ready is to be ended.
     early: bool,
+    /// How it waits for its file.
+    waits: Waits,
+    /// It fetches files, and has asked which.
+    asks: bool,
     failures: Failures,
     /// When one stopped at a call of this one's.
     harms: [Times<HARMS>; MOST_ENTRIES],
@@ -387,6 +394,8 @@ impl Row {
         cut: 0,
         lost: 0,
         early: false,
+        waits: Waits::NOT,
+        asks: false,
         failures: Failures::NONE,
         harms: [Times::NONE; MOST_ENTRIES],
         through: [Through::NONE; MOST_ENTRIES],
@@ -437,12 +446,28 @@ pub const KEPT: usize = 16;
 
 /// What was heard from a cell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Said {
+pub enum Said<'w> {
     /// A call, with its label and how many words and capabilities it
     /// has.
     Call(u16, u8, u8),
+    /// [`calls::PART`], with its words.
+    Part(&'w [u64]),
+    /// [`calls::NONE`].
+    NoFile(NoFile),
     /// Its fault.
     Fault(u64),
+}
+
+impl Said<'_> {
+    /// The label it came with, or nought for a fault.
+    fn label(&self) -> u16 {
+        match self {
+            Said::Call(label, ..) => *label,
+            Said::Part(_) => calls::PART,
+            Said::NoFile(_) => calls::NONE,
+            Said::Fault(_) => 0,
+        }
+    }
 }
 
 /// What is done with whoever was heard.
@@ -496,6 +521,7 @@ pub struct Supervisor<'a, G: Gate> {
     /// When the last requests to manage were done, and one that waits.
     managed: Times<{ manage::RATE }>,
     waits: Option<manage::Waits>,
+    fetch: Fetch,
 }
 
 impl<'a, G: Gate> Supervisor<'a, G> {
@@ -520,6 +546,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             events: Events::after(own.starts, events),
             managed: Times::NONE,
             waits: None,
+            fetch: Fetch::NEW,
         })
     }
 
@@ -553,12 +580,14 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         };
         let now = (self.own.now)();
         self.wake(now);
+        self.is_silent(now);
         let is_due = |(due, _): &(u64, usize)| *due <= now && *due != FOREVER;
         if let Some((_, n)) = first(self.rows).filter(is_due) {
             self.work(n, now);
         }
         let due = first(self.rows).map_or(FOREVER, |(due, _)| due);
         let due = due.min(self.waits.map_or(FOREVER, |waits| waits.until));
+        let due = due.min(self.fetch.until());
         if due <= (self.own.now)() {
             NO_WAIT
         } else {
@@ -611,6 +640,14 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             Stage::Ready | Stage::Down(_) => return,
         };
         let wait = self.millis(wait);
+        let fetched = |e: &Entry| e.file.bytes.is_none();
+        let wants = match next {
+            Stage::Starting(Part::File(_)) if self.plan.entries().get(n).is_some_and(fetched) => {
+                // It was just told of, or whoever fetches comes for it.
+                (next == was).then(|| self.wants_until(n, now))
+            }
+            _ => None,
+        };
         let Some(row) = self.rows.get_mut(n) else {
             return;
         };
@@ -618,6 +655,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         // Behind all that is due by now, so that everybody's turn comes.
         row.due = match next {
             Stage::Starting(Part::Above(0)) => row.due.max(now),
+            _ if wants.is_some() => wants.unwrap_or(FOREVER),
             _ => now.saturating_add(wait).max(1),
         };
         match next {
@@ -627,6 +665,9 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             Stage::Down(why) => {
                 self.note(n, What::Down(why));
                 self.cut_all_from(n);
+                if self.plan.fetcher() == Some(n) {
+                    self.look_again(now);
+                }
             }
             _ => {}
         }
@@ -811,20 +852,28 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 Part::Begin
             }
             Part::Begin => {
+                if entry.file.bytes.is_none() {
+                    if let Some(end) = self.can_fetch(n)? {
+                        return Ok(end);
+                    }
+                }
                 let new = New {
                     limit: u64::from(entry.limit),
                     slot_bits: entry.slot_bits,
                     stack_bits: entry.stack_bits,
                     account: entry.account,
                 };
-                let (account, _) = loader.begin(&k, name, entry.file.len(), &new, self.soon())?;
+                let (account, _) = loader.begin(&k, name, &entry.file.named, &new, self.soon())?;
                 if let Some(row) = self.rows.get_mut(n) {
                     row.account = account;
                 }
                 Part::File(0)
             }
             Part::File(from) => {
-                let rest = entry.file.get(from..).unwrap_or(&[]);
+                let Some(bytes) = entry.file.bytes else {
+                    return self.wants(n, Stage::Starting(part));
+                };
+                let rest = bytes.get(from..).unwrap_or(&[]);
                 let piece = rest.get(..PART).unwrap_or(rest);
                 let before = u64::try_from(from).map_err(|_| No::Failed)?;
                 match loader.part(&k, name, before, piece, self.soon())? {
@@ -1058,6 +1107,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         self.starts = start;
         row.number = start << ENTRY_BITS | entry;
         row.epoch = row.epoch.saturating_add(1);
+        row.fetches_anew();
         Ok(())
     }
 
@@ -1215,7 +1265,11 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         if self.plan.manager() == Some(n) {
             self.stop_drivers(now);
         }
+        if self.plan.fetcher() == Some(n) {
+            self.fetch = Fetch::NEW;
+        }
         if let Some(row) = self.rows.get_mut(n) {
+            row.fetches_anew();
             row.stage = Stage::Ending(Left::Device, then);
             row.due = now;
             row.cut = 0;
@@ -1398,7 +1452,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     }
 
     /// Something was heard, by the badge it came with.
-    pub fn hear(&mut self, badge: u64, said: Said) -> Do {
+    pub fn hear(&mut self, badge: u64, said: Said<'_>) -> Do {
         let now = (self.own.now)();
         let n = usize::try_from(badge & bit_mask(ENTRY_BITS)).unwrap_or(usize::MAX);
         let Some(row) = self.rows.get_mut(n) else {
@@ -1424,8 +1478,19 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     self.stop(n, Then::Down(Why::Done), now);
                 }
             }
-            (Stage::Waiting(_) | Stage::Ready, Said::Call(label, ..)) => {
-                self.wrong(n, Wrong::Said(label), now);
+            (Stage::Ready, Said::Call(NEXT, 0, 0) | Said::Part(_) | Said::NoFile(_))
+                if self.plan.fetcher() == Some(n) && row.held.is_none() =>
+            {
+                if let Some(done) = self.fetched(n, said, now) {
+                    return done;
+                }
+                self.wrong(n, Wrong::Said(said.label()), now);
+            }
+            (
+                Stage::Waiting(_) | Stage::Ready,
+                Said::Call(..) | Said::Part(_) | Said::NoFile(_),
+            ) => {
+                self.wrong(n, Wrong::Said(said.label()), now);
             }
             (Stage::Waiting(_) | Stage::Ready, Said::Fault(instruction)) => {
                 let fault = self.at_work(n, instruction);
@@ -1528,7 +1593,18 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     first,
                 })
             }
-            Heard::Message(m) => self.hear(m.badge, Said::Call(m.label, m.words, m.caps)),
+            Heard::Message(m) => {
+                // What the loader is told next is written over it.
+                let mut words = [0; MOST_PART];
+                let count = usize::from(m.words);
+                for (n, word) in words.iter_mut().enumerate().take(count) {
+                    *word = m.word(&k, n).unwrap_or(0);
+                }
+                let said = words.get(..count);
+                let said = said.and_then(|words| Self::of_file(m.label, words, m.caps));
+                let call = Said::Call(m.label, m.words, m.caps);
+                self.hear(m.badge, said.unwrap_or(call))
+            }
             Heard::Fault(report) => self.hear(report.badge, Said::Fault(report.instruction)),
             // Its thread listens to no notification.
             Heard::Notified(_) => Do::Hold,

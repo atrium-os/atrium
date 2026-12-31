@@ -43,3 +43,6 @@ columen-memory = { path = "../memory" }
 columen-sha256 = { path = "../sha256" }
 columen-small = { path = "../small" }
 columen-place = { path = "../place" }
+
+[build-dependencies]
+columen-sha256 = { path = "../sha256" }

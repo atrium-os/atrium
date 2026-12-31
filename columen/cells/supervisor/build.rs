@@ -1,5 +1,6 @@
 //! Hand the linker the program's layout, and take in the files of the
-//! cells that the plan starts.
+//! cells that the plan starts, or the hashes of those in the store.
+use columen_sha256::Sha256;
 use std::error::Error;
 use std::path::Path;
 use std::{env, fs};
@@ -23,21 +24,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(fs::write(to, files)?)
 }
 
-/// A `static` of this name with the bytes of the file that the variable
+/// A `Program` of this name with the bytes of the file that the variable
 /// names. One byte for a build that is only to be linted on a host.
 fn file(name: &str, variable: &str, machine: bool) -> Result<String, Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed={variable}");
-    let bytes = match env::var(variable) {
+    let (bytes, file) = match env::var(variable) {
         Ok(path) => {
             println!("cargo:rerun-if-changed={path}");
-            format!("include_bytes!({:?})", fs::canonicalize(path)?)
+            let bytes = format!("include_bytes!({:?})", fs::canonicalize(&path)?);
+            (bytes, fs::read(path)?)
         }
-        Err(_) if !machine => "&[0]".to_owned(),
+        Err(_) if !machine => ("&[0]".to_owned(), vec![0]),
         // An error of the program's build alone: the library, which the
         // cells are built with, takes in no file.
-        Err(_) => format!("compile_error!(\"{variable} names the program of a cell\")"),
+        Err(_) => (
+            format!("compile_error!(\"{variable} names the program of a cell\")"),
+            Vec::new(),
+        ),
     };
     Ok(format!(
-        "/// The file of `{variable}`.\npub static {name}: &[u8] = {bytes};\n"
+        "/// The file of `{variable}`.\n\
+         pub const {name}: columen_supervisor::plan::Program = columen_supervisor::plan::Program {{\n\
+             named: columen_loader::client::Named {{ length: {}, hash: {:?} }},\n\
+             bytes: Some({bytes}),\n\
+         }};\n",
+        file.len(),
+        Sha256::of(&file),
     ))
 }

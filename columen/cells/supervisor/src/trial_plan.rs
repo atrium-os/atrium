@@ -87,6 +87,7 @@ const APP: Entry = Entry {
     serves: None,
     uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
     again: true,
+    fetches: false,
     devices: Devices::None,
     stops: false,
     interrupts: 0,

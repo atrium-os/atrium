@@ -190,9 +190,9 @@ impl Asker {
         part: &[u8],
         deadline: u64,
     ) -> Result<u64, No> {
-        let mut words = [0u64; calls::MOST_PART + 2];
-        let mut count = 2usize;
-        for (word, bytes) in words.iter_mut().skip(2).zip(part.chunks(8)) {
+        let mut words = [0u64; calls::MOST_PART];
+        let mut count = 0usize;
+        for (word, bytes) in words.iter_mut().zip(part.chunks(8)) {
             let mut whole = [0u8; 8];
             for (to, from) in whole.iter_mut().zip(bytes) {
                 *to = *from;
@@ -200,9 +200,28 @@ impl Asker {
             *word = u64::from_le_bytes(whole);
             count = count.saturating_add(1);
         }
-        let [name, went, ..] = &mut words;
-        (*name, *went) = (cell, before);
         let said = words.get(..count).filter(|_| part.len() <= PART);
+        self.words(k, cell, before, said.ok_or(No::Refused)?, deadline)
+    }
+
+    /// The same, for bytes that came as words, as [`calls::FILE`] has them.
+    ///
+    /// # Errors
+    /// The loader's; [`No::Refused`] for more than [`calls::MOST_PART`].
+    pub fn words<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        cell: u64,
+        before: u64,
+        part: &[u64],
+        deadline: u64,
+    ) -> Result<u64, No> {
+        let mut words = [0u64; calls::MOST_PART + 2];
+        let [name, went, rest @ ..] = &mut words;
+        (*name, *went) = (cell, before);
+        let rest = rest.get_mut(..part.len()).ok_or(No::Refused)?;
+        rest.copy_from_slice(part);
+        let said = words.get(..part.len().saturating_add(2));
         let said = said.ok_or(No::Refused)?;
         self.plain(k, calls::FILE, said, deadline)
             .map(|[left, ..]| left)
