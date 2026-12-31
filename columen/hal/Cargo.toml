@@ -46,6 +46,9 @@ plant-edge-told = []
 # A plant (the same step): an arrival's end told before the line is
 # held, so a level that is still up comes again at once.
 plant-end-first = []
+# A plant: `Ack` of a held line deactivates nothing, so it never comes
+# again; the test image's driver must see its second signal missing.
+plant-ack-kept = []
 # A test image's knob: every space loaded and forgotten as the shared
 # number 0. Never in a kernel that ships.
 all-shared = []

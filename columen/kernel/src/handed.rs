@@ -33,6 +33,14 @@ pub enum Sends {
         /// How many entries each table has.
         entries: u8,
     },
+    /// No group's device sends a message; each group has `lines` wires
+    /// of its own to the interrupt controller (lines design, L-1): a
+    /// test image's group of a device that masters nothing, with no
+    /// IOMMU (columen-lines.md §2; never in a kernel that ships).
+    Lines {
+        /// How many each group has: at most [`Group::MOST_LINES`].
+        lines: u8,
+    },
 }
 
 impl Sends {
@@ -47,6 +55,13 @@ impl Sends {
                 lines: 0,
                 first: 0,
                 address,
+            }),
+            Sends::Lines { lines } => Some(Group {
+                number,
+                entries: 0,
+                lines,
+                first: 0,
+                address: 0,
             }),
         }
     }
@@ -137,6 +152,23 @@ impl Handed {
         }
     }
 
+    /// One range and one function, sent as `sends`: a test image's
+    /// device of its own, made in a constant.
+    #[must_use]
+    pub const fn one(range: Range, function: Function, sends: Sends) -> Handed {
+        let mut h = Handed::none();
+        if let Some(r) = h.ranges.first_mut() {
+            *r = range;
+            h.count = 1;
+        }
+        if let Some(f) = h.functions.first_mut() {
+            *f = function;
+            h.listed = 1;
+        }
+        h.sends = sends;
+        h
+    }
+
     /// The ranges, configuration space first.
     #[must_use]
     pub fn ranges(&self) -> &[Range] {
@@ -174,7 +206,8 @@ impl Handed {
         true
     }
 
-    fn list(&mut self, function: Function) {
+    /// One more function in the list. Nothing if there is no room.
+    pub fn list(&mut self, function: Function) {
         if let Some(place) = self.functions.get_mut(self.listed) {
             *place = function;
             self.listed = self.listed.saturating_add(1);

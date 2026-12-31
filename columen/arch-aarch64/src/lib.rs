@@ -1053,6 +1053,19 @@ impl DeviceFrame {
         unsafe { place.write_volatile(value) };
         true
     }
+
+    /// Write the 64-bit register at `offset` in one access (as
+    /// `GICD_IROUTER<n>` is); false, and nothing written, for one
+    /// outside.
+    pub fn write64(&mut self, offset: u64, value: u64) -> bool {
+        let Some(place) = self.place(offset, 8) else {
+            return false;
+        };
+        let place: *mut u64 = core::ptr::with_exposed_provenance_mut(place);
+        // SAFETY: as for `read`; this value's holder alone writes them.
+        unsafe { place.write_volatile(value) };
+        true
+    }
 }
 
 /// Memory the image's linker set aside for the tables, by physical

@@ -251,10 +251,156 @@ pub extern "C" fn _start(at: u64) -> ! {
             None => kernel.say("no other core to run a second thread on"),
         }
     }
+    #[cfg(feature = "line-device")]
+    {
+        let step = wire::run(kernel, &info, (block, bell + 40), hz);
+        wire::said(kernel, step);
+    }
     // Nothing more to do: the thread stops itself, and the call does
     // not return while nobody resumes it.
     kernel.method(thread, Method::ThreadSuspend);
     stop()
+}
+
+/// A device of lines alone (columen-lines.md, step 3): Vaahana's second
+/// PL011, whose transmit interrupt is a level that stays up for as long
+/// as it is unmasked, its FIFO being empty. Its driver is this thread:
+/// it takes the group's Device, a handler for the group's line 0 on its
+/// own core, and maps the registers. Masked, nothing comes. Unmasked,
+/// one signal, and no second while it does not `Ack`; then one for each
+/// `Ack`; masked again, an `Ack` brings none. The plant `ack-kept`
+/// fails it at its second signal.
+#[cfg(feature = "line-device")]
+mod wire {
+    use super::{now, Info, Kernel, ObjectType, SlotAddr};
+    use columen_abi::arguments::NO_SLOT;
+    use columen_abi::boot::{Device, Group, Processor, What};
+    use columen_abi::{Access, Error, Method};
+
+    /// Where its registers are mapped.
+    const REGISTERS: u64 = 0x401f_0000;
+    /// The PL011's interrupt mask, and its transmit bit.
+    const IMSC: u64 = 0x038;
+    const TXIM: u32 = 1 << 5;
+    /// Where the kernel says the device is.
+    const BASE: u64 = 0x0b00_3000;
+    /// The first line of a group, as `IssueHandler` names it.
+    const LINE: u64 = 96;
+    /// How many `Ack`s, each followed by its signal.
+    const ACKS: u64 = 4;
+
+    fn write32(at: u64, value: u32) {
+        let place = usize::try_from(at).unwrap_or(0);
+        let place: *mut u32 = core::ptr::with_exposed_provenance_mut(place);
+        // SAFETY: the device's registers, which `run` mapped at
+        // `REGISTERS` from the capability the kernel handed it, as
+        // device memory; no Rust value is there.
+        unsafe { place.write_volatile(value) };
+    }
+
+    /// The steps; `0` all, or the step that failed, and in the bits
+    /// above 16 what it saw.
+    pub fn run(kernel: Kernel, info: &Info<'_>, (block, free): (u32, u32), hz: u64) -> u64 {
+        let slot = |what| super::object(info, what).map(|o| o.slot);
+        let (Some(space), Some(irq), Some(iommu)) = (
+            slot(What::Space),
+            slot(What::IrqControl),
+            slot(What::IommuControl),
+        ) else {
+            return 1;
+        };
+        let lines = info.entries::<Group>().find(|g| g.number == 0).map(|g| g.lines);
+        if lines != Some(1) {
+            return 2 | u64::from(lines.unwrap_or(0xff)) << 16;
+        }
+        let Some(range) = info.entries::<Device>().find(|d| d.base == BASE) else {
+            return 3;
+        };
+        let Some(core) = info
+            .entries::<Processor>()
+            .zip(0u64..)
+            .find(|(p, _)| p.boot)
+            .map(|(_, n)| n)
+        else {
+            return 4;
+        };
+        let (device, bell, handler, page) = (free, free + 1, free + 2, free + 3);
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let make = |kind: ObjectType, bits: u64, from: u32, to: u32| loop {
+            let status = kernel.call(
+                from,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), bits, at(to)],
+            );
+            if status != u64::from(Error::Preempted.raw()) {
+                break status;
+            }
+        };
+        let write = u64::from(Access::Write.raw());
+        let steps = [
+            kernel.call(iommu, Method::IommuControlIssueDevice, &[0, at(device)]),
+            make(ObjectType::Notification, 0, block, bell),
+            kernel.call(
+                irq,
+                Method::IrqControlIssueHandler,
+                &[at(block), at(device), LINE, 1, core, at(handler)],
+            ),
+            kernel.call(handler, Method::IrqHandlerSetNotification, &[at(bell)]),
+            make(ObjectType::Frame, 12, range.slot, page),
+            kernel.call(page, Method::FrameMap, &[at(space), REGISTERS | write, NO_SLOT]),
+        ];
+        if let Some(n) = steps.iter().position(|s| *s != 0) {
+            let status = steps.get(n).copied().unwrap_or(0);
+            return (10 + u64::try_from(n).unwrap_or(0)) | (status << 16);
+        }
+        let tick = hz / 100;
+        let came = || kernel.wait_until(bell, now().saturating_add(tick)) == 0;
+        // Masked: the line is down, and nothing comes.
+        write32(REGISTERS + IMSC, 0);
+        if came() {
+            return 20;
+        }
+        // Up: one signal, and none again while it is not acknowledged.
+        write32(REGISTERS + IMSC, TXIM);
+        if !came() {
+            return 21;
+        }
+        if came() || came() {
+            return 22;
+        }
+        // Each `Ack` lets it come again, as it is still up.
+        for n in 0..ACKS {
+            if kernel.method(handler, Method::IrqHandlerAck) != 0 {
+                return 23 | n << 16;
+            }
+            if !came() {
+                return 24 | n << 16;
+            }
+            if came() {
+                return 25 | n << 16;
+            }
+        }
+        // Down again: the last `Ack` brings nothing.
+        write32(REGISTERS + IMSC, 0);
+        if kernel.method(handler, Method::IrqHandlerAck) != 0 {
+            return 26;
+        }
+        if came() || came() {
+            return 27;
+        }
+        0
+    }
+
+    /// Say how it went.
+    pub fn said(kernel: Kernel, step: u64) {
+        if step == 0 {
+            kernel.say("a line's driver heard it once, and once more");
+            kernel.say("for each of 4 Acks; masked, it heard nothing");
+        } else {
+            kernel.say("a line's driver: wrong at step (and saw):");
+            super::second::say_words(kernel, [step & 0xffff, step >> 16, 0, 0]);
+        }
+    }
 }
 
 /// Whose a thread's vector registers are (review A64-14), the whole

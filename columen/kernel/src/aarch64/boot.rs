@@ -44,6 +44,30 @@ pub struct Given<'a> {
     /// the image and the tree's own bytes. The first program's file may
     /// lie in none of it.
     pub kept: &'a [(u64, u64)],
+    /// The devices handed to the root task, and in how many groups:
+    /// none ([`Devices::NONE`]) but in a test image's group of a device
+    /// that masters nothing (columen-lines.md §2).
+    pub devices: Devices<'a>,
+}
+
+/// The devices of [`Given`].
+#[derive(Clone, Copy, Debug)]
+pub struct Devices<'a> {
+    /// Their ranges, functions, and how they send interrupts.
+    pub handed: &'a Handed,
+    /// How many groups there are.
+    pub groups: u16,
+    /// How many vectors each core has for their interrupts.
+    pub vectors: u8,
+}
+
+impl Devices<'_> {
+    /// None: no device, no group, no vector.
+    pub const NONE: Devices<'static> = Devices {
+        handed: &NO_DEVICES,
+        groups: 0,
+        vectors: 0,
+    };
 }
 
 /// What is wrong with where the tree says the first program's file is
@@ -308,9 +332,9 @@ pub fn boot<P: Platform>(
         boot_core: processors.boot(),
         time_hz: Some(given.rate),
         least,
-        vectors: 0,
-        groups: 0,
-        handed: &NO_DEVICES,
+        vectors: given.devices.vectors,
+        groups: given.devices.groups,
+        handed: given.devices.handed,
         fenced: given.fenced,
         task: given.tree.file,
         seeds: seeds(&given.tree.seed),
@@ -318,6 +342,9 @@ pub fn boot<P: Platform>(
         generator: given.generator.then_some("generator (rndr)"),
         times: given.times,
     };
+    // The lines each group has are given by the image, once the boot's
+    // result is where entries find it (`Kernel::give_lines`): here it
+    // would be held on this stack a second time.
     rest::rest(p, log, found, |_, _, _| Err(Refused::Tables))
 }
 

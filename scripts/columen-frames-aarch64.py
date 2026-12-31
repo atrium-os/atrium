@@ -45,6 +45,8 @@ BOOT_ONLY = {
     # `Found` and the memory map by value, on their way to `rest`.
     r"^columen_kernel::aarch64::boot::boot::<": 16384,
     r"^columen_kernel::aarch64::boot::free$": 8192,
+    # The table of lines (5 KiB), written in place once at boot.
+    r"^columen_kernel_aarch64::run::give$": 8192,
     # The general half (the kernel thread's): 48 KiB on arm64; x86-64's
     # columen-frames.py lets it have 64.
     r"^columen_kernel::rest::rest::<": 65536,

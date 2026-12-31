@@ -287,7 +287,8 @@ impl Lines {
         let steps = match slot.state {
             State::On => [None; 6],
             State::Held => [
-                Some(Step::Write(bit(GICD_ICACTIVER, number))),
+                (!cfg!(feature = "plant-ack-kept"))
+                    .then_some(Step::Write(bit(GICD_ICACTIVER, number))),
                 None,
                 None,
                 None,

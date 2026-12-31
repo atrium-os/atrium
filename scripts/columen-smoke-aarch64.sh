@@ -401,4 +401,69 @@ else
     echo "  FAIL a fault at EL1 (status $status, used [$used], measured [$FAULT_DEPTH])"
     failed=1
 fi
+# A device of lines alone (columen-lines.md step 3): Vaahana's second
+# PL011 (`--uart2`), its transmit level up while it is unmasked, handed
+# to the first program in a group with one line and no IOMMU. Its driver
+# hears it once, not again until it acknowledges, then once for each
+# `Ack`, and nothing once it is masked. The plant `ack-kept` (an `Ack`
+# deactivates nothing) must fail at the first `Ack`. Only a test image
+# has such a device: the image that ships must not name it.
+if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--uart2'; then
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/plain" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat
+    names() { strings -a "$1/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" | grep -q "a device of lines alone"; }
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-root-aarch64 --target aarch64-unknown-none-softfloat --features line-device
+    cp "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-root-aarch64" "$WORK/wire-root.elf"
+    for plant in line-device ack-kept; do
+        RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+            cargo "+$TOOLCHAIN" build --quiet --release \
+            --manifest-path "$ROOT/columen/image/Cargo.toml" \
+            -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$plant"
+        "$OBJCOPY" -O binary "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$plant.img"
+        # The check below can see the name where it is.
+        names "$TARGET/wire" || { echo "  FAIL the test image $plant does not name its device of lines alone"; failed=1; }
+        for cores in 1 2; do
+            status=0
+            "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --uart2 --kernel "$WORK/$plant.img" \
+                --initrd "$WORK/wire-root.elf" >"$WORK/$plant-$cores.log" 2>&1 || status=$?
+            heard=
+            grep -q "EL0: for each of 4 Acks; masked, it heard nothing" "$WORK/$plant-$cores.log" && heard=1
+            case "$plant" in
+            line-device)
+                if [ -n "$heard" ] && [ "$status" = 0 ] && grep -q "1 groups of devices with 1 lines each" "$WORK/$plant-$cores.log" \
+                    && ! grep -q "STOP" "$WORK/$plant-$cores.log"; then
+                    echo "  ok a line's driver on $cores cores heard it once, then once for each of 4 Acks, and nothing masked"
+                else
+                    grep -A1 "EL0: a line's\|STOP" "$WORK/$plant-$cores.log" | tail -4
+                    echo "  FAIL a line's driver on $cores cores (status $status)"
+                    failed=1
+                fi
+                ;;
+            ack-kept)
+                # Step 24 at the first Ack: no second signal.
+                if [ -z "$heard" ] && grep -A1 "EL0: a line's driver: wrong at step" "$WORK/$plant-$cores.log" | grep -q "EL0: 00000000018 00000000000"; then
+                    echo "  ok the plant ack-kept on $cores cores is caught: no signal after the first Ack"
+                else
+                    grep -A1 "EL0: a line's\|STOP" "$WORK/$plant-$cores.log" | tail -4
+                    echo "  FAIL the plant ack-kept on $cores cores was not caught (status $status)"
+                    failed=1
+                fi
+                ;;
+            esac
+        done
+    done
+    if names "$TARGET/plain"; then
+        echo "  FAIL the image that ships names the test's device of lines alone"
+        failed=1
+    else
+        echo "  ok the image that ships has no device of lines alone"
+    fi
+else
+    echo "  skipped a device of lines alone: this vaahana has no --uart2"
+fi
 exit $failed
