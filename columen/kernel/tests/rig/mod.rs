@@ -23,14 +23,14 @@
 pub mod cell;
 
 use columen_core::SlotName;
-use columen_hal::apic;
-use columen_hal::extended::{self, Extended};
-use columen_hal::features::control::{self, Registers};
 use columen_hal::handover::{entry_words, Handover};
 use columen_hal::memory::{Free, Region, CONVENTIONAL, WRITE_BACK};
-use columen_hal::paging::{self, Pages, Use, HUGE};
 use columen_hal::ram::Words;
-use columen_hal::syscall;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::extended::{self, Extended};
+use columen_hal::x86_64::features::control::{self, Registers};
+use columen_hal::x86_64::paging::{self, Pages, Use, HUGE};
+use columen_hal::x86_64::syscall;
 use columen_kernel::{boot, Booted, Platform, Stopped};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -469,10 +469,10 @@ pub fn controllers(number: u32) -> bool {
     number == apic::msr::BASE || number == apic::msr::DEADLINE || (0x800..0x900).contains(&number)
 }
 
-/// The registers [`columen_hal::alike`] compares, but the page
+/// The registers [`columen_hal::x86_64::alike`] compares, but the page
 /// attribute table.
 pub fn compared(number: u32) -> bool {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     number == msr::REVISION
         || number == msr::CAPABILITY
         || number == msr::DEFAULT
@@ -484,7 +484,7 @@ pub fn compared(number: u32) -> bool {
 /// sets them on a small machine: two variable ranges, the fixed
 /// ones, everything else written back.
 pub fn usual_ranges() -> std::collections::BTreeMap<u32, u64> {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     let mut ranges = std::collections::BTreeMap::new();
     ranges.insert(msr::REVISION, 0x0b40_4023);
     ranges.insert(msr::CAPABILITY, 1 << 10 | 1 << 8 | 2);
@@ -593,7 +593,7 @@ impl Registers for Machine {
                 };
                 self.controller.insert(n, value & !lost);
             }
-            n if compared(n) && n != columen_hal::alike::msr::CAPABILITY => {
+            n if compared(n) && n != columen_hal::x86_64::alike::msr::CAPABILITY => {
                 assert!(self.ranges.insert(n, value).is_some(), "{n:#x} written");
             }
             _ => panic!("register {number:#x} written"),
@@ -622,7 +622,11 @@ impl Platform for Machine {
         }
         Some(control::Registers::msr(self, number))
     }
-    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+    fn set_msr_if_taken(
+        &mut self,
+        which: columen_hal::x86_64::features::Refusable,
+        value: u64,
+    ) -> bool {
         if let (0x1b01, Some((_, held, kept))) = (which.number(), self.secret.as_mut()) {
             if *kept == Written::Kept {
                 *held = Some(value);

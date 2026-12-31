@@ -4804,7 +4804,7 @@ struct Hw {
 struct Heard {
     short: bool,
     now: std::cell::Cell<u64>,
-    registers: Option<columen_hal::registers::Registers>,
+    registers: Option<columen_hal::x86_64::registers::Registers>,
     all: Vec<Tell>,
     went: Option<Result<String, columen_core::NotShort>>,
 }
@@ -4813,7 +4813,11 @@ struct Heard {
 enum Tell {
     Root(u32, Option<u64>),
     Load(u32, u64),
-    Unload(u32, Option<u64>, Option<columen_hal::registers::Registers>),
+    Unload(
+        u32,
+        Option<u64>,
+        Option<columen_hal::x86_64::registers::Registers>,
+    ),
     Deliver(
         (u32, u64),
         Result<u64, columen_abi::Error>,
@@ -4911,7 +4915,7 @@ impl columen_kernel::call::Enters for Heard {
     fn counter_stands(&mut self) -> bool {
         true
     }
-    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::x86_64::registers::Registers> {
         self.registers.as_mut()
     }
     fn handled(&mut self) {
@@ -4971,7 +4975,7 @@ std::thread_local! {
 /// that may not. Where the short path is taken the two are the same
 /// after it in every word of the memory, in the kernel itself, in
 /// what the hardware was told and in its order.
-fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Registers) {
+fn both_paths(kernel: &K, core: u32, registers: columen_hal::x86_64::registers::Registers) {
     use columen_abi::{x86_64::TRAP, Trap};
     let trap = Trap::from_raw(registers.general[usize::from(TRAP.raw())]);
     let calls = match trap {
@@ -4985,7 +4989,7 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
             short,
             // Some time went by since the kernel last looked.
             now: std::cell::Cell::new(kernel.now() + 3),
-            registers: Some(columen_hal::registers::Registers {
+            registers: Some(columen_hal::x86_64::registers::Registers {
                 instruction,
                 ..registers
             }),
@@ -5128,7 +5132,7 @@ impl columen_kernel::call::Enters for Hw {
     fn counter_stands(&mut self) -> bool {
         true
     }
-    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::x86_64::registers::Registers> {
         self.under.as_mut()?.machines[self.entering].registers_mut()
     }
     fn handled(&mut self) {
@@ -5295,7 +5299,7 @@ impl Under {
                         kernel_root: UNDER_KERNEL_ROOT,
                         mask: UNDER_MASK,
                         fresh: UNDER_FRESH,
-                        saved_word: columen_hal::extended::FORMAT_WORD,
+                        saved_word: columen_hal::x86_64::extended::FORMAT_WORD,
                         barrier: true,
                         units: &[],
                         functions: None,
@@ -5303,7 +5307,7 @@ impl Under {
                         interrupts: None,
                         once: None,
                         least: 0,
-                        ports: columen_hal::ports::Kept::ALWAYS,
+                        ports: columen_hal::x86_64::ports::Kept::ALWAYS,
                     },
                 )
                 .unwrap()
@@ -5643,7 +5647,9 @@ impl Hardware for Hw {
                     let area = Under::area(mem, thread);
                     // The registers of a thread that entered by a
                     // trap go where the thread keeps them.
-                    let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+                    let kept = columen_hal::x86_64::registers::area(mem, thread)
+                        .unwrap()
+                        .raw();
                     let (stores, did): (Vec<Did>, Vec<Did>) =
                         did.into_iter().partition(|d| matches!(d, Did::Store(..)));
                     assert!(stores.is_empty() || stores.len() == 20, "core {core}");
@@ -5717,7 +5723,9 @@ impl Hardware for Hw {
         if let Some(under) = &mut self.under {
             // Into the registers the machine has for the thread, or
             // where the thread keeps them: nowhere else.
-            let kept = columen_hal::registers::area(mem, thread).unwrap().raw();
+            let kept = columen_hal::x86_64::registers::area(mem, thread)
+                .unwrap()
+                .raw();
             let did = under.told(core as usize, |m| m.deliver(mem, core, thread, answer));
             for d in did {
                 assert!(
@@ -6254,7 +6262,7 @@ impl World {
             // refused; of the flags a thread keeps those it may set,
             // and has the two that are always set.
             Op::WriteRegisters(thread, words) => {
-                use columen_hal::registers as r;
+                use columen_hal::x86_64::registers as r;
                 let t = self.name(thread);
                 let given = r::from_words(&words).unwrap();
                 let user = |n: usize| words[n] < 1 << 47;
@@ -6848,7 +6856,7 @@ impl World {
         );
         let base = self.trap_base(core);
         let until = self.cored.as_deref().map_or(u64::MAX, |c| c.until);
-        let mut r = columen_hal::registers::Registers {
+        let mut r = columen_hal::x86_64::registers::Registers {
             general: [0; 16],
             instruction: base + 2,
             flags: 2,
@@ -7624,7 +7632,7 @@ impl World {
     fn fault_trapped(&mut self, core: usize, m: JoinOutcome) -> Result<Ran, Stop> {
         let actor = self.actor.expect("a core that faults runs a thread");
         let base = self.trap_base(core);
-        let r = columen_hal::registers::Registers {
+        let r = columen_hal::x86_64::registers::Registers {
             general: [0; 16],
             instruction: base + FAULT_FROM,
             flags: 2,
@@ -7707,7 +7715,7 @@ impl World {
                 return Ok(Ran::Stopped);
             }
             None => {
-                let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+                let kept = columen_hal::x86_64::registers::area(self.kernel.mem(), thread).unwrap();
                 let cpu = under.machines[core].cpu_mut();
                 let words: Vec<u64> = (0..20u64)
                     .map(|i| {
@@ -7715,7 +7723,7 @@ impl World {
                         *cpu.words.get(&at).expect("registers that were saved")
                     })
                     .collect();
-                columen_hal::registers::from_words(&words).unwrap()
+                columen_hal::x86_64::registers::from_words(&words).unwrap()
             }
         };
         // A thread that was stopped before its trap makes it again.
@@ -9710,7 +9718,7 @@ impl World {
         };
         let known = |n: u64| columen_abi::Trap::ALL.iter().any(|t| t.raw() == n);
         let no_trap = if known(number) { 0xdead } else { number };
-        let mut r = columen_hal::registers::Registers {
+        let mut r = columen_hal::x86_64::registers::Registers {
             general: core::array::from_fn(|n| 0x1111 * (n as u64 + 1)),
             instruction: at + 2,
             flags: 2,
@@ -9740,11 +9748,11 @@ impl World {
         let left = if still {
             machine.registers_mut().copied()
         } else if thread.caps(self.kernel.mem()).unwrap() != 0 {
-            let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+            let kept = columen_hal::x86_64::registers::area(self.kernel.mem(), thread).unwrap();
             let cpu = machine.cpu_mut();
             let words = (0..20u64).map(|i| cpu.words.get(&(kept.raw() + i * 8)).copied());
             let words: Option<Vec<u64>> = words.collect();
-            words.and_then(|words| columen_hal::registers::from_words(&words))
+            words.and_then(|words| columen_hal::x86_64::registers::from_words(&words))
         } else {
             None
         };
@@ -9754,7 +9762,8 @@ impl World {
         if matches!(went, Went::Fault(_)) {
             self.kernel.settle_core(core as u32, &mut cored.hw).unwrap();
         }
-        let there = |instruction| Some(columen_hal::registers::Registers { instruction, ..r });
+        let there =
+            |instruction| Some(columen_hal::x86_64::registers::Registers { instruction, ..r });
         let entry = base + u64::from(TRAP_ENTRY);
         let k = match went {
             Went::Fault(Why::NoSuchTrap(n)) if n == no_trap && left == there(at + 2) => {
@@ -9805,7 +9814,7 @@ impl World {
         let by_trap = runs && m && has_page;
         let k = if by_trap {
             let base = self.trap_base(core);
-            let mut r = columen_hal::registers::Registers {
+            let mut r = columen_hal::x86_64::registers::Registers {
                 general: [0; 16],
                 instruction: base + 2,
                 flags: 2,
@@ -10491,7 +10500,7 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
                     words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
                 }
                 if rng.chance(25) {
-                    let which = [16, columen_hal::registers::STACK, 18, 19][rng.below(4)];
+                    let which = [16, columen_hal::x86_64::registers::STACK, 18, 19][rng.below(4)];
                     words[which] = if rng.chance(30) {
                         1 << 47
                     } else {
@@ -20127,7 +20136,7 @@ fn the_machine_gives_the_trap_code_what_it_asks() {
     let m = &mut under.machines[1];
     assert_eq!(Enters::time(m), 0);
     assert!(Enters::registers_mut(m).is_none());
-    let r = columen_hal::registers::Registers {
+    let r = columen_hal::x86_64::registers::Registers {
         general: [7; 16],
         instruction: 0x1000,
         flags: 2,
@@ -20141,7 +20150,10 @@ fn the_machine_gives_the_trap_code_what_it_asks() {
     assert_eq!(Enters::steps(m), 32);
     m.cpu_mut().did.clear();
     Enters::handled(m);
-    assert_eq!(m.cpu_mut().did, [Did::Msr(columen_hal::apic::msr::END, 0)]);
+    assert_eq!(
+        m.cpu_mut().did,
+        [Did::Msr(columen_hal::x86_64::apic::msr::END, 0)]
+    );
 }
 
 /// The walk with long messages, by traps: the header counts words
@@ -20420,7 +20432,7 @@ fn the_short_path_sees_what_changed_since_the_receive() {
             // The new space has no trap page, so the harness makes no
             // trap there; the thread is in the old one still.
             use columen_abi::x86_64::{CAPABILITY, INFO, TIMEOUT, TRAP};
-            let mut r = columen_hal::registers::Registers {
+            let mut r = columen_hal::x86_64::registers::Registers {
                 general: [0; 16],
                 instruction: w.trap_base(0) + 2,
                 flags: 2,

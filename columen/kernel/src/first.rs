@@ -36,10 +36,10 @@ use columen_core::{
 };
 use columen_hal::acpi::Bytes;
 use columen_hal::elf::{self, File, Image, Segment};
-use columen_hal::paging::{Use, PAGE};
 use columen_hal::ram::{Firmware, Words};
-use columen_hal::registers::{self, Registers};
-use columen_hal::syscall;
+use columen_hal::x86_64::paging::{Use, PAGE};
+use columen_hal::x86_64::registers::{self, Registers};
+use columen_hal::x86_64::syscall;
 
 /// Where the image may begin.
 pub const IMAGE_LOW: u64 = 0x20_0000;

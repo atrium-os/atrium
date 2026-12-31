@@ -10,7 +10,7 @@
 //! started processor's one word, before it has any page tables.
 
 use crate::memory::PAGE;
-use crate::paging::IMAGE;
+use crate::x86_64::paging::IMAGE;
 
 /// Where in the page the code for 32 bits begins, and for 64.
 pub const PROTECTED: u64 = 0x60;
@@ -82,7 +82,7 @@ pub const QUIET: u64 = u64::from_le_bytes([0xfa, 0xf4, 0xeb, 0xfc, 0xfa, 0xf4, 0
 pub struct Start {
     /// The page, below 1 MiB.
     pub page: u64,
-    /// The top table it loads ([`crate::paging::start_table`]),
+    /// The top table it loads ([`crate::x86_64::paging::start_table`]),
     /// below 4 GiB.
     pub root: u64,
     /// The top of its stack, in the kernel's half.

@@ -10,7 +10,7 @@ powers off with PSCI. What it found on the Mac is in
 Build it from a copy outside the tree (the tree's toolchain and Cargo settings are for other targets), with stable Rust and `aarch64-unknown-none`:
 
 ```sh
-cp -R columen/arm64-probe /tmp/probe && cd /tmp/probe && cargo build --release
+cp -R scratch/columen-arm64-probe /tmp/probe && cd /tmp/probe && cargo build --release
 rust-objcopy -O binary target/aarch64-unknown-none/release/probe probe.img
 vaahana run --kernel probe.img --mem 1G --no-net
 ```

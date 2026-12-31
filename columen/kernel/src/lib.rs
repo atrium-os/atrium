@@ -17,20 +17,20 @@ use columen_core::{
     BOOT_UNTYPED_INDEX, HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
-use columen_hal::amdvi;
-use columen_hal::apic;
 use columen_hal::devices;
-use columen_hal::extended::{self, Extended};
-use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
-use columen_hal::ioapic;
-use columen_hal::legacy;
 use columen_hal::memory::{self, Block, Free, PAGE};
-use columen_hal::paging;
-use columen_hal::ports::Kept;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
-use columen_hal::syscall;
 use columen_hal::time;
+use columen_hal::x86_64::amdvi;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::extended::{self, Extended};
+use columen_hal::x86_64::features::{self, control};
+use columen_hal::x86_64::ioapic;
+use columen_hal::x86_64::legacy;
+use columen_hal::x86_64::paging;
+use columen_hal::x86_64::ports::Kept;
+use columen_hal::x86_64::syscall;
 use columen_hal::x86_64::HANDLER_VECTORS;
 use core::cell::RefCell;
 use core::fmt::Write;
@@ -64,7 +64,7 @@ pub trait Platform: Extended {
         false
     }
     /// Set the two old interrupt controllers up and mask every line
-    /// of both (`columen_hal::legacy::quiet`): what the mask of each
+    /// of both (`columen_hal::x86_64::legacy::quiet`): what the mask of each
     /// reads afterwards.
     fn old_controllers(&mut self) -> [u8; 2];
     /// Whether this processor takes interrupts now. It must not
@@ -145,7 +145,7 @@ pub trait Platform: Extended {
     ///
     /// ```
     /// fn set<P: columen_kernel::Platform>(p: &mut P) -> bool {
-    ///     p.set_msr_if_taken(columen_hal::features::Refusable::FenceSetting, 0)
+    ///     p.set_msr_if_taken(columen_hal::x86_64::features::Refusable::FenceSetting, 0)
     /// }
     /// ```
     ///
@@ -386,7 +386,7 @@ pub fn tell_processors<W: Words>(
     cpuid: impl Fn(u32, u32) -> [u32; 4],
     can: u64,
 ) -> Result<columen_abi::processors::Processors, columen_core::Stop> {
-    let told = columen_hal::common::told(cpuid, can, booted.facts.extended.mask);
+    let told = columen_hal::x86_64::common::told(cpuid, can, booted.facts.extended.mask);
     if booted.kernel.published()?.is_some() {
         let from = u64::try_from(columen_abi::processors::AT).unwrap_or(0);
         booted.kernel.publish_from(from, &told.words())?;
@@ -795,7 +795,7 @@ pub struct Facts {
     /// they are saved.
     pub extended: extended::State,
     /// What the processor that boots can do of what programs are
-    /// told ([`columen_hal::common`]).
+    /// told ([`columen_hal::x86_64::common`]).
     pub can: u64,
     /// Whether the processor can be told to forget what its branch
     /// predictor learned. `false` only where a smoke build waived it.
@@ -2265,7 +2265,7 @@ pub fn boot<P: Platform>(
         page: made.segments,
         own: made.pages,
         extended: state,
-        can: columen_hal::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
+        can: columen_hal::x86_64::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
         barrier,
         once,
         least,

@@ -12,7 +12,7 @@
 //! is the kernel's own format (`extended`), and nobody writes it but
 //! the processor.
 
-use crate::descriptors::{flag, Frame, USER_CODE, USER_DATA};
+use crate::x86_64::descriptors::{flag, Frame, USER_CODE, USER_DATA};
 use columen_core::{Fault, Header, Mem, Phys, THREAD_EXTENDED, THREAD_REGISTERS};
 
 /// The first address that is not a user's: the lower half of four

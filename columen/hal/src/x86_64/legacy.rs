@@ -200,7 +200,7 @@ mod tests {
         let ours = [
             crate::x86_64::SERVE_VECTOR,
             crate::x86_64::TIMER_VECTOR,
-            crate::apic::SPURIOUS_VECTOR,
+            crate::x86_64::apic::SPURIOUS_VECTOR,
         ];
         for own in ours {
             assert!(!theirs.contains(&own), "{own}");

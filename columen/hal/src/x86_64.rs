@@ -26,11 +26,27 @@
 //! [`Machine::broken`] is what the entry code asks after every call
 //! into the kernel, to stop the machine.
 
-use crate::amdvi;
-use crate::descriptors::Frame;
-use crate::iommu::{self, Noted};
-use crate::ports::Kept;
-use crate::registers::{self, Registers};
+pub mod alike;
+pub mod amdvi;
+pub mod apic;
+pub mod common;
+pub mod descriptors;
+pub mod extended;
+pub mod features;
+pub mod ioapic;
+pub mod iommu;
+pub mod legacy;
+pub mod paging;
+pub mod ports;
+pub mod registers;
+pub mod start;
+pub mod stopping;
+pub mod syscall;
+
+use crate::x86_64::descriptors::Frame;
+use crate::x86_64::iommu::Noted;
+use crate::x86_64::ports::Kept;
+use crate::x86_64::registers::Registers;
 use columen_abi::ports::Width;
 use columen_core::{
     Answered, GroupSet, Hardware, Header, Mem, Phys, MAX_CORES, MOST_GROUPS, THREAD_EXTENDED,
@@ -234,12 +250,12 @@ pub enum Depart {
     BadObject,
 }
 
-pub use crate::iommu::Unit;
+pub use crate::x86_64::iommu::Unit;
 
 /// The most IOMMUs, as the firmware tables' reader allows.
 pub const MAX_UNITS: usize = crate::acpi::MAX_IOMMUS;
 
-pub use crate::iommu::COMMAND_SPINS;
+pub use crate::x86_64::iommu::COMMAND_SPINS;
 
 /// What a machine is made from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -256,10 +272,10 @@ pub struct Setup<'a> {
     pub fresh: u64,
     /// Where in a saved area the word is that is zero only if
     /// nothing was ever saved there
-    /// ([`crate::extended::State::saved_word`]).
+    /// ([`crate::x86_64::extended::State::saved_word`]).
     pub saved_word: u64,
     /// Whether the processor has the command that makes the indirect
-    /// branch predictor forget ([`crate::features::Feature::Barrier`]).
+    /// branch predictor forget ([`crate::x86_64::features::Feature::Barrier`]).
     /// `false` only in a build for an emulator that lacks it and
     /// predicts nothing.
     pub barrier: bool,
@@ -279,9 +295,9 @@ pub struct Setup<'a> {
     /// vectors for handlers.
     pub interrupts: Option<core::num::NonZeroU64>,
     /// How fast the cores' timers count down against the time stamp
-    /// counter ([`crate::apic::once_rate`]), on a processor whose
+    /// counter ([`crate::x86_64::apic::once_rate`]), on a processor whose
     /// timer cannot be set by a count of that counter. `None` where
-    /// it can ([`crate::features::Feature::TscDeadline`]).
+    /// it can ([`crate::x86_64::features::Feature::TscDeadline`]).
     pub once: Option<core::num::NonZeroU64>,
     /// The least time ahead for which a core's timer is ever set, in
     /// counts of the time counter: longer than the core takes from
@@ -536,12 +552,12 @@ impl<C: Cpu> Machine<C> {
         if self.once.is_some() {
             return Ok(());
         }
-        let set = self.cpu.read_msr(crate::apic::msr::DEADLINE);
+        let set = self.cpu.read_msr(crate::x86_64::apic::msr::DEADLINE);
         let at = match (kernel.armed(self.core).map_err(|_| LOST)?, self.timer) {
             (None, Timer::Off) if set == 0 => return Ok(()),
             (Some(asked), Timer::Set(meant, at)) if asked == meant => at,
             (Some(asked), Timer::Waits(meant)) if asked == meant && set == 0 => {
-                use crate::apic::msr::{IN_SERVICE, REQUESTED};
+                use crate::x86_64::apic::msr::{IN_SERVICE, REQUESTED};
                 if self.timer_bit(REQUESTED) || self.timer_bit(IN_SERVICE) {
                     return Ok(());
                 }
@@ -552,7 +568,8 @@ impl<C: Cpu> Machine<C> {
         };
         // A hypervisor's may fire a little before its count; how early
         // is judged where the interrupt is taken.
-        let fired = set == 0 && (self.time() >= at || self.timer_bit(crate::apic::msr::REQUESTED));
+        let fired =
+            set == 0 && (self.time() >= at || self.timer_bit(crate::x86_64::apic::msr::REQUESTED));
         if !fired && set != at.saturating_sub(self.offset).max(1) {
             return Err(OTHER);
         }
@@ -590,7 +607,7 @@ impl<C: Cpu> Machine<C> {
             Timer::Asked(asked) => asked,
             // One that waited and is gone without having been taken: a
             // host took it back. It is set again.
-            Timer::Waits(asked) if !self.timer_bit(crate::apic::msr::REQUESTED) => {
+            Timer::Waits(asked) if !self.timer_bit(crate::x86_64::apic::msr::REQUESTED) => {
                 self.taken_back = self.taken_back.saturating_add(1);
                 Some(asked)
             }
@@ -607,11 +624,11 @@ impl<C: Cpu> Machine<C> {
         // An interrupt of the setting before may wait by now. The one
         // that is set here would come a moment after it, when the
         // kernel has asked for another count, and look early.
-        if asked < soonest && self.timer_bit(crate::apic::msr::REQUESTED) {
+        if asked < soonest && self.timer_bit(crate::x86_64::apic::msr::REQUESTED) {
             self.write_timer(None);
             // A processor keeps the one that waits. Should a host take
             // it back with the setting, the setting is made again.
-            if self.timer_bit(crate::apic::msr::REQUESTED) {
+            if self.timer_bit(crate::x86_64::apic::msr::REQUESTED) {
                 self.timer = Timer::Waits(asked);
             } else {
                 self.taken_back = self.taken_back.saturating_add(1);
@@ -628,7 +645,7 @@ impl<C: Cpu> Machine<C> {
             // count less what the kernel adds. One that lies behind
             // the counter's beginning has passed; nought is never.
             self.cpu.write_msr(
-                crate::apic::msr::DEADLINE,
+                crate::x86_64::apic::msr::DEADLINE,
                 at.map_or(0, |count| count.saturating_sub(self.offset).max(1)),
             );
             return;
@@ -637,10 +654,10 @@ impl<C: Cpu> Machine<C> {
         // lie between now and the count that is meant.
         let count = at.map_or(0, |count| {
             let ahead = count.saturating_sub(self.time());
-            crate::apic::once_count(rate, ahead)
+            crate::x86_64::apic::once_count(rate, ahead)
         });
         self.cpu
-            .write_msr(crate::apic::msr::INITIAL, u64::from(count));
+            .write_msr(crate::x86_64::apic::msr::INITIAL, u64::from(count));
     }
 
     /// Tell the interrupt controller that the interrupt this core
@@ -649,7 +666,7 @@ impl<C: Cpu> Machine<C> {
     /// ran; one taken where the core waits is answered by the entry
     /// code's caller.
     pub fn handled(&mut self) {
-        self.cpu.write_msr(crate::apic::msr::END, 0);
+        self.cpu.write_msr(crate::x86_64::apic::msr::END, 0);
     }
 
     /// The kernel's count of time now: the processor's counter and
@@ -724,7 +741,7 @@ impl<C: Cpu> Machine<C> {
     /// device's, so [`Machine::handled`] answers for it first.
     #[must_use]
     pub fn timer_fired(&self) -> bool {
-        self.timer_bit(crate::apic::msr::IN_SERVICE)
+        self.timer_bit(crate::x86_64::apic::msr::IN_SERVICE)
     }
 
     /// The timer's vector in eight registers of a bit for each.
@@ -762,7 +779,7 @@ impl<C: Cpu> Machine<C> {
         let last = FIRST_HANDLER_VECTOR.saturating_add(HANDLER_VECTORS);
         let words = (FIRST_HANDLER_VECTOR / 32)..=(last / 32);
         for word in words.rev() {
-            let register = crate::apic::msr::IN_SERVICE.saturating_add(u32::from(word));
+            let register = crate::x86_64::apic::msr::IN_SERVICE.saturating_add(u32::from(word));
             // The low half is the register; nothing is in the high.
             let mut bits = self.cpu.read_msr(register) & 0xffff_ffff;
             while bits != 0 {
@@ -1727,7 +1744,7 @@ mod tests {
     const KERNEL_ROOT: u64 = 0x7000_0000;
     const MASK: u64 = 0xe7;
     const FRESH: u64 = 0x7000_2000;
-    const SAVED_WORD: u64 = crate::extended::FORMAT_WORD;
+    const SAVED_WORD: u64 = crate::x86_64::extended::FORMAT_WORD;
     const IDS: [u32; 3] = [0, 0x21, 0x1_0002];
     const UNIT: Unit = Unit {
         registers: 0xfeb8_0000,
@@ -1927,7 +1944,7 @@ mod tests {
                 kernel_root: KERNEL_ROOT,
                 mask: 0x7,
                 fresh: FRESH,
-                saved_word: crate::extended::SSE_CONTROL_WORD,
+                saved_word: crate::x86_64::extended::SSE_CONTROL_WORD,
                 barrier: true,
                 units: &[],
                 functions: None,
@@ -1941,12 +1958,13 @@ mod tests {
         .unwrap();
         m.cpu_mut()
             .words
-            .insert(area + crate::extended::FORMAT_WORD, 1);
+            .insert(area + crate::x86_64::extended::FORMAT_WORD, 1);
         m.load_registers(k.mem(), 0, thread);
         assert_eq!(took(&mut m), [Did::Restore(FRESH, 0x7)]);
-        m.cpu_mut()
-            .words
-            .insert(area + crate::extended::SSE_CONTROL_WORD, 0xffbf_0000_1f80);
+        m.cpu_mut().words.insert(
+            area + crate::x86_64::extended::SSE_CONTROL_WORD,
+            0xffbf_0000_1f80,
+        );
         m.load_registers(k.mem(), 0, thread);
         assert_eq!(took(&mut m), [Did::Restore(area, 0x7)]);
     }
@@ -2199,7 +2217,7 @@ mod tests {
     #[test]
     fn a_timer_that_counts_down_is_set_from_what_lies_ahead() {
         // A quarter of the counter's rate.
-        let rate = crate::apic::once_rate(1000, 4000).unwrap();
+        let rate = crate::x86_64::apic::once_rate(1000, 4000).unwrap();
         assert_eq!(rate.get(), 1 << 30);
         let mut m = Machine::new(
             Recorder::default(),
@@ -2245,22 +2263,22 @@ mod tests {
         assert_eq!(m.broken(), None);
         // A rate is never nought, and a measurement that says
         // nothing gives none.
-        assert_eq!(crate::apic::once_rate(0, 4000), None);
-        assert_eq!(crate::apic::once_rate(1000, 0), None);
+        assert_eq!(crate::x86_64::apic::once_rate(0, 4000), None);
+        assert_eq!(crate::x86_64::apic::once_rate(1000, 0), None);
         assert_eq!(
-            crate::apic::once_rate(1, u64::MAX).map(core::num::NonZeroU64::get),
+            crate::x86_64::apic::once_rate(1, u64::MAX).map(core::num::NonZeroU64::get),
             Some(1)
         );
         // Rounded up.
         assert_eq!(
-            crate::apic::once_rate(1, 3).map(core::num::NonZeroU64::get),
+            crate::x86_64::apic::once_rate(1, 3).map(core::num::NonZeroU64::get),
             Some((1 << 32) / 3 + 1)
         );
         // Late, never early: the count times the rate's inverse
         // reaches what was asked, for rates that do not divide.
-        let rate = crate::apic::once_rate(62_500_000, 4_399_999_000).unwrap();
+        let rate = crate::x86_64::apic::once_rate(62_500_000, 4_399_999_000).unwrap();
         for ahead in [1u64, 999, 70_399, 4_399_999, 88_000_000_000] {
-            let count = u128::from(crate::apic::once_count(rate, ahead));
+            let count = u128::from(crate::x86_64::apic::once_count(rate, ahead));
             assert!((count << 32) / u128::from(rate.get()) >= u128::from(ahead));
         }
     }

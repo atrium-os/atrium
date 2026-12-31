@@ -17,13 +17,13 @@ use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
 use columen_core::{Fault, Header};
-use columen_hal::alike::Likeness;
-use columen_hal::apic;
-use columen_hal::descriptors::{flag, vector, Early, Frame};
-use columen_hal::features::control::Registers;
+use columen_hal::x86_64::alike::Likeness;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::descriptors::{flag, vector, Early, Frame};
+use columen_hal::x86_64::features::control::Registers;
 use columen_hal::lock::{Lost, Patience};
-use columen_hal::registers;
-use columen_hal::stopping::{Step, Stopping};
+use columen_hal::x86_64::registers;
+use columen_hal::x86_64::stopping::{Step, Stopping};
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
@@ -71,7 +71,7 @@ impl Registers for Machine {
     }
 }
 
-impl columen_hal::extended::Extended for Machine {
+impl columen_hal::x86_64::extended::Extended for Machine {
     fn extended(&self) -> u64 {
         self.core.extended()
     }
@@ -109,7 +109,7 @@ impl Platform for Machine {
         cfg!(feature = "no-iommu")
     }
     fn old_controllers(&mut self) -> [u8; 2] {
-        columen_hal::legacy::quiet(&mut self.core.io())
+        columen_hal::x86_64::legacy::quiet(&mut self.core.io())
     }
     fn interrupts_on(&self) -> bool {
         self.core.interrupts_on()
@@ -144,7 +144,7 @@ impl Platform for Machine {
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         self.core.load_tables(segments, interrupts);
     }
-    fn calls(&self) -> columen_hal::syscall::Entries {
+    fn calls(&self) -> columen_hal::x86_64::syscall::Entries {
         self.core.calls()
     }
     fn seed(&mut self) -> Option<u64> {
@@ -159,12 +159,12 @@ impl Platform for Machine {
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         self.core.msr_if_there(number)
     }
-    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+    fn set_msr_if_taken(&mut self, which: columen_hal::x86_64::features::Refusable, value: u64) -> bool {
         self.core.set_msr_if_taken(which, value)
     }
     #[cfg(feature = "smoke")]
-    fn waived(&self) -> &'static [columen_hal::features::Feature] {
-        &columen_hal::features::SMOKE_WAIVED
+    fn waived(&self) -> &'static [columen_hal::x86_64::features::Feature] {
+        &columen_hal::x86_64::features::SMOKE_WAIVED
     }
     fn spare(&self) -> bool {
         cfg!(feature = "test")
@@ -195,7 +195,7 @@ mod emulator {
 /// which goes on writing after the boot, the port that ends the run
 /// and the serial line's, but for that one's last, which the kernel
 /// never touches and a program under test does.
-fn kept(facts: &columen_kernel::Facts) -> columen_hal::ports::Kept {
+fn kept(facts: &columen_kernel::Facts) -> columen_hal::x86_64::ports::Kept {
     #[cfg_attr(not(feature = "test"), allow(unused_mut))]
     let mut ports = facts.ports;
     #[cfg(feature = "test")]
@@ -221,8 +221,8 @@ const SHARED_PAGES: u64 = if cfg!(feature = "sweep") { 6 } else { 5 };
 // One that outgrows its pages is refused as the kernel boots; here it
 // does not build.
 const _: () =
-    assert!(size_of::<Locked<Shared>>() as u64 <= SHARED_PAGES * columen_hal::paging::PAGE);
-const _: () = assert!(size_of::<Local>() as u64 <= OWN_PAGES * columen_hal::paging::PAGE);
+    assert!(size_of::<Locked<Shared>>() as u64 <= SHARED_PAGES * columen_hal::x86_64::paging::PAGE);
+const _: () = assert!(size_of::<Local>() as u64 <= OWN_PAGES * columen_hal::x86_64::paging::PAGE);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -458,7 +458,7 @@ struct Wake {
     /// it (`columen_abi::boot::left`), written before it says so.
     why: AtomicU32,
     /// What it can do of what programs are told
-    /// (`columen_hal::common`), written before it says that it runs.
+    /// (`columen_hal::x86_64::common`), written before it says that it runs.
     can: AtomicU64,
     /// The exchange of time counters (`others::Apart`): the started
     /// processor counts `asks` up, the core that started it writes
@@ -665,7 +665,7 @@ fn split((step, nothing): (u64, u64), zeroed: u64, held: u64) -> (u64, u64) {
 /// While one is being started this core writes nothing to the
 /// serial line: the line is the started processor's, under the
 /// lock. Gives back what all that run can do
-/// (`columen_hal::common`).
+/// (`columen_hal::x86_64::common`).
 fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
     let facts = local.facts;
     let mut common = facts.can;
@@ -722,7 +722,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
         stopping().runs(local.number, own_id);
     }
     let hosted =
-        columen_hal::features::hypervisor(|leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf));
+        columen_hal::x86_64::features::hypervisor(|leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf));
     let code = start::code();
     let mut memory = local.hw.cpu().memory();
     let kernel_root = local.hw.cpu().root();
@@ -742,10 +742,10 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
         };
         let own = u64::from(number)
             .checked_mul(LOCAL_PAGES)
-            .and_then(|pages| pages.checked_mul(columen_hal::paging::PAGE))
+            .and_then(|pages| pages.checked_mul(columen_hal::x86_64::paging::PAGE))
             .and_then(|bytes| facts.locals.checked_add(bytes))
             .filter(|_| facts.locals != 0);
-        let after = own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::paging::PAGE));
+        let after = own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::x86_64::paging::PAGE));
         let (Some(own), Some(after)) = (own, after) else {
             continue;
         };
@@ -786,9 +786,9 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
         };
         let wake: &'static Wake = wake;
         let argument = u64::try_from(core::ptr::from_ref(wake).addr()).unwrap_or(0);
-        let stack = columen_hal::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
+        let stack = columen_hal::x86_64::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
         let Some(stack) = stack else { continue };
-        let begin = columen_hal::start::Start {
+        let begin = columen_hal::x86_64::start::Start {
             page,
             root,
             stack,
@@ -911,11 +911,11 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
 /// forward watch all the same, to show the stop.
 // The register no processor has is among those this kernel may write
 // in a test image and in no other (review finding C-K-3).
-const _: () = assert!(columen_hal::features::REFUSABLE_TEST == cfg!(feature = "test"));
+const _: () = assert!(columen_hal::x86_64::features::REFUSABLE_TEST == cfg!(feature = "test"));
 
 fn watch(hw: &mut Hw) -> Watch {
     let [_, has, ..] = hw.cpu().cpuid(7, 0);
-    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let hosted = columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let forced = cfg!(any(
         feature = "smoke-forward",
         feature = "smoke-forward-adjust"
@@ -1286,7 +1286,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     if local.number == 1 {
         let back = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
         let now = local.hw.cpu().time();
-        columen_hal::features::control::Registers::set_msr(
+        columen_hal::x86_64::features::control::Registers::set_msr(
             local.hw.cpu_mut(),
             0x10,
             now.saturating_sub(back),
@@ -1307,7 +1307,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     if local.number == 1 {
         let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
         let now = local.hw.cpu().time();
-        columen_hal::features::control::Registers::set_msr(
+        columen_hal::x86_64::features::control::Registers::set_msr(
             local.hw.cpu_mut(),
             0x10,
             now.saturating_add(on),
@@ -1315,7 +1315,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     }
     #[cfg(feature = "smoke-forward-adjust")]
     if local.number == 1 {
-        use columen_hal::features::control::Registers;
+        use columen_hal::x86_64::features::control::Registers;
         let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
         let had = Registers::msr(local.hw.cpu(), columen_hal::x86_64::COUNTER_ADJUST);
         Registers::set_msr(
@@ -1659,7 +1659,7 @@ fn spin(serial: &mut Serial<Io>) -> ! {
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     // SAFETY: the loader's contract (`columen_arch_x86_64::enter`,
-    // and the tables `columen_hal::paging` makes): ring 0, 64-bit
+    // and the tables `columen_hal::x86_64::paging` makes): ring 0, 64-bit
     // mode, interrupts off, this the only core running, `direct`
     // bytes of physical memory mapped at the direct map's address.
     // The writers through the direct map are `columen-kernel`,
@@ -1774,7 +1774,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
-    if columen_hal::features::REFUSABLE_TEST {
+    if columen_hal::x86_64::features::REFUSABLE_TEST {
         serial.text("columen: TEST this kernel may write a register no processor has\n");
     }
     let _ = writeln!(
@@ -1789,7 +1789,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 "a write of the time counter is not watched for: the processor has no register for it",
         }
     );
-    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let hosted = columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let patience = Patience::new(
         match booted.told.time_hz {
             0 => None,
@@ -1848,7 +1848,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     };
     let own = u64::from(facts.core)
         .checked_mul(LOCAL_PAGES)
-        .and_then(|pages| pages.checked_mul(columen_hal::paging::PAGE))
+        .and_then(|pages| pages.checked_mul(columen_hal::x86_64::paging::PAGE))
         .and_then(|bytes| facts.locals.checked_add(bytes))
         .filter(|_| facts.locals != 0)
         .unwrap_or(0);
@@ -2021,13 +2021,13 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
     // refused, and the kernel goes on from both.
     #[cfg(feature = "test")]
     {
-        use columen_hal::features::Refusable;
+        use columen_hal::x86_64::features::Refusable;
         let read = local.hw.cpu().msr_if_there(Refusable::Absent.number());
         let wrote = local.hw.cpu_mut().set_msr_if_taken(Refusable::Absent, 0);
         let there = local
             .hw
             .cpu()
-            .msr_if_there(columen_hal::features::control::EFER);
+            .msr_if_there(columen_hal::x86_64::features::control::EFER);
         // That a processor refuses a register it does not have is
         // the rule; that no hypervisor answers for this number is
         // not: one that does is said, and fails nothing.
@@ -2198,7 +2198,7 @@ fn leave(local: &mut Local, serial: &mut Serial<Io>, frame: &Frame) -> ! {
         stopped(local.hw.cpu_mut(), serial)
     };
     let kept = stack
-        .wrapping_add(columen_hal::paging::CALL_PAGES * columen_hal::paging::PAGE)
+        .wrapping_add(columen_hal::x86_64::paging::CALL_PAGES * columen_hal::x86_64::paging::PAGE)
         .wrapping_sub(8);
     let address = core::ptr::from_mut(local).expose_provenance();
     local
@@ -2600,7 +2600,7 @@ fn user(
         let mut last = None;
         let count = local
             .hw
-            .events(columen_hal::iommu::MOST_EVENTS, |_, event| {
+            .events(columen_hal::x86_64::iommu::MOST_EVENTS, |_, event| {
                 last = Some(event)
             });
         if local.hw.broken().is_some() {
@@ -2860,7 +2860,7 @@ fn finish(local: &mut Local) -> ! {
     };
     #[cfg(feature = "test")]
     {
-        use columen_hal::paging::{CALL_PAGES, PAGE, STACK_FILL};
+        use columen_hal::x86_64::paging::{CALL_PAGES, PAGE, STACK_FILL};
         let facts = local.facts;
         let words = CALL_PAGES * PAGE / 8;
         let unused = (0..words)
@@ -3407,7 +3407,7 @@ fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
     // No processor loads this: in the compacted form the word lacks
     // its mark, in the standard form it must be zero.
     let mut memory = core.memory();
-    memory.store(spare.wrapping_add(columen_hal::extended::FORMAT_WORD), 1);
+    memory.store(spare.wrapping_add(columen_hal::x86_64::extended::FORMAT_WORD), 1);
     let refused = !core.restore(spare, mask);
     let after = core.restore(facts.first_state, mask);
     first && again && refused && after
@@ -3477,7 +3477,7 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
             entered.halt();
         }
     };
-    let core = columen_hal::paging::core_at(own, columen_hal::paging::MOST_CORES);
+    let core = columen_hal::x86_64::paging::core_at(own, columen_hal::x86_64::paging::MOST_CORES);
     let number = core.and_then(|n| u32::try_from(n).ok());
     let own_tables = entered.own_tables();
     match trap(
@@ -3569,8 +3569,8 @@ mod test {
     use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
     use columen_core::{Kernel, Mem, SlotName};
-    use columen_hal::descriptors::flag;
-    use columen_hal::registers::Registers;
+    use columen_hal::x86_64::descriptors::flag;
+    use columen_hal::x86_64::registers::Registers;
     use columen_hal::uart::{Log, Serial};
     use columen_kernel::call::Why;
     use columen_kernel::given;
@@ -3905,7 +3905,7 @@ mod test {
 
     /// What a look at the units' logs found, into the registers of
     /// the program that asked (`columen_abi::test_image::EVENTS`).
-    pub fn looked(r: &mut Registers, count: u32, last: Option<columen_hal::amdvi::Event>) {
+    pub fn looked(r: &mut Registers, count: u32, last: Option<columen_hal::x86_64::amdvi::Event>) {
         let (code, device, address) = last.map_or((0, 0, 0), |e| {
             (u64::from(e.code), u64::from(e.device), e.address)
         });

@@ -827,7 +827,7 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-28 | QEMU's translator clears a processor's memory type ranges when it resets it by `INIT` (`target/i386/cpu.c`: the ranges are outside what `do_cpu_init` keeps). A processor keeps them, and KVM does. Found by the first start under the emulator: both started processors were unlike the boot processor in the default type. | Q-23's giving covers it. Every smoke boot therefore runs that path, and checks that each started processor said so. | smoke |
 | Q-29 | QEMU's translator has the controller's register mode (x2APIC) from 9.0 on only; 8.2 (Ubuntu 24.04) has not. | The mode is no longer waived in a smoke build (Q-5 stands: no fallback), so the smoke boot needs QEMU 9.0 or later, says so when it meets an older one, and takes the binary from `COLUMEN_QEMU`. | smoke |
 | Q-30 | Between the first instruction of a started processor and its own tables in the kernel, a non-maskable interrupt has no handler: the machine resets. FreeBSD and Linux have the same window. | Accepted (review of 1572c7c), and kept short: the start code loads no interrupt table at all, and the first thing the processor does in the kernel after loading the kernel's top table is to load its own segment, task and interrupt tables (`others::arrive`). The kernel itself sends a non-maskable interrupt only to stop cores, and from part 4 on only to a core that has said it runs. What is left is a platform's own (a watchdog, a bus error). | host: the tables are loaded before any register is written |
-| Q-31 | A masked 8259 still raises the lowest line of each controller when a line goes away before it is taken (the spurious IRQ 7 and 15), at whatever vectors the firmware left: from 8 on if it never set the controllers up, which are the processor's exceptions. | `columen_hal::legacy::quiet`: both controllers are set up in full with vectors 0x20 to 0x2f and then masked; 0x27 and 0x2f are passed over with nothing told to either controller, where a core waits and while a program runs; any other of their vectors is a stop (C-H4-15). A machine with no such controller (the firmware's table can say so) ignores the writes. | Host tests against a model of the controller's set-up words; the two vectors in the trap and call tests. Not seen in the emulator. |
+| Q-31 | A masked 8259 still raises the lowest line of each controller when a line goes away before it is taken (the spurious IRQ 7 and 15), at whatever vectors the firmware left: from 8 on if it never set the controllers up, which are the processor's exceptions. | `columen_hal::x86_64::legacy::quiet`: both controllers are set up in full with vectors 0x20 to 0x2f and then masked; 0x27 and 0x2f are passed over with nothing told to either controller, where a core waits and while a program runs; any other of their vectors is a stop (C-H4-15). A machine with no such controller (the firmware's table can say so) ignores the writes. | Host tests against a model of the controller's set-up words; the two vectors in the trap and call tests. Not seen in the emulator. |
 | Q-31a | A processor that loads a code or data segment whose descriptor is not marked accessed writes the mark into the table. If the table lies in a page mapped read-only, with write protection on, that is a page fault. QEMU's translator does not make the write; KVM and Vaahana on a Zen 5 do. Linux's start code marks its segments beforehand for this reason. | The start page's segments are marked accessed (`start::SEGMENTS`); the page stays read and run only. Found on the Ubuntu box: every start of a second processor reset the guest at the far jump into 64-bit code, where the emulator in the cloud passed 110 of 110 (C-H4-17). | Host test `no_segment_is_left_for_the_processor_to_mark`. The smoke run cannot show it: the gate for it is the run under KVM. |
 | Q-31b | In x2APIC mode a write that sets a bit a register of the interrupt controller does not have is a general protection fault: anything but nought to the end-of-interrupt register, bits 12, 13, 16, 17 and 20 to 31 of the command, a kind in the error vector. QEMU's translator takes them. A command to the number of all ones goes to every processor, the sender too. | Host test `nothing_is_written_where_a_register_has_no_bit` over every write of `apic::on` and every command word, none with a shorthand; an entry of the firmware's table with the number of all ones (or 255 in the old kind of entry) is passed over whatever its flags, counted and said (boards list such entries for empty places; C-H4-19). | The host tests; the run under KVM for what they cannot see. |
 | Q-31c | A page-table entry with a bit set where its level has none is a page fault at its first use: an address bit above the processor's width (36 to 52, CPUID 0x8000_0008), the page-size bit in the top table, an address bit below the size of a large page (bit 12 there is a memory type). QEMU's translator does not check all of them. A processor also writes the accessed and dirty marks into entries by itself. | `features::physical_bits`, less the bits memory encryption takes where the processor has it, on or off; a processor that does not say its width stops the boot (no guess); boot stops on a memory map with memory above the width; device memory is held to the same bound when it is handed out (H5). Nothing in the kernel compares an entry word for word with what it wrote: with nought, or by bits. | Host tests `no_entry_has_a_bit_its_level_has_not_and_the_processors_marks_change_nothing` (hal, every word every builder makes, then with the marks set), `no_entry_for_a_processor_has_a_bit_its_level_has_not` (core), `memory_above_the_processors_address_bits_stops_the_boot`. |
@@ -908,7 +908,7 @@ step was run on before the errata table of Q-13 exists.
 
 ## 5e. Step H5: the IOMMU (design note, before code, 2026-12-22)
 
-What exists: `columen_hal::amdvi` (device table entries, commands, the wait's
+What exists: `columen_hal::x86_64::amdvi` (device table entries, commands, the wait's
 serial), `acpi` (IVRS units, covered ranges, aliases,
 `every_function_is_behind_an_iommu`), `Machine::start_iommu`, the four `Hardware`
 methods for a device's translations, and in the core `IommuControl.MakeDomain`
@@ -1501,7 +1501,7 @@ change with it.
   entry and vector, the storm, and a thread woken by an arrival on another
   core and on its own halted core.
 
-**H5-16 as built in the hardware layer** (`hal/src/amdvi.rs`, `iommu.rs`,
+**H5-16 as built in the hardware layer** (`hal/src/x86_64/amdvi.rs`, `iommu.rs`,
 `x86_64.rs`, `kernel/src/iommu.rs`, `call.rs`, `trap.rs`, the image's waiting
 loop). With this a device's interrupt reaches the driver that holds its
 handler, on a machine with an AMD IOMMU. What differs from the note is said
@@ -1887,7 +1887,7 @@ the review.
   core, before any unit is touched, the kernel sets up and masks the
   two old interrupt controllers and reads both masks back, then masks
   every pin of every I/O interrupt controller the firmware names
-  (`hal/src/ioapic.rs`: the masked word of a pin first, then the word
+  (`hal/src/x86_64/ioapic.rs`: the masked word of a pin first, then the word
   that says where it would go, both read back; a controller that says
   it has more than 120 pins cannot be). A line or pin that does not
   read back masked stops the boot with no unit touched. The firmware
@@ -2131,7 +2131,7 @@ taken it away), and two cases by hand.
   - *The accesses* are in `arch-x86_64` (`Devices`, six `mov`s through the
     accumulator, quirk Q-32), made by `Core::devices` for the boot and by
     `Devices::as_the_firmware_maps` for the loader.
-  - *One unit's order of writes* is `hal/src/iommu.rs`, over a trait, under
+  - *One unit's order of writes* is `hal/src/x86_64/iommu.rs`, over a trait, under
     host test: `off` (a unit the firmware left with anything set in its
     control register gets the whole register cleared, must read nought,
     and is then waited for, `OFF_LOOKS` looks at most, until its status
@@ -2579,7 +2579,7 @@ host. Everything in them that decides something is a call into the safe crates.
 
 1. **The loader builds the kernel's half, and the kernel keeps it.** §4 step 2 had
    the kernel make its own tables from free memory. As built, the loader builds them
-   with `columen_hal::paging` in pages the firmware calls loader data, which the
+   with `columen_hal::x86_64::paging` in pages the firmware calls loader data, which the
    kernel never counts as free, and the kernel runs on them for good: it clears the
    lower half, copies entries 256 to 511 into the template page for `Boot.kernel_half`,
    and changes nothing else. One builder, tested on a host, instead of two; but the
@@ -3802,7 +3802,7 @@ now: only cores that run programs post records, and one core does).
 
 ### 10t. As built (H4, part 4, first batch: one stop is one report, 2026-12-22)
 
-- **The stop word** (H4-9, closing C-H3a-2). `columen_hal::stopping::Stopping`: a
+- **The stop word** (H4-9, closing C-H3a-2). `columen_hal::x86_64::stopping::Stopping`: a
   word a stopping core claims by compare and exchange, a bit for every core that
   said it runs, and each such core's number at its interrupt controller. `claim`
   gives the caller the numbers of the other cores that run, once, if the word was
@@ -4092,7 +4092,7 @@ layer gives it the time and one timer for each core.
 - **The `Wait` trap** takes its deadline in the ABI's `TIMEOUT` register (R10):
   nought only asks (`NotReady`), all ones waits without end, anything else is a
   count (`TimedOut` at once if it has passed and no bit is there).
-- **What the processors can do, built 2026-12-31.** `columen_hal::common` asks each processor for the
+- **What the processors can do, built 2026-12-31.** `columen_hal::x86_64::common` asks each processor for the
   instructions on its list that need no register the kernel left off; `others::arrive` hands them to the boot
   core, which keeps what all have, and `tell_processors` writes that, the registers that are on and the size of their standard form
   into the rate page's next three words (`columen_abi::processors`), under the same version. A jump of the counter writes the first five again and leaves those three.

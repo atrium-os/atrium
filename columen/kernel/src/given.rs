@@ -10,7 +10,7 @@
 use columen_abi::x86_64::CAPABILITY;
 use columen_abi::{Error, SlotAddr};
 use columen_core::{Hardware, Kernel, Mem, Reach, SlotName, Stop};
-use columen_hal::registers::{self, Registers};
+use columen_hal::x86_64::registers::{self, Registers};
 
 /// The slot the caller names in the capability register, looked up
 /// from its own root as a call's is. For use within a call only:

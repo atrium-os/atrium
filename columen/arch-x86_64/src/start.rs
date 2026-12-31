@@ -5,17 +5,17 @@
 //! A started processor has 16 bits, no stack and no tables. The code
 //! is copied to the first byte of a page below 1 MiB and reads every
 //! address it needs from words at the end of that page, which
-//! `columen_hal::start` lays out and the starting core writes: the
+//! `columen_hal::x86_64::start` lays out and the starting core writes: the
 //! code itself holds none, and is never run where it is linked. It
 //! goes to 32 bits, loads the top table made for it
-//! (`columen_hal::paging::start_table`), goes to 64 bits, takes its
+//! (`columen_hal::x86_64::paging::start_table`), goes to 64 bits, takes its
 //! stack and jumps into the kernel with one argument.
 //!
 //! Only the kernel's image has this code.
 
 use crate::{Core, Direct};
-use columen_hal::paging::{DIRECT, MOST_DIRECT};
-use columen_hal::start::{at, selector, LONG, PROTECTED};
+use columen_hal::x86_64::paging::{DIRECT, MOST_DIRECT};
+use columen_hal::x86_64::start::{at, selector, LONG, PROTECTED};
 use core::arch::{asm, global_asm};
 
 global_asm!(

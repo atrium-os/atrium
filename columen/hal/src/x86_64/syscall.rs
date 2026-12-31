@@ -18,9 +18,9 @@
 //! C-H3-3: that question, answered from the saved privilege level,
 //! is wrong inside the entry of `SYSCALL`).
 
-use crate::descriptors::{flag, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
-use crate::features::control::Registers;
-use crate::paging::{IMAGE, IMAGE_END};
+use crate::x86_64::descriptors::{flag, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
+use crate::x86_64::features::control::Registers;
+use crate::x86_64::paging::{IMAGE, IMAGE_END};
 
 /// The register with the segments of `SYSCALL` and `SYSRET`.
 pub const STAR: u32 = 0xc000_0081;
@@ -134,7 +134,7 @@ pub fn apply(r: &mut impl Registers, entries: Entries, page: u64) -> Result<(), 
         }
     }
     // The kernel's half, of four levels of tables.
-    if page < 0xffff_8000_0000_0000 || !page.is_multiple_of(crate::paging::PAGE) {
+    if page < 0xffff_8000_0000_0000 || !page.is_multiple_of(crate::x86_64::paging::PAGE) {
         return Err(Refused::Address(page));
     }
     for (number, value) in list(entries, page) {
@@ -273,7 +273,7 @@ mod tests {
         // The stack the processor takes at an entry from user mode
         // is at byte 4 of the task state segment.
         assert_eq!(STACK_AT, TASK_AT + 4);
-        assert!(SCRATCH_AT >= TASK_AT + u64::from(crate::descriptors::TSS_BYTES));
+        assert!(SCRATCH_AT >= TASK_AT + u64::from(crate::x86_64::descriptors::TSS_BYTES));
     }
 
     /// A processor refuses with a fault what the translator in the

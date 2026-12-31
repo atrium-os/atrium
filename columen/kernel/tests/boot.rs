@@ -15,18 +15,18 @@
 use columen_abi::rate::Rate;
 use columen_abi::x86_64::Can;
 use columen_core::{Boot, Fault, SlotName, BOOT_UNTYPED_INDEX, ROOT_CNODE_INDEX};
-use columen_hal::alike::{Likeness, Unlike};
-use columen_hal::apic;
-use columen_hal::extended::{self, Extended};
-use columen_hal::features::control::{self, Registers};
-use columen_hal::features::Feature;
 use columen_hal::handover::Handover;
-use columen_hal::ioapic;
 use columen_hal::memory::{Free, CONVENTIONAL};
-use columen_hal::paging::{self, HUGE};
-use columen_hal::ports::Kept;
 use columen_hal::ram::Words;
-use columen_hal::syscall;
+use columen_hal::x86_64::alike::{Likeness, Unlike};
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::extended::{self, Extended};
+use columen_hal::x86_64::features::control::{self, Registers};
+use columen_hal::x86_64::features::Feature;
+use columen_hal::x86_64::ioapic;
+use columen_hal::x86_64::paging::{self, HUGE};
+use columen_hal::x86_64::ports::Kept;
+use columen_hal::x86_64::syscall;
 use columen_kernel::others::{self, Arrived, Expect, Left};
 use columen_kernel::{boot, Booted, Platform, Stopped, Timing, MOST_BLOCKS, ROOT_SLOT_BITS};
 use std::collections::BTreeMap;
@@ -1090,7 +1090,7 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
             self.0.calls()
         }
         fn waived(&self) -> &'static [Feature] {
-            &columen_hal::features::SMOKE_WAIVED
+            &columen_hal::x86_64::features::SMOKE_WAIVED
         }
     }
     let mut m = Smoke(machine(&usual_map(), 2));
@@ -1523,8 +1523,10 @@ fn the_kernel_never_boots_without_the_cores_blocks() {
 /// once, when all of it was written.
 #[test]
 fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
-    use columen_hal::descriptors;
-    use columen_hal::paging::{Stacks, CALL_PAGES, INTERRUPT_TABLE, OWN_STACK_PAGES, STACK_PAGES};
+    use columen_hal::x86_64::descriptors;
+    use columen_hal::x86_64::paging::{
+        Stacks, CALL_PAGES, INTERRUPT_TABLE, OWN_STACK_PAGES, STACK_PAGES,
+    };
     let map = usual_map();
     let mut m = machine(&map, 4);
     // Free memory is not empty: everything above the image holds
@@ -1807,7 +1809,7 @@ mod first_cell {
     use columen_abi::boot::{Info, Memory as Block, Object, Processor, Taken, What, Why};
     use columen_abi::{Error, ObjectType};
     use columen_core::{Header, Stop};
-    use columen_hal::registers;
+    use columen_hal::x86_64::registers;
     use columen_kernel::first::{self, Refused, Step};
 
     /// The other processors are started before the first cell is
@@ -1835,7 +1837,7 @@ mod first_cell {
         // Core 1 runs; core 2 arrived and was left out.
         assert_eq!(b.kernel.start_core(1), Ok(()));
         b.told.processors[1].left = left::RUNS;
-        let why = Left::NotGiven(columen_hal::alike::Unlike {
+        let why = Left::NotGiven(columen_hal::x86_64::alike::Unlike {
             register: 0x2ff,
             boot: 0xc06,
             own: 0,
@@ -1857,7 +1859,7 @@ mod first_cell {
             [left::RUNS, left::RUNS, left::NOT_GIVEN]
         );
         // Every reason has a number of its own that is not "runs".
-        let unlike = columen_hal::alike::Unlike {
+        let unlike = columen_hal::x86_64::alike::Unlike {
             register: 0,
             boot: 0,
             own: 0,
@@ -1866,7 +1868,7 @@ mod first_cell {
             Left::Unlike(unlike).code(),
             Left::NotGiven(unlike).code(),
             Left::OtherRegisters(0).code(),
-            Left::Ranges(columen_hal::alike::TooMany(33)).code(),
+            Left::Ranges(columen_hal::x86_64::alike::TooMany(33)).code(),
         ];
         assert_eq!(
             codes,
@@ -2800,7 +2802,7 @@ mod first_cell {
     /// arrives at the vector is nobody's and passed over.
     #[test]
     fn a_devices_interrupt_goes_from_its_groups_table_to_its_handlers_notification() {
-        use columen_hal::amdvi;
+        use columen_hal::x86_64::amdvi;
         let mut w = runs_with_an_iommu();
         let (_, device, number) = with_a_device(&mut w);
         let untyped = w.cell.from;
@@ -2878,7 +2880,7 @@ mod first_cell {
             // The controller is told, once, whatever came of it.
             assert_eq!(
                 w.hw.cpu().msrs[before..],
-                [(columen_hal::apic::msr::END, 0)]
+                [(columen_hal::x86_64::apic::msr::END, 0)]
             );
         };
         let waits = |w: &mut Runs| {
@@ -3056,7 +3058,7 @@ mod first_cell {
     fn a_refused_access_is_told_to_the_groups_supervisor_by_the_traps() {
         use columen_abi::x86_64::WORDS;
         use columen_core::{IRQ_ENTRIES, MOST_UNANSWERED, NO_VECTOR};
-        use columen_hal::amdvi;
+        use columen_hal::x86_64::amdvi;
         const QUIET: u64 = 1 << 34;
         let mut w = runs_with_an_iommu();
         let (domain, device, number) = with_a_device(&mut w);
@@ -3090,7 +3092,7 @@ mod first_cell {
             let vector = columen_hal::x86_64::UNITS_VECTOR;
             let (went, _) = w.enter(Entry::Interrupt(vector), ENTRY, &[], |_| panic!());
             assert_eq!(went, Went::Back);
-            let end = [(columen_hal::apic::msr::END, 0)];
+            let end = [(columen_hal::x86_64::apic::msr::END, 0)];
             assert_eq!(w.hw.cpu().msrs[before..], end);
         };
         let waits = |w: &mut Runs| {
@@ -3691,7 +3693,7 @@ mod first_cell {
         // thread goes on and the controller is told nothing.
         let told = w.hw.cpu().msrs.len();
         let (went, _) = w.enter(
-            Entry::Interrupt(columen_hal::apic::SPURIOUS_VECTOR),
+            Entry::Interrupt(columen_hal::x86_64::apic::SPURIOUS_VECTOR),
             ENTRY,
             &[],
             |_| panic!(),
@@ -3742,7 +3744,7 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(
             w.hw.cpu().msrs[before..],
-            [(columen_hal::apic::msr::END, 0)]
+            [(columen_hal::x86_64::apic::msr::END, 0)]
         );
     }
 
@@ -4783,7 +4785,7 @@ mod first_cell {
         // Above every program's address: the same message whether or
         // not the kernel has a page there, and whatever the access
         // was, but for the address (C-F-1).
-        let high = columen_hal::registers::USER_END;
+        let high = columen_hal::x86_64::registers::USER_END;
         for (address, error) in [
             (high, 0b111),
             (high, 0b100),
@@ -6254,7 +6256,7 @@ mod first_cell {
         assert_eq!(w.m.memory.load(place(&w) + 20 * 8), 0xfeed);
         assert_eq!(had.general[reg(CAPABILITY)], root(door));
         // What no thread may have is refused, and nothing is kept.
-        let high = columen_hal::registers::USER_END;
+        let high = columen_hal::x86_64::registers::USER_END;
         let mut bad = had;
         bad.instruction = high;
         put(&w, &bad);
@@ -7062,7 +7064,7 @@ mod first_cell {
             ),
             Ok(Went::Idle)
         );
-        assert_eq!(other.cpu().msrs, [(columen_hal::apic::msr::END, 0)]);
+        assert_eq!(other.cpu().msrs, [(columen_hal::x86_64::apic::msr::END, 0)]);
         assert_eq!(other.broken(), None);
         // It has answered and found nothing to run: it is idle, and
         // the caller's call returns.
@@ -9043,7 +9045,7 @@ fn a_processor_that_arrives_is_set_up_as_the_boot_processor_was() {
 /// then compared again.
 #[test]
 fn a_processor_that_lost_its_memory_type_ranges_is_given_them_and_goes_on() {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     let (b, mut ap, alike) = two(|ap| {
         for (register, word) in ap.ranges.iter_mut() {
             if *register != msr::REVISION && *register != msr::CAPABILITY {
@@ -9378,7 +9380,7 @@ fn a_processor_whose_timer_counts_at_another_rate_is_left_out() {
 /// controller, registers it cannot turn on.
 #[test]
 fn a_processor_that_is_not_like_the_boot_processor_is_left_out() {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     let left = |change: fn(&mut Machine)| {
         let (b, mut ap, alike) = two(change);
         let left = others::arrive(&mut ap, &expect(&b, &alike)).unwrap_err();
@@ -9440,7 +9442,7 @@ fn a_processor_that_is_not_like_the_boot_processor_is_left_out() {
 /// processor still differs and is left out.
 #[test]
 fn ranges_that_do_not_take_leave_the_processor_out() {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     struct Deaf(Machine);
     impl Registers for Deaf {
         fn cr0(&self) -> u64 {
@@ -9542,7 +9544,7 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
 /// afterwards it halts whoever begins there.
 #[test]
 fn the_start_page_is_written_whole_and_left_quiet() {
-    use columen_hal::start::{self, Start};
+    use columen_hal::x86_64::start::{self, Start};
     let memory = Memory::default();
     let code: Vec<u8> = (0..0x140u32).map(|n| n as u8 | 1).collect();
     let begin = Start {
@@ -9749,7 +9751,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     // fault there cannot write an entry that lets a device through.
     for at in [
         unit.table,
-        unit.table + columen_hal::amdvi::TABLE_BYTES - 8,
+        unit.table + columen_hal::x86_64::amdvi::TABLE_BYTES - 8,
         unit.commands,
         unit.commands + 0xff8,
         unit.answer,
@@ -9795,7 +9797,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         && ![0x18, 0x2010, 0x2018].contains(&(a.1 - IOMMU_UNIT))));
     // Off, the whole table, the registers, on, one wait.
     let offsets: Vec<(u64, u64)> = unit_writes.iter().map(|w| (w.1, w.2)).collect();
-    let wait = columen_hal::amdvi::completion_wait(unit.answer, 1).unwrap();
+    let wait = columen_hal::x86_64::amdvi::completion_wait(unit.answer, 1).unwrap();
     assert_eq!(
         offsets,
         [
@@ -9857,10 +9859,10 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         let words: Vec<u64> = (0..4)
             .map(|i| m.memory.load(unit.table + entry * 32 + i * 8))
             .collect();
-        assert_eq!(words[..2], columen_hal::amdvi::blocked()[..2]);
+        assert_eq!(words[..2], columen_hal::x86_64::amdvi::blocked()[..2]);
         assert_eq!(words[3], 0);
         if entry != 0 {
-            assert_eq!(words, columen_hal::amdvi::blocked());
+            assert_eq!(words, columen_hal::x86_64::amdvi::blocked());
         }
     }
     assert_eq!(m.memory.load(unit.answer), 0);
@@ -9945,7 +9947,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert!(count > 0 && started.places as u32 == count);
     let mut ids = Vec::new();
     for n in 0..u64::from(count) {
-        let f = columen_hal::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap();
+        let f = columen_hal::x86_64::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap();
         assert!(f.unit == 0 && f.group < started.places, "{f:?}");
         ids.push(f.id);
     }
@@ -9975,11 +9977,11 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     }
     let mut looked_up = std::collections::BTreeMap::new();
     for n in 0..u64::from(count) {
-        let f = columen_hal::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap();
+        let f = columen_hal::x86_64::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap();
         let table = tables + 256 * u64::from(f.group);
         let third = m.memory.load(unit.table + 32 * u64::from(f.id) + 16);
         assert_eq!(third, 1 | 6 << 1 | table | 2 << 60, "{f:?}");
-        assert_eq!(Some(third), columen_hal::amdvi::looked_up(table));
+        assert_eq!(Some(third), columen_hal::x86_64::amdvi::looked_up(table));
         looked_up.insert(f.id, third);
     }
     for id in 0..=u16::MAX {
@@ -10242,7 +10244,7 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
     for word in 0..4 {
         assert_eq!(
             m.memory.load(table + 0x08 * 32 + 8 * word),
-            columen_hal::amdvi::blocked()[word as usize]
+            columen_hal::x86_64::amdvi::blocked()[word as usize]
         );
     }
 
@@ -10269,10 +10271,10 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
 }
 
 /// What the boot kept of the functions, as it stands in memory.
-fn kept_functions(m: &Machine, kept: (u64, u32)) -> Vec<columen_hal::iommu::Function> {
+fn kept_functions(m: &Machine, kept: (u64, u32)) -> Vec<columen_hal::x86_64::iommu::Function> {
     let (kept, count) = kept;
     (0..u64::from(count))
-        .map(|n| columen_hal::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap())
+        .map(|n| columen_hal::x86_64::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap())
         .collect()
 }
 
@@ -10566,7 +10568,7 @@ fn every_unit_is_off_before_any_is_given_its_table() {
 #[test]
 fn an_iommu_that_cannot_be_relied_on_stops_the_boot() {
     use columen_hal::acpi::Error as Table;
-    use columen_hal::iommu::Refused;
+    use columen_hal::x86_64::iommu::Refused;
     use columen_kernel::iommu::Why;
     let stopped = |m: &mut Machine| {
         let (r, log) = run(m);
