@@ -1,0 +1,266 @@
+11:20:13.375 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+11:20:13.407 guest 0: gap: start
+11:20:40.265 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+11:20:41.622 guest 0: reboot into the atrium kernel
+11:21:07.446 guest 0: the run
+REPORT gap gb1: LOST (5): gap 200 us, cleared 308 us after the OK, SMU 33 us, ping 11 us, RLC_GPM_STAT 0xc001b before, 0x140016 after, wakes 1
+REPORT gap gb1: LOST (5): gap 250 us, cleared 304 us after the OK, SMU 33 us, ping 10 us, RLC_GPM_STAT 0x140017 before, 0x140016 after, wakes 1
+REPORT gap gb1: LOST (5): gap 300 us, cleared 360 us after the OK, SMU 242 us, ping 10 us, RLC_GPM_STAT 0x40000 before, 0x140016 after, wakes 1
+REPORT gap gb1: 0 us: 0 of 1 lost, cleared 20 to 20 us after the OK
+REPORT gap gb1: 100 us: 0 of 1 lost, cleared 136 to 136 us after the OK
+REPORT gap gb1: 200 us: 1 of 1 lost, cleared 308 to 308 us after the OK
+REPORT gap gb1: 250 us: 1 of 1 lost, cleared 304 to 304 us after the OK
+REPORT gap gb1: 300 us: 1 of 1 lost, cleared 360 to 360 us after the OK
+REPORT gap gb1: cleared within 100 us: 0 of 1 lost
+REPORT gap gb1: cleared within 200 us: 0 of 1 lost
+REPORT gap gb1: cleared within 400 us: 3 of 3 lost
+REPORT gap gb1: RLC_GPM_STAT 0xc0017: 0 of 1 lost
+REPORT gap gb1: RLC_GPM_STAT 0xc001a: 0 of 1 lost
+REPORT gap gb1: RLC_GPM_STAT 0xc001b: 1 of 1 lost
+REPORT gap gb1: RLC_GPM_STAT 0x140017: 1 of 1 lost
+REPORT gap gb1: RLC_GPM_STAT 0x40000: 1 of 1 lost
+REPORT gap gb1: SMU's OK after 33 us (33 to 242), ping 10 us (10 to 11)
+REPORT gap gb1: 3 of 5 lost, 0 left out, setup 2
+REPORT gap gb1: stuck queue: the last wake (5): 3950871 us after the arming, SMU 31 us, ping 6 us, cleared 218 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gb1: stuck queue: the last wake (5): 3950871 us after the arming, SMU 31 us, ping 6 us, cleared 218 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gb1: stuck queue: the last wake (8): 4000908 us after the arming, SMU 32 us, ping 7 us, cleared 267 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gb1: stuck queue: the last wake (8): 4000908 us after the arming, SMU 32 us, ping 7 us, cleared 267 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gb1: stuck queue: the last wake (11): 3990956 us after the arming, SMU 33 us, ping 7 us, cleared 317 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gb1: stuck queue: the last wake (11): 3990956 us after the arming, SMU 33 us, ping 7 us, cleared 317 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba1: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 9945 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba1: LOST (5): gap 0 us, cleared 64 us after the OK, SMU 9885 us, ping 57 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba1: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 9942 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba1: 0 us: 3 of 275 lost, cleared 17 to 64 us after the OK
+REPORT gap ba1: cleared within 100 us: 3 of 275 lost
+REPORT gap ba1: RLC_GPM_STAT 0xc0017: 0 of 132 lost
+REPORT gap ba1: RLC_GPM_STAT 0xc0037: 0 of 90 lost
+REPORT gap ba1: RLC_GPM_STAT 0x140017: 0 of 10 lost
+REPORT gap ba1: RLC_GPM_STAT 0xc0016: 0 of 39 lost
+REPORT gap ba1: RLC_GPM_STAT 0x140016: 3 of 3 lost
+REPORT gap ba1: RLC_GPM_STAT 0x140117: 0 of 1 lost
+REPORT gap ba1: SMU's OK after 9925 us (9762 to 10586), ping 11 us (10 to 57)
+REPORT gap ba1: 3 of 275 lost, 0 left out, setup 2
+REPORT gap ba1: stuck queue: the last wake (102): 3960889 us after the arming, SMU 4281 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba1: stuck queue: the last wake (102): 3960889 us after the arming, SMU 4281 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba1: stuck queue: the last wake (138): 4001016 us after the arming, SMU 4223 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba1: stuck queue: the last wake (138): 4001016 us after the arming, SMU 4223 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba1: stuck queue: the last wake (281): 3960929 us after the arming, SMU 4352 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba1: stuck queue: the last wake (281): 3960929 us after the arming, SMU 4352 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140017, RLC_PG_CNTL 0
+REPORT gap fa1: LOST (5): gap 0 us, cleared 66 us after the OK, SMU 1319 us, ping 32 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+REPORT gap fa1: LOST (5): gap 0 us, cleared 68 us after the OK, SMU 1299 us, ping 32 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+REPORT gap fa1: LOST (5): gap 0 us, cleared 68 us after the OK, SMU 1290 us, ping 32 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+REPORT gap fa1: 0 us: 3 of 565 lost, cleared 19 to 304 us after the OK
+REPORT gap fa1: cleared within 100 us: 3 of 564 lost
+REPORT gap fa1: cleared within 400 us: 0 of 1 lost
+REPORT gap fa1: RLC_GPM_STAT 0xc0017: 3 of 277 lost
+REPORT gap fa1: RLC_GPM_STAT 0xc0037: 0 of 106 lost
+REPORT gap fa1: RLC_GPM_STAT 0xc0016: 0 of 169 lost
+REPORT gap fa1: RLC_GPM_STAT 0xc001a: 0 of 13 lost
+REPORT gap fa1: SMU's OK after 63 us (29 to 1319), ping 10 us (10 to 33)
+REPORT gap fa1: 3 of 565 lost, 0 left out, setup 2
+REPORT gap fa1: stuck queue: the last wake (146): 3930919 us after the arming, SMU 170 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa1: stuck queue: the last wake (146): 3930919 us after the arming, SMU 170 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa1: stuck queue: the last wake (320): 4000913 us after the arming, SMU 33 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa1: stuck queue: the last wake (320): 4000913 us after the arming, SMU 33 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa1: stuck queue: the last wake (571): 3950873 us after the arming, SMU 312 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa1: stuck queue: the last wake (571): 3950873 us after the arming, SMU 312 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba2: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 10390 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba2: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 10417 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba2: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 10307 us, ping 54 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba2: 0 us: 3 of 550 lost, cleared 17 to 65 us after the OK
+REPORT gap ba2: cleared within 100 us: 3 of 550 lost
+REPORT gap ba2: RLC_GPM_STAT 0xc0017: 0 of 286 lost
+REPORT gap ba2: RLC_GPM_STAT 0xc0037: 0 of 148 lost
+REPORT gap ba2: RLC_GPM_STAT 0xc0016: 0 of 66 lost
+REPORT gap ba2: RLC_GPM_STAT 0x40097: 0 of 2 lost
+REPORT gap ba2: RLC_GPM_STAT 0x140017: 0 of 33 lost
+REPORT gap ba2: RLC_GPM_STAT 0x140016: 3 of 3 lost
+REPORT gap ba2: RLC_GPM_STAT 0xc0097: 0 of 2 lost
+REPORT gap ba2: RLC_GPM_STAT 0xc001a: 0 of 8 lost
+REPORT gap ba2: RLC_GPM_STAT 0x140117: 0 of 1 lost
+REPORT gap ba2: RLC_GPM_STAT 0x140097: 0 of 1 lost
+REPORT gap ba2: SMU's OK after 9973 us (9742 to 10599), ping 10 us (10 to 54)
+REPORT gap ba2: 3 of 550 lost, 0 left out, setup 2
+REPORT gap ba2: stuck queue: the last wake (240): 3990906 us after the arming, SMU 4379 us, ping 7 us, cleared 14 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba2: stuck queue: the last wake (240): 3990906 us after the arming, SMU 4379 us, ping 7 us, cleared 14 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba2: stuck queue: the last wake (412): 3980834 us after the arming, SMU 4298 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba2: stuck queue: the last wake (412): 3980834 us after the arming, SMU 4298 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba2: stuck queue: the last wake (556): 3940850 us after the arming, SMU 4348 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba2: stuck queue: the last wake (556): 3940850 us after the arming, SMU 4348 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa2: LOST (5): gap 0 us, cleared 66 us after the OK, SMU 1445 us, ping 32 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+REPORT gap fa2: LOST (5): gap 0 us, cleared 71 us after the OK, SMU 1292 us, ping 35 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+REPORT gap fa2: LOST (5): gap 0 us, cleared 49 us after the OK, SMU 404 us, ping 43 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap fa2: 0 us: 3 of 249 lost, cleared 19 to 113 us after the OK
+REPORT gap fa2: cleared within 100 us: 3 of 248 lost
+REPORT gap fa2: cleared within 200 us: 0 of 1 lost
+REPORT gap fa2: RLC_GPM_STAT 0xc0017: 2 of 132 lost
+REPORT gap fa2: RLC_GPM_STAT 0xc0016: 0 of 80 lost
+REPORT gap fa2: RLC_GPM_STAT 0xc0037: 0 of 32 lost
+REPORT gap fa2: RLC_GPM_STAT 0xc001a: 0 of 4 lost
+REPORT gap fa2: RLC_GPM_STAT 0x140016: 1 of 1 lost
+REPORT gap fa2: SMU's OK after 51 us (27 to 1445), ping 10 us (10 to 87)
+REPORT gap fa2: 3 of 249 lost, 0 left out, setup 2
+REPORT gap fa2: stuck queue: the last wake (45): 3970930 us after the arming, SMU 32 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa2: stuck queue: the last wake (45): 3970930 us after the arming, SMU 32 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa2: stuck queue: the last wake (249): 3910879 us after the arming, SMU 32 us, ping 7 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa2: stuck queue: the last wake (249): 3910879 us after the arming, SMU 32 us, ping 7 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa2: stuck queue: the last wake (255): 3960921 us after the arming, SMU 31 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa2: stuck queue: the last wake (255): 3960921 us after the arming, SMU 31 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba3: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 10351 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba3: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 10385 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba3: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 9810 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap ba3: 0 us: 3 of 414 lost, cleared 18 to 60 us after the OK
+REPORT gap ba3: cleared within 100 us: 3 of 414 lost
+REPORT gap ba3: RLC_GPM_STAT 0xc0037: 0 of 129 lost
+REPORT gap ba3: RLC_GPM_STAT 0xc0017: 0 of 211 lost
+REPORT gap ba3: RLC_GPM_STAT 0xc0016: 0 of 47 lost
+REPORT gap ba3: RLC_GPM_STAT 0x140017: 0 of 21 lost
+REPORT gap ba3: RLC_GPM_STAT 0x140097: 0 of 1 lost
+REPORT gap ba3: RLC_GPM_STAT 0x140016: 3 of 3 lost
+REPORT gap ba3: RLC_GPM_STAT 0x140117: 0 of 2 lost
+REPORT gap ba3: SMU's OK after 9929 us (9764 to 10542), ping 10 us (10 to 53)
+REPORT gap ba3: 3 of 414 lost, 0 left out, setup 2
+REPORT gap ba3: stuck queue: the last wake (218): 3930599 us after the arming, SMU 4274 us, ping 7 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba3: stuck queue: the last wake (218): 3930599 us after the arming, SMU 4274 us, ping 7 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba3: stuck queue: the last wake (231): 3960938 us after the arming, SMU 4271 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba3: stuck queue: the last wake (231): 3960938 us after the arming, SMU 4271 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba3: stuck queue: the last wake (420): 3941056 us after the arming, SMU 3871 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ba3: stuck queue: the last wake (420): 3941056 us after the arming, SMU 3871 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa3: LOST (5): gap 0 us, cleared 68 us after the OK, SMU 1469 us, ping 32 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+REPORT gap fa3: LOST (5): gap 0 us, cleared 69 us after the OK, SMU 1735 us, ping 33 us, RLC_GPM_STAT 0xc0016 before, 0x140016 after, wakes 1
+REPORT gap fa3: LOST (5): gap 0 us, cleared 70 us after the OK, SMU 1380 us, ping 33 us, RLC_GPM_STAT 0xc0016 before, 0x140016 after, wakes 1
+REPORT gap fa3: 0 us: 3 of 551 lost, cleared 19 to 70 us after the OK
+REPORT gap fa3: cleared within 100 us: 3 of 551 lost
+REPORT gap fa3: RLC_GPM_STAT 0xc0017: 1 of 265 lost
+REPORT gap fa3: RLC_GPM_STAT 0xc0037: 0 of 224 lost
+REPORT gap fa3: RLC_GPM_STAT 0xc001a: 0 of 7 lost
+REPORT gap fa3: RLC_GPM_STAT 0xc0016: 2 of 55 lost
+REPORT gap fa3: SMU's OK after 61 us (28 to 1735), ping 10 us (10 to 33)
+REPORT gap fa3: 3 of 551 lost, 0 left out, setup 2
+REPORT gap fa3: stuck queue: the last wake (169): 3960914 us after the arming, SMU 127 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa3: stuck queue: the last wake (169): 3960914 us after the arming, SMU 127 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa3: stuck queue: the last wake (231): 3970996 us after the arming, SMU 545 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa3: stuck queue: the last wake (231): 3970996 us after the arming, SMU 545 us, ping 6 us, cleared 12 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa3: stuck queue: the last wake (557): 3960853 us after the arming, SMU 31 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap fa3: stuck queue: the last wake (557): 3960853 us after the arming, SMU 31 us, ping 6 us, cleared 11 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gc1: LOST (5): gap 700 us, cleared 763 us after the OK, SMU 35 us, ping 10 us, RLC_GPM_STAT 0x140217 before, 0x140016 after, wakes 1
+REPORT gap gc1: LOST (5): gap 800 us, cleared 861 us after the OK, SMU 363 us, ping 10 us, RLC_GPM_STAT 0x40000 before, 0x140016 after, wakes 1
+REPORT gap gc1: LOST (5): gap 900 us, cleared 937 us after the OK, SMU 35 us, ping 11 us, RLC_GPM_STAT 0x40000 before, 0x140016 after, wakes 1
+REPORT gap gc1: 0 us: 0 of 1 lost, cleared 20 to 20 us after the OK
+REPORT gap gc1: 300 us: 0 of 1 lost, cleared 341 to 341 us after the OK
+REPORT gap gc1: 500 us: 0 of 1 lost, cleared 541 to 541 us after the OK
+REPORT gap gc1: 700 us: 1 of 1 lost, cleared 763 to 763 us after the OK
+REPORT gap gc1: 800 us: 1 of 1 lost, cleared 861 to 861 us after the OK
+REPORT gap gc1: 900 us: 1 of 1 lost, cleared 937 to 937 us after the OK
+REPORT gap gc1: cleared within 100 us: 0 of 1 lost
+REPORT gap gc1: cleared within 400 us: 0 of 1 lost
+REPORT gap gc1: cleared within 600 us: 0 of 1 lost
+REPORT gap gc1: cleared within 800 us: 1 of 1 lost
+REPORT gap gc1: cleared within 900 us: 1 of 1 lost
+REPORT gap gc1: cleared within 1000 us: 1 of 1 lost
+REPORT gap gc1: RLC_GPM_STAT 0xc0017: 0 of 1 lost
+REPORT gap gc1: RLC_GPM_STAT 0xc001a: 0 of 2 lost
+REPORT gap gc1: RLC_GPM_STAT 0x140217: 1 of 1 lost
+REPORT gap gc1: RLC_GPM_STAT 0x40000: 2 of 2 lost
+REPORT gap gc1: SMU's OK after 35 us (33 to 363), ping 10 us (10 to 11)
+REPORT gap gc1: 3 of 6 lost, 0 left out, setup 2
+REPORT gap gc1: stuck queue: the last wake (6): 3960938 us after the arming, SMU 32 us, ping 6 us, cleared 717 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gc1: stuck queue: the last wake (6): 3960938 us after the arming, SMU 32 us, ping 6 us, cleared 717 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gc1: stuck queue: the last wake (9): 4000825 us after the arming, SMU 105 us, ping 6 us, cleared 817 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gc1: stuck queue: the last wake (9): 4000825 us after the arming, SMU 105 us, ping 6 us, cleared 817 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gc1: stuck queue: the last wake (12): 4000896 us after the arming, SMU 225 us, ping 7 us, cleared 917 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gc1: stuck queue: the last wake (12): 4000896 us after the arming, SMU 225 us, ping 7 us, cleared 917 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ga1: LOST (5): gap 200 us, cleared 342 us after the OK, SMU 10408 us, ping 10 us, RLC_GPM_STAT 0xc001b before, 0x140016 after, wakes 1
+REPORT gap ga1: LOST (5): gap 300 us, cleared 390 us after the OK, SMU 9930 us, ping 11 us, RLC_GPM_STAT 0x40000 before, 0x140016 after, wakes 1
+REPORT gap ga1: LOST (5): gap 500 us, cleared 559 us after the OK, SMU 10269 us, ping 11 us, RLC_GPM_STAT 0x40000 before, 0x140016 after, wakes 1
+REPORT gap ga1: 0 us: 0 of 1 lost, cleared 21 to 21 us after the OK
+REPORT gap ga1: 100 us: 0 of 1 lost, cleared 136 to 136 us after the OK
+REPORT gap ga1: 200 us: 1 of 1 lost, cleared 342 to 342 us after the OK
+REPORT gap ga1: 300 us: 1 of 1 lost, cleared 390 to 390 us after the OK
+REPORT gap ga1: 500 us: 1 of 1 lost, cleared 559 to 559 us after the OK
+REPORT gap ga1: cleared within 100 us: 0 of 1 lost
+REPORT gap ga1: cleared within 200 us: 0 of 1 lost
+REPORT gap ga1: cleared within 400 us: 2 of 2 lost
+REPORT gap ga1: cleared within 600 us: 1 of 1 lost
+REPORT gap ga1: RLC_GPM_STAT 0xc0017: 0 of 1 lost
+REPORT gap ga1: RLC_GPM_STAT 0xc001a: 0 of 1 lost
+REPORT gap ga1: RLC_GPM_STAT 0xc001b: 1 of 1 lost
+REPORT gap ga1: RLC_GPM_STAT 0x40000: 2 of 2 lost
+REPORT gap ga1: SMU's OK after 10219 us (9791 to 10408), ping 11 us (10 to 11)
+REPORT gap ga1: 3 of 5 lost, 0 left out, setup 2
+REPORT gap ga1: stuck queue: the last wake (5): 3990903 us after the arming, SMU 4329 us, ping 6 us, cleared 230 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ga1: stuck queue: the last wake (5): 3990903 us after the arming, SMU 4329 us, ping 6 us, cleared 230 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ga1: stuck queue: the last wake (8): 3960882 us after the arming, SMU 4311 us, ping 6 us, cleared 317 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ga1: stuck queue: the last wake (8): 3960882 us after the arming, SMU 4311 us, ping 6 us, cleared 317 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ga1: stuck queue: the last wake (11): 3960930 us after the arming, SMU 4323 us, ping 7 us, cleared 518 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap ga1: stuck queue: the last wake (11): 3960930 us after the arming, SMU 4323 us, ping 7 us, cleared 518 us after the SMU's OK; RLC_GPM_STAT 0x140016 before, 0x140016 after, RLC_PG_CNTL 0; now 0x140016, RLC_PG_CNTL 0
+REPORT gap gn1: 0 us: 0 of 100 lost, cleared 17 to 42 us after the OK
+REPORT gap gn1: 300 us: 0 of 100 lost, cleared 339 to 354 us after the OK
+REPORT gap gn1: cleared within 100 us: 0 of 100 lost
+REPORT gap gn1: cleared within 400 us: 0 of 100 lost
+REPORT gap gn1: RLC_GPM_STAT 0xc0016: 0 of 99 lost
+REPORT gap gn1: RLC_GPM_STAT 0xc001a: 0 of 101 lost
+REPORT gap gn1: SMU's OK after 283 us (33 to 892), ping 12 us (12 to 18)
+REPORT gap gn1: 0 of 200 lost, 0 left out, setup 0
+REPORT gap gb1 did not run as planned
+gate FAIL: every arm ran as planned
+gate FAIL: a delay of 100 to 500 us after the wake loses first jobs (3 in at most 100)
+gate FAIL: with the long RLC delay, 300 us loses none and a longer one does
+VGQ gap: FAIL, 5 of 5 checks ran, 3 failed
+11:34:56.447 guest 0: gap: rc 1
+11:34:56.457 guest 0: its results are on disk (67 files)
+11:35:03.635 down; iGPU driver: vfio-pci
+11:35:03.650 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+11:35:03.663 host healthy after guest 0
+11:35:03.669 guest 1: power: start
+11:35:30.245 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+11:35:30.994 guest 1: reboot into the atrium kernel
+11:35:57.366 guest 1: the run
+REPORT power load 1: RESULT: gpuload: 8767 jobs in 65.0 s, 7.4 ms each (0)
+REPORT power load 2: RESULT: gpuload: 8763 jobs in 65.0 s, 7.4 ms each (0)
+REPORT power load 3: RESULT: gpuload: 8765 jobs in 65.0 s, 7.4 ms each (0)
+VGQ power: PASS, 4 of 4 checks ran, 0 failed
+12:48:57.161 guest 1: power: rc 0
+the guest's clock less the host's: +0.2, -0.1 s
+arm la1: 47 s, package 28.46 W, cores 0.28, package less cores 28.19; 
+arm lb1: 47 s, package 42.30 W, cores 0.32, package less cores 41.98; 
+arm la2: 47 s, package 27.75 W, cores 0.23, package less cores 27.52; 
+arm lb2: 47 s, package 41.98 W, cores 0.31, package less cores 41.67; 
+arm la3: 47 s, package 27.75 W, cores 0.20, package less cores 27.55; 
+arm lb3: 47 s, package 41.87 W, cores 0.30, package less cores 41.56; 
+arm ia1: 295 s, package 23.71 W, cores 0.13, package less cores 23.59; gfxoff_ms 0 allows 0
+arm ib1: 295 s, package 27.34 W, cores 0.33, package less cores 27.01; gfxoff_ms 331896 allows 1
+arm ib2: 295 s, package 24.12 W, cores 0.16, package less cores 23.96; gfxoff_ms 331896 allows 1
+arm ia2: 295 s, package 23.81 W, cores 0.13, package less cores 23.68; gfxoff_ms 0 allows 0
+arm ia3: 295 s, package 23.40 W, cores 0.12, package less cores 23.28; gfxoff_ms 0 allows 0
+arm ib3: 295 s, package 26.55 W, cores 0.27, package less cores 26.28; gfxoff_ms 331896 allows 1
+arm pa1: 295 s, package 28.95 W, cores 0.32, package less cores 28.63; gfxoff_ms 0 allows 0
+arm pb1: 295 s, package 27.39 W, cores 0.33, package less cores 27.06; gfxoff_ms 905 allows 1
+arm pb2: 295 s, package 42.09 W, cores 2.78, package less cores 39.32; gfxoff_ms 906 allows 1
+arm pa2: 295 s, package 43.26 W, cores 3.20, package less cores 40.05; gfxoff_ms 0 allows 0
+arm pa3: 295 s, package 59.76 W, cores 6.37, package less cores 53.39; gfxoff_ms 0 allows 0
+arm pb3: 295 s, package 39.49 W, cores 3.24, package less cores 36.25; gfxoff_ms 903 allows 1
+the load, package less cores: +13.79, +14.15, +14.02 W
+the load, SMU's SOC rail: -1.14, +0.00, -0.13 W
+the load, SMU's VDD rail (the cores' too): +11.95, +14.36, +14.24 W
+the load, package: +13.84, +14.23, +14.12 W
+the load, cores: +0.05, +0.08, +0.10 W
+the load, try 1: 8767 jobs in 65.0 s, 7.4 ms each (0); GFX 600 to 2200 MHz, busy 0 to 100 %
+the load, try 2: 8763 jobs in 65.0 s, 7.4 ms each (0); GFX 600 to 2200 MHz, busy 0 to 100 %
+the load, try 3: 8765 jobs in 65.0 s, 7.4 ms each (0); GFX 600 to 2200 MHz, busy 0 to 100 %
+main figure: package less cores
+idle, package less cores: off 23.59 (23.28 to 23.68), on 26.28 (23.96 to 27.01), saving -2.69 W, apart: no
+idle, SMU's SOC rail: off 9.52 (9.52 to 9.52), on 9.64 (9.64 to 9.64), saving -0.13 W, apart: no
+idle, SMU's VDD rail (the cores' too): off 4.41 (4.39 to 4.85), on 4.06 (3.90 to 4.48), saving +0.35 W, apart: no
+idle, package: off 23.71 (23.40 to 23.81), on 26.55 (24.12 to 27.34), saving -2.84 W, apart: no
+idle, cores: off 0.13 (0.12 to 0.13), on 0.27 (0.16 to 0.33), saving -0.15 W, apart: no
+a job each 16 ms, package less cores: off 40.05 (28.63 to 53.39), on 36.25 (27.06 to 39.32), saving +3.80 W, apart: no
+a job each 16 ms, SMU's SOC rail: off 9.90 (9.64 to 9.90), on 9.77 (9.77 to 9.90), saving +0.13 W, apart: no
+a job each 16 ms, SMU's VDD rail (the cores' too): off 16.66 (4.97 to 34.12), on 5.33 (4.02 to 14.58), saving +11.34 W, apart: no
+a job each 16 ms, package: off 43.26 (28.95 to 59.76), on 39.49 (27.39 to 42.09), saving +3.76 W, apart: no
+a job each 16 ms, cores: off 3.20 (0.32 to 6.37), on 2.78 (0.33 to 3.24), saving +0.42 W, apart: no
+POWER: NO: the default stays off
+12:48:57.434 guest 1: its results are on disk (109 files)
+12:49:04.216 down; iGPU driver: vfio-pci
+12:49:04.229 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+12:49:04.238 HOST NOT HEALTHY after guest 1: kernel bug: Dec 31 18:15:11.729440 girivs-ubuntu kernel: traps: kvcc_loops[2619787] trap invalid opcode ip:56a270cfcc55 sp:7fffcdca4668 error:0 in kvcc_loops[1c55,56a270cfc000+1000]

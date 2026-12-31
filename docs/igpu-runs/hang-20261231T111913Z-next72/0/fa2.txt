@@ -1,0 +1,58 @@
+wakegap: lost (5): gap 0 us, cleared 66 us after the OK, SMU 1445 us, ping 32 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+wakegap: lost (5): gap 0 us, cleared 71 us after the OK, SMU 1292 us, ping 35 us, RLC_GPM_STAT 0xc0017 before, 0x140016 after, wakes 1
+wakegap: lost (5): gap 0 us, cleared 49 us after the OK, SMU 404 us, ping 43 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+RESULT: wakegap: 0 us: 3 of 249 lost, cleared 19 to 113 us after the OK
+RESULT: wakegap: cleared within 100 us: 3 of 248 lost
+RESULT: wakegap: cleared within 200 us: 0 of 1 lost
+RESULT: wakegap: RLC_GPM_STAT 0xc0017: 2 of 132 lost
+RESULT: wakegap: RLC_GPM_STAT 0xc0016: 0 of 80 lost
+RESULT: wakegap: RLC_GPM_STAT 0xc0037: 0 of 32 lost
+RESULT: wakegap: RLC_GPM_STAT 0xc001a: 0 of 4 lost
+RESULT: wakegap: RLC_GPM_STAT 0x140016: 1 of 1 lost
+RESULT: wakegap: SMU's OK after 51 us (27 to 1445), ping 10 us (10 to 87)
+RESULT: wakegap: 3 of 249 lost, 0 left out, setup 2
+GATE wakegap-ran FAIL
+GATE wakegap FAIL
+si_leftover wakegap: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.allow_pings: 257
+dev.atrium_gpu_amd_rdna2.0.allow_ping_fails: 0
+dev.atrium_gpu_amd_rdna2.0.allow_ping_skips: 0
+dev.atrium_gpu_amd_rdna2.0.off_waits: 252
+dev.atrium_gpu_amd_rdna2.0.off_last_us: 38526936
+dev.atrium_gpu_amd_rdna2.0.gfxoff_ms: 51959
+dev.atrium_gpu_amd_rdna2.0.pg_ons: 257
+dev.atrium_gpu_amd_rdna2.0.pg_offs: 257
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 3
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.cleans: 253
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allows: 257
+dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes: 257
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allow_skips: 0
+dev.atrium_gpu_amd_rdna2.0.pings: 257
+dev.atrium_gpu_amd_rdna2.0.ping_max_us: 87
+dev.atrium_gpu_amd_rdna2.0.gfx_refused: 0
+dev.atrium_gpu_amd_rdna2.0.hq_maps: 271
+dev.atrium_gpu_amd_rdna2.0.hq_map_us: 1480
+dev.atrium_gpu_amd_rdna2.0.hq_unmaps: 271
+dev.atrium_gpu_amd_rdna2.0.hq_unmap_us: 56
+dev.atrium_gpu_amd_rdna2.0.copy_charges: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.spared_jobs: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+dev.atrium_gpu_amd_rdna2.0.switches: 0
+dev.atrium_gpu_amd_rdna2.0.switch_hangs: 0
+dev.atrium_gpu_amd_rdna2.0.me_cntl: 0
+dev.atrium_gpu_amd_rdna2.0.clean_us_last: 80
+dev.atrium_gpu_amd_rdna2.0.clean_us_max: 156
+dev.atrium_gpu_amd_rdna2.0.gds_zero_failed: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word_reg: 4294967295

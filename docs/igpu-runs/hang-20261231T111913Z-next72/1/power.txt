@@ -1,0 +1,39 @@
+the guest's clock less the host's: +0.2, -0.1 s
+arm la1: 47 s, package 28.46 W, cores 0.28, package less cores 28.19; 
+arm lb1: 47 s, package 42.30 W, cores 0.32, package less cores 41.98; 
+arm la2: 47 s, package 27.75 W, cores 0.23, package less cores 27.52; 
+arm lb2: 47 s, package 41.98 W, cores 0.31, package less cores 41.67; 
+arm la3: 47 s, package 27.75 W, cores 0.20, package less cores 27.55; 
+arm lb3: 47 s, package 41.87 W, cores 0.30, package less cores 41.56; 
+arm ia1: 295 s, package 23.71 W, cores 0.13, package less cores 23.59; gfxoff_ms 0 allows 0
+arm ib1: 295 s, package 27.34 W, cores 0.33, package less cores 27.01; gfxoff_ms 331896 allows 1
+arm ib2: 295 s, package 24.12 W, cores 0.16, package less cores 23.96; gfxoff_ms 331896 allows 1
+arm ia2: 295 s, package 23.81 W, cores 0.13, package less cores 23.68; gfxoff_ms 0 allows 0
+arm ia3: 295 s, package 23.40 W, cores 0.12, package less cores 23.28; gfxoff_ms 0 allows 0
+arm ib3: 295 s, package 26.55 W, cores 0.27, package less cores 26.28; gfxoff_ms 331896 allows 1
+arm pa1: 295 s, package 28.95 W, cores 0.32, package less cores 28.63; gfxoff_ms 0 allows 0
+arm pb1: 295 s, package 27.39 W, cores 0.33, package less cores 27.06; gfxoff_ms 905 allows 1
+arm pb2: 295 s, package 42.09 W, cores 2.78, package less cores 39.32; gfxoff_ms 906 allows 1
+arm pa2: 295 s, package 43.26 W, cores 3.20, package less cores 40.05; gfxoff_ms 0 allows 0
+arm pa3: 295 s, package 59.76 W, cores 6.37, package less cores 53.39; gfxoff_ms 0 allows 0
+arm pb3: 295 s, package 39.49 W, cores 3.24, package less cores 36.25; gfxoff_ms 903 allows 1
+the load, package less cores: +13.79, +14.15, +14.02 W
+the load, SMU's SOC rail: -1.14, +0.00, -0.13 W
+the load, SMU's VDD rail (the cores' too): +11.95, +14.36, +14.24 W
+the load, package: +13.84, +14.23, +14.12 W
+the load, cores: +0.05, +0.08, +0.10 W
+the load, try 1: 8767 jobs in 65.0 s, 7.4 ms each (0); GFX 600 to 2200 MHz, busy 0 to 100 %
+the load, try 2: 8763 jobs in 65.0 s, 7.4 ms each (0); GFX 600 to 2200 MHz, busy 0 to 100 %
+the load, try 3: 8765 jobs in 65.0 s, 7.4 ms each (0); GFX 600 to 2200 MHz, busy 0 to 100 %
+main figure: package less cores
+idle, package less cores: off 23.59 (23.28 to 23.68), on 26.28 (23.96 to 27.01), saving -2.69 W, apart: no
+idle, SMU's SOC rail: off 9.52 (9.52 to 9.52), on 9.64 (9.64 to 9.64), saving -0.13 W, apart: no
+idle, SMU's VDD rail (the cores' too): off 4.41 (4.39 to 4.85), on 4.06 (3.90 to 4.48), saving +0.35 W, apart: no
+idle, package: off 23.71 (23.40 to 23.81), on 26.55 (24.12 to 27.34), saving -2.84 W, apart: no
+idle, cores: off 0.13 (0.12 to 0.13), on 0.27 (0.16 to 0.33), saving -0.15 W, apart: no
+a job each 16 ms, package less cores: off 40.05 (28.63 to 53.39), on 36.25 (27.06 to 39.32), saving +3.80 W, apart: no
+a job each 16 ms, SMU's SOC rail: off 9.90 (9.64 to 9.90), on 9.77 (9.77 to 9.90), saving +0.13 W, apart: no
+a job each 16 ms, SMU's VDD rail (the cores' too): off 16.66 (4.97 to 34.12), on 5.33 (4.02 to 14.58), saving +11.34 W, apart: no
+a job each 16 ms, package: off 43.26 (28.95 to 59.76), on 39.49 (27.39 to 42.09), saving +3.76 W, apart: no
+a job each 16 ms, cores: off 3.20 (0.32 to 6.37), on 2.78 (0.33 to 3.24), saving +0.42 W, apart: no
+POWER: NO: the default stays off
