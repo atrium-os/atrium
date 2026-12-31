@@ -74,6 +74,10 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.update(opad);
     outer.update(inner_digest);
     let out = outer.finalize();
+    for b in k_block.iter_mut().chain(ipad.iter_mut()).chain(opad.iter_mut()) {
+        // SAFETY: volatile zeroization of owned local key-schedule arrays prevents dead-store elision.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
     let mut tag = [0u8; 32];
     tag.copy_from_slice(&out);
     tag

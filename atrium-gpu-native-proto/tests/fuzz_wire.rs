@@ -1394,7 +1394,14 @@ fn shm_copy_first_bounds_and_concurrent_mutation() {
 fn fuzz_wire_and_formats_100k_mutations_zero_panics() {
     let seed = std::env::var("ATRIUM_FUZZ_SEED")
         .ok()
-        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        })
         .unwrap_or(0xA7E1_0000_57A6_E103);
     let total_iters = std::env::var("ATRIUM_FUZZ_ITERS")
         .ok()
@@ -3017,3 +3024,28 @@ fn lookup_shader_and_cached_source_roundtrip_and_validation() {
         .is_err());
     assert!(v_bad_hash.is_poisoned());
 }
+
+#[test]
+fn compiler_build_hash_and_version_are_derived_from_compiler_sources() {
+    use atrium_gpu_native_proto::{
+        SHADER_CACHE_COMPILER_BUILD_HASH, SHADER_CACHE_COMPILER_VERSION,
+    };
+
+    assert_ne!(
+        SHADER_CACHE_COMPILER_BUILD_HASH, [0u8; 32],
+        "build-derived compiler hash must not be all zeros"
+    );
+    assert_ne!(
+        SHADER_CACHE_COMPILER_VERSION, 0,
+        "wire compiler_version must be non-zero"
+    );
+    let expected_raw = u32::from_le_bytes([
+        SHADER_CACHE_COMPILER_BUILD_HASH[0],
+        SHADER_CACHE_COMPILER_BUILD_HASH[1],
+        SHADER_CACHE_COMPILER_BUILD_HASH[2],
+        SHADER_CACHE_COMPILER_BUILD_HASH[3],
+    ]);
+    let expected_ver = if expected_raw == 0 { 1 } else { expected_raw };
+    assert_eq!(SHADER_CACHE_COMPILER_VERSION, expected_ver);
+}
+
