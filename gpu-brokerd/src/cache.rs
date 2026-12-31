@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use atrium_gpu_native_proto::hmac_sha256;
 use sha2::{Digest, Sha256};
 
 use crate::proto::{TargetBudget, MAX_TARGET_FRAME_US};
@@ -145,30 +146,6 @@ fn zeroize_bytes(buf: &mut [u8]) {
         // SAFETY: volatile zeroization of owned stack key buffer prevents dead-store elision.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
-}
-
-/// RFC 2104 HMAC-SHA256 over a 32-byte key (zero extra crate dependencies).
-fn hmac_sha256(key32: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for (i, &k) in key32.iter().take(64).enumerate() {
-        ipad[i] ^= k;
-        opad[i] ^= k;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let out = outer.finalize();
-    zeroize_bytes(&mut ipad);
-    zeroize_bytes(&mut opad);
-    let mut res = [0u8; 32];
-    res.copy_from_slice(&out);
-    res
 }
 
 fn fill_csprng(out: &mut [u8]) -> io::Result<()> {
@@ -602,5 +579,46 @@ mod tests {
         assert_ne!(&ka[..32], &kb[..32], "distinct apps must not share signing key");
         assert_ne!(&ka[..32], &ku[..32], "distinct owners must not share signing key");
         assert_ne!(&ka[..32], &kr[..32], "derived subkey must never equal raw boot key");
+    }
+
+    #[test]
+    fn derive_app_key_known_answer_vector_and_rfc4231() {
+        // RFC 4231 Test Case 1 via shared atrium_gpu_native_proto::hmac_sha256.
+        assert_eq!(
+            hmac_sha256(&[0x0bu8; 20], b"Hi There"),
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7,
+            ]
+        );
+        // RFC 4231 Test Case 2.
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?"),
+            [
+                0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+                0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+                0x64, 0xec, 0x38, 0x43,
+            ]
+        );
+
+        // Independent KAT for AttestationKey::derive_app_key(1001, "personal\0org.atrium.ludus")
+        // under boot key 0x01..=0x20 (verified against Python hmac.new(..., hashlib.sha256)).
+        let mut payload = [0u8; ATTESTATION_KEY_GEN_BYTES];
+        for i in 0..32 {
+            payload[i] = (i as u8) + 1;
+        }
+        payload[32..40].copy_from_slice(&1u64.to_le_bytes());
+        let ak = AttestationKey { payload, key_gen: 1 };
+        let scope = format_isolation_scope("personal", "org.atrium.ludus");
+        let derived = ak.derive_app_key(1001, &scope);
+        assert_eq!(
+            derived,
+            [
+                0x4f, 0x69, 0x69, 0x2f, 0xbc, 0x9a, 0xee, 0xa7, 0x60, 0xdb, 0x36, 0x94, 0x66, 0x93,
+                0xd5, 0x29, 0x65, 0xfa, 0x3d, 0xba, 0xa1, 0x37, 0xbb, 0x34, 0x20, 0xa9, 0xa4, 0x1e,
+                0x82, 0x50, 0x01, 0x4a,
+            ]
+        );
     }
 }

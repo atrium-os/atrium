@@ -15,7 +15,7 @@ use std::path::Path;
 
 use atrium_gpu_native_proto::{
     vertex_layout_hash, CompiledShader, ShaderStage, ShaderTarget, MAX_BINARY_BYTES,
-    SHADER_CACHE_COMPILER_VERSION,
+    SHADER_CACHE_COMPILER_BUILD_HASH, SHADER_CACHE_COMPILER_VERSION,
 };
 use atrium_shader_cache::{ByteDiskCache, CacheError, CacheStats};
 
@@ -115,7 +115,7 @@ impl ExecutorShaderCache {
     ) -> [u8; 32] {
         let ver_le = compiler_version.to_le_bytes();
         self.inner.compute_key(
-            b"compiled-shader-src-v1",
+            b"compiled-shader-src-v2",
             &[
                 &[target as u8],
                 &[stage as u8],
@@ -123,6 +123,7 @@ impl ExecutorShaderCache {
                 layout_hash,
                 &mrt_remap,
                 &ver_le,
+                &SHADER_CACHE_COMPILER_BUILD_HASH,
             ],
         )
     }
