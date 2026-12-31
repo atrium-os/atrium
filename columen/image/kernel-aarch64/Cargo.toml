@@ -28,6 +28,11 @@ fault = ["test"]
 # with the boot core finds it out of step, and the boot stops, naming
 # it (C-T-14).
 skew = ["test"]
+# Plants for the second thread's unmap: translations forgotten on the
+# core that unmaps alone, or on none. The smoke must fail on each, or
+# say that the host hides it.
+local-forget = ["test", "columen-arch-aarch64/plant-local-forget"]
+no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

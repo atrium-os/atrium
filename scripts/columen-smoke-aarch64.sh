@@ -110,8 +110,8 @@ fi
 for cores in 1 4 2-el2; do
     case "$cores" in
     1) flags="--smp 1"; others="no other core to run a second thread on" ;;
-    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped" ;;
-    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|three times: after a wake, a start, a move" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|three times: after a wake, a start, a move" ;;
     esac
     status=0
     # shellcheck disable=SC2086
@@ -137,6 +137,41 @@ for cores in 1 4 2-el2; do
         echo "  FAIL the first program, $flags (status $status, missing$missing)"
         failed=1
     fi
+done
+# The second thread's unmap with translations forgotten on the core
+# that unmaps alone, or on none: its check must see a write made after
+# the unmap through a translation the other core kept.
+for plant in no-forget local-forget; do
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$plant" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$plant"
+    "$OBJCOPY" -O binary "$TARGET/$plant/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$plant.img"
+    for cores in 2 4; do
+        status=0
+        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/$plant.img" \
+            --initrd "$WORK/root.elf" >"$WORK/$plant-$cores.log" 2>&1 || status=$?
+        caught=$(sed -n 's/.*EL0: \(the second thread failed at step [0-9]*\).*/\1/p' "$WORK/$plant-$cores.log")
+        if [ "$plant" = local-forget ]; then
+            # Forgotten on the unmapping core alone, the unmap is still
+            # whole: the call waits until core 1, served, has forgotten
+            # its own (call::waited), which this plant leaves as it is.
+            if [ -z "$caught" ] && [ "$status" = 0 ] && grep -q "core 1 forgot its translations itself" "$WORK/$plant-$cores.log" \
+                && grep -q "waited for other cores to forget" "$WORK/$plant-$cores.log"; then
+                echo "  ok the plant $plant on $cores cores holds: core 1, served, forgot its own"
+            else
+                grep "EL0: \|STOP" "$WORK/$plant-$cores.log" | tail -6
+                echo "  FAIL the plant $plant on $cores cores (status $status)"
+                failed=1
+            fi
+        elif [ -n "$caught" ]; then
+            echo "  ok the plant $plant on $cores cores is caught: $caught"
+        else
+            grep "EL0: \|STOP" "$WORK/$plant-$cores.log" | tail -6
+            echo "  FAIL the plant $plant on $cores cores was not caught (status $status)"
+            failed=1
+        fi
+    done
 done
 # A core whose counter is out of step with the boot core's stops the
 # boot, named, before the kernel has it (C-T-14): the `skew` image's

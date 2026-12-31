@@ -173,6 +173,24 @@ struct On<'a> {
 }
 
 impl On<'_> {
+    /// Forget translations everywhere; a plant's test image forgets
+    /// them on this core alone (`local-forget`) or nowhere
+    /// (`no-forget`), and the smoke must see it.
+    fn forgets(&mut self) {
+        if cfg!(feature = "no-forget") {
+        } else if cfg!(feature = "local-forget") {
+            self.core.forget_here();
+            if self.held.core != 0 {
+                say!(
+                    "columen: core {} forgot its translations itself",
+                    self.held.core
+                );
+            }
+        } else {
+            self.core.forget_everywhere();
+        }
+    }
+
     /// The serve interrupt to each core whose bit is set, this one
     /// too if it asks it of itself.
     fn serve(&mut self, cores: u64) {
@@ -222,10 +240,10 @@ impl Hardware for On<'_> {
     }
     // No ASIDs yet: every translation is forgotten, on every core.
     fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {
-        self.core.forget_everywhere();
+        self.forgets();
     }
     fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {
-        self.core.forget_everywhere();
+        self.forgets();
     }
     // No IOMMU on this board: no device is given to a program.
     fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet, _: u64, _: u8) {}
