@@ -299,7 +299,7 @@ done
 # the look for that finds each fault put into what it read. The image
 # that uses one on purpose is refused but for that one place.
 python3 "$ROOT/scripts/columen-vectors.py" "$KERNEL" ${NAME:+--kind "$NAME"} >&2 || exit 1
-for planted in function bytes section gap cr0; do
+for planted in function bytes section gap cr0 cr4 middle; do
     if python3 "$ROOT/scripts/columen-vectors.py" "$KERNEL" --planted "$planted" ${NAME:+--kind "$NAME"} >/dev/null 2>&1; then
         echo "the look for vector registers did not find a planted fault: $planted" >&2; exit 1
     fi

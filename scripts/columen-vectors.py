@@ -2,7 +2,7 @@
 """That Columen's kernel uses no floating-point or vector register
 (docs/spec/columen-vectors.md, section 2).
 
-Usage: python3 scripts/columen-vectors.py KERNEL [--kind NAME] [--planted function|bytes|section|gap|cr0]
+Usage: python3 scripts/columen-vectors.py KERNEL [--kind NAME] [--planted function|bytes|section|gap|cr0|cr4|middle]
 
 A program's registers are saved when its core goes to another thread and not at
 each entry, so an instruction of the kernel's that writes one would change a
@@ -15,8 +15,13 @@ the disassembly of every part of the image that can run, function by function:
 - each is one of the list below, and names no such register. The list is of
   the instructions the kernel has and may have, not of the ones to look for, so
   one that nobody thought of is refused and not passed over;
+- every jump and call that names its target, every name in those sections and
+  every stub of the processor's 256 entries is where an instruction begins that
+  was read: the same bytes read from their middle could be another. A target in
+  a register cannot be read here; a function's is one of the names;
 - the few that save, load and set up the registers, and those that write CR0
-  (which holds the bit that makes all of the others fault), are in the
+  (which holds the bit that makes all of the others fault) or CR4 (which says
+  who may use them), are in the
   functions named below and nowhere else, and each of those is there.
 
 The image that uses one on purpose, to show that the processor stops it
@@ -63,10 +68,13 @@ ALLOWED = {
     "xsetbv": [SETS],
     "xgetbv": [SETS],
     "cr0": [SETS, RANGES, WATCH],
+    "cr4": [SETS, RANGES],
 }
+# Where the 256 entries of the processor begin, 16 bytes apart.
+STUBS = "columen_stubs"
 # Of each line, one must be found: a list of functions that no longer exist
 # would refuse nothing.
-MUST = [{"xsaves64", "xsave64", "xsavec64"}, {"xrstors64", "xrstor64"}, {"xsetbv"}, {"cr0"}]
+MUST = [{"xsaves64", "xsave64", "xsavec64"}, {"xrstors64", "xrstor64"}, {"xsetbv"}, {"cr0"}, {"cr4"}]
 
 
 def run(*command):
@@ -116,8 +124,9 @@ def kinds(text):
     found = set()
     if REGISTER.search(text):
         found.add("a register")
-    if re.search(r"%cr0\b", text) and re.search(r",\s*%cr0$", text):
-        found.add("cr0")
+    control = re.search(r",\s*%(cr[04])$", text)
+    if control:
+        found.add(control[1])
     for word in text.split():
         if re.match(r"^[%$*(\-0-9]", word):
             break
@@ -168,6 +177,14 @@ def main():
     elif planted == "cr0":
         s, f, a, n, _ = listing[len(listing) // 2]
         listing[len(listing) // 2] = (s, f, a, n, "mov %rax,%cr0")
+    elif planted == "cr4":
+        s, f, a, n, _ = listing[len(listing) // 2]
+        listing[len(listing) // 2] = (s, f, a, n, "mov %rax,%cr4")
+    elif planted == "middle":
+        # A jump into an instruction that has bytes to spare.
+        long = next(item for item in listing if item[3] > 6)
+        s, f, a, n, _ = listing[-1]
+        listing[-1] = (s, f, a, n, f"jmp {long[2] + 2:x} <{long[1]}+2>")
     elif planted is not None:
         sys.exit(f"no such plant: {planted}")
     # Every part that can run is a section that was read, whole.
@@ -187,6 +204,30 @@ def main():
             at = address + length
         if at != start + size:
             bad.append(f"{name}: the bytes from {at:#x} to its end were not read")
+    starts = {address for _, _, address, _, _ in listing}
+    direct = 0
+    for _, function, address, _, text in listing:
+        m = re.match(r"^(?:[a-z0-9]+ )*(?:call|j[a-z]+)\s+([0-9a-f]+)\b", text)
+        if m:
+            direct += 1
+            if int(m[1], 16) not in starts:
+                bad.append(f"{address:#x} in {function} goes into the middle of an instruction: {text}")
+    if not direct:
+        bad.append("no jump that names its target was found: this script reads nothing")
+    stubs = None
+    for line in run("nm", kernel).splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        at = int(parts[0], 16)
+        if parts[2] == STUBS:
+            stubs = at
+        if any(start <= at < start + size for _, start, size in run_here if start + size != at) and at not in starts:
+            bad.append(f"{parts[2]} is at {at:#x}, where no instruction begins")
+    if stubs is None:
+        bad.append(f"no {STUBS} in the image")
+    else:
+        bad += [f"entry {n} does not begin where an instruction does" for n in range(256) if stubs + 16 * n not in starts]
     seen = set()
     for _, function, address, _, text in listing:
         for kind in kinds(text):
