@@ -863,7 +863,7 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	}
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
 	inject = sc->inject;
-	sc->inject &= ~RDNA2_INJECT_HQD_STUCK;	/* meant for a client's stop */
+	atomic_clear_int(&sc->inject, RDNA2_INJECT_HQD_STUCK);	/* meant for a client's stop */
 	for (slot = 1; slot < n; slot++) {
 		if (!rdna2_hq_slot_ok(sc, slot))
 			continue;
@@ -896,7 +896,8 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 			break;
 		}
 	}
-	sc->inject = inject;
+	/* Its own bit only: others may have changed meanwhile. */
+	atomic_set_int(&sc->inject, inject & RDNA2_INJECT_HQD_STUCK);
 	free(q, M_DEVBUF);
 	sc->slot_check = err != 0 ? slot : 0;
 	if (err != 0)
@@ -1551,7 +1552,7 @@ gq_settle(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t *fence,
 	ok = ok && gq_settled(sc, q, seq, GQ_KILL_MS);
 	mtx_lock(&sc->hq_mtx);
 	if (q->blame != 0 && (sc->inject & RDNA2_INJECT_CLOSE_STUCK) != 0) {
-		sc->inject &= ~RDNA2_INJECT_CLOSE_STUCK;
+		atomic_clear_int(&sc->inject, RDNA2_INJECT_CLOSE_STUCK);
 		device_printf(sc->dev, "hq: inject: this ring counts as "
 		    "stuck\n");
 		ok = false;
@@ -1589,7 +1590,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		 * its owner owes a GPU reset. */
 		if (settled && killed && q->blame != 0 &&
 		    (sc->inject & RDNA2_INJECT_CLOSE_PREEMPT) != 0) {
-			sc->inject &= ~RDNA2_INJECT_CLOSE_PREEMPT;
+			atomic_clear_int(&sc->inject, RDNA2_INJECT_CLOSE_PREEMPT);
 			device_printf(sc->dev, "hq: inject: this preempt "
 			    "fails\n");
 			unmap = ETIMEDOUT;
@@ -1652,7 +1653,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    "out, waves reset (%d)\n", q->pipe, q->queue, err);
 	}
 	if ((sc->inject & RDNA2_INJECT_HQD_STUCK) != 0) {
-		sc->inject &= ~RDNA2_INJECT_HQD_STUCK;
+		atomic_clear_int(&sc->inject, RDNA2_INJECT_HQD_STUCK);
 		device_printf(sc->dev, "hq: inject: this stop fails\n");
 		err = ETIMEDOUT;
 	}
