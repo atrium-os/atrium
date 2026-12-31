@@ -47,6 +47,10 @@ pub enum Sys {
     /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
     /// cannot read.
     Tpidr,
+    /// `TPIDRRO_EL0`: EL0 reads it and cannot write it. Not one of a
+    /// thread's words, so written 0 at boot: its reset value is
+    /// unknown (review of 23e455d41).
+    Tpidrro,
 }
 
 /// A register this crate only reads.
@@ -123,6 +127,10 @@ impl Core {
             Sys::Tpidr => unsafe {
                 asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
             },
+            // SAFETY: a word EL0 may read; nothing of the kernel's.
+            Sys::Tpidrro => unsafe {
+                asm!("msr tpidrro_el0, {}", "isb", in(reg) value, options(nostack))
+            },
         }
     }
 
@@ -158,6 +166,10 @@ impl Core {
             // SAFETY: as above.
             Sys::Tpidr => unsafe {
                 asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::Tpidrro => unsafe {
+                asm!("mrs {}, tpidrro_el0", out(reg) value, options(nomem, nostack))
             },
         }
         value
@@ -400,7 +412,28 @@ pub struct Frame {
     rest: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<Frame>() == 288);
+// The vector's offsets are the ABI's: x0 to x30 by number, then its
+// four words (`start.rs` takes their places from `columen_abi`).
+const _: () = assert!(
+    core::mem::size_of::<Frame>() == 288
+        && WORDS == 35
+        && columen_abi::aarch64::STACK_WORD == 31
+        && columen_abi::aarch64::THREAD_WORD == 34
+        && core::mem::offset_of!(Frame, words) == 0
+);
+
+impl Frame {
+    /// Where the frame of an entry from EL0 always is: the stack's top
+    /// less one frame, as `to_el0` and every way to EL0 start it there.
+    #[must_use]
+    pub fn at_top(&self, stack_top: u64) -> bool {
+        let here: *const Frame = self;
+        u64::try_from(here.addr())
+            .ok()
+            .and_then(|a| a.checked_add(288))
+            .is_some_and(|end| end == stack_top)
+    }
+}
 
 impl Frame {
     /// What was saved.

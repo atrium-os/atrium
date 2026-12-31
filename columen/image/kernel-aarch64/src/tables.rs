@@ -17,6 +17,7 @@ unsafe extern "C" {
     safe static __columen_user: u8;
     safe static __columen_trap: u8;
     safe static __columen_writable: u8;
+    safe static __columen_stack_top: u8;
     safe static __columen_frames: u8;
     safe static __columen_frames_end: u8;
     safe static __columen_image_end: u8;
@@ -26,6 +27,11 @@ unsafe extern "C" {
 /// of its first tables: the start and the end.
 pub fn writable() -> (u64, u64) {
     (at(&__columen_writable), at(&__columen_image_end))
+}
+
+/// The top of the kernel's stack.
+pub fn stack_top() -> u64 {
+    at(&__columen_stack_top)
 }
 
 /// The address of a symbol the linker script defines.

@@ -46,6 +46,15 @@ global_asm!(
     "b.ne 9f",
     "adr x9, 11f",
     "bl 20f",
+    // Sixteen traps more, each answered: the kernel's stack must be
+    // where it began after every one.
+    "mov x20, #16",
+    "30:",
+    "mov x7, #{yield_}",
+    "blr x19",
+    "cbnz x7, 9f",
+    "subs x20, x20, #1",
+    "b.ne 30b",
     "mov x7, #{wait}",
     "blr x19",
     "9:",
@@ -91,6 +100,7 @@ global_asm!(
     say_high = const test_image::SAY >> 16,
     outside = const test_image::OUTSIDE,
     wait = const WAIT,
+    yield_ = const YIELD,
     svc = const word(0),
     ret = const word(1),
     fill = const u32::from_le_bytes(aarch64::TRAP_PAGE_FILL),
@@ -109,6 +119,8 @@ const _: () = assert!(matches!(
 
 /// `Trap::Wait`'s number.
 const WAIT: u64 = 5;
+/// `Trap::Yield`'s number.
+const YIELD: u64 = 6;
 
 /// The trap page's first and second instruction.
 const fn word(which: u32) -> u32 {
@@ -171,6 +183,7 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
     };
     // Kept for the vectors, in the kernel's own register.
     core.write(Sys::Tpidr, kept(conduit, 0));
+    core.write(Sys::Tpidrro, 0);
     if !el2::conduit_reaches(level, conduit) {
         stop(
             &mut core,
@@ -391,6 +404,13 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     // made the entry is not running, and no other `Core` is in use.
     let mut core = unsafe { Core::take() };
     let word = core.read(Sys::Tpidr);
+    if !frame.at_top(tables::stack_top()) {
+        stop(
+            &mut core,
+            conduit_of(word),
+            format_args!("an entry's frame is not at the kernel stack's top"),
+        );
+    }
     let conduit = conduit_of(word);
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let mut saved = frame.saved();
@@ -421,7 +441,9 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
                     core.write(Sys::Tpidr, kept(conduit, reg(&saved.general, 0)));
                     0
                 }
+                YIELD => 0,
                 WAIT => {
+                    say!("columen: every entry's frame was at the kernel stack's top");
                     say!("columen: the program waits, and nothing else is to run");
                     say!("columen: trap path done");
                     end(&mut core, conduit, 0)
