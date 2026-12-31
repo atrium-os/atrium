@@ -80,6 +80,10 @@ pub enum Id {
     Cntfrq,
     /// `CNTVCT_EL0`: the virtual count.
     Cntvct,
+    /// `ID_AA64ISAR0_EL1`, for `RNDR` (`columen_hal::aarch64::features`).
+    Isar0,
+    /// `DAIF`: which exceptions are masked now.
+    Daif,
 }
 
 impl Core {
@@ -225,6 +229,12 @@ impl Core {
             Id::Cntvct => unsafe {
                 asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack))
             },
+            // SAFETY: as above.
+            Id::Isar0 => unsafe {
+                asm!("mrs {}, id_aa64isar0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Daif => unsafe { asm!("mrs {}, daif", out(reg) value, options(nomem, nostack)) },
         }
         value
     }
@@ -441,6 +451,26 @@ impl Core {
         // core; nothing in memory changes.
         unsafe { asm!("mrs {}, icc_iar1_el1", out(reg) iar, options(nostack)) };
         gic::taken(iar)
+    }
+
+    /// A random number from the processor's generator (`RNDR`), if it
+    /// gave one. Asked only where `ID_AA64ISAR0_EL1.RNDR` says the
+    /// processor has it: elsewhere it is an undefined instruction.
+    #[must_use]
+    pub fn random(&mut self) -> Option<u64> {
+        let (value, failed): (u64, u64);
+        // SAFETY: reads the generator; `NZCV.Z` says whether it gave a
+        // number. Nothing in memory changes.
+        unsafe {
+            asm!(
+                "mrs {v}, s3_3_c2_c4_0",
+                "cset {f}, eq",
+                v = out(reg) value,
+                f = out(reg) failed,
+                options(nomem, nostack)
+            )
+        };
+        (failed == 0).then_some(value)
     }
 
     /// `ICC_CTLR_EL1`, for its `PRIbits` (`gic::priorities_fit`).
@@ -721,7 +751,7 @@ impl Memory for Frames {
 /// physical address `at` of the memory's ranges at `at + offset`: the
 /// kernel's direct map (`tables::DIRECT`). What `columen_hal::ram::Ram`
 /// reaches memory with.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Direct {
     offset: u64,
     ranges: Ranges,

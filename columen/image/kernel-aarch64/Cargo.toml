@@ -31,3 +31,4 @@ columen-abi = { path = "../../abi" }
 columen-core = { path = "../../core" }
 columen-arch-aarch64 = { path = "../../arch-aarch64", features = ["entry"] }
 columen-hal = { path = "../../hal" }
+columen-kernel = { path = "../../kernel" }

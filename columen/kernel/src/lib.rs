@@ -14,6 +14,7 @@
 use columen_hal::devices;
 use columen_hal::ram::Words;
 
+pub mod aarch64;
 pub mod call;
 pub mod first;
 pub mod given;

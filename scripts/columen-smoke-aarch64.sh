@@ -51,12 +51,13 @@ run() {
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
     for line in "entered at $name" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "core 0x0 boots alone" "the kernel proper booted on arm64" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
         "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done
     if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/$name.log"; then
         echo "  ok entered at $name"
+        if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/$name.log"; fi
     else
         cat "$WORK/$name.log"
         echo "  FAIL entered at $name (status $status, missing$missing)"

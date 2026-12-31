@@ -372,6 +372,7 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     // SAFETY: the entry calls this once, at EL1 with DAIF masked, on
     // the one core that runs; nothing else made a `Core`.
     let mut core = unsafe { Core::take() };
+    let started = core.id(Id::Cntvct);
     let level = el2::level(entered);
     let delta = tables::code().wrapping_sub(image);
     say!(
@@ -651,6 +652,18 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     walk(&mut core, conduit, ram);
     words(&mut core, conduit, ram, &image);
 
+    // The kernel proper, over the general half of the boot.
+    let mapped = core.id(Id::Cntvct);
+    kernel_boot(
+        &mut core,
+        conduit,
+        &read,
+        ram,
+        &handed,
+        rate,
+        [started, mapped],
+    );
+
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let program = Registers {
@@ -673,6 +686,144 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         program.registers().state
     );
     core.to_el0(&program)
+}
+
+/// The machine as the kernel's boot sees it: physical memory through
+/// the direct map, the counter, the generator where there is one.
+struct Machine<'a> {
+    core: &'a mut Core,
+    words: Direct,
+    end: u64,
+    generator: bool,
+}
+
+/// The kernel's way to devices' registers: none are given yet, so every
+/// read is all ones and every write is dropped.
+#[derive(Debug)]
+struct NoDevices;
+
+impl columen_hal::devices::Raw for NoDevices {
+    fn read16(&self, _: u64) -> u16 {
+        u16::MAX
+    }
+    fn read32(&self, _: u64) -> u32 {
+        u32::MAX
+    }
+    fn read64(&self, _: u64) -> u64 {
+        u64::MAX
+    }
+    fn write16(&mut self, _: u64, _: u16) {}
+    fn write32(&mut self, _: u64, _: u32) {}
+    fn write64(&mut self, _: u64, _: u64) {}
+}
+
+impl columen_kernel::Platform for Machine<'_> {
+    type Words = Direct;
+    type Raw = NoDevices;
+    fn devices(&mut self) -> NoDevices {
+        NoDevices
+    }
+    fn without_iommu(&self) -> bool {
+        true
+    }
+    fn interrupts_on(&self) -> bool {
+        self.core.id(Id::Daif) & 1 << 7 == 0
+    }
+    fn words(&self) -> Direct {
+        self.words.clone()
+    }
+    fn direct(&self) -> u64 {
+        self.end
+    }
+    fn random(&mut self) -> Option<u64> {
+        if self.generator {
+            self.core.random()
+        } else {
+            None
+        }
+    }
+    fn time(&self) -> u64 {
+        self.core.id(Id::Cntvct)
+    }
+    fn counter(&mut self) -> u64 {
+        self.core.id(Id::Cntvct)
+    }
+    fn reload_root(&mut self) {}
+}
+
+impl columen_kernel::aarch64::Platform for Machine<'_> {
+    fn timer_off(&mut self) {
+        self.core.write(Sys::CntvCtl, 0);
+    }
+}
+
+/// `columen_kernel::aarch64::boot` on this machine: the kernel proper
+/// and the root task's first objects in the memory handed out, the
+/// GIC's frames fenced.
+fn kernel_boot(
+    core: &mut Core,
+    conduit: Conduit,
+    tree: &fdt::Tree,
+    ram: fdt::Ranges,
+    handed: &fdt::Ranges,
+    rate: u64,
+    times: [u64; 2],
+) {
+    use columen_core::{Owned, Phys};
+    use columen_kernel::aarch64::boot::{self, Given};
+    let owned = |base: u64, bytes: u64| Phys::new(base).map(|base| Owned { base, bytes });
+    let (Some(distributor), Some(redistributors)) = (
+        owned(gic::VAAHANA_DISTRIBUTOR, gic::DISTRIBUTOR_BYTES),
+        owned(
+            gic::VAAHANA_REDISTRIBUTORS,
+            gic::VAAHANA_REDISTRIBUTORS_END.saturating_sub(gic::VAAHANA_REDISTRIBUTORS),
+        ),
+    ) else {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC's frames cannot be named"),
+        );
+    };
+    let fenced = [distributor, redistributors];
+    let generator = control::has_random(core.id(Id::Isar0));
+    let mpidr = core.id(Id::Mpidr);
+    let end = ram
+        .iter()
+        .map(|(b, n)| b.saturating_add(n))
+        .max()
+        .unwrap_or(0);
+    // SAFETY: the kernel's tables map every page of `ram` at `DIRECT`
+    // plus it as normal memory, writable but for the image's pages,
+    // which the kernel is never handed (`rules::handed`).
+    let words = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let given = Given {
+        tree,
+        free: handed,
+        mpidr,
+        rate,
+        generator,
+        fenced: &fenced,
+        times,
+    };
+    let mut machine = Machine {
+        core: &mut *core,
+        words,
+        end,
+        generator,
+    };
+    let booted = boot::boot(&mut machine, &mut serial(), &given);
+    match booted {
+        Ok(b) => say!(
+            "columen: the kernel proper booted on arm64: {} KiB taken for its objects, {} blocks of {} MiB to the root task, {} KiB in none, {} processor",
+            b.taken >> 10,
+            b.handed.0,
+            b.handed.1 >> 20,
+            b.lost >> 10,
+            b.told.processor_count
+        ),
+        Err(why) => stop(core, conduit, format_args!("the kernel's boot: {why:?}")),
+    }
 }
 
 /// Every 2 MiB of every range of the direct map read through it, and

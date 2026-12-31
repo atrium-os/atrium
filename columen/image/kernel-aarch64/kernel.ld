@@ -28,8 +28,10 @@ SECTIONS {
   ASSERT(__columen_user_end - __columen_user == 4096, "the program EL0 runs is one page")
   ASSERT(__columen_trap_end - __columen_trap == 4096, "the trap page is one page")
   . = ALIGN(4096);
+  /* The stack: 256 KiB. 64 KiB were too few once the kernel proper
+   * booted (2026-12-31): it ran down into the read-only pages below. */
   __columen_writable = .;
-  . += 0x10000;
+  . += 0x40000;
   __columen_stack_top = .;
   __columen_frames = .;
   . += 0x40000;
