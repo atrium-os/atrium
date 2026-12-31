@@ -1,0 +1,39 @@
+00:54:15.903 guest 0: keep: start
+00:54:42.514 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+00:54:43.642 guest 0: reboot into the atrium kernel
+00:55:09.931 guest 0: the run
+REPORT arm on run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error; resets 2, wakes 9
+REPORT arm on run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error; resets 2, wakes 9
+REPORT arm on run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error; resets 2, wakes 9
+REPORT arm tj run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 47
+REPORT arm tj run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 46
+REPORT arm tj run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 48
+REPORT arm tr run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 1, wakes 49
+REPORT arm tr run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 1, wakes 52
+REPORT arm tr run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 1, wakes 53
+REPORT arm sj run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm sj run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm sj run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d1x run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d1x run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d1x run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d10x run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d10x run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d10x run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d50x run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d50x run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d50x run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 7
+REPORT arm d200x run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 11
+REPORT arm d200x run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 11
+REPORT arm d200x run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 2 of 2, done;a new VM and queue: 2 of 2, done; resets 0, wakes 10
+REPORT arm wait of 1 ms: gfxjob 3 of 3; waited us 1000 and 1000
+REPORT arm wait of 10 ms: gfxjob 3 of 3; waited us 10002 and 10002
+REPORT arm wait of 50 ms: gfxjob 3 of 3; waited us 50011 and 50011
+REPORT arm wait of 200 ms: gfxjob 3 of 3; waited us 200045 and 200045
+VGQ keep: PASS, 7 of 7 checks ran, 0 failed
+01:02:38.456 guest 0: keep: rc 0
+01:02:38.466 guest 0: its results are on disk (240 files)
+01:02:45.632 down; iGPU driver: vfio-pci
+01:02:45.656 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+01:02:45.668 host healthy after guest 0
+01:02:45.672 finished and the host did not freeze; every part passed
