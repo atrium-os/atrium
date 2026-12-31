@@ -261,7 +261,7 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 	sc->gating_on = on;
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
-		gc1_w(sc, RLC_PG_DELAY_3, RLC_PG_DELAY_3_CGPG_HYST);
+		gc1_w(sc, RLC_PG_DELAY_3, (uint32_t)sc->pg_delay);
 	if (sc->gfxoff_cg && !on)
 		gfx_cg(sc, false);
 	(void)rdna2_rlc_safe_mode(sc, false);
@@ -431,6 +431,7 @@ gfx_ping(struct rdna2_softc *sc)
 		sc->gfx_off = false;
 		sc->pings++;
 		sc->ping_max_us = MAX(sc->ping_max_us, us);
+		sc->ping_last_us = us;
 		return;
 	}
 	sc->gfx_lost = true;
@@ -468,16 +469,21 @@ gfx_off_settle(struct rdna2_softc *sc)
 void
 rdna2_gfx_get(struct rdna2_softc *sc)
 {
+	sbintime_t t0;
+
 	if (!sc->gfxoff_on)
 		return;
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfx_holds++ == 0 && sc->gfx_off) {
 		gfx_off_settle(sc);
+		t0 = sbinuptime();
 		sc->gfxoff_ms += (u_int)(sbttoms(sbinuptime() -
 		    sc->allowed_at));
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
 		if (rdna2_gfxoff_forbid(sc, "a hold") == 0) {
 			sc->gfxoff_wakes++;
+			sc->dis_last_us = (u_int)((sbinuptime() - t0) /
+			    SBT_1US);
 			gfx_ping(sc);
 			/*
 			 * While GFX is in use the RLC does not power-gate it: a
@@ -559,6 +565,11 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	sc->off_min_us = RDNA2_OFF_MIN_US;
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.off_min_us", &sc->off_min_us);
 	sc->off_min_us = MIN(MAX(sc->off_min_us, 0), 20000);
+	/* For a test of what the wait depends on: the RLC's idle delay. */
+	sc->pg_delay = RLC_PG_DELAY_3_CGPG_HYST;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.pg_delay", &sc->pg_delay);
+	if (sc->pg_delay <= 0 || sc->pg_delay > 0xffff)
+		sc->pg_delay = RLC_PG_DELAY_3_CGPG_HYST;
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
 	/* Made now, with GFX up: gfx_ping asks it after every wake. */

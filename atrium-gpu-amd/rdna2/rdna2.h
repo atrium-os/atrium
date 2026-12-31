@@ -387,6 +387,9 @@ struct rdna2_softc {
 	int			off_min_us;	/* kenv off_min_us */
 	u_int			off_waits;	/* wakes that waited for it */
 	u_int			off_last_us;	/* armed to the last wake */
+	u_int			dis_last_us;	/* its DisallowGfxOff's answer */
+	u_int			ping_last_us;	/* and its ping's */
+	int			pg_delay;	/* kenv pg_delay: RLC_PG_DELAY_3 */
 	u_int			gfxoff_ms;	/* from allows to wakes, summed */
 	u_int			allow_ping_skips;	/* it could not be asked */
 	u_int			allow_ping_fails;	/* or not: a reset owed */

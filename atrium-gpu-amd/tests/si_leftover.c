@@ -6066,15 +6066,26 @@ wake_new(void)
 /*
  * wakeat: (kenv gfxoff 1) a graphics queue made, and its first job sent, at a
  * set time after an allow: `now` is as the allow begins (the call that makes the
- * queue waits for it), then 0 us to 10 ms after. SI_WA (20) of each, one of each in
+ * queue waits for it), then 0 us to 200 ms after. SI_WA (20) of each, one of each in
  * turn; a time that lost SI_WA_LOST (2) is not tried again. Every job is on a new
- * queue. off: from RLC power gating armed to the wake, by the driver.
+ * queue. By the driver: off, from RLC power gating armed to the wake; smu and
+ * ping, the middle time the wake's DisallowGfxOff and KIQ ping took.
  */
+#define WA_MAX	100
+static int
+long_cmp(const void *a, const void *b)
+{
+	const long x = *(const long *)a, y = *(const long *)b;
+
+	return (x < y ? -1 : x > y);
+}
+
 static void
 wake_at(void)
 {
 	static const int at[] = { -1, 0, 50, 100, 200, 300, 500, 1000, 2000,
-	    5000, 10000 };
+	    5000, 10000, 100000, 200000 };
+	static long dis[nitems(at)][WA_MAX], ping[nitems(at)][WA_MAX];
 	int n = env_int("SI_WA", 20), most = env_int("SI_WA_LOST", 2);
 	int done[nitems(at)] = { 0 }, lost[nitems(at)] = { 0 };
 	long lo[nitems(at)], hi[nitems(at)], off, a, w;
@@ -6083,6 +6094,8 @@ wake_at(void)
 	struct timespec t0;
 	struct cl c;
 
+	if (n > WA_MAX)
+		n = WA_MAX;
 	K = &kinds[2];
 	nwg = 1;
 	cl_none(&c);
@@ -6118,6 +6131,8 @@ wake_at(void)
 				break;
 			}
 			off = dev_sysctl("off_last_us");
+			dis[i][done[i]] = dev_sysctl("dis_last_us");
+			ping[i][done[i]] = dev_sysctl("ping_last_us");
 			if (dev_sysctl("gfxoff_wakes") == w)
 				setup = 4;	/* it woke nothing */
 			if ((e = cl_pass(&c, 1, 0, 0)) == 0)
@@ -6138,10 +6153,15 @@ wake_at(void)
 	for (i = 0; i < (int)nitems(at); i++) {
 		tried += done[i];
 		all += lost[i];
-		if (done[i] > 0)
-			printf("RESULT: wakeat: %d us: %d of %d lost, off %ld "
-			    "to %ld us\n", at[i], lost[i], done[i], lo[i],
-			    hi[i]);
+		if (done[i] == 0)
+			continue;
+		qsort(dis[i], (size_t)done[i], sizeof(long), long_cmp);
+		qsort(ping[i], (size_t)done[i], sizeof(long), long_cmp);
+		printf("RESULT: wakeat: %d us: %d of %d lost, off %ld to %ld "
+		    "us; smu %ld (%ld to %ld), ping %ld (%ld to %ld) us\n",
+		    at[i], lost[i], done[i], lo[i], hi[i],
+		    dis[i][done[i] / 2], dis[i][0], dis[i][done[i] - 1],
+		    ping[i][done[i] / 2], ping[i][0], ping[i][done[i] - 1]);
 	}
 	printf("RESULT: wakeat: %d of %d lost, setup %d\n", all, tried, setup);
 	cl_step = 0;

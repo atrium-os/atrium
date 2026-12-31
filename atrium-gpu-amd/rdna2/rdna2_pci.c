@@ -1045,6 +1045,14 @@ rdna2_attach(device_t dev)
 	    "wakes that came so soon after an allow that they waited");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dis_last_us", CTLFLAG_RD, &sc->dis_last_us, 0,
+	    "us the SMU took to answer the last wake's DisallowGfxOff");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ping_last_us", CTLFLAG_RD, &sc->ping_last_us, 0,
+	    "us the KIQ took to answer the last wake's ping");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "off_last_us", CTLFLAG_RD, &sc->off_last_us, 0,
 	    "us from power gating armed for an allow to the last wake");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
