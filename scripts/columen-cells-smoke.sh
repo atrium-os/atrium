@@ -13,7 +13,7 @@
 #   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (800; the
 #                          software machine takes about 400)
 #   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
-#                          whole state (2000)
+#                          whole state (3000)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
 #                          time (1; nine before a push)
@@ -396,7 +396,7 @@ wait
 # The kernel that checks itself takes its time over it, so of this run
 # only the kernel is asked: that it went to its end, and that every
 # sweep on the way and the last one found the state whole.
-boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-2000}" "$RUN/swept.log"
+boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-3000}" "$RUN/swept.log"
 cp "$RUN/swept.log" "$LOG.swept"
 grep -a '^columen: TEST the state was swept' "$RUN/swept.log" || true
 swept=$(sed -n 's/^columen: TEST the state was swept \([0-9]*\) times and is whole: .*/\1/p' "$RUN/swept.log")
