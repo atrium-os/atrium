@@ -1123,6 +1123,15 @@ Which of the two keeps the freeze away was not separated. This code itself then 
 1367 wakes with no freeze and no lost first job (kit next58, 2026-12-31; the rate is
 below 0.22 %, 95 %); the slowest ping took 80 us, the slowest map 10.1 ms.
 
+Before each allow the KIQ is asked too (`gfx_ping_allow`), so that one that hung
+unnoticed is found while GFX is still up. With no answer in 100 ms there is no allow,
+`allow_ping_fails` counts it, and a GPU reset is owed that no one is charged for; the
+allow is asked for again each second and goes out once that reset is done. Before, the
+next wake's ping was lost and the device with it. `turns_test` 0x20000 makes the KIQ
+silent from an allow until the reset. sysctls `allow_pings`, and `gfxoff_ms`: how long
+GFXOFF was allowed, up to the last wake (the SMU doesn't say when GFX was really off).
+Not run on the iGPU yet.
+
 After a GPU reset the gating goes back on only once a graphics queue has read its
 preamble (`recover_gating`): put on before that, the CP never read the preamble, and
 nothing revived it. With this order draws after a reset passed 3 of 3 (next59). With

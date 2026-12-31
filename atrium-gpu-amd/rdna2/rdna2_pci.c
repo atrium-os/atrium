@@ -1029,6 +1029,18 @@ rdna2_attach(device_t dev)
 	    "copy queues' windows kept until a GPU reset");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_pings", CTLFLAG_RD, &sc->allow_pings, 0,
+	    "times the KIQ answered before GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_ping_fails", CTLFLAG_RD, &sc->allow_ping_fails, 0,
+	    "times it did not: a GPU reset was owed instead");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_ms", CTLFLAG_RD, &sc->gfxoff_ms, 0,
+	    "ms GFXOFF was allowed, up to the last wake (not proof it was off)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0,
 	    "times RLC power gating was set before GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

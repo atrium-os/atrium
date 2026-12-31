@@ -27,7 +27,8 @@
  * KIQ is asked for a fence before GC is touched (gfx_ping). The host froze
  * twice while a compute queue was programmed by registers just after a wake
  * (2026-12-30; the cause is not proven). With the ping and queues mapped by
- * the KIQ (rdna2_hq.c) 750 wakes passed.
+ * the KIQ (rdna2_hq.c) 750 wakes passed. Before each allow it is asked too, so
+ * that one that hung is found while GFX is up (gfx_ping_allow).
  *
  * RLC power gating needs no SMU message and outlives a guest, so with
  * GFXOFF off it is cleared and read back (rdna2_pg_off).
@@ -53,6 +54,7 @@
 #define RLC_SRM_CNTL_ENABLE		0x00000001u
 #define RLC_SRM_CNTL_AUTO_INCR		0x00000002u
 #define GFX_ALLOW_DELAY_MS		100	/* amdgpu's GFX_OFF_DELAY_ENABLE */
+#define GFX_PING_MS			100	/* the slowest of 750 took 1.0 ms */
 /* SMUIO, segment 0: not a GC register, so readable while GFX is off. */
 #define SMUIO_GFX_MISC_CNTL		0x00c5
 
@@ -345,6 +347,37 @@ gfx_pg_allow(struct rdna2_softc *sc)
 	return (false);
 }
 
+/*
+ * Before an allow: does the KIQ still answer? One that hung unnoticed would be
+ * asked again only by the next wake, whose ping is then lost and the device with
+ * it. Found here, with GFX up, it is a GPU hang like any other: a GPU reset is
+ * owed. gfx_sx held, no hold, GFX up. True: it answered.
+ */
+static bool
+gfx_ping_allow(struct rdna2_softc *sc)
+{
+	u_int us = 0;
+	int err;
+
+	if ((sc->turn_test & RDNA2_TURN_TEST_KIQ_IDLE) != 0 &&
+	    sc->gfxoff_wakes != 0)
+		rdna2_hq_kiq_mute(sc);
+	err = rdna2_kiq_ping(sc, GFX_PING_MS, &us);
+	if (err == 0) {
+		sc->allow_pings++;
+		return (true);
+	}
+	device_printf(sc->dev, "gfxoff: not allowed: the KIQ did not answer "
+	    "(%d, %u us)\n", err, us);
+	if (err == ETIMEDOUT) {
+		sc->allow_ping_fails++;
+		rdna2_hq_kiq_bad(sc);
+	}
+	/* Asked again: a put may not come. */
+	taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task, hz);
+	return (false);
+}
+
 /* 100 ms after the last hold went: let the SMU power GFX down. */
 static void
 gfx_allow(void *arg, int pending __unused)
@@ -365,16 +398,15 @@ gfx_allow(void *arg, int pending __unused)
 			    "is owed (skip %u)\n", sc->gfxoff_allow_skips);
 		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task, hz);
 	} else if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
-	    !sc->gpu_dead && gfx_pg_allow(sc)) {
+	    !sc->gpu_dead && gfx_ping_allow(sc) && gfx_pg_allow(sc)) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
 			sc->gfxoff_allows++;
+		sc->allowed_at = sbinuptime();
 	}
 	sx_xunlock(&sc->gfx_sx);
 }
-
-#define GFX_PING_MS	100	/* the slowest of 750 took 1.0 ms */
 
 /*
  * The SMU's OK can come before GFX is up. So the CP is asked, through memory and
@@ -415,6 +447,8 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		return;
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfx_holds++ == 0 && sc->gfx_off) {
+		sc->gfxoff_ms += (u_int)(sbttoms(sbinuptime() -
+		    sc->allowed_at));
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
 		if (rdna2_gfxoff_forbid(sc, "a hold") == 0) {
 			sc->gfxoff_wakes++;

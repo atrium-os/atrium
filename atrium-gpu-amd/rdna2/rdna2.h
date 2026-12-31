@@ -361,7 +361,7 @@ struct rdna2_softc {
 	u_int			hq_maps, hq_map_us;	/* by the KIQ; slowest */
 	u_int			hq_unmaps, hq_unmap_us;
 	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
-	bool			kiq_mute;	/* TURN_TEST_KIQ: its doorbell skipped */
+	bool			kiq_mute;	/* TURN_TEST_KIQ, _IDLE: no doorbell */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
@@ -377,6 +377,10 @@ struct rdna2_softc {
 	struct sx		gfx_sx;
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
+	u_int			allow_pings;	/* the KIQ answered before one */
+	sbintime_t		allowed_at;	/* the last allow; gfx_sx */
+	u_int			gfxoff_ms;	/* from allows to wakes, summed */
+	u_int			allow_ping_fails;	/* or not: a reset owed */
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
 	/*
 	 * RLC power gating only while GFX may go off: set just before each
@@ -819,6 +823,8 @@ void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
 int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
 int	rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us);
+void	rdna2_hq_kiq_bad(struct rdna2_softc *sc);
+void	rdna2_hq_kiq_mute(struct rdna2_softc *sc);
 void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -865,6 +871,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_CE_HALT	0x4000	/* the constant engine stays halted */
 #define RDNA2_TURN_TEST_CE_IB	0x8000	/* clients' graphics IBs go to it */
 #define RDNA2_TURN_TEST_KIQ	0x10000	/* one app's unmap: the KIQ is silent */
+#define RDNA2_TURN_TEST_KIQ_IDLE 0x20000 /* silent from an allow to a GPU reset */
 int	rdna2_ce_prepare(struct rdna2_softc *sc);
 u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
 int	rdna2_switch_prepare(struct rdna2_softc *sc);
