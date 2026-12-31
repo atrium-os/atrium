@@ -119,4 +119,22 @@ else
     echo "  FAIL a stack run over did not stop loudly (status $status)"
     failed=1
 fi
+# A plain fault at EL1, the longest line: an unmapped address of the
+# kernel's read. It must stop with the whole line, within the measure.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/fault" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,fault
+"$OBJCOPY" -O binary "$TARGET/fault/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/fault.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/fault.img" >"$WORK/fault.log" 2>&1 || status=$?
+used=$(sed -n 's/.*the fault stack was used to \([0-9]*\) bytes.*/\1/p' "$WORK/fault.log")
+if grep -q "STOP: exception 4 (ESR 0x96.*address 0xffffffffb0000000" "$WORK/fault.log" && grep -q "guest stopped: TestExit(1)" "$WORK/fault.log" \
+    && [ -n "$used" ] && [ -n "$FAULT_DEPTH" ] && [ "$used" -le "$FAULT_DEPTH" ]; then
+    echo "  ok a fault at EL1 stops with its whole line, using $used bytes of the fault stack, within the $FAULT_DEPTH measured"
+else
+    tail -20 "$WORK/fault.log"
+    echo "  FAIL a fault at EL1 (status $status, used [$used], measured [$FAULT_DEPTH])"
+    failed=1
+fi
 exit $failed

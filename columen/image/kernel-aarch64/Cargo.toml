@@ -20,6 +20,9 @@ test = []
 # A test image that runs its stack over on purpose once the kernel has
 # booted: it must stop on the fault stack and say so (A64-12).
 overflow = ["test"]
+# A test image that reads an unmapped address of the kernel's once it
+# has booted: the fault's whole line, and how deep it went.
+fault = ["test"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

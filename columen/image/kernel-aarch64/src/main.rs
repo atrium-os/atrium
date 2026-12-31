@@ -672,6 +672,16 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         rate,
         [started, mapped],
     );
+    #[cfg(feature = "fault")]
+    {
+        say!("columen: TEST IMAGE: an unmapped address of the kernel's is read on purpose");
+        let place: *const u64 = core::ptr::with_exposed_provenance(
+            usize::try_from(rules::DEVICES.wrapping_add(0x3000_0000)).unwrap_or(0),
+        );
+        // SAFETY: none; the read faults on purpose (no table maps that
+        // page of the device window), and the fault stops the boot.
+        let _ = unsafe { place.read_volatile() };
+    }
     #[cfg(feature = "overflow")]
     {
         say!("columen: TEST IMAGE: the stack is run over on purpose");
