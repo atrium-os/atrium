@@ -28,6 +28,12 @@ use core::arch::asm;
 #[cfg(feature = "entry")]
 pub mod start;
 
+/// The syndrome `columen_aarch64_trap` is given for an interrupt taken
+/// from EL0, in place of `ESR_EL1`, whose top byte no exception sets.
+pub const INTERRUPTED: u64 = u64::MAX;
+// The vector writes it as `MOVN x1, #0`.
+const _: () = assert!(INTERRUPTED == !0);
+
 /// One processor core, in the kernel's hands, at EL1.
 #[derive(Debug)]
 pub struct Core(());
@@ -341,6 +347,23 @@ impl Core {
         // what runs goes on running; the lower half then holds the
         // program's pages alone, as `tables::user` decides.
         unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) }
+        self.tables_changed();
+    }
+
+    /// Load `TTBR0_EL1` with a program's top table that the kernel
+    /// proper built from its objects (`Hardware::load_root`), then forget
+    /// every translation of this core's.
+    ///
+    /// # Safety
+    /// `table` is the physical address of a top table that the kernel's
+    /// objects hold, whose entries map only memory the kernel gave the
+    /// program, as user pages (the core's rules for tables), or a table
+    /// of zeros.
+    pub unsafe fn load_program_root(&mut self, table: u64) {
+        // SAFETY: the kernel runs in the upper half (`TTBR1_EL1`), so
+        // what runs goes on running; what the lower half holds is the
+        // caller's to answer for.
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) table, options(nostack)) }
         self.tables_changed();
     }
 

@@ -45,6 +45,9 @@ SECTIONS {
   /* This core's state: words kept between entries. */
   __columen_core_state = .;
   . += 0x1000;
+  /* What the kernel keeps between entries (run.rs, KEPT_BYTES). */
+  __columen_kernel_state = .;
+  . += 0x20000;
   __columen_frames = .;
   . += 0x40000;
   __columen_frames_end = .;

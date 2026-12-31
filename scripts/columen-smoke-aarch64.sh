@@ -28,6 +28,13 @@ RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET" \
     --manifest-path "$ROOT/columen/image/Cargo.toml" \
     -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test
 ELF="$TARGET/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64"
+# The first program, which the loader carries (`--initrd`) and the
+# kernel proper builds the first cell from.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-root-aarch64 --target aarch64-unknown-none-softfloat --features test
+cp "$TARGET/aarch64-unknown-none-softfloat/release/columen-root-aarch64" "$WORK/root.elf"
 OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-objcopy 2>/dev/null | head -1)
 [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
 "$OBJCOPY" -O binary "$ELF" "$WORK/columen.img"
@@ -92,6 +99,28 @@ if [ -n "$(fold EL1)" ] && [ "$(fold EL1)" != "$(fold EL1-again)" ]; then
     echo "  ok two boots, two seeds ($(fold EL1), $(fold EL1-again))"
 else
     echo "  FAIL two boots gave one seed: '$(fold EL1)' and '$(fold EL1-again)'"
+    failed=1
+fi
+
+# The first program, from the loader's file: built into the first cell
+# and run by the kernel proper's own calls (first.rs, call.rs), its
+# lines said through the test image's call, until it stops itself.
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/columen.img" \
+    --initrd "$WORK/root.elf" >"$WORK/first.log" 2>&1 || status=$?
+missing=""
+for line in "the loader left the first program's file at" "the kernel proper booted on arm64" "first cell built:" \
+    "the first program to EL0 at" "EL0: the first program runs on arm64" "EL0: it was told of its trap page, thread and more" \
+    "EL0: a yield came back with nothing wrong" "no thread runs on the core: the first program has stopped" \
+    "first program done" "guest stopped: TestExit(0)"; do
+    grep -q "$line" "$WORK/first.log" || missing="$missing [$line]"
+done
+if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/first.log"; then
+    echo "  ok the first program ran in the first cell, by the kernel's calls"
+    if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/first.log"; fi
+else
+    cat "$WORK/first.log"
+    echo "  FAIL the first program (status $status, missing$missing)"
     failed=1
 fi
 # A stack run over on purpose stops loudly, on the fault stack, and

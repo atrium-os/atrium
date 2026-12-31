@@ -80,6 +80,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-image-root-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+]
+
+[[package]]
 name = "columen-image-root-x86_64"
 version = "0.0.1"
 dependencies = [

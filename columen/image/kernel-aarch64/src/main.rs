@@ -160,9 +160,11 @@ const fn word(which: u32) -> u32 {
 
 macro_rules! say {
     ($($t:tt)*) => {{
-        let _ = writeln!(serial(), $($t)*);
+        let _ = writeln!($crate::serial(), $($t)*);
     }};
 }
+
+mod run;
 
 /// The devices this image uses, by the board's constants (no device is
 /// taken from a device tree; the board's own description comes later):
@@ -574,9 +576,10 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     let image = tables::image(delta);
     keep_core_word(DELTA, delta);
     keep_retry_record(&trap::Retry::default());
+    keep_core_word(MODE, 0);
     // What the root task will be given: never the image (its stack,
     // frames and boot pages among it) or the tree, checked again here.
-    let handed = match rules::handed(&ram, &image, (tree, tree_bytes)) {
+    let handed = match rules::handed(&ram, &image, (tree, tree_bytes), read.file) {
         Ok(handed) => handed,
         Err(wrong) => stop(
             &mut core,
@@ -689,7 +692,7 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
 
     // The kernel proper, over the general half of the boot.
     let mapped = core.id(Id::Cntvct);
-    kernel_boot(
+    let (words, end) = kernel_boot(
         &mut core,
         conduit,
         &read,
@@ -714,8 +717,19 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         let _ = deeper(0);
     }
 
-    // To EL0, by the same cleaning every thread's registers get.
+    // The loader's file, when it left one, is the first cell's: built
+    // and run by the kernel proper's own calls.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
+    if let Some((base, bytes)) = read.file {
+        say!("columen: the loader left the first program's file at {base:#x}, {bytes} bytes");
+        let least = columen_kernel::rest::least_ahead(rate, || {
+            let from = core.id(Id::Cntvct);
+            core.write(Sys::CntvCtl, 0);
+            core.id(Id::Cntvct).wrapping_sub(from)
+        });
+        run::begin(&mut core, conduit, words, end, empty, features, least);
+    }
+    // To EL0, by the same cleaning every thread's registers get.
     let program = Registers {
         instruction: tables::USER_CODE,
         stack: tables::USER_STACK,
@@ -863,7 +877,7 @@ fn kernel_boot(
     handed: &fdt::Ranges,
     rate: u64,
     times: [u64; 2],
-) {
+) -> (Direct, u64) {
     use columen_core::{Owned, Phys};
     use columen_kernel::aarch64::boot::{self, Given};
     let owned = |base: u64, bytes: u64| Phys::new(base).map(|base| Owned { base, bytes });
@@ -892,6 +906,7 @@ fn kernel_boot(
     // plus it as normal memory, writable but for the image's pages,
     // which the kernel is never handed (`rules::handed`).
     let words = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let kept = words.clone();
     let given = Given {
         tree,
         free: handed,
@@ -907,8 +922,8 @@ fn kernel_boot(
         end,
         generator,
     };
-    let booted = boot::boot(&mut machine, &mut serial(), &given);
-    match &booted {
+    // Made where entries find it, not on this stack.
+    match run::keep(|| boot::boot(&mut machine, &mut serial(), &given)) {
         Ok(b) => say!(
             "columen: the kernel proper booted on arm64: {} KiB taken for its objects, {} blocks of {} MiB to the root task, {} KiB in none, {} processor",
             b.taken >> 10,
@@ -919,6 +934,7 @@ fn kernel_boot(
         ),
         Err(why) => stop(core, conduit, format_args!("the kernel's boot: {why:?}")),
     }
+    (kept, end)
 }
 
 /// Every 2 MiB of every range of the direct map read through it, and
@@ -1144,6 +1160,10 @@ fn program_reaches(core: &Core, address: u64, access: columen_abi::Access) -> bo
 /// record of the fault it last ran again, then the image's delta.
 const RETRY: u64 = 0;
 const DELTA: u64 = 4;
+/// Which program entries are for: the image's own (0), or the kernel
+/// proper's first cell ([`MODE_KERNEL`], `run`).
+const MODE: u64 = 5;
+const MODE_KERNEL: u64 = 1;
 
 /// Word `n` of this core's state page.
 fn core_word(n: u64) -> u64 {
@@ -1223,6 +1243,17 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
         );
     }
     let conduit = conduit_of(word);
+    if core_word(MODE) == MODE_KERNEL {
+        run::entered(&mut core, frame, syndrome, address);
+        return;
+    }
+    if syndrome == columen_arch_aarch64::INTERRUPTED {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("an interrupt from EL0, which the image's own program never has"),
+        );
+    }
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let mut saved = frame.saved();
     let reg = |general: &[u64; 31], n: usize| general.get(n).copied().unwrap_or(0);

@@ -70,6 +70,11 @@ pub struct Tree {
     /// ([`wipe`]), so that nothing after the boot finds the key's
     /// bytes there. `(0, 0)` where there is none.
     pub seed_at: (u64, u64),
+    /// The first program's file, where the loader left it: `/chosen`'s
+    /// `linux,initrd-start` and `linux,initrd-end`, as its base and its
+    /// length; none unless both are there and it is not empty. It is
+    /// kept out of free memory.
+    pub file: Option<(u64, u64)>,
 }
 
 /// The aligned words to write to clear `bytes` bytes at `offset` from
@@ -232,6 +237,7 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
     let mut smc = None;
     let mut seed = ([0u8; SEED], 0);
     let mut seed_at = (0, 0);
+    let (mut file_start, mut file_end) = (None, None);
     let mut at = structure;
     loop {
         let token = word(blob, at)?;
@@ -299,6 +305,10 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
                         u64::try_from(from).map_err(|_| Wrong::Shape)?,
                         u64::try_from(length).map_err(|_| Wrong::Shape)?,
                     );
+                } else if depth == 2 && node == Node::Chosen && name == b"linux,initrd-start" {
+                    file_start = Some(one_or_two(value)?);
+                } else if depth == 2 && node == Node::Chosen && name == b"linux,initrd-end" {
+                    file_end = Some(one_or_two(value)?);
                 } else if depth == 2 && node == Node::Reserved && name == b"#address-cells" {
                     reserved_address = cells(value)?;
                 } else if depth == 2 && node == Node::Reserved && name == b"#size-cells" {
@@ -330,7 +340,13 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
     for (base, bytes) in reserved.iter() {
         base.checked_add(bytes).ok_or(Wrong::Shape)?;
     }
+    let file = match (file_start, file_end) {
+        (Some(start), Some(end)) if end > start => Some((start, end.wrapping_sub(start))),
+        (Some(_), Some(_)) => return Err(Wrong::Shape),
+        _ => None,
+    };
     Ok(Tree {
+        file,
         size: u64::try_from(size).map_err(|_| Wrong::Shape)?,
         memory,
         reserved,
@@ -338,6 +354,15 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
         seed,
         seed_at,
     })
+}
+
+/// A number of one cell or two, as `/chosen`'s may be.
+fn one_or_two(value: &[u8]) -> Result<u64, Wrong> {
+    match value.len() {
+        4 => number(value, 1),
+        8 => number(value, 2),
+        _ => Err(Wrong::Shape),
+    }
 }
 
 #[cfg(test)]
@@ -360,7 +385,7 @@ mod tests {
             n += 4;
         };
         // Strings: "#address-cells\0#size-cells\0reg\0device_type\0"
-        let strings = b"#address-cells\0#size-cells\0reg\0device_type\0method\0rng-seed\0";
+        let strings = b"#address-cells\0#size-cells\0reg\0device_type\0method\0rng-seed\0linux,initrd-start\0linux,initrd-end\0";
         put(&mut s, BEGIN_NODE);
         put(&mut s, 0); // "" padded
         put(&mut s, PROP);
@@ -418,6 +443,10 @@ mod tests {
         }
         put(&mut s, u32::from_be_bytes([1, 2, 3, 4]));
         put(&mut s, u32::from_be_bytes([5, 0, 0, 0]));
+        // The first program's file: a start of two cells, an end of one.
+        for w in [PROP, 8, 59, 0, 0x7000_0000, PROP, 4, 78, 0x7000_1234] {
+            put(&mut s, w);
+        }
         put(&mut s, END_NODE);
         // /reserved-memory, two cells of each, one child.
         put(&mut s, BEGIN_NODE);
@@ -493,6 +522,7 @@ mod tests {
         assert_eq!(t.reserved.iter().nth(1), Some((0x4900_0000, 0x2000)));
         assert_eq!(t.reserved.iter().count(), 2);
         assert_eq!(t.smc, Some(true));
+        assert_eq!(t.file, Some((0x7000_0000, 0x1234)));
         assert_eq!(t.seed.1, 5);
         assert_eq!(t.seed.0[..5], [1, 2, 3, 4, 5]);
         let (at, length) = t.seed_at;

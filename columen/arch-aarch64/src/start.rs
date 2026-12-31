@@ -404,8 +404,17 @@ global_asm!(
     ".balign 128",
     "sub sp, sp, #{frame}",
     "stp x0, x1, [sp, #0]",
+    "mov x1, xzr",
     "b columen_from_el0",
-    ".irp kind, 9,10,11,12,13,14,15",
+    // 9: an interrupt from EL0 in AArch64: saved whole as a trap is,
+    // and handed to the same `columen_aarch64_trap` with a syndrome no
+    // exception has (`ESR_EL1`'s top bits are RES0): `INTERRUPTED`.
+    ".balign 128",
+    "sub sp, sp, #{frame}",
+    "stp x0, x1, [sp, #0]",
+    "mov x1, #1",
+    "b columen_from_el0",
+    ".irp kind, 10,11,12,13,14,15",
     "columen_vector el1, \\kind",
     ".endr",
     ".balign 2048",
@@ -476,8 +485,14 @@ global_asm!(
     "mov x\\n, xzr",
     ".endr",
     "mov x0, sp",
+    "cbnz x1, 1f",
     "mrs x1, esr_el1",
     "mrs x2, far_el1",
+    "b 2f",
+    "1:",
+    "movn x1, #0",
+    "mov x2, xzr",
+    "2:",
     "bl columen_aarch64_trap",
     // Back to EL0 with what the frame at `sp` holds, which only
     // `Frame::set` writes, from a `Clean`.

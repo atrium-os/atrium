@@ -23,6 +23,7 @@ unsafe extern "C" {
     safe static __columen_stack_top: u8;
     safe static __columen_fault_stack_top: u8;
     safe static __columen_core_state: u8;
+    safe static __columen_kernel_state: u8;
     safe static __columen_frames: u8;
     safe static __columen_frames_end: u8;
     safe static __columen_image_end: u8;
@@ -37,6 +38,11 @@ pub fn stack() -> (u64, u64) {
 /// entries (one core so far; one page each with the second).
 pub fn core_state() -> u64 {
     at(&__columen_core_state)
+}
+
+/// What the kernel keeps between entries (`run::Kept`).
+pub fn kernel_state() -> u64 {
+    at(&__columen_kernel_state)
 }
 
 /// The top of the fault stack.
