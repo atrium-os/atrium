@@ -335,6 +335,11 @@ impl Groups {
         self.told_of(n)?.word(1)
     }
 
+    /// Where it says how many lines group `n` has.
+    pub(crate) fn lines_of(&self, n: u16) -> Option<Phys> {
+        self.told_of(n)?.word(3)
+    }
+
     /// Where the header of group `n` is.
     pub(crate) fn header_of(&self, n: u16) -> Option<Phys> {
         within(u64::from(n), u64::from(self.count))?

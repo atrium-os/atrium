@@ -1,6 +1,6 @@
 # Columen: wired interrupts (lines)
 
-Design, 2026-12-31, for the kernel's first machine that has devices with lines of their own (arm64). Not built. It fills in what the
+Design, 2026-12-31, for the kernel's first machine that has devices with lines of their own (arm64). Step 1 (§7) is built ([columen-core.md](columen-core.md) §4zc); no machine's boot uses it yet. It fills in what the
 [kernel spec](atrium-microkernel.md) §3.2 and §7.1 say of lines in two sentences each. Messages (MSI, MSI-X) are as built; what arm64 changes for them is §6.
 
 ## 1. What differs from a message

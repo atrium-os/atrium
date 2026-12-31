@@ -1504,6 +1504,15 @@ impl World {
             place_of: HashMap::new(),
             traps: HashMap::new(),
         };
+        if full {
+            // The lines each group has: wires of its own.
+            for (group, count) in LINES.into_iter().enumerate() {
+                let group = group as u16;
+                w.kernel.give_lines(group, count).unwrap();
+                assert!(w.kernel.give_lines(group, count).is_err());
+                w.model = w.model.with_lines(group, count).unwrap();
+            }
+        }
         w.model.pass_over(PASSES.get());
         w.kernel.pass_over(PASSES.get());
         if cores {
@@ -5710,6 +5719,7 @@ impl Hw {
     }
 
     fn irq_forget(&mut self, irq: &columen_core::Irq) {
+        assert!(!irq.of_line(), "the IOMMU remembers nothing of a line");
         if !irq.of_refusals() && !self.plant_interrupts_kept {
             self.pending
                 .push(DeviceCommand::Interrupts(irq.group, irq.index, irq.count));
@@ -6134,6 +6144,10 @@ struct CoreSeen {
     fired: u64,
     fire_refused: u64,
     fired_stale: u64,
+    /// Lines that went up while they were on.
+    lines_raised: u64,
+    /// Lines whose interrupt a core took while they were on.
+    lines_taken: u64,
     arrivals: Arrivals,
     arrived_idle: u64,
     /// The same of what the IOMMU refused.
@@ -9256,7 +9270,8 @@ impl World {
                 j.caps().handler_for(group, columen_core::REFUSED).is_some(),
                 "whether group {group}'s refusals are said: {ctx}"
             );
-            for index in 0..columen_core::IRQ_ENTRIES {
+            let lines = columen_core::FIRST_LINE..=u8::MAX / 2;
+            for index in (0..columen_core::IRQ_ENTRIES).chain(lines) {
                 let wanted = j
                     .caps()
                     .handler_for(group, index)
@@ -9576,8 +9591,9 @@ impl World {
     fn fire(&mut self, group: u16, index: u8) -> bool {
         let cored = self.cored.as_deref_mut().unwrap();
         let target = cored.hw.irq_table.get(&(group, index)).copied();
+        let line = index >= columen_core::FIRST_LINE;
         // The model's IOMMU remembers only so many entries.
-        if !cored.joined.irq_room(group, index) {
+        if !line && !cored.joined.irq_room(group, index) {
             return false;
         }
         match cored.joined.step(JoinStep::Fire { group, index }) {
@@ -9594,7 +9610,11 @@ impl World {
         }
         let (core, vector) =
             target.unwrap_or_else(|| panic!("the table refuses {index} of group {group}"));
-        cored.hw.irq_read.insert((group, index), (core, vector));
+        if line {
+            cored.seen.lines_raised += 1;
+        } else {
+            cored.hw.irq_read.insert((group, index), (core, vector));
+        }
         cored.hw.flying[usize::from(core)] |= 1 << vector;
         cored.seen.fired += 1;
         cored.say(format!(
@@ -9630,6 +9650,15 @@ impl World {
         true
     }
 
+    /// The line, on, whose interrupts arrive at the core's vector.
+    fn model_line_at(&self, core: usize, vector: u8) -> Option<(u16, u8)> {
+        let table = &self.cored.as_deref()?.hw.irq_table;
+        let to = (core as u8, vector);
+        let on = table.iter().filter(|(_, at)| **at == to);
+        on.map(|(name, _)| *name)
+            .find(|(_, index)| *index >= columen_core::FIRST_LINE)
+    }
+
     /// An interrupt on its way to the core's vector arrives. Whether
     /// one did.
     fn arrive(&mut self, core: usize, vector: u8) -> bool {
@@ -9647,11 +9676,26 @@ impl World {
             cored.seen.arrived_idle += 1;
         }
         cored.hw.flying[core] &= !(1 << vector);
+        let line = self.model_line_at(core, vector);
+        let cored = self.cored.as_deref_mut().unwrap();
         let arrived = self
             .kernel
             .arrive(core as u32, vector, &mut cored.hw)
             .unwrap();
         cored.seen.arrivals.count(arrived);
+        if let Some(name) = line {
+            // Off from its first arrival on, or the core would take it
+            // for ever: it is still up.
+            assert!(
+                !cored.hw.irq_table.contains_key(&name),
+                "line {name:?} is on after {arrived:?}"
+            );
+            assert!(
+                matches!(arrived, columen_core::Arrived::Delivered(..)),
+                "a line that was on came as {arrived:?}"
+            );
+            cored.seen.lines_taken += 1;
+        }
         cored.say(format!("core {core} takes vector {vector}: {arrived:?}"));
         self.after_step(&format!("core {core} took vector {vector}"));
         true
@@ -19917,7 +19961,18 @@ fn irq_op(w: &World, rng: &mut Rng) -> Op {
             core: u8::from(rng.chance(5)),
             dst: empty_slot(w, rng),
         },
-        0..=4 => Op::IssueHandler {
+        0 => Op::IssueHandler {
+            control: slot_of(w, rng, Kind::IrqControl),
+            untyped: untyped_slot(w, rng),
+            device: slot_of(w, rng, Kind::Device),
+            span: (
+                columen_core::FIRST_LINE + rng.below(4) as u8,
+                1 + u8::from(rng.chance(5)),
+            ),
+            core: rng.below(CORES + 1) as u8,
+            dst: empty_slot(w, rng),
+        },
+        1..=4 => Op::IssueHandler {
             control: if rng.chance(90) {
                 slot_of(w, rng, Kind::IrqControl)
             } else {
@@ -19983,7 +20038,7 @@ fn irq_step(w: &mut World, rng: &mut Rng) {
                     .ok()
                     .and_then(|v| v.cap)
                     .and_then(|c| w.model.irq_state(c.obj))
-                    .is_some_and(|(_, _, stormed)| stormed),
+                    .is_some_and(|(_, counted, stormed)| stormed && counted != 0),
                 _ => false,
             };
             let bound = |w: &World| {
@@ -20009,6 +20064,10 @@ fn irq_step(w: &mut World, rng: &mut Rng) {
                 .collect();
             let (group, index) = match rng.pick(&bound) {
                 Some((g, i, n)) if rng.chance(85) => (g, i + rng.below(usize::from(n)) as u8),
+                _ if rng.chance(20) => {
+                    let line = columen_core::FIRST_LINE + rng.below(3) as u8;
+                    (rng.below(GROUPS) as u16, line)
+                }
                 _ => (rng.below(GROUPS) as u16, rng.below(64) as u8),
             };
             w.fire(group, index);
@@ -20065,8 +20124,23 @@ fn interrupts_reach_their_handlers_alike_in_both() {
         if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
             eprintln!("world {seed}");
         }
-        let mut w = irq_world().0;
-        w.cored_mut().serve_first = seed % 2 == 0;
+        let (mut w, first, second) = irq_world();
+        // In every other world a line reaches the notification too.
+        if seed % 2 == 1 {
+            let (line, control) = (slot(second, 0), w.model.irq_control_slot().unwrap());
+            w.apply(&Op::IssueHandler {
+                control,
+                untyped: S::BOOT_UNTYPED_SLOT,
+                device: slot(first, 0),
+                span: (columen_core::FIRST_LINE, 1),
+                core: 2,
+                dst: line,
+            })
+            .unwrap();
+            w.apply(&Op::SetNotification(line, slot(first, 1)))
+                .unwrap();
+        }
+        w.cored_mut().serve_first = seed % 4 < 2;
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -20077,6 +20151,8 @@ fn interrupts_reach_their_handlers_alike_in_both() {
         let c = w.cored();
         let s = &c.seen;
         total.fired += s.fired;
+        total.lines_raised += s.lines_raised;
+        total.lines_taken += s.lines_taken;
         total.fire_refused += s.fire_refused;
         total.fired_stale += s.fired_stale;
         total.arrivals.nobodys += s.arrivals.nobodys;
@@ -20100,6 +20176,7 @@ fn interrupts_reach_their_handlers_alike_in_both() {
         assert!(total.fired > worlds && total.fire_refused > 0 && total.fired_stale > 0);
         assert!(total.arrivals.delivered > worlds && total.arrivals.counted > 0);
         assert!(total.arrivals.stormed > 0 && total.acks_after_storm > 0);
+        assert!(total.lines_raised > worlds / 2 && total.lines_taken > worlds / 4);
         assert!(total.arrivals.nobodys > 0 && total.arrivals.unbound > 0);
         let r = &total.refusals;
         assert!(r.delivered > 0 && r.woke == 0 && r.counted > 0 && r.stormed > 0);
@@ -20252,6 +20329,78 @@ fn an_unbound_handler_keeps_its_entry_and_its_vector_until_all_have_answered() {
         by(&mut w, 2, Op::SetNotification(handler, bell)),
         JoinOutcome::Refused(Error::NotMapped)
     );
+}
+
+/// A line is off from its first arrival until `Ack`, whichever core
+/// acknowledges it; `Ack` does not call that a storm; a handler that
+/// is unbound while it waits for one leaves the line off, and the next
+/// has it on. No other index past the table is one, nor another's.
+#[test]
+fn a_line_arrives_once_for_each_ack_alike_in_both() {
+    use columen_core::FIRST_LINE;
+    let (mut w, first, second) = irq_world();
+    let (bell, line) = (slot(first, 1), slot(second, 0));
+    let control = w.model.irq_control_slot().unwrap();
+    let issue = |index, count, dst| Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device: slot(first, 0),
+        span: (index, count),
+        core: 2,
+        dst,
+    };
+    // Between the table and the lines, past the group's two, and two
+    // at once.
+    for (index, count) in [
+        (FIRST_LINE - 1, 1),
+        (FIRST_LINE + LINES[0], 1),
+        (127, 1),
+        (FIRST_LINE, 2),
+        (255, 1),
+    ] {
+        assert_eq!(
+            by(&mut w, 0, issue(index, count, line)),
+            JoinOutcome::Refused(Error::BadArgument),
+            "{index} {count}"
+        );
+    }
+    let name = FIRST_LINE + 1;
+    assert_eq!(by(&mut w, 0, issue(name, 1, line)), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 0, issue(name, 1, slot(second, 1))),
+        JoinOutcome::Refused(Error::AlreadyBound)
+    );
+    // On only with somebody to tell.
+    assert!(!w.fire(0, name));
+    assert_eq!(
+        by(&mut w, 0, Op::SetNotification(line, bell)),
+        JoinOutcome::Done
+    );
+    let h = object(&w, line);
+    let (core, vector) = w.model.irq_of(h).map(|i| (i.core, i.vector)).unwrap();
+    assert_eq!(core, 2);
+    for acks_on in [0, 1, 2] {
+        assert!(w.fire(0, name));
+        assert!(w.arrive(2, vector));
+        assert_eq!(w.model.irq_state(h), Some((true, 0, true)));
+        // It is up all the while, and the core takes nothing.
+        assert!(!w.fire(0, name) && !w.arrive(2, vector));
+        assert_eq!(by(&mut w, acks_on, Op::Ack(line)), JoinOutcome::Done);
+        assert_eq!(w.model.irq_state(h), Some((false, 0, false)));
+    }
+    assert_eq!(w.cored().seen.lines_taken, 3);
+    // Unbound while it waits for its `Ack`.
+    assert!(w.fire(0, name) && w.arrive(2, vector));
+    assert_eq!(by(&mut w, 0, Op::Delete(line, 10)), JoinOutcome::Waiting);
+    assert!(!w.fire(0, name));
+    w.settle();
+    assert_eq!(by(&mut w, 0, issue(name, 1, line)), JoinOutcome::Done);
+    assert!(!w.fire(0, name));
+    assert_eq!(
+        by(&mut w, 0, Op::SetNotification(line, bell)),
+        JoinOutcome::Done
+    );
+    assert!(w.fire(0, name));
 }
 
 /// What arrives before `Ack` is counted, and at the limit the
@@ -27203,6 +27352,9 @@ type Unjudged = (
 /// and why it can't: nothing else in the state says what they should
 /// be, or it says so only in part. The list of the design (core spec
 /// §4w) is this one.
+/// How many lines each group of the worlds has.
+const LINES: [u8; GROUPS] = [2, 1];
+
 const UNJUDGED: &[Unjudged] = &[
     ("a stamp may be any of the past", &[(2, 2)], &[(0, 63)], "untyped header, cnode header, frame header, table header, space header, thread header, context header, endpoint header, notification header, reply header, handler header, device header, domain header, other header"),
     ("where the memory of boot lies, how large it is and whether it is a device's", &[(0, 0)], &[(0, 57)], "untyped header"),
