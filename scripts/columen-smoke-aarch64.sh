@@ -147,7 +147,10 @@ done
 # host broadcasts every TLBI, so no window can see those (review of
 # 817188c87). And every space as the shared number 0 (all-shared), which
 # must hold, and with the wrong number, which must not.
-for plant in no-forget local-forget nsh wrong-number table-by-page all-shared all-shared,wrong-number; do
+# local-forget,tell-check and nsh,tell-check: the same plants with the
+# boot's check told to say and go on, so the windows run against them;
+# HVF hides both from the windows, so they are said, not judged.
+for plant in no-forget local-forget nsh local-forget,tell-check nsh,tell-check wrong-number table-by-page all-shared all-shared,wrong-number; do
     name=$(echo "$plant" | tr , _)
     RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$name" \
         cargo "+$TOOLCHAIN" build --quiet --release \
@@ -173,6 +176,19 @@ for plant in no-forget local-forget nsh wrong-number table-by-page all-shared al
                     grep "STOP\|guest stopped" "$WORK/$name-$cores.log" | tail -3
                     echo "  FAIL the plant $plant on $cores cores did not stop the boot (status $status)"
                     failed=1
+                fi
+                continue
+                ;;
+            local-forget,tell-check | nsh,tell-check)
+                if ! grep -q "the boot's check would stop the boot: [a-z]" "$WORK/$name-$cores.log" \
+                    || { [ -z "$failures" ] && ! grep -q "core, and with its table taken" "$WORK/$name-$cores.log"; }; then
+                    grep "EL0: \|STOP" "$WORK/$name-$cores.log" | tail -4
+                    echo "  FAIL the plant $plant on $cores cores: the check did not say and go on to the windows (status $status)"
+                    failed=1
+                elif [ -n "$failures" ]; then
+                    echo "  ok the plant $plant on $cores cores is caught by the windows after all: $failures"
+                else
+                    echo "  note the plant $plant on $cores cores: the boot's check says it and goes on; the windows do not see it under HVF, as expected"
                 fi
                 continue
                 ;;
