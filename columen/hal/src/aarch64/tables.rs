@@ -445,17 +445,23 @@ pub fn direct(memory: &Ranges, reserved: &Ranges) -> Result<Ranges, fdt::Wrong> 
 
 /// What memory goes to the root task, as untyped: the direct map's
 /// ranges less the image (its code, the stack, the tables' frames, the
-/// boot's pages: `image.code` to `image.end`) and the device tree's
-/// bytes, each page they touch (review of c91093604, Low).
+/// boot's pages: `image.code` to `image.end`), the device tree's bytes
+/// and the first program's file, if the loader left one, each page
+/// they touch (review of c91093604, Low).
 ///
 /// # Errors
 /// As [`direct`]'s.
-pub fn handed(direct: &Ranges, image: &Image, tree: (u64, u64)) -> Result<Ranges, fdt::Wrong> {
+pub fn handed(
+    direct: &Ranges,
+    image: &Image,
+    tree: (u64, u64),
+    file: Option<(u64, u64)>,
+) -> Result<Ranges, fdt::Wrong> {
     let image = (
         image.physical(image.code),
         image.end.wrapping_sub(image.code),
     );
-    less(direct, [image, tree].into_iter())
+    less(direct, [image, tree].into_iter().chain(file))
 }
 
 /// `memory`'s whole pages less every page a range of `cuts` touches.
@@ -929,7 +935,8 @@ mod tests {
         memory.push(0x4000_0000, 0x4000_0000).unwrap();
         let i = image();
         let tree = (0x7fe0_0010, 0x10_0000);
-        let free = handed(&memory, &i, tree).unwrap();
+        let file = (0x7f00_0800, 0x2000);
+        let free = handed(&memory, &i, tree, Some(file)).unwrap();
         let (from, to) = (i.physical(i.code), i.physical(i.end));
         for (base, bytes) in free.iter() {
             let end = base + bytes;
@@ -938,9 +945,13 @@ mod tests {
                 end <= 0x7fe0_0000 || base >= 0x7ff0_1000,
                 "{base:#x} holds the tree"
             );
+            assert!(
+                end <= 0x7f00_0000 || base >= 0x7f00_3000,
+                "{base:#x} holds the file"
+            );
         }
         let total: u64 = free.iter().map(|(_, n)| n).sum();
-        assert_eq!(total, 0x4000_0000 - (to - from) - 0x10_1000);
+        assert_eq!(total, 0x4000_0000 - (to - from) - 0x10_1000 - 0x3000);
     }
 
     #[test]

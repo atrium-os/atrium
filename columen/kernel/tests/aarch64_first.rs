@@ -122,6 +122,7 @@ fn tree(seed: usize) -> Tree {
         smc: Some(true),
         seed: (bytes, seed),
         seed_at: (0x40, seed as u64),
+        file: None,
     }
 }
 

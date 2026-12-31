@@ -157,7 +157,7 @@ pub fn boot<P: Platform>(
         groups: 0,
         handed: &NO_DEVICES,
         fenced: given.fenced,
-        task: None,
+        task: given.tree.file,
         seeds: seeds(&given.tree.seed),
         source: None,
         generator: given.generator.then_some("generator (rndr)"),

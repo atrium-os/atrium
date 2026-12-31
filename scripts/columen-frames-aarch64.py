@@ -49,6 +49,9 @@ BOOT_ONLY = {
     # columen-frames.py lets it have 64.
     r"^columen_kernel::rest::rest::<": 65536,
     r"^<columen_hal::memory::Free>::(from_regions|between)": 8192,
+    # The first cell's builder (the kernel thread's), run once from
+    # `run::begin` on the boot stack, as x86-64 runs it on the loader's.
+    r"^columen_kernel::first::build_from::<": 16384,
 }
 # Code that sets the stack pointer itself: the entry, and the vectors,
 # which make room for a frame of registers before they call in.
@@ -56,7 +59,7 @@ ENTRY_CODE = {"columen_image_start", "columen_vectors", "columen_replace_kernel_
 # Code that, at its end, sets the stack pointer to the stack's top
 # again and leaves for EL0 (`Core::to_el0`, inlined): read for its
 # frame, with that one setting allowed.
-TO_EL0 = {"columen_aarch64_main", "columen_aarch64_trap"}
+TO_EL0 = {"columen_aarch64_main", "columen_aarch64_trap", "columen_kernel_aarch64::run::begin"}
 # The places the kernel is entered at, and which stack each runs on.
 ENTRIES = {
     "columen_aarch64_main": "boot",
@@ -69,6 +72,29 @@ INDIRECT_LEVELS = 3
 # no deeper than once more: `core`'s own panic path for a bad string
 # slice, whose two halves call each other once on the way to the panic.
 ONCE_MORE = {"core::str::slice_error_fail"}
+# Functions that call each other in a circle, and how many times the
+# circle can be gone round before it ends, as columen-frames.py has
+# them for x86-64: the last capability to a thread goes, the thread is
+# cut loose and its own two capabilities emptied the same way, and a
+# third round answers Corrupt (`LEAF_ROUNDS` in columen-core, checked by
+# columen-rounds.py).
+CYCLES = [
+    ([r"^<columen_core::kernel::Kernel<.*>>::clear_leaf$",
+      r"^<columen_core::kernel::Kernel<.*>>::detach$",
+      r"^<columen_core::kernel::Kernel<.*>>::detach_thread$",
+      r"^<columen_core::kernel::Kernel<.*>>::detach_handler$"], 2),
+    ([r"^<columen_core::kernel::Kernel<.*>>::revoke_step$",
+      r"^<columen_core::kernel::Kernel<.*>>::destroy_step$",
+      r"^<columen_core::kernel::Kernel<.*>>::slot_step$"], 2),
+]
+
+
+def cycle_of(name):
+    """The circle a function is part of, and how often it is gone round."""
+    for patterns, times in CYCLES:
+        if any(re.search(p, name) for p in patterns):
+            return patterns, times
+    return None
 # What a core's stack for calls and traps is to be (kernel design §5b):
 # the trap and interrupt paths must fit in it, with a quarter to spare.
 CALL_STACK = 16384
@@ -76,9 +102,32 @@ CALL_STACK = 16384
 FAULT_STACK = 8192
 
 
+
+def objdump():
+    """The objdump to read an arm64 ELF with: `OBJDUMP` if set, Xcode's
+    llvm-objdump on a Mac, else llvm-objdump on the PATH (Linux), else
+    the one in the Rust toolchain's sysroot (`llvm-tools`)."""
+    import shutil
+    if os.environ.get("OBJDUMP"):
+        return [os.environ["OBJDUMP"]]
+    if shutil.which("xcrun"):
+        return ["xcrun", "llvm-objdump"]
+    for name in ("llvm-objdump", "rust-objdump"):
+        if shutil.which(name):
+            return [name]
+    import glob
+    try:
+        root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
+        found = glob.glob(os.path.join(root, "lib", "rustlib", "*", "bin", "llvm-objdump"))
+        if found:
+            return [found[0]]
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return ["llvm-objdump"]
+
 def disassemble(kernel):
     out = subprocess.run(
-        ["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn", "-C", kernel],
+        objdump() + ["-d", "--no-show-raw-insn", "-C", kernel],
         capture_output=True, text=True, check=True,
     ).stdout
     functions, order, at_of = {}, [], {}
@@ -100,7 +149,7 @@ def disassemble(kernel):
 def constants(kernel):
     """Every 8-byte word of the image's read-only data."""
     out = subprocess.run(
-        ["xcrun", "llvm-objdump", "-s", "-j", ".rodata", kernel],
+        objdump() + ["-s", "-j", ".rodata", kernel],
         capture_output=True, text=True, check=True,
     ).stdout
     data = bytearray()
@@ -228,10 +277,28 @@ def main():
 
     def deepest(name, levels, path):
         key = (name, levels)
-        if key in memo:
+        circle = cycle_of(name)
+        # A function of a circle is counted along each path afresh: what
+        # it reaches depends on how many rounds are left.
+        if key in memo and circle is None:
             return memo[key]
         if name in path and name in ONCE_MORE and path.count(name) == 1:
             return (sizes.get(name, 0), None)
+        if name in path and circle is not None:
+            patterns, times = circle
+            loop = path[path.index(name):]
+            inside = all(any(re.search(p, n) for p in patterns) for n in loop)
+            if inside and path.count(name) >= times:
+                # The round after the last is refused before it calls on.
+                return (sizes.get(name, 0), None)
+            if inside:
+                path = path + [name]
+                best, via = 0, None
+                for callee in edges.get(name, ()):
+                    depth = deepest(callee, levels, path)[0]
+                    if depth > best:
+                        best, via = depth, callee
+                return (sizes.get(name, 0) + best, via)
         if name in path:
             raise RecursionError(" -> ".join(path[path.index(name):] + [name]))
         path = path + [name]
@@ -247,6 +314,8 @@ def main():
                 depth = deepest(callee, levels - 1, [])[0]
                 if depth > best:
                     best, via = depth, callee + " (through a pointer)"
+        if circle is not None:
+            return (sizes.get(name, 0) + best, via)
         memo[key] = (sizes.get(name, 0) + best, via)
         return memo[key]
 
