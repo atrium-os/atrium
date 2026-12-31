@@ -180,3 +180,9 @@ When the kernel's fault path runs on arm64 (`first.rs` and `call.rs`, the kernel
 - **The stack check** now counts the leaf circle (`clear_leaf`, `detach`, `detach_thread`, `detach_handler`) twice round, as `columen-frames.py` does, and takes `run::begin` as code that leaves for EL0. The trap path is 8144 of 12288, the boot path 79968 of 98304 (over the kernel thread's dfdc7ee5a).
 
 The smoke's new run boots with `--initrd` and requires every one of those lines.
+
+Review of babf29972 (no High):
+- **Medium-Low, arm64's part of C-SD-2.** Where `/chosen` says the file is, is now checked in `boot` before anything is found (`boot::file_wrong`, a host test for each case, and a boot that stops on three of them). The file must not be empty or wrap. It must lie in one range of `/memory`, in no reservation, and outside the image and the tree's own bytes (`Given::kept`). Otherwise the kernel would read a root task from wherever the tree points, devices' registers among it.
+- **`registers_ok`** says why the state is not checked there: `resume`, and `clean` on the first way out, cut it each time a thread leaves for EL0. A change that drops that cut must check the state there instead.
+- **The page of zeros** loaded for a core that runs no program is the boot's eighth page. Before the first program starts, the image asserts that this page is aligned, inside the image (so never handed out) and all zeros. Nothing after the boot writes it.
+- **Not built yet:** an idle core that waits for interrupts (`WFI` with the controller's interrupts open), a second core, and ASIDs.

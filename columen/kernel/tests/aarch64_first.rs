@@ -292,6 +292,7 @@ fn booted(file: &[u8]) -> (Memory, Booted<Memory>) {
             bytes: 0x1_0000,
         }],
         times: [3, 4],
+        kept: &[],
     };
     let mut log = String::new();
     let mut b = boot(&mut m, &mut log, &given).unwrap_or_else(|e| panic!("{e:?}\n{log}"));

@@ -165,6 +165,11 @@ impl Hardware for On<'_> {
         }
     }
     fn retime(&mut self, _: u64) {}
+    // The stack and the instruction are a program's addresses. The
+    // state is not looked at here: `registers::resume` (and `clean`, on
+    // the first way out) cuts it to what a program may set every time a
+    // thread leaves for EL0, which is what makes any word safe. A change
+    // that drops that cut must check the state here instead.
     fn registers_ok(words: &[u64]) -> bool {
         words.len() == WORDS
             && words

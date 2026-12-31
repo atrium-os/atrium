@@ -698,8 +698,14 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         &read,
         ram,
         &handed,
-        rate,
-        [started, mapped],
+        (rate, [started, mapped]),
+        &[
+            (
+                image.physical(image.code),
+                image.end.wrapping_sub(image.code),
+            ),
+            (tree, tree_bytes),
+        ],
     );
     #[cfg(feature = "fault")]
     {
@@ -722,6 +728,20 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     if let Some((base, bytes)) = read.file {
         say!("columen: the loader left the first program's file at {base:#x}, {bytes} bytes");
+        // The top table of a core that runs no program: the boot's page
+        // of zeros, in the image, so never handed out, and never written
+        // (review of babf29972, Low). Asserted, not assumed.
+        let (code, image_end) = (image.physical(image.code), image.physical(image.end));
+        let zeros = (0..rules::PAGE / 8).all(|n| {
+            columen_hal::ram::Words::load(&words, empty.wrapping_add(n.wrapping_mul(8))) == 0
+        });
+        if !empty.is_multiple_of(rules::PAGE) || empty < code || empty >= image_end || !zeros {
+            stop(
+                &mut core,
+                conduit,
+                format_args!("the page of zeros at {empty:#x} is not one"),
+            );
+        }
         let least = columen_kernel::rest::least_ahead(rate, || {
             let from = core.id(Id::Cntvct);
             core.write(Sys::CntvCtl, 0);
@@ -875,8 +895,8 @@ fn kernel_boot(
     tree: &fdt::Tree,
     ram: fdt::Ranges,
     handed: &fdt::Ranges,
-    rate: u64,
-    times: [u64; 2],
+    (rate, times): (u64, [u64; 2]),
+    image_kept: &[(u64, u64)],
 ) -> (Direct, u64) {
     use columen_core::{Owned, Phys};
     use columen_kernel::aarch64::boot::{self, Given};
@@ -915,6 +935,7 @@ fn kernel_boot(
         generator,
         fenced: &fenced,
         times,
+        kept: image_kept,
     };
     let mut machine = Machine {
         core: &mut *core,
