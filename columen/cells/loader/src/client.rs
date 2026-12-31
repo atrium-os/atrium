@@ -60,6 +60,15 @@ pub struct AtWork {
     pub answered: bool,
 }
 
+/// The file a cell is to be made of: no other one starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Named {
+    /// How many bytes it has.
+    pub length: usize,
+    /// Its hash.
+    pub hash: [u8; columen_sha256::LENGTH],
+}
+
 /// An asker's way to the loader. A cell is named with a number of the
 /// asker's choice.
 #[derive(Clone, Copy, Debug)]
@@ -116,28 +125,34 @@ impl Asker {
         self.ask(k, &Message { label, words, caps }, deadline)
     }
 
-    /// A new cell with a file of `length` bytes: the numbers of its
+    /// A new cell of this file, which is still to come: the numbers of its
     /// accounts, its own and that of its file's copy.
     ///
     /// # Errors
-    /// The loader's. After all but [`No::Refused`] it is to be ended.
+    /// The loader's. After all but [`No::Refused`] it is to be ended;
+    /// [`No::NotAllowed`] if the file is not on the loader's list.
     pub fn begin<G: Gate>(
         self,
         k: &Kernel<'_, G>,
         cell: u64,
-        length: usize,
+        file: &Named,
         new: &New,
         deadline: u64,
     ) -> Result<(u64, u64), No> {
-        let length = u64::try_from(length).map_err(|_| No::Refused)?;
-        let words = [
+        let length = u64::try_from(file.length).map_err(|_| No::Refused)?;
+        let mut words = [0; 10];
+        let (first, last) = words.split_at_mut(6);
+        first.copy_from_slice(&[
             cell,
             length,
             new.limit,
             u64::from(new.slot_bits),
             u64::from(new.stack_bits),
             u64::from(new.account),
-        ];
+        ]);
+        for (word, bytes) in last.iter_mut().zip(file.hash.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*bytes);
+        }
         self.plain(k, calls::BEGIN, &words, deadline)
             .map(|[own, copy, ..]| (own, copy))
     }

@@ -1,6 +1,6 @@
 # Columen: programs from the store
 
-Status: design, 2026-12-31. Nothing of it is built yet. It builds on [columen-loader.md](columen-loader.md),
+Status: design, 2026-12-31, reviewed the same day; being built. It builds on [columen-loader.md](columen-loader.md),
 [columen-supervisor.md](columen-supervisor.md) and [columen-store.md](columen-store.md).
 
 ## 1. What it is for
@@ -23,6 +23,8 @@ file must have**, for every file, wherever it comes from:
 
 - `Begin` with a hash that is not on the list is `NotAllowed` at once, before memory is taken or a byte is read.
 - With the last part the loader compares the hash of its own copy with the one `Begin` named, and with nothing else.
+- **Until then it only copies and hashes** (C-PG-1). It reads nothing of the file, not even its first header, before the whole hash is right: so
+  its ELF reader never meets bytes of the store's or of `fetch`'s making. The length is the plan's too, and a part beyond it is refused.
 
 An entry of the plan has the hash and the length beside its file; a build script writes them, so they can't
 differ from the file that was built.
@@ -47,7 +49,8 @@ answers when it wants something. So the supervisor waits for nobody, and nobody 
 | the log | what it could not read, in words |
 
 It holds no way to the loader. **What a broken one can do:** hand over wrong bytes, which the loader refuses, or none.
-Then the cells whose programs are on the store don't start. It can't have anything else run, and a cell that runs doesn't
+Then the cells whose programs are on the store don't start, and after six such tries they are down
+until somebody starts them by hand: whether a file is there or is damaged is only its word. It can't have anything else run, and a cell that runs doesn't
 notice.
 
 A shared time is enough for it: the store runs on it while it reads, so whoever is started from the store does not
@@ -59,6 +62,11 @@ In the directory `programs` of the volume, each under **its hash as its name**: 
 version is a new file beside the old one and never replaces it, so an image that is booted again after an update still finds what it
 names. Nobody in the plan has the right to write there. Who puts files there, and takes away those that no image names, is
 the installer's matter, later; today it is the tool that makes the volume.
+
+**What is in such a file.** An ELF file, stripped: the loader reads its header and its segments and nothing else, so symbols and
+debugging information would only be bytes to carry. Those are a second file of the same build, `debug/HASH` with the hash of the *stripped* program, so that
+the two can't be mixed up. No cell of the plan reads it, and a volume needn't have it. It is for a tool that turns the address in an event into a line of source, which is to be
+an ordinary cell without rights beside: a reader of DWARF is large, and what it reads may be anybody's. Of that only the name is settled in this step.
 
 ## 5. What is said
 
@@ -75,7 +83,8 @@ The answer to all three is `WANTED`: from which byte on, the file's length, and 
 is held with the Reply object it came by, as one that has stopped is: one cell has one thread, so its entry's place is enough.
 
 - **The supervisor knows what it asked for last**: for which instance and from which byte. An answer for an instance that has been ended
-  meanwhile is dropped, and so is one to nothing. `fetch` says no number that would have to be believed.
+  meanwhile is dropped, whatever it says, and never goes to the instance after it, though that may want the same byte: the answer is what is wanted
+  now. So is one to nothing. `fetch` says no number that would have to be believed, and which `fetch` says it is in the badge: one that was ended is nobody.
 - A part that is empty, longer than what is left, or not whole though more is to come is what a cell has not to say.
 - The supervisor copies the part out of its message and passes it on to the loader at once, in the same turn. Nothing
   is kept in it: the bytes gather in the loader's copy, which nobody else can write (loader §2).
@@ -101,11 +110,19 @@ As supervisor §4, with these differences:
 | the store is down for good | as if there were no such file: `fetch` has lost its way there. Who starts the store by hand is told that `fetch` lost its way, and starts it too |
 | `fetch` says nothing for 30 s after it was told what is wanted | it is ended for its silence, and the next one goes on with that part |
 
+**Nobody waits unseen.** An entry that waits for its file, or for a `fetch` to ask, says so in its state (`State`, columen-supervisor.md §16), and since when. After 30 s of it there
+is an event, once for each start. It counts as no failure.
+
+The order of the plan does not matter: the supervisor starts all entries side by side, one step each in turn, and waits for the `READY` of none
+before it goes on with another.
+
 ## 7. What has to stay in the boot image
 
 Whatever is needed to read the first file: `fetch`, and everything its calls can lead to, directly or through others. In the
 trial's plan that is the store, its disk's driver, the device manager and the log. The plan's check follows the calls, as it does for circles, and
-refuses to build a plan in which one of these comes from the store: it would wait for itself. It refuses a plan too that has an entry from
+refuses to build a plan in which one of these comes from the store: it would wait for itself. What the supervisor itself calls
+while it passes parts on, the loader, the memory manager and the scheduler, is below it and started by the root task from the image. The memory that `fetch` and
+the store share is made by the supervisor at its own start. The check refuses a plan too that has an entry from
 the store and nobody who `fetches`, or two who do.
 
 For the same reason a machine whose store is broken still has all of these, and whatever else is to be there to mend it has

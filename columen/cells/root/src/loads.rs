@@ -6,7 +6,7 @@
 
 use crate::loader::Loader;
 use crate::scheduler::Scheduler;
-use crate::tour::{Noted, PROBE_FILE};
+use crate::tour::{Noted, PROBE_FILE, PROBE_FILE_NAMED};
 use crate::{Event, Root};
 use columen_abi::{Rights, SlotAddr, FOREVER};
 use columen_loader::client::New;
@@ -221,7 +221,7 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
         let endpoint = root.endpoint.slot();
         root.own.root.mint(&k, endpoint, at, ask, cell)?;
         let started = asker
-            .begin(&k, cell, PROBE_FILE.len(), &NEW, until())
+            .begin(&k, cell, &PROBE_FILE_NAMED, &NEW, until())
             .and_then(|_| asker.file(&k, cell, PROBE_FILE, until))
             .and_then(|()| {
                 let nobody = (bench.nobody.slot(), Rights::WRITE);
