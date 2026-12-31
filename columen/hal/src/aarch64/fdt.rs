@@ -51,6 +51,63 @@ impl Ranges {
     }
 }
 
+/// The most processors read.
+pub const CPUS: usize = 8;
+
+/// One processor of `/cpus`: its `reg`, the affinity fields of its
+/// `MPIDR_EL1` (bits 0 to 23 and 32 to 39), and whether it is started
+/// by PSCI (`enable-method` `psci`), as every one but the boot
+/// processor must be to be started at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Cpu {
+    /// Its `reg`.
+    pub mpidr: u64,
+    /// Whether its `enable-method` is `psci`.
+    pub psci: bool,
+}
+
+/// The processors of `/cpus` that are there: every `cpu` node whose
+/// `status`, if it has one, is `okay`. In the tree's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cpus {
+    cpus: [Cpu; CPUS],
+    count: usize,
+}
+
+impl Cpus {
+    /// None.
+    #[must_use]
+    pub const fn none() -> Cpus {
+        Cpus {
+            cpus: [Cpu {
+                mpidr: 0,
+                psci: false,
+            }; CPUS],
+            count: 0,
+        }
+    }
+
+    /// One more.
+    ///
+    /// # Errors
+    /// [`Wrong::TooMany`] past [`CPUS`]; [`Wrong::Shape`] for a `reg`
+    /// that another has, or with bits no affinity has.
+    pub fn push(&mut self, cpu: Cpu) -> Result<(), Wrong> {
+        if cpu.mpidr & !0xff_00ff_ffff != 0 || self.iter().any(|c| c.mpidr == cpu.mpidr) {
+            return Err(Wrong::Shape);
+        }
+        let slot = self.cpus.get_mut(self.count).ok_or(Wrong::TooMany)?;
+        *slot = cpu;
+        self.count = self.count.checked_add(1).ok_or(Wrong::TooMany)?;
+        Ok(())
+    }
+
+    /// The processors.
+    pub fn iter(&self) -> impl Iterator<Item = Cpu> + Clone + '_ {
+        self.cpus.iter().take(self.count).copied()
+    }
+}
+
 /// What the boot reads of the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tree {
@@ -75,6 +132,8 @@ pub struct Tree {
     /// length; none unless both are there and it is not empty. It is
     /// kept out of free memory.
     pub file: Option<(u64, u64)>,
+    /// `/cpus`' processors.
+    pub cpus: Cpus,
 }
 
 /// The aligned words to write to clear `bytes` bytes at `offset` from
@@ -230,6 +289,7 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
         Chosen,
         Psci,
         Reserved,
+        Cpus,
     }
     let mut node = Node::Other;
     // `/reserved-memory`'s own cells, for its children's `reg`.
@@ -238,6 +298,19 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
     let mut seed = ([0u8; SEED], 0);
     let mut seed_at = (0, 0);
     let (mut file_start, mut file_end) = (None, None);
+    let mut cpus = Cpus::none();
+    // `/cpus`' `#address-cells`, for its children's `reg`.
+    let mut cpu_cells = 1;
+    // The `cpu` node open under `/cpus`: its `reg`, whether it says
+    // `psci`, whether it is there.
+    #[derive(Clone, Copy)]
+    struct Open {
+        cpu: bool,
+        reg: Option<u64>,
+        psci: bool,
+        okay: bool,
+    }
+    let mut open = None;
     let mut at = structure;
     loop {
         let token = word(blob, at)?;
@@ -255,6 +328,7 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
                     node = match name {
                         b"chosen" => Node::Chosen,
                         b"psci" => Node::Psci,
+                        b"cpus" => Node::Cpus,
                         b"reserved-memory" => {
                             (reserved_address, reserved_size) = (address_cells, size_cells);
                             Node::Reserved
@@ -263,11 +337,28 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
                         _ => Node::Other,
                     };
                 }
+                if depth == 3 && node == Node::Cpus {
+                    open = Some(Open {
+                        cpu: name == b"cpu" || name.starts_with(b"cpu@"),
+                        reg: None,
+                        psci: false,
+                        okay: true,
+                    });
+                }
                 if depth > 64 {
                     return Err(Wrong::Shape);
                 }
             }
             END_NODE => {
+                if depth == 3 {
+                    if let Some(o) = open.take().filter(|o| o.cpu && o.okay) {
+                        let mpidr = o.reg.ok_or(Wrong::Shape)?;
+                        cpus.push(Cpu {
+                            mpidr,
+                            psci: o.psci,
+                        })?;
+                    }
+                }
                 depth = depth.checked_sub(1).ok_or(Wrong::Shape)?;
                 if depth < 2 {
                     node = Node::Other;
@@ -315,6 +406,24 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
                     reserved_size = cells(value)?;
                 } else if depth == 2 && node == Node::Memory && name == b"reg" {
                     regs(value, address_cells, size_cells, &mut memory)?;
+                } else if depth == 2 && node == Node::Cpus && name == b"#address-cells" {
+                    cpu_cells = cells(value)?;
+                } else if depth == 3 && node == Node::Cpus {
+                    let Some(o) = open.as_mut() else {
+                        return Err(Wrong::Shape);
+                    };
+                    match name {
+                        b"reg" => {
+                            let width = cpu_cells.checked_mul(4).ok_or(Wrong::Shape)?;
+                            if value.len() != width {
+                                return Err(Wrong::Shape);
+                            }
+                            o.reg = Some(number(value, cpu_cells)?);
+                        }
+                        b"enable-method" => o.psci = value == b"psci\0",
+                        b"status" => o.okay = value == b"okay\0" || value == b"ok\0",
+                        _ => {}
+                    }
                 } else if depth == 3 && node == Node::Reserved && name == b"reg" {
                     regs(value, reserved_address, reserved_size, &mut reserved)?;
                 }
@@ -346,6 +455,7 @@ pub fn read(blob: &[u8]) -> Result<Tree, Wrong> {
         _ => None,
     };
     Ok(Tree {
+        cpus,
         file,
         size: u64::try_from(size).map_err(|_| Wrong::Shape)?,
         memory,
@@ -377,15 +487,15 @@ mod tests {
     /// A tree made by hand into `out`: the root with its cells, a
     /// `memory@40000000` node with `regs`, a `cpus` node, one
     /// reservation. Its length.
-    fn tree(out: &mut [u8; 1024], regs: &[(u64, u64)], address_cells: u32) -> usize {
-        let mut s = [0u8; 768];
+    fn tree(out: &mut [u8; 2048], regs: &[(u64, u64)], address_cells: u32) -> usize {
+        let mut s = [0u8; 1536];
         let mut n = 0;
-        let mut put = |s: &mut [u8; 768], w: u32| {
+        let mut put = |s: &mut [u8; 1536], w: u32| {
             s[n..n + 4].copy_from_slice(&w.to_be_bytes());
             n += 4;
         };
         // Strings: "#address-cells\0#size-cells\0reg\0device_type\0"
-        let strings = b"#address-cells\0#size-cells\0reg\0device_type\0method\0rng-seed\0linux,initrd-start\0linux,initrd-end\0";
+        let strings = b"#address-cells\0#size-cells\0reg\0device_type\0method\0rng-seed\0linux,initrd-start\0linux,initrd-end\0enable-method\0status\0";
         put(&mut s, BEGIN_NODE);
         put(&mut s, 0); // "" padded
         put(&mut s, PROP);
@@ -423,6 +533,43 @@ mod tests {
         put(&mut s, BEGIN_NODE);
         put(&mut s, u32::from_be_bytes(*b"cpus"));
         put(&mut s, 0);
+        // One cell of address, none of size; three processors, the
+        // third not there.
+        for w in [PROP, 4, 0, 1, PROP, 4, 15, 0] {
+            put(&mut s, w);
+        }
+        for (name, reg, status) in [
+            (*b"0\0\0\0", 0, None),
+            (*b"101\0", 0x101, None),
+            (*b"2\0\0\0", 2, Some(*b"off\0")),
+        ] {
+            for w in [
+                BEGIN_NODE,
+                u32::from_be_bytes(*b"cpu@"),
+                u32::from_be_bytes(name),
+            ] {
+                put(&mut s, w);
+            }
+            for w in [
+                PROP,
+                4,
+                27,
+                reg,
+                PROP,
+                5,
+                95,
+                u32::from_be_bytes(*b"psci"),
+                0,
+            ] {
+                put(&mut s, w);
+            }
+            if let Some(status) = status {
+                for w in [PROP, 4, 109, u32::from_be_bytes(status)] {
+                    put(&mut s, w);
+                }
+            }
+            put(&mut s, END_NODE);
+        }
         put(&mut s, END_NODE);
         // /psci, method "smc".
         for w in [BEGIN_NODE, u32::from_be_bytes(*b"psci"), 0, PROP, 4, 43] {
@@ -501,7 +648,7 @@ mod tests {
 
     #[test]
     fn memory_and_reservations_are_read() {
-        let mut blob = [0u8; 1024];
+        let mut blob = [0u8; 2048];
         let n = tree(
             &mut blob,
             &[(0x4000_0000, 0x4000_0000), (0x1_0000_0000, 0x2000_0000)],
@@ -523,6 +670,22 @@ mod tests {
         assert_eq!(t.reserved.iter().count(), 2);
         assert_eq!(t.smc, Some(true));
         assert_eq!(t.file, Some((0x7000_0000, 0x1234)));
+        let cpus: [Cpu; 2] = [t.cpus.iter().next().unwrap(), t.cpus.iter().nth(1).unwrap()];
+        assert_eq!(
+            cpus,
+            [
+                Cpu {
+                    mpidr: 0,
+                    psci: true
+                },
+                Cpu {
+                    mpidr: 0x101,
+                    psci: true
+                }
+            ],
+            "the third is not there"
+        );
+        assert_eq!(t.cpus.iter().count(), 2);
         assert_eq!(t.seed.1, 5);
         assert_eq!(t.seed.0[..5], [1, 2, 3, 4, 5]);
         let (at, length) = t.seed_at;
@@ -533,7 +696,7 @@ mod tests {
 
     #[test]
     fn memory_over_the_same_bytes_twice_is_refused() {
-        let mut blob = [0u8; 1024];
+        let mut blob = [0u8; 2048];
         let n = tree(
             &mut blob,
             &[(0x4000_0000, 0x4000_0000), (0x7000_0000, 0x1000)],
@@ -559,7 +722,7 @@ mod tests {
 
     #[test]
     fn one_address_cell_is_read_too() {
-        let mut blob = [0u8; 1024];
+        let mut blob = [0u8; 2048];
         let n = tree(&mut blob, &[(0x4000_0000, 0x1000_0000)], 1);
         let t = read(&blob[..n]).unwrap();
         assert_eq!(t.memory.iter().next(), Some((0x4000_0000, 0x1000_0000)));
@@ -567,7 +730,7 @@ mod tests {
 
     #[test]
     fn a_broken_tree_is_refused_whole() {
-        let mut blob = [0u8; 1024];
+        let mut blob = [0u8; 2048];
         let n = tree(&mut blob, &[(0x4000_0000, 0x4000_0000)], 2);
         assert_eq!(read(&blob[..n - 8]), Err(Wrong::Shape));
         let mut bad = blob;

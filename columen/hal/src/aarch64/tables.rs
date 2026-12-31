@@ -294,8 +294,10 @@ pub struct Image {
     /// What the kernel writes: its stacks and the tables' frames.
     pub writable: u64,
     /// The pages of it no table maps, one below each stack (A64-12): a
-    /// stack that runs over faults there, and is stopped as such.
-    pub guards: [u64; 2],
+    /// stack that runs over faults there, and is stopped as such. Two
+    /// for each core, its call stack's and its fault stack's; a page
+    /// may be named more than once.
+    pub guards: [u64; GUARDS],
     /// The image's end.
     pub end: u64,
     /// Link address less physical address.
@@ -308,6 +310,21 @@ impl Image {
     pub const fn physical(&self, at: u64) -> u64 {
         at.wrapping_sub(self.delta)
     }
+}
+
+/// How many guard pages an image names: two for each core.
+pub const GUARDS: usize = 2 * crate::aarch64::fdt::CPUS;
+
+/// `guards` as [`Image::guards`] holds them, the last named again in
+/// the places left; none (an empty list) is the page `writable`.
+#[must_use]
+pub fn guards(guards: &[u64], writable: u64) -> [u64; GUARDS] {
+    let last = guards.last().copied().unwrap_or(writable);
+    let mut all = [last; GUARDS];
+    for (to, from) in all.iter_mut().zip(guards) {
+        *to = *from;
+    }
+    all
 }
 
 /// Where the first program goes in its space.
@@ -704,7 +721,7 @@ mod tests {
             user: code + 0x6000,
             trap: code + 0x7000,
             writable: code + 0x8000,
-            guards: [code + 0x8000, code + 0xa000],
+            guards: guards(&[code + 0x8000, code + 0xa000], code + 0x8000),
             end: code + 0x2f000,
             delta: code - 0x4008_0000,
         }
@@ -888,7 +905,7 @@ mod tests {
         // A guard page outside what is written.
         let mut frames = Frames::new(&mut m, BASE, end);
         let unguarded = Image {
-            guards: [image().writable - PAGE, image().writable],
+            guards: guards(&[image().writable - PAGE, image().writable], 0),
             ..image()
         };
         assert!(kernel(&mut frames, &unguarded, RAM.into_iter(), &[]).is_err());

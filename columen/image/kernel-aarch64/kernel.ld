@@ -48,6 +48,12 @@ SECTIONS {
   /* What the kernel keeps between entries (run.rs, KEPT_BYTES). */
   __columen_kernel_state = .;
   . += 0x20000;
+  /* The other cores', one after another (tables.rs, AREA): a guard
+   * page, a 16 KiB call stack, a guard page, an 8 KiB fault stack and
+   * the core's state page, as the boot core's are. */
+  __columen_cores = .;
+  . += 0x9000 * 7;
+  __columen_cores_end = .;
   __columen_frames = .;
   . += 0x40000;
   __columen_frames_end = .;

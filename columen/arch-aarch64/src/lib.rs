@@ -54,9 +54,8 @@ pub enum Sys {
     CntvCtl,
     /// `CNTV_TVAL_EL0`: the virtual timer's count down.
     CntvTval,
-    /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
-    /// cannot read.
-    Tpidr,
+    /// `CNTV_CVAL_EL0`: the count the virtual timer fires at.
+    CntvCval,
     /// `TPIDRRO_EL0`: EL0 reads it and cannot write it. Not one of a
     /// thread's words, so written 0 at boot: its reset value is
     /// unknown (review of 23e455d41).
@@ -93,7 +92,39 @@ pub enum Id {
     /// `TTBR0_EL1`: the program's tables, as `Core::load_root` loaded
     /// them.
     Ttbr0,
+    /// `TTBR1_EL1`: the kernel's tables.
+    Ttbr1,
+    /// `TPIDR_EL1`: where this core's state page is, at its link
+    /// address ([`STATE_SELF`]). Written only by the entry
+    /// (`start`), as the vectors and [`Core::to_el0`] find the core's
+    /// stacks by it.
+    Own,
 }
+
+/// Where this core's state page is ([`Id::Own`]), without a [`Core`]:
+/// for what reads the core's own words.
+#[must_use]
+pub fn own() -> u64 {
+    let value: u64;
+    // SAFETY: reading a system register at EL1 changes nothing.
+    unsafe { asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack)) };
+    value
+}
+
+/// A core's stacks and state page lie together, in this order: a guard
+/// page, the call stack, a guard page, the fault stack of
+/// [`FAULT_STACK`] bytes, then the state page, at `TPIDR_EL1`. Its call
+/// stack's top is this far below the state page.
+pub const CALL_BELOW: u64 = 0x3000;
+/// The fault stack's bytes, below the state page.
+pub const FAULT_STACK: u64 = 0x2000;
+/// Where in a core's state page the entry of a core started by PSCI
+/// finds the page's own link address ([`Id::Own`] from then on), and
+/// the kernel's top table for `TTBR1_EL1`: read with the MMU off, so
+/// written to memory first (`Core::clean`).
+pub const STATE_SELF: u64 = 0xff0;
+/// The kernel's top table, as above.
+pub const STATE_ROOT: u64 = 0xff8;
 
 impl Core {
     /// The core this code runs on.
@@ -140,9 +171,9 @@ impl Core {
             Sys::CntvTval => unsafe {
                 asm!("msr cntv_tval_el0, {}", "isb", in(reg) value, options(nostack))
             },
-            // SAFETY: a word for the kernel's own use; nothing else reads it.
-            Sys::Tpidr => unsafe {
-                asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
+            // SAFETY: the virtual timer's count; as above.
+            Sys::CntvCval => unsafe {
+                asm!("msr cntv_cval_el0, {}", "isb", in(reg) value, options(nostack))
             },
             // SAFETY: a word EL0 may read; nothing of the kernel's.
             Sys::Tpidrro => unsafe {
@@ -181,8 +212,8 @@ impl Core {
                 asm!("mrs {}, cntv_tval_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
-            Sys::Tpidr => unsafe {
-                asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
+            Sys::CntvCval => unsafe {
+                asm!("mrs {}, cntv_cval_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
             Sys::Tpidrro => unsafe {
@@ -247,6 +278,14 @@ impl Core {
             // SAFETY: as above.
             Id::Ttbr0 => unsafe {
                 asm!("mrs {}, ttbr0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Ttbr1 => unsafe {
+                asm!("mrs {}, ttbr1_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Own => unsafe {
+                asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
             },
         }
         value
@@ -418,8 +457,9 @@ impl Core {
         unsafe {
             asm!(
                 // x0: the words; x1 to x3 are free, never coming back.
-                "adrp x1, __columen_stack_top",
-                "add x1, x1, :lo12:__columen_stack_top",
+                // The core's call stack, by its state page.
+                "mrs x1, tpidr_el1",
+                "sub x1, x1, #{below}",
                 "sub sp, x1, #{frame}",
                 "mov x2, #{words}",
                 "2:",
@@ -429,6 +469,7 @@ impl Core {
                 "cbnz x2, 2b",
                 "b columen_back_to_el0",
                 in("x0") from,
+                below = const CALL_BELOW,
                 frame = const core::mem::size_of::<Frame>(),
                 words = const WORDS,
                 options(noreturn),
@@ -534,6 +575,64 @@ impl Core {
         // SAFETY: ends the interrupt this core took; nothing in memory
         // changes.
         unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(number), options(nostack)) }
+    }
+
+    /// Send the software interrupt `ICC_SGI1R_EL1` names
+    /// (`columen_hal::aarch64::gic::sgi`), after every write this core
+    /// made is seen by the others (`DSB ISHST`): what the interrupt
+    /// asks the other core to look at is there when it looks.
+    pub fn sgi(&mut self, value: u64) {
+        // SAFETY: a barrier, then an interrupt to another core, which
+        // the kernel there takes as any other; nothing in memory changes.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "msr icc_sgi1r_el1, {}",
+                "isb",
+                in(reg) value,
+                options(nostack, preserves_flags)
+            )
+        }
+    }
+
+    /// Forget every translation of EL1&0 on every core of the inner
+    /// shareable domain (`TLBI VMALLE1IS`), and wait until they all have:
+    /// with no ASIDs, a change to any program's tables is forgotten
+    /// everywhere at once.
+    pub fn forget_everywhere(&mut self) {
+        // SAFETY: barriers and an invalidation of translations change no
+        // memory; what is mapped after it is what the tables say.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        }
+    }
+
+    /// Write every cached line of `bytes` bytes at `at` (a link address
+    /// of the kernel's) back to memory (`DC CVAC`, to the point of
+    /// coherency), and wait until it is there: for what a core reads
+    /// with its MMU off.
+    pub fn clean(&mut self, at: u64, bytes: u64) {
+        let ctr: u64;
+        // SAFETY: reading the cache type changes nothing.
+        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+        let line = 4u64 << ((ctr >> 16) & 0xf);
+        let end = at.saturating_add(bytes);
+        let mut line_at = at & !line.wrapping_sub(1);
+        while line_at < end {
+            // SAFETY: a clean writes back what the cache holds of the
+            // line and changes no value; the address is mapped (the
+            // caller's), so it does not fault.
+            unsafe { asm!("dc cvac, {}", in(reg) line_at, options(nostack, preserves_flags)) };
+            line_at = line_at.saturating_add(line);
+        }
+        // SAFETY: a barrier.
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
     }
 
     /// Wait for an interrupt or an event.

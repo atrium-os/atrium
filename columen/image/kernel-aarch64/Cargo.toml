@@ -23,6 +23,11 @@ overflow = ["test"]
 # A test image that reads an unmapped address of the kernel's once it
 # has booted: the fault's whole line, and how deep it went.
 fault = ["test"]
+# A test image whose third core reads its counter a hundredth of a
+# second ahead of what it says (as x86-64's `smoke-left`): its exchange
+# with the boot core finds it out of step, and the boot stops, naming
+# it (C-T-14).
+skew = ["test"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

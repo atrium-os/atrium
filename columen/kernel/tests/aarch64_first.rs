@@ -123,6 +123,7 @@ fn tree(seed: usize) -> Tree {
         seed: (bytes, seed),
         seed_at: (0x40, seed as u64),
         file: None,
+        cpus: columen_hal::aarch64::fdt::Cpus::none(),
     }
 }
 
