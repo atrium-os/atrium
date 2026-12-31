@@ -256,6 +256,18 @@ impl Hardware for On<'_> {
             Some(Ok(table)) => table.raw(),
             Some(Err(_)) => self.held.empty,
         };
+        // A plant's core keeps its translations on every load after its
+        // first of a program's tables, as it will with ASIDs.
+        #[cfg(feature = "no-forget")]
+        if crate::core_word(crate::PLANT) != 0 {
+            // SAFETY: as below.
+            unsafe { self.core.load_program_root_keeping(table) };
+            return;
+        }
+        #[cfg(feature = "no-forget")]
+        if table != self.held.empty {
+            keep_core_word(crate::PLANT, 1);
+        }
         // SAFETY: the table is a top table the kernel's objects hold,
         // made by the core's rules for tables (user pages of memory it
         // gave), or the boot's page of zeros.
@@ -304,9 +316,57 @@ impl Hardware for On<'_> {
             Ok(Answered::Whole) | Err(_) => status,
             Ok(answered) => status | answered.marks(),
         };
+        // And the words of a message or of an answer that came with it,
+        // with their header: the thread carries them until now (kernel
+        // design §6.1). An error comes alone.
+        let message = match (answer, thread.message(mem)) {
+            (Ok(_), Ok(message)) => message,
+            (Err(_), Ok(_)) => None,
+            (_, Err(_)) => stop(
+                self.core,
+                self.held.conduit,
+                format_args!("a thread to deliver to that is no thread"),
+            ),
+        };
+        use columen_abi::aarch64 as abi;
+        let mut places = [(abi::TRAP, status); 3 + columen_core::MESSAGE_WORDS];
+        let mut count = 2usize;
+        if let Some(place) = places.get_mut(1) {
+            *place = (abi::CAPABILITY, value);
+        }
+        if let Some(message) = message {
+            let words = abi::WORDS.into_iter().zip(message.words);
+            let all = core::iter::once((abi::INFO, message.info)).chain(words);
+            for (place, word) in places.iter_mut().skip(2).zip(all) {
+                *place = word;
+                count = count.saturating_add(1);
+            }
+        }
+        let places = places.into_iter().take(count);
+        // The registers are the core's if the thread entered here and
+        // they have not left since; otherwise they are where the thread
+        // keeps them, and are read from there when the core leaves for
+        // it.
         if let Some(r) = self.held.registers.as_mut() {
-            r.set(Place::Trap, status);
-            r.set(Place::Capability, value);
+            let mut general = r.words();
+            for (register, word) in places {
+                if let Some(place) = general.get_mut(usize::from(register.raw())) {
+                    *place = word;
+                }
+            }
+            *r = Registers::from_words(&general);
+            return;
+        }
+        let Some(at) = area(mem, thread) else {
+            stop(
+                self.core,
+                self.held.conduit,
+                format_args!("a thread to deliver to with no registers"),
+            );
+        };
+        for (register, word) in places {
+            let to = at.wrapping_add(u64::from(register.raw()).wrapping_mul(8));
+            self.held.words.store(to, word);
         }
     }
     // Noted; written by `leaves`.

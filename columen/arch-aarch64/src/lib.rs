@@ -410,6 +410,20 @@ impl Core {
         self.tables_changed();
     }
 
+    /// A plant's [`Core::load_program_root`] that forgets nothing, as a
+    /// load will with ASIDs: only what is forgotten for the core then
+    /// clears its translations.
+    ///
+    /// # Safety
+    /// As for [`Core::load_program_root`], and translations of the
+    /// program's from before are still the tables' or the plant's to
+    /// answer for.
+    #[cfg(feature = "plant-no-forget")]
+    pub unsafe fn load_program_root_keeping(&mut self, table: u64) {
+        // SAFETY: as for `load_program_root`.
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) table, options(nostack)) }
+    }
+
     /// Load `TTBR1_EL1` with the kernel's top table ([`KernelRoot`]:
     /// only `tables::kernel` makes one) in place of the entry's: by the
     /// entry's `columen_replace_kernel_root`, which runs at its physical

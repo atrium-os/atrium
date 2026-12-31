@@ -1250,6 +1250,10 @@ const ASKS: u64 = 9;
 const ANSWERS: u64 = 10;
 const THEIRS: u64 = 11;
 const STEP: u64 = 12;
+/// A `no-forget` plant's: set once this core has loaded a program's
+/// tables.
+#[cfg(feature = "no-forget")]
+const PLANT: u64 = 13;
 
 /// Word `n` of this core's state page.
 fn core_word(n: u64) -> u64 {
