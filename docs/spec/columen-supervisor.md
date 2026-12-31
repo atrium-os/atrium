@@ -249,4 +249,5 @@ That is no call that hangs: in those boots the supervisor used all of its 2 ms i
 Every boot of the test image prints what the supervisor ran, how often its budget was used up and the longest of its steps (`root supervisor ran`; the last is in the answer to `STATE`), so that the next such boot says which it was.
 What one thing holds the supervisor up for longer than a second is added to the time in which the cells just started have to say `Ready`: they may have said it, and nobody listened.
 The time whoever fetches has from one part to the next is moved the same way. Each such step still brings a deadline a second nearer, so a cell that hangs is late in the end whatever others ask for. No other deadline ends a cell.
+One message is heard after each step, so a `Ready` can wait behind others. How many is bounded: whoever calls blocks, so there is at most one for each thread that has a way to the supervisor, and a cell that floods it delays others only within what the plan gives it. To take in all that waits before anybody is judged late is a later step.
 Such a start is told as an event of its own, `Unanswered`, and no longer as one that "could not be started".
