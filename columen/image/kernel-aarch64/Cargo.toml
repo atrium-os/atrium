@@ -27,5 +27,6 @@ undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 
 [dependencies]
+columen-abi = { path = "../../abi" }
 columen-arch-aarch64 = { path = "../../arch-aarch64", features = ["entry"] }
 columen-hal = { path = "../../hal" }

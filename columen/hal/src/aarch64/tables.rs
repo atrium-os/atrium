@@ -23,6 +23,39 @@ pub const TSZ: u64 = 64 - 48;
 /// the other way round, the core's entries would make RAM device memory
 /// and give a cell's device registers a cached mapping.
 pub const MAIR: u64 = 0xff | 0x04 << 8;
+
+/// `MAIR_EL1` as [`MAIR`], the only value the architecture crate writes
+/// there.
+#[must_use]
+pub const fn mair() -> Mair {
+    Mair(MAIR)
+}
+
+/// A value of `MAIR_EL1` made here ([`mair`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mair(u64);
+
+impl Mair {
+    /// The register's value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// A value of `TCR_EL1` made by [`tcr`], the only one the architecture
+/// crate writes there: the table format the kernel's tables are made
+/// in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tcr(u64);
+
+impl Tcr {
+    /// The register's value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
 /// Attribute index of normal memory.
 pub const NORMAL: u64 = 0;
 /// Attribute index of device memory.
@@ -34,11 +67,11 @@ pub const DEVICE: u64 = 1;
 /// `TBI0 = 0` (review rule A64-4), `AS = 0` (8-bit ASIDs, which every
 /// processor has).
 #[must_use]
-pub const fn tcr(pa_range: u64) -> u64 {
+pub const fn tcr(pa_range: u64) -> Tcr {
     let walks = 0b11 << 12 | 0b01 << 10 | 0b01 << 8; // SH0, ORGN0, IRGN0
     let upper = 0b10 << 30 | 1 << 23 | TSZ << 16; // TG1 = 4 KiB, EPD1, T1SZ
     let ips = if pa_range > 0b110 { 0b110 } else { pa_range };
-    TSZ | walks | upper | ips << 32
+    Tcr(TSZ | walks | upper | ips << 32)
 }
 
 /// An entry that points to the next table.
@@ -183,6 +216,9 @@ pub struct Layout {
     pub constants: u64,
     /// The page of the first program.
     pub user: u64,
+    /// The trap page (`columen_abi::aarch64::TRAP_PAGE_CODE`, the rest
+    /// `BRK`).
+    pub trap: u64,
     /// What the kernel writes: its stack and the tables' frames.
     pub writable: u64,
     /// The image's end.
@@ -195,6 +231,8 @@ pub struct Layout {
     pub user_code: u64,
     /// The top of its stack: the page below it is its stack.
     pub user_stack: u64,
+    /// Where EL0 has the trap page.
+    pub user_trap: u64,
 }
 
 /// Why the tables could not be made.
@@ -313,8 +351,21 @@ pub fn make<M: Memory>(memory: &mut M, layout: &Layout) -> Result<Root, Wrong> {
         index(layout.user_code, 3),
         page(layout.user, Kind::UserCode),
     )?;
+    if index(layout.user_trap, 2) != index(layout.user_code, 2)
+        || layout.user_trap == layout.user_code
+    {
+        return Err(Wrong::Entry(layout.user_trap));
+    }
+    t.set(
+        user_l3,
+        index(layout.user_trap, 3),
+        page(layout.trap, Kind::UserCode),
+    )?;
     let stack_page = layout.user_stack.checked_sub(PAGE).ok_or(Wrong::Room)?;
-    if index(stack_page, 2) != index(layout.user_code, 2) || stack_page == layout.user_code {
+    if index(stack_page, 2) != index(layout.user_code, 2)
+        || stack_page == layout.user_code
+        || stack_page == layout.user_trap
+    {
         return Err(Wrong::Entry(stack_page));
     }
     t.set(
@@ -374,12 +425,14 @@ mod tests {
             code: 0x4008_0000,
             constants: 0x4008_4000,
             user: 0x4008_6000,
-            writable: 0x4008_7000,
+            trap: 0x4008_7000,
+            writable: 0x4008_8000,
             end: 0x400a_f000,
             frames: 0x4009_7000,
             frames_end: 0x400a_f000,
             user_code: 0x8000_0000,
             user_stack: 0x8000_2000,
+            user_trap: 0x8000_3000,
         }
     }
 
@@ -415,6 +468,9 @@ mod tests {
         assert_eq!(leaf_of(l.user_code), leaf(Kind::UserCode));
         assert_eq!(walk(&m, &root, l.user_code).unwrap() & ADDRESS, l.user);
         assert_eq!(leaf_of(l.user_stack - PAGE), leaf(Kind::UserData));
+        assert_eq!(leaf_of(l.user_trap), leaf(Kind::UserCode));
+        assert_eq!(walk(&m, &root, l.user_trap).unwrap() & ADDRESS, l.trap);
+        assert_eq!(leaf_of(l.trap), leaf(Kind::KernelConstant));
         assert_eq!(walk(&m, &root, l.end), None);
         assert_eq!(walk(&m, &root, l.user_stack), None);
     }
@@ -504,13 +560,13 @@ mod tests {
     #[test]
     fn tcr_has_tbi0_clear_and_ips_from_parange() {
         // Vaahana's HVF guest: PARange 2 (40 bits).
-        let t = tcr(2);
+        let t = tcr(2).value();
         assert_eq!(t & 0x3f, 16);
         assert_eq!((t >> 16) & 0x3f, 16);
         assert_eq!(t & 1 << 37, 0, "TBI0");
         assert_eq!((t >> 32) & 0b111, 2);
         assert_eq!((t >> 14) & 0b11, 0, "TG0 = 4 KiB");
         assert_ne!(t & 1 << 23, 0, "EPD1");
-        assert_eq!((tcr(0xf) >> 32) & 0b111, 0b110);
+        assert_eq!((tcr(0xf).value() >> 32) & 0b111, 0b110);
     }
 }
