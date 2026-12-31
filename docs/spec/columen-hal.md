@@ -3039,7 +3039,10 @@ count; place), then the tables: memory blocks (base, bits, slot), device memory
 configuration space (empty until H5), processors (APIC number, in the kernel's
 numbering by place), what the kernel took (base, bytes, why), the capabilities
 the root task starts with (what, slot, a value such as the address a frame is
-mapped at), and what the firmware keeps (step (e)). Nothing is a pointer.
+mapped at), what the firmware keeps (step (e)), the PCI functions with the group of each, and, since 2026-12-31,
+how the devices of each group send their interrupts: the number and address of the message for entry 0, how many
+entries the group has, and how many lines (`Group`). A driver writes `first + n` for entry `n` on every machine.
+The count is a power of two and `first` a multiple of it, for plain MSI puts the entry into the low bits. Nothing is a pointer.
 A reader skips tables it does not know and the words it does not know at the
 end of an entry and of the header; the version changes only when an existing
 word changes meaning, and another version is refused. The reader checks every

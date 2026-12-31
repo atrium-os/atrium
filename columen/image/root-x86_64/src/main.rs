@@ -309,7 +309,7 @@ fn stop() -> ! {
 mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
-    use columen_abi::boot::{Config, Device, Function, Identity, Info, Memory, Processor, What};
+    use columen_abi::boot::{Config, Device, Function, Group, Identity, Info, Memory, Processor, What};
     use columen_abi::processors::Processors;
     use columen_abi::rate::{Rate, SECOND};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
@@ -2001,6 +2001,20 @@ mod test {
             let [Some((function, group)), other] = found else {
                 return Ok(false);
             };
+            // How its messages go is said once for its group.
+            let mut said = info
+                .entries::<Group>()
+                .filter(|g| g.number == group);
+            let as_here = Group {
+                number: group,
+                entries: 64,
+                lines: 0,
+                first: 0,
+                address: MESSAGES_AT,
+            };
+            if (said.next(), said.next()) != (Some(as_here), None) {
+                return Err((111, u64::from(group)));
+            }
             let was = self.open(info, function, config_at, registers)?;
             let command = config_at.wrapping_add(4);
 

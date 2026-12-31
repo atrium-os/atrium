@@ -243,6 +243,8 @@ pub trait Hardware {
     /// line that is on, to that vector, or off; off, it holds as this
     /// returns: the line may still be up. On, an edge of before is
     /// not told unless it came since the line was last switched off.
+    /// A line goes off in an arrival, and then it is the one this core
+    /// is taking, or in a call that unbinds, and then it takes none.
     fn irq_set(&mut self, irq: &Irq, on: bool);
     /// Tell the IOMMU to forget what it has read of these entries of
     /// the group's interrupt table. It has when it says so, as for

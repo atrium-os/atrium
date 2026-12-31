@@ -1197,6 +1197,7 @@ pub fn boot(blocks: &[u8]) -> Vec<u64> {
         objects: &[],
         firmware: &[],
         functions: &[],
+        groups: &[],
     };
     let mut words = vec![0u64; contents.words().unwrap() as usize];
     contents

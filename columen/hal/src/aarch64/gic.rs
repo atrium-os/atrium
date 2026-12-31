@@ -51,8 +51,10 @@ pub const SRE: u64 = 0b111;
 pub const CTLR: u64 = super::lines::CTLR_EOI_APART;
 /// The end of an interrupt that is no line held: its priority dropped,
 /// then deactivated.
-pub const WHOLE: [Option<super::lines::End>; 2] =
-    [Some(super::lines::End::Drop), Some(super::lines::End::Deactivate)];
+pub const WHOLE: [Option<super::lines::End>; 2] = [
+    Some(super::lines::End::Drop),
+    Some(super::lines::End::Deactivate),
+];
 /// `ICC_BPR1_EL1`: no preemption groups below the one level.
 pub const BPR1: u64 = 0;
 /// `ICC_IGRPEN1_EL1`: Group 1 on.
