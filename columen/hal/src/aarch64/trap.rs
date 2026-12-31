@@ -88,12 +88,18 @@ pub const fn overflowed(stack: u64, address: u64, bottom: u64) -> bool {
 /// (A64-9): a translation fault, for want of an entry another core has
 /// just written, or an access flag fault, for an entry without `AF`,
 /// which the kernel never makes (so the tables and the processor then
-/// disagree). One for want of a permission is what it says.
+/// disagree). One for want of a permission is what it says: that holds
+/// while the kernel never widens the rights of a live entry in place
+/// (read-only to writable, or adding run), but breaks it first (the
+/// note on arm64 §6, review of be9afe21c). One whose address is not
+/// valid (`ISS.FnV`) is never asked about: what it would be counted by
+/// cannot be trusted.
 #[must_use]
 pub const fn may_be_stale(syndrome: u64) -> bool {
     let class = (syndrome >> 26) & 0x3f;
     let status = syndrome & 0x3f;
     (class == INSTRUCTION_ABORT || class == DATA_ABORT)
+        && syndrome & FNV == 0
         && (status >> 2 == 0b0001 || status >> 2 == 0b0010)
 }
 
@@ -141,10 +147,16 @@ pub enum Again {
 }
 
 impl Retry {
-    /// Any other entry: nothing in a row.
+    /// A trap, or a fault that is not run again: nothing in a row. An
+    /// interrupt between two runs is not one of them, and leaves the
+    /// record as it is ([`Retry::interrupted`]): else the timer could
+    /// begin the count again for ever.
     pub fn other(&mut self) {
         *self = Retry::default();
     }
+
+    /// An interrupt taken from the thread: the record stays.
+    pub const fn interrupted(&mut self) {}
 
     /// A fault [`may_be_stale`] at `at`, `address`, of `thread`, and
     /// whether the tables let it (`Kernel::reaches_now`).
@@ -272,6 +284,10 @@ mod tests {
             assert!(!may_be_stale(data | 0b00_1100 | level), "permission");
         }
         assert!(!may_be_stale(SVC << 26 | 0b00_0100));
+        assert!(
+            !may_be_stale(data | FNV | 0b00_0100),
+            "no address to count by"
+        );
         assert_eq!(access(data | 1 << 6), columen_abi::Access::Write);
         assert_eq!(access(data), columen_abi::Access::Read);
         assert_eq!(access(INSTRUCTION_ABORT << 26), columen_abi::Access::Exec);
@@ -292,6 +308,12 @@ mod tests {
         // Any other entry between two resets the count.
         r.other();
         assert_eq!(r.judge(2, 0x84, 0x9000, true), Again::Run);
+        // An interrupt between them keeps the count.
+        assert_eq!(r.judge(3, 0x88, 0x9000, true), Again::Run);
+        r.interrupted();
+        assert_eq!(r.judge(3, 0x88, 0x9000, true), Again::Run);
+        r.interrupted();
+        assert_eq!(r.judge(3, 0x88, 0x9000, true), Again::Disagree);
         // What the tables refuse is the program's.
         assert_eq!(r.judge(2, 0x84, 0x9000, false), Again::Report);
         assert_eq!(r, Retry::default());

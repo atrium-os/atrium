@@ -154,6 +154,12 @@ Before the check, `aarch64::boot::boot` took 44.5 KiB and `kernel_boot` 28 KiB. 
 
 The image keeps the record in a per-core state page (`__columen_core_state`). It asks the program's own tables, through `TTBR0_EL1` and `tables::entry_at`, by the rule the kernel's objects are held to (`Architecture::allows`, which does not ask for `AF`). The plant is a page made without `AF` (`tables::unaccessed`, `Kind::UserDataUnaccessed`, which the kernel never makes). The program reads it: two faults run again unseen, and the third says "the tables say yes and the processor no, 3 times in a row" and goes to the program as its fault (0x64). The smoke wants both lines at EL1 and EL2.
 
+Review of be9afe21c (Lows):
+
+1. **Permission faults are never run again.** That is right only by a rule of the core's: the rights of a live entry are never widened in place, from read-only to writable or by adding run. The entry is broken first (made invalid, `TLBI`), and the new one is written after. Without that, a core that still holds the old rights faults for want of a permission the tables now give, and the fault goes to the program. The check in the leaf maker, an assertion or a lockstep case, belongs to the kernel's thread.
+2. **What clears the record:** a trap, or a fault that is not run again (`Retry::other`). An interrupt between two runs leaves it as it is (`Retry::interrupted`, with a host case of two interrupts between three faults that still ends in `Disagree`), or else the timer could begin the count again for ever. The image's interrupt path does not touch it.
+3. **An abort with `ISS.FnV`** has no address to count by. It is never asked about (`may_be_stale` is false; host-tested) and goes to the program at once.
+
 When the kernel's fault path runs on arm64 (`first.rs` and `call.rs`, the kernel's thread), the image's own look at its tables is replaced by `Kernel::reaches_now`, and the thread is the kernel's word for it.
 
 ## 7. Steps
