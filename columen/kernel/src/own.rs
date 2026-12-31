@@ -6,7 +6,7 @@
 //! any, so nothing the kernel proper does can write a stack or a
 //! table.
 
-use crate::Platform;
+use crate::x86_64::Platform;
 use columen_hal::memory::{Free, PAGE};
 use columen_hal::ram::Words;
 use columen_hal::x86_64::descriptors::{self, GDT_WORDS, TSS_WORDS};
