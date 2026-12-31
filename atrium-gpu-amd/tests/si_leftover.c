@@ -6214,11 +6214,12 @@ wake_at(void)
  * the times in SI_GAPS ("0,100,200"), in turn, SI_WA (20) wakes of each. A lost job
  * costs a GPU reset and that client, so the next one is a new client: each loss is
  * counted once. A time that lost SI_WA_LOST (5) is not tried again. By the time from
- * the SMU's OK to the clear, 100 us a line, and by RLC_GPM_STAT before the clear:
- * the wakes and the losses. Run it alone: a wake that is not ours is left out.
+ * the SMU's OK to the clear, 100 us a line, and by RLC_GPM_STAT before and after
+ * the clear: the wakes and the losses. Run it alone: a wake that is not ours is left
+ * out.
  */
 #define WG_T	12
-#define WG_ST	24
+#define WG_ST	64
 #define WG_N	8192	/* wakes whose times are kept */
 static void
 wake_gap(void)
@@ -6228,9 +6229,9 @@ wake_gap(void)
 	int n = env_int("SI_WA", 20), most = env_int("SI_WA_LOST", 5);
 	int gap[WG_T], done[WG_T] = { 0 }, lost[WG_T] = { 0 }, nt = 0;
 	int hn[32] = { 0 }, hl[32] = { 0 }, sn[WG_ST] = { 0 }, sl[WG_ST] = { 0 };
-	long st[WG_ST], a, w, us, b, ds, pg, lo[WG_T], hi[WG_T];
+	long st[WG_ST], sa[WG_ST], a, w, us, b, af, ds, pg, lo[WG_T], hi[WG_T];
 	int i, r, e, k, ns = 0, setup = 0, all = 0, tried = 0, other = 0, nl = 0;
-	int nd = 0;
+	int nd = 0, nst = 0;
 	struct timespec t0, tl[3];
 	char *end;
 	struct cl c;
@@ -6269,6 +6270,7 @@ wake_gap(void)
 			}
 			us = dev_sysctl("clear_last_us");
 			b = dev_sysctl("stat_before");
+			af = dev_sysctl("stat_after");
 			ds = dev_sysctl("dis_last_us");
 			pg = dev_sysctl("ping_last_us");
 			w = dev_sysctl("gfxoff_wakes") - w;
@@ -6279,8 +6281,7 @@ wake_gap(void)
 				    "%ld us after the OK, SMU %ld us, ping %ld "
 				    "us, RLC_GPM_STAT %#lx before, %#lx after, "
 				    "wakes %ld\n", e, gap[i], us,
-				    ds, pg, b,
-				    dev_sysctl("stat_after"), w);
+				    ds, pg, b, af, w);
 			if (w != 1)
 				other++;
 			else {
@@ -6295,11 +6296,16 @@ wake_gap(void)
 				k = us < 3100 ? (int)(us / 100) : 31;
 				hn[k]++;
 				hl[k] += e != 0;
-				for (k = 0; k < ns && st[k] != b; k++)
+				for (k = 0; k < ns && (st[k] != b ||
+				    sa[k] != af); k++)
 					;
-				if (k < WG_ST) {
-					if (k == ns)
-						st[ns++] = b;
+				if (k == WG_ST)
+					nst++;
+				else {
+					if (k == ns) {
+						st[ns] = b;
+						sa[ns++] = af;
+					}
 					sn[k]++;
 					sl[k] += e != 0;
 				}
@@ -6308,14 +6314,18 @@ wake_gap(void)
 			c.q = -1;
 			if (e != 0) {
 				lost[i]++;
-				if (gap_client(&c) != 0)
-					setup = 6;
-				/* A fourth GPU reset in a minute kills the device. */
+				/*
+				 * A fourth GPU reset in a minute kills the device. The
+				 * new client comes after the wait: its wake is what the
+				 * next allow follows.
+				 */
 				e = nl++ % 3;
 				if (nl > 2)
 					while (us_since(&tl[nl % 3]) < 65e6)
 						usleep(100000);
 				clock_gettime(CLOCK_MONOTONIC, &tl[e]);
+				if (gap_client(&c) != 0)
+					setup = 6;
 			}
 		}
 	}
@@ -6334,8 +6344,11 @@ wake_gap(void)
 			    k == 31 ? "from " : "within ", k == 31 ? 3100 :
 			    k * 100 + 100, hl[k], hn[k]);
 	for (k = 0; k < ns; k++)
-		printf("RESULT: wakegap: RLC_GPM_STAT %#lx: %d of %d lost\n",
-		    st[k], sl[k], sn[k]);
+		printf("RESULT: wakegap: RLC_GPM_STAT %#lx then %#lx: %d of %d "
+		    "lost\n", st[k], sa[k], sl[k], sn[k]);
+	if (nst > 0)
+		printf("RESULT: wakegap: RLC_GPM_STAT: %d wakes had yet other "
+		    "values\n", nst);
 	qsort(dis, (size_t)nd, sizeof(long), long_cmp);
 	qsort(ping, (size_t)nd, sizeof(long), long_cmp);
 	if (nd > 0)
