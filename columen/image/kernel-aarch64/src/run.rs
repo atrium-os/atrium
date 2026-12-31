@@ -15,7 +15,9 @@ use columen_abi::test_image;
 use columen_arch_aarch64::{
     own, Core, Direct, Frame, Id, Sys, INTERRUPTED, STATE_ROOT, STATE_SELF,
 };
-use columen_core::{GroupSet, Hardware, Header, Irq, Mem, Phys, THREAD_EXTENDED, THREAD_REGISTERS};
+use columen_core::{
+    GroupSet, Hardware, Header, Irq, Mem, NotShort, Phys, Short, THREAD_EXTENDED, THREAD_REGISTERS,
+};
 use columen_hal::aarch64::asid;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::CPUS;
@@ -143,6 +145,9 @@ struct Held {
     taken: Option<u32>,
     /// The fault last run again (C-SF-1).
     retry: trap::Retry,
+    /// How many calls and answers went the short path on this core, for
+    /// a test image to say the first of each.
+    shorts: [u32; 2],
     /// The core's timer: what the kernel last asked is written as the
     /// last thing before the core leaves for a program or waits, so
     /// that the least lead is not spent on the kernel's own way out
@@ -407,6 +412,23 @@ impl Enters for On<'_> {
     fn registers_mut(&mut self) -> Option<&mut Registers> {
         self.held.registers.as_mut()
     }
+    // A test image says the first call and the first answer on each
+    // core's short path, so that a check can show its switch was one.
+    fn went_short(&mut self, went: Result<&Short, NotShort>) {
+        let Ok(short) = went else { return };
+        let answers = short.answers();
+        let Some(n) = self.held.shorts.get_mut(usize::from(answers)) else {
+            return;
+        };
+        if cfg!(feature = "test") && *n == 0 {
+            say!(
+                "columen: the first {} on the short path, core {}",
+                if answers { "answer" } else { "call" },
+                self.held.core
+            );
+        }
+        *n = n.saturating_add(1);
+    }
     fn runs_again(&mut self, asked: Option<(u64, u64, u64, bool)>) -> bool {
         let Some((thread, at, address, reaches)) = asked else {
             self.held.retry.other();
@@ -549,6 +571,7 @@ impl Start {
             registers: None,
             empty: self.empty,
             taken: None,
+            shorts: [0; 2],
             retry: trap::Retry::default(),
             timer: Timer::new(self.least),
             conduit: self.conduit,

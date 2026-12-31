@@ -715,6 +715,9 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         "columen: control registers as decided (SCTLR_EL1 {:#x})",
         control.sctlr
     );
+    // A checking build takes the vector registers from EL1 from here on
+    // (`columen_arch_aarch64::AT_REST`); the way to EL0 gives them back.
+    core.write(Sys::Cpacr, columen_arch_aarch64::AT_REST);
     let asids = asids_as_decided(&mut core, conduit);
     say!(
         "columen: ASIDs of {} bits, TCR_EL1.AS {}, no CnP",
@@ -1413,6 +1416,13 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     // SAFETY: the vector calls this with DAIF masked; the program that
     // made the entry is not running, and no other `Core` is in use.
     let mut core = unsafe { Core::take() };
+    // The plant `kernel-vector`: a vector instruction of the kernel's,
+    // `FMOV D0, XZR`, at a program's call; the checking build must stop.
+    #[cfg(feature = "kernel-vector")]
+    // SAFETY: a plant's: it changes `d0` alone, if it runs at all.
+    unsafe {
+        core::arch::asm!(".inst 0x9e6703e0", options(nomem, nostack, preserves_flags));
+    }
     let word = core_word(WORD);
     if !frame.at_top(tables::call_top()) {
         stop(
@@ -1585,6 +1595,7 @@ extern "C" fn columen_aarch64_secondary(state: u64, entered: u64) -> ! {
             format_args!("core {n}: a control register reads back wrong: {wrong:?}"),
         );
     }
+    core.write(Sys::Cpacr, columen_arch_aarch64::AT_REST);
     let _ = asids_as_decided(&mut core, conduit);
     core.write(Sys::CntvCtl, 0);
     let Some(redistributor) = redistributor(core.id(Id::Mpidr)) else {

@@ -257,99 +257,200 @@ pub extern "C" fn _start(at: u64) -> ! {
     stop()
 }
 
-/// Whose a thread's vector registers are (review A64-14): this thread
-/// puts a pattern in `d0` and `d7`, starts another thread on its own
-/// core and waits; that one must find them nought, puts its own there,
-/// and wakes this one, which must find its pattern again. A kernel that
-/// does not save them (the plant `no-vector-save`) fails both.
+/// Whose a thread's vector registers are (review A64-14), the whole
+/// state, as x86-64's `all-registers-kept` checks its own: this thread
+/// puts its own pattern in all 32 registers at their full 128 bits, and
+/// in `FPCR` and `FPSR` values that are not their resets; it starts
+/// another thread on its own core and waits. That one must find every
+/// one of them nought, puts its own pattern, rings and waits on an
+/// endpoint. This thread must find its own again after that switch,
+/// and again after a call to the other made on the short path, which
+/// the other must answer with its own still in place. The plants
+/// `no-vector-save` (no save) and `half-vector-save` (only `q0` to
+/// `q15`) fail it.
 #[cfg(feature = "test")]
 mod vectors {
     use super::{Info, Kernel, ObjectType, SlotAddr, Trap};
     use columen_abi::arguments::NO_SLOT;
     use columen_abi::boot::What;
-    use columen_abi::{Access, Error, Method, ENDLESS, FOREVER};
+    use columen_abi::{Access, Error, MessageInfo, Method, ENDLESS, FOREVER};
     use core::arch::asm;
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    /// Where the other thread's stack, its page and this thread's
-    /// message buffer are mapped.
+    /// Where the other thread's stack, the page the two share and this
+    /// thread's message buffer are mapped.
     const STACK: u64 = 0x4016_0000;
     const PAGE: u64 = 0x401d_0000;
     const BUFFER: u64 = 0x401e_0000;
-    /// The patterns, this thread's and the other's.
-    const MINE: [u64; 2] = [0x0123_4567_89ab_cdef, 0x7777_0000_7777_0000];
-    const THEIRS: [u64; 2] = [0x5555_aaaa_5555_aaaa, 0x0f0f_0f0f_0f0f_0f0f];
+    /// A whole state as words: `q0` to `q31`, each its low half and
+    /// then its high, then `FPCR` and `FPSR`.
+    const WORDS: usize = 66;
+    type State = [u64; WORDS];
+    /// The page's places, in words: what the other found, this thread's
+    /// after the switch and after the short call, the other's after it
+    /// answered; that it rang, and how many calls it answered.
+    const FOUND: u64 = 0;
+    const AFTER_SWITCH: u64 = 72;
+    const AFTER_CALL: u64 = 144;
+    const KEPT: u64 = 216;
+    const RANG: u64 = 300;
+    const SERVED: u64 = 301;
+    /// The two threads' marks, and the `FPCR` and `FPSR` each sets:
+    /// rounding up and default NaNs, and an invalid operation and
+    /// saturation, for this one; rounding down and flush to zero, and a
+    /// division by zero and an inexact result, for the other.
+    const MINE: (u64, u64, u64) = (0xa1, 1 << 22 | 1 << 25, 1 | 1 << 27);
+    const THEIRS: (u64, u64, u64) = (0xb2, 2 << 22 | 1 << 24, 1 << 1 | 1 << 4);
+
+    /// A state of its own for each word, none of them nought.
+    fn pattern((mark, fpcr, fpsr): (u64, u64, u64)) -> State {
+        let mut s = [0u64; WORDS];
+        for (n, w) in (0u64..).zip(s.iter_mut()) {
+            *w = mark << 56 | n << 40 | (n ^ 0x5a) << 16 | mark;
+        }
+        if let Some([c, f]) = s.last_chunk_mut::<2>() {
+            *c = fpcr;
+            *f = fpsr;
+        }
+        s
+    }
 
     fn word(n: u64) -> &'static AtomicU64 {
         let place: *mut u64 =
             core::ptr::with_exposed_provenance_mut(usize::try_from(PAGE + n * 8).unwrap_or(0));
         // SAFETY: the page mapped below for this program, writable,
-        // for the rest of it; its words are used only as atomics.
+        // for the rest of it; its words are used only as atomics, and
+        // by `keep`'s stores before a `Release`.
         unsafe { AtomicU64::from_ptr(place) }
     }
 
-    /// Put `[d0, d7]`.
-    fn put(words: [u64; 2]) {
-        // SAFETY: `FMOV D0, X0` and `FMOV D7, X1` as words (the target
-        // has no vector registers, so nothing the compiler writes uses
-        // them): they change those two registers and nothing else.
+    /// Put `state` in the vector registers, all of them.
+    fn put(state: &State) {
+        // SAFETY: eight `LD1` of four registers and an `LDP` from
+        // `state`'s 66 words, then `FPCR` and `FPSR` written: the
+        // target has no vector registers, so nothing the compiler
+        // writes uses one, and the two control words change only how
+        // vector arithmetic rounds and what it says, which this program
+        // does none of.
         unsafe {
-            asm!(".inst 0x9e670000", ".inst 0x9e670027", in("x0") words[0], in("x1") words[1], options(nomem, nostack, preserves_flags))
-        };
+            asm!(
+                ".arch_extension simd",
+                ".arch_extension fp",
+                "ld1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{p}], #64",
+                "ld1 {{v4.2d, v5.2d, v6.2d, v7.2d}}, [{p}], #64",
+                "ld1 {{v8.2d, v9.2d, v10.2d, v11.2d}}, [{p}], #64",
+                "ld1 {{v12.2d, v13.2d, v14.2d, v15.2d}}, [{p}], #64",
+                "ld1 {{v16.2d, v17.2d, v18.2d, v19.2d}}, [{p}], #64",
+                "ld1 {{v20.2d, v21.2d, v22.2d, v23.2d}}, [{p}], #64",
+                "ld1 {{v24.2d, v25.2d, v26.2d, v27.2d}}, [{p}], #64",
+                "ld1 {{v28.2d, v29.2d, v30.2d, v31.2d}}, [{p}], #64",
+                "ldp {a}, {b}, [{p}]",
+                "msr fpcr, {a}",
+                "msr fpsr, {b}",
+                p = inout(reg) state.as_ptr() => _,
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
     }
 
-    /// What `[d0, d7]` hold.
-    fn got() -> [u64; 2] {
-        let (a, b): (u64, u64);
-        // SAFETY: `FMOV X0, D0` and `FMOV X1, D7` as words: they change
-        // `x0` and `x1` alone.
+    /// The vector registers, all of them, into the page from word `at`.
+    fn keep(at: u64) {
+        let to = usize::try_from(PAGE + at * 8).unwrap_or(0);
+        // SAFETY: eight `ST1` of four registers and an `STP` into 66
+        // words of the page mapped below, writable, which no Rust
+        // reference holds: the words are read only as atomics after a
+        // `Release` from this thread, or by itself.
         unsafe {
-            asm!(".inst 0x9e660000", ".inst 0x9e6600e1", out("x0") a, out("x1") b, options(nomem, nostack, preserves_flags))
-        };
-        [a, b]
+            asm!(
+                ".arch_extension simd",
+                ".arch_extension fp",
+                "st1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{p}], #64",
+                "st1 {{v4.2d, v5.2d, v6.2d, v7.2d}}, [{p}], #64",
+                "st1 {{v8.2d, v9.2d, v10.2d, v11.2d}}, [{p}], #64",
+                "st1 {{v12.2d, v13.2d, v14.2d, v15.2d}}, [{p}], #64",
+                "st1 {{v16.2d, v17.2d, v18.2d, v19.2d}}, [{p}], #64",
+                "st1 {{v20.2d, v21.2d, v22.2d, v23.2d}}, [{p}], #64",
+                "st1 {{v24.2d, v25.2d, v26.2d, v27.2d}}, [{p}], #64",
+                "st1 {{v28.2d, v29.2d, v30.2d, v31.2d}}, [{p}], #64",
+                "mrs {a}, fpcr",
+                "mrs {b}, fpsr",
+                "stp {a}, {b}, [{p}]",
+                p = inout(reg) to => _,
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 
-    /// The other thread: what it found, its own put, the bell rung.
-    extern "C" fn other(bell: u64, trap: u64) -> ! {
-        let [a, b] = got();
-        word(0).store(a, Ordering::Relaxed);
-        word(1).store(b, Ordering::Relaxed);
-        put(THEIRS);
-        word(2).store(1, Ordering::Release);
+    /// Whether the page's state from word `at` is `state`.
+    fn is(at: u64, state: &State) -> bool {
+        (at..)
+            .zip(state)
+            .all(|(n, w)| word(n).load(Ordering::Relaxed) == *w)
+    }
+
+    /// The other thread: what it found kept, its own put, the bell
+    /// rung; then each call it answers, its own kept again.
+    extern "C" fn other(bell: u64, trap: u64, door: u64, reply: u64) -> ! {
+        keep(FOUND);
+        put(&pattern(THEIRS));
+        word(RANG).store(1, Ordering::Release);
         let kernel = Kernel { page: trap };
         let _ = kernel.trap(Trap::Signal.raw(), bell, 0, [0; 5]);
+        let (door, reply) = (
+            u32::try_from(door).unwrap_or(0),
+            u32::try_from(reply).unwrap_or(0),
+        );
+        let _ = kernel.heard(door, reply, FOREVER);
         loop {
-            let _ = kernel.trap(Trap::Yield.raw(), 0, 0, [0; 5]);
-            let [c, d] = got();
-            // Relaxed: only looked at once this thread is suspended.
-            word(3).store(c ^ d, Ordering::Relaxed);
+            keep(KEPT);
+            word(SERVED).fetch_add(1, Ordering::Release);
+            // The answer by the Reply object in `x0`, then a receive
+            // at the endpoint in `x2` with the same Reply object.
+            let _ = kernel.trap(
+                Trap::ReplyRecv.raw(),
+                SlotAddr::root(reply).raw(),
+                0,
+                [SlotAddr::root(door).raw(), FOREVER, 0, 0, 0],
+            );
         }
     }
 
-    /// Say how it went.
+    /// Say how it went, in one line: what was wrong is named, `seen`
+    /// (the other saw ours), `switch` and `call` (ours did not come back
+    /// from the switch, from the short call), `kept` (the other's did
+    /// not stay its own).
     pub fn said(kernel: Kernel, step: u64) {
-        match step {
-            0 => kernel.say("vector registers: each thread's its own"),
-            1 => kernel.say("vector registers: the next thread saw ours"),
-            2 => kernel.say("vector registers: ours did not come back"),
-            3 => kernel.say("vector registers: neither"),
-            n => {
-                let mut line = *b"vector registers: the check failed at     ";
-                let len = line.len();
-                for (k, ten) in [10_000u64, 1000, 100, 10, 1].into_iter().enumerate() {
-                    if let Some(d) = line.get_mut(len - 5 + k) {
-                        *d = b'0' + u8::try_from(n / ten % 10).unwrap_or(0);
-                    }
+        if step == 0 {
+            kernel.say("vector registers: all 32, FPCR, FPSR its own");
+        } else if step < 16 {
+            let mut line = [0u8; 48];
+            let mut len = 0;
+            let mut add = |text: &str| {
+                for (to, from) in line.iter_mut().skip(len).zip(text.bytes()) {
+                    *to = from;
+                    len += 1;
                 }
-                kernel.say(
-                    core::str::from_utf8(&line).unwrap_or("vector registers: the check failed"),
-                );
+            };
+            add("vector registers wrong:");
+            for (bit, what) in [(1, " seen"), (2, " switch"), (4, " call"), (8, " kept")] {
+                if step & bit != 0 {
+                    add(what);
+                }
             }
+            let text = line.get(..len).and_then(|l| core::str::from_utf8(l).ok());
+            kernel.say(text.unwrap_or("vector registers wrong"));
+        } else {
+            kernel.say("vector registers: the check did not run");
+            super::second::say_words(kernel, [step, 0, 0, 0]);
         }
     }
 
-    /// The steps; the answer is `0`, `1` to `3` for what was wrong, or
-    /// more for a step that failed.
+    /// The steps; the answer is `0`, a mask below 16 of what was wrong,
+    /// or more for a step that failed.
     pub fn run(
         kernel: Kernel,
         info: &Info<'_>,
@@ -362,8 +463,16 @@ mod vectors {
             slot(What::Root),
             slot(What::SchedControl),
         );
-        let (thread, sched, stack, page, bell, buffer) =
-            (free, free + 1, free + 2, free + 3, free + 4, free + 5);
+        let (thread, sched, stack, page, bell, buffer, door, reply) = (
+            free,
+            free + 1,
+            free + 2,
+            free + 3,
+            free + 4,
+            free + 5,
+            free + 6,
+            free + 7,
+        );
         let at = |slot: u32| SlotAddr::root(slot).raw();
         let make = |kind: ObjectType, bits: u64, to: u32| loop {
             let status = kernel.call(
@@ -383,6 +492,8 @@ mod vectors {
             make(ObjectType::Frame, 12, page),
             make(ObjectType::Notification, 0, bell),
             make(ObjectType::Frame, 12, buffer),
+            make(ObjectType::Endpoint, 0, door),
+            make(ObjectType::Reply, 0, reply),
             kernel.call(
                 stack,
                 Method::FrameMap,
@@ -406,7 +517,7 @@ mod vectors {
         ];
         if let Some(n) = steps.iter().position(|s| *s != 0) {
             let status = steps.get(n).copied().unwrap_or(0);
-            return 10 + u64::try_from(n).unwrap_or(0) + 100 * status;
+            return 100 + u64::try_from(n).unwrap_or(0) + 100 * status;
         }
         let image = |n: u64| super::second::buffer_word(BUFFER, n);
         for n in 0..u64::from(columen_abi::aarch64::REGISTER_IMAGE) {
@@ -415,32 +526,45 @@ mod vectors {
         let trap = super::object(info, What::TrapPage).map_or(0, |o| o.value);
         image(0).store(at(bell), Ordering::Relaxed);
         image(1).store(trap, Ordering::Relaxed);
+        image(2).store(u64::from(door), Ordering::Relaxed);
+        image(3).store(u64::from(reply), Ordering::Relaxed);
         image(columen_abi::aarch64::STACK_WORD as u64).store(STACK + 0x4000, Ordering::Relaxed);
-        let entry = other as extern "C" fn(u64, u64) -> ! as usize;
+        let entry = other as extern "C" fn(u64, u64, u64, u64) -> ! as usize;
         image(columen_abi::aarch64::INSTRUCTION_WORD as u64)
             .store(u64::try_from(entry).unwrap_or(0), Ordering::Relaxed);
         if kernel.method(thread, Method::ThreadWriteRegisters) != 0 {
             return 30;
         }
-        put(MINE);
+        let mine = pattern(MINE);
+        put(&mine);
         if kernel.method(thread, Method::ThreadResume) != 0 {
             return 31;
         }
         // Until it rang, on this core: it runs only while this waits.
         let end = super::now().saturating_add(hz / 10);
-        while word(2).load(Ordering::Acquire) == 0 && super::now() < end {
+        while word(RANG).load(Ordering::Acquire) == 0 && super::now() < end {
             let _ = kernel.trap(Trap::Wait.raw(), at(bell), 0, [0, FOREVER, 0, 0, 0]);
         }
-        let back = got();
-        let _ = kernel.method(thread, Method::ThreadSuspend);
-        if word(2).load(Ordering::Acquire) == 0 {
+        keep(AFTER_SWITCH);
+        if word(RANG).load(Ordering::Acquire) == 0 {
+            let _ = kernel.method(thread, Method::ThreadSuspend);
             return 32;
         }
-        let seen = [
-            word(0).load(Ordering::Relaxed),
-            word(1).load(Ordering::Relaxed),
-        ];
-        u64::from(seen != [0, 0]) | u64::from(back != MINE) << 1
+        // It waits on the endpoint once it has run on from its ring.
+        let _ = kernel.trap(Trap::Yield.raw(), 0, 0, [0; 5]);
+        kernel.say("vector registers: a call to the other thread");
+        let info = MessageInfo::new(0, 0, 0).map_or(0, MessageInfo::raw);
+        let called = kernel.trap(Trap::Call.raw(), at(door), info, [0, FOREVER, 0, 0, 0]);
+        keep(AFTER_CALL);
+        let _ = kernel.method(thread, Method::ThreadSuspend);
+        if called != 0 || word(SERVED).load(Ordering::Acquire) != 1 {
+            return 33 + 100 * called;
+        }
+        let theirs = pattern(THEIRS);
+        u64::from(!is(FOUND, &[0; WORDS]))
+            | u64::from(!is(AFTER_SWITCH, &mine)) << 1
+            | u64::from(!is(AFTER_CALL, &mine)) << 2
+            | u64::from(!is(KEPT, &theirs)) << 3
     }
 }
 
@@ -570,7 +694,7 @@ mod second {
     }
 
     /// A line of four words in hex, for what a failed window found.
-    fn say_words(kernel: Kernel, words: [u64; 4]) {
+    pub fn say_words(kernel: Kernel, words: [u64; 4]) {
         let mut line = [b' '; 47];
         for (n, word) in words.iter().enumerate() {
             for d in 0..11usize {

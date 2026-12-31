@@ -16,7 +16,10 @@ bench = false
 # A test image: it ends the run through Vaahana's test exit with the
 # status of what it found. It says what it is, and the image script
 # refuses it as a kernel.
-test = []
+test = ["columen-arch-aarch64/vector-guard"]
+# A plant: the kernel runs a vector instruction at its first call from
+# a program; the checking build must stop there.
+kernel-vector = ["test"]
 # A test image that runs its stack over on purpose once the kernel has
 # booted: it must stop on the fault stack and say so (A64-12).
 overflow = ["test"]
@@ -43,6 +46,8 @@ tell-check = ["test"]
 # nought; the first program's check of two threads on one core must
 # fail.
 no-vector-save = ["test"]
+# A plant: only q0 to q15 are saved; the same check must fail.
+half-vector-save = ["test", "columen-arch-aarch64/plant-half-vector-save"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 # A plant: TCR_EL1.AS read as clear, which the boot must refuse where
 # the ASIDs have sixteen bits.

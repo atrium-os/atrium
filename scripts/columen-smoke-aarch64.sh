@@ -125,11 +125,17 @@ for cores in 1 4 2-el2; do
         "EL0: a yield came back with nothing wrong" "no thread runs on the core: it waits for its timer" \
         "the core waited, and a thread is ready again" "EL0: a wait of 10 ms timed out, as it was to" \
         "no thread runs on any core, and nothing is to wake one" "the timer is off and no interrupt is pending" \
-        "EL0: vector registers: each thread's its own" \
+        "EL0: vector registers: all 32, FPCR, FPSR its own" \
         "first program done" "guest stopped: TestExit(0)" $others; do
         grep -q "$line" "$WORK/first-$cores.log" || missing="$missing [$line]"
     done
     IFS=$old_ifs
+    # The vector check's call went the short path, and so did the answer:
+    # the kernel's first of each comes after the check says it calls.
+    order=$(grep -nE "EL0: vector registers: a call to the other thread|the first (call|answer) on the short path|EL0: vector registers: all 32" \
+        "$WORK/first-$cores.log" | sed -E 's/^[0-9]+:columen: //; s/, core [0-9]+//' | tr -d '\r' | tr '\n' '|')
+    want="EL0: vector registers: a call to the other thread|the first call on the short path|the first answer on the short path|EL0: vector registers: all 32, FPCR, FPSR its own|"
+    [ "$order" = "$want" ] || missing="$missing [the vector check's call and answer on the short path, in order: got '$order']"
     if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/first-$cores.log"; then
         echo "  ok the first program ran in the first cell, by the kernel's calls ($flags)"
         if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/first-$cores.log"; fi
@@ -260,27 +266,46 @@ else
     echo "  FAIL the boot did not say its ASIDs"
     failed=1
 fi
-# A thread's vector registers not saved as it leaves the core (review
-# A64-14): the next thread there sees them, and its own do not come
-# back; the first program's check of two threads on one core must say so.
-RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/no-vector-save" \
+# A thread's vector registers not saved as it leaves the core, or only
+# q0 to q15 of them (review A64-14): the first program's check of the
+# whole state, two threads on one core, must say so.
+for plant in no-vector-save half-vector-save; do
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$plant" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$plant"
+    "$OBJCOPY" -O binary "$TARGET/$plant/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$plant.img"
+    for cores in 1 2; do
+        status=0
+        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/$plant.img" \
+            --initrd "$WORK/root.elf" >"$WORK/$plant-$cores.log" 2>&1 || status=$?
+        said=$(sed -n 's/.*EL0: vector registers wrong: \(.*\)/\1/p' "$WORK/$plant-$cores.log" | head -1 | tr -d '\r')
+        if [ -n "$said" ] && ! grep -q "EL0: vector registers: all 32" "$WORK/$plant-$cores.log"; then
+            echo "  ok the plant $plant on $cores cores is caught: $said"
+        else
+            echo "  FAIL the plant $plant on $cores cores was not caught (said '$said', status $status)"
+            failed=1
+        fi
+    done
+done
+# The checking build takes the vector registers from EL1 while the
+# kernel runs (FPEN 00): a vector instruction of the kernel's (the plant
+# kernel-vector, at a program's call) must fault there and stop the boot.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/kernel-vector" \
     cargo "+$TOOLCHAIN" build --quiet --release \
     --manifest-path "$ROOT/columen/image/Cargo.toml" \
-    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,no-vector-save
-"$OBJCOPY" -O binary "$TARGET/no-vector-save/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/no-vector-save.img"
-for cores in 1 2; do
-    status=0
-    "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/no-vector-save.img" \
-        --initrd "$WORK/root.elf" >"$WORK/no-vector-save-$cores.log" 2>&1 || status=$?
-    said=$(sed -n 's/.*EL0: vector registers: \(.*\)/\1/p' "$WORK/no-vector-save-$cores.log" | head -1 | tr -d '\r')
-    case "$said" in
-        "the next thread saw ours" | "ours did not come back" | neither)
-            echo "  ok the plant no-vector-save on $cores cores is caught: $said" ;;
-        *)
-            echo "  FAIL the plant no-vector-save on $cores cores was not caught (said '$said', status $status)"
-            failed=1 ;;
-    esac
-done
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,kernel-vector
+"$OBJCOPY" -O binary "$TARGET/kernel-vector/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/kernel-vector.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 1 --kernel "$WORK/kernel-vector.img" \
+    --initrd "$WORK/root.elf" >"$WORK/kernel-vector.log" 2>&1 || status=$?
+if grep -q "STOP: exception .*class 0x7," "$WORK/kernel-vector.log" && grep -q "guest stopped: TestExit(1)" "$WORK/kernel-vector.log"; then
+    echo "  ok the plant kernel-vector, a vector instruction at EL1, faults in the checking build"
+else
+    tail -5 "$WORK/kernel-vector.log"
+    echo "  FAIL the plant kernel-vector did not fault (status $status)"
+    failed=1
+fi
 # A space that shares ASID 0 is loaded with the empty root in while
 # the number is forgotten; a plant that forgets first must stop the boot.
 RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/forget-first" \

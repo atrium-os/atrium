@@ -172,6 +172,13 @@ pub const fn has_random(isar0: u64) -> bool {
 /// registers: as at rest, once it does ([`CPACR`]).
 pub const CPACR_SAVING: u64 = 0b11 << 20 | 1 << 28;
 const _: () = assert!(!SAVES_VECTORS || CPACR == CPACR_SAVING);
+/// `CPACR_EL1` while the kernel runs in a checking build
+/// (`vector-guard`): `FPEN = 00`, so that a vector instruction at EL1
+/// faults, as `CR0.TS` makes one on x86-64; set again at each entry
+/// from EL0 and by the save and load, and [`CPACR`] again on the way
+/// back to EL0.
+pub const CPACR_GUARDED: u64 = 1 << 28;
+const _: () = assert!(CPACR_GUARDED >> 20 & 0b11 == 0 && CPACR_GUARDED & !CPACR == 0);
 
 /// The registers as read back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

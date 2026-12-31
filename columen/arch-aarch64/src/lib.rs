@@ -135,6 +135,13 @@ pub const STATE_ROOT: u64 = 0xff8;
 /// keeps them: 32 of 16, then `FPCR` and `FPSR`
 /// (`columen_abi::aarch64::NEON_SAVED`).
 pub const VECTORS: u64 = 528;
+/// `CPACR_EL1` while the kernel runs: closed to EL1 as well in a
+/// checking build (`vector-guard`).
+pub const AT_REST: u64 = if cfg!(feature = "vector-guard") {
+    control::CPACR_GUARDED
+} else {
+    control::CPACR
+};
 const _: () = assert!(VECTORS == columen_abi::aarch64::NEON_SAVED);
 
 impl Core {
@@ -682,21 +689,30 @@ impl Core {
             asm!(".arch_extension simd", "st1 {{v12.2d, v13.2d, v14.2d, v15.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
         };
         // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
         unsafe {
             asm!(".arch_extension simd", "st1 {{v16.2d, v17.2d, v18.2d, v19.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
         };
         // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
         unsafe {
             asm!(".arch_extension simd", "st1 {{v20.2d, v21.2d, v22.2d, v23.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
         };
         // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
         unsafe {
             asm!(".arch_extension simd", "st1 {{v24.2d, v25.2d, v26.2d, v27.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
         };
         // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
         unsafe {
             asm!(".arch_extension simd", "st1 {{v28.2d, v29.2d, v30.2d, v31.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
         };
+        // The plant `plant-half-vector-save` saves `q0` to `q15` alone.
+        #[cfg(feature = "plant-half-vector-save")]
+        {
+            p = p.wrapping_add(256);
+        }
         let (fpcr, fpsr): (u64, u64);
         // SAFETY: reading the vector unit's control and status, open
         // above, changes nothing.
@@ -711,7 +727,7 @@ impl Core {
         unsafe {
             asm!("stp {}, {}, [{}]", in(reg) fpcr, in(reg) fpsr, in(reg) p, options(nostack, preserves_flags))
         };
-        self.write(Sys::Cpacr, control::CPACR);
+        self.write(Sys::Cpacr, AT_REST);
     }
 
     /// Load this core's vector registers from the area at virtual
@@ -777,7 +793,7 @@ impl Core {
         unsafe {
             asm!(".arch_extension fp", "msr fpsr, {}", in(reg) fpsr, options(nomem, nostack, preserves_flags))
         };
-        self.write(Sys::Cpacr, control::CPACR);
+        self.write(Sys::Cpacr, AT_REST);
     }
 
     /// Forget on this core alone what `columen_hal::aarch64::asid`

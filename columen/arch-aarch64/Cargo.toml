@@ -15,6 +15,14 @@ entry = []
 # forgotten on the core that writes alone, or nowhere. A test must see
 # it (the second thread's unmap).
 plant-local-forget = ["columen-hal/plant-local-forget"]
+# A checking build: EL1 has no vector registers while the kernel runs
+# (CPACR_EL1.FPEN 00 from each entry until the way back to EL0), so a
+# vector instruction of the kernel's faults. The plain build rests on
+# the image check alone.
+vector-guard = []
+# Save only q0 to q15 of a thread's vector registers: the first
+# program's check of the whole state must fail.
+plant-half-vector-save = []
 plant-no-forget = []
 plant-forget-first = ["columen-hal/plant-forget-first"]
 
