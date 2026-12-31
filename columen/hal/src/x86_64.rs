@@ -384,6 +384,41 @@ pub struct Machine<C> {
     /// them.
     #[cfg(feature = "measure")]
     ways: [u64; WAYS],
+    /// What this core did with its timer last (review finding
+    /// C-T-20): a test image keeps it when an interrupt came early.
+    #[cfg(feature = "measure")]
+    doings: Doings,
+}
+
+/// The last things a core did with its timer: the count of time then,
+/// and the count the timer was set for (0 for none), or
+/// [`Doings::HANDLED`] for an interrupt that was handled, of the timer
+/// or another. Few and small: the machine is built on a kernel stack.
+#[cfg(feature = "measure")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Doings {
+    /// The oldest is at `next`, or at the beginning.
+    pub last: [(u64, u64); 14],
+    /// Where the next goes.
+    pub next: usize,
+}
+
+#[cfg(feature = "measure")]
+impl Doings {
+    /// An interrupt was handled.
+    pub const HANDLED: u64 = u64::MAX;
+
+    fn add(&mut self, now: u64, at: u64) {
+        let place = if self.next < self.last.len() {
+            self.next
+        } else {
+            0
+        };
+        if let Some(to) = self.last.get_mut(place) {
+            *to = (now, at);
+        }
+        self.next = place.wrapping_add(1);
+    }
 }
 
 /// How many ways [`Machine::went`] tells apart.
@@ -447,6 +482,8 @@ impl<C: Cpu> Machine<C> {
             told: [0; 2],
             #[cfg(feature = "measure")]
             ways: [0; WAYS],
+            #[cfg(feature = "measure")]
+            doings: Doings::default(),
         })
     }
 
@@ -616,11 +653,18 @@ impl<C: Cpu> Machine<C> {
         let Some(asked) = asked else {
             self.timer = Timer::Off;
             self.write_timer(None);
+            #[cfg(feature = "measure")]
+            self.doings.add(self.time(), 0);
             return;
         };
         let soonest = self.time().saturating_add(self.least);
         self.timer = Timer::Set(asked, asked.max(soonest));
         self.write_timer(Some(asked.max(soonest)));
+        // After the write, and without a look at the time of its own:
+        // what comes between the two is taken from the program.
+        #[cfg(feature = "measure")]
+        self.doings
+            .add(soonest.saturating_sub(self.least), asked.max(soonest));
         // An interrupt of the setting before may wait by now. The one
         // that is set here would come a moment after it, when the
         // kernel has asked for another count, and look early.
@@ -666,6 +710,11 @@ impl<C: Cpu> Machine<C> {
     /// ran; one taken where the core waits is answered by the entry
     /// code's caller.
     pub fn handled(&mut self) {
+        #[cfg(feature = "measure")]
+        {
+            let now = self.time();
+            self.doings.add(now, Doings::HANDLED);
+        }
         self.cpu.write_msr(crate::x86_64::apic::msr::END, 0);
     }
 
@@ -1347,6 +1396,20 @@ impl<C: Cpu> Machine<C> {
     #[cfg(feature = "measure")]
     pub fn told(&mut self) -> [u64; 2] {
         core::mem::take(&mut self.told)
+    }
+
+    /// What this core did with its timer last.
+    #[cfg(feature = "measure")]
+    pub const fn doings(&self) -> Doings {
+        self.doings
+    }
+
+    /// What the timer is set for by the processor's own register: 0
+    /// once it has fired. `None` for a timer that counts down.
+    #[cfg(feature = "measure")]
+    pub fn timer_register(&self) -> Option<u64> {
+        let register = crate::x86_64::apic::msr::DEADLINE;
+        self.once.is_none().then(|| self.cpu.read_msr(register))
     }
 
     /// One more went this way.

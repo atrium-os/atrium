@@ -50,8 +50,13 @@ pub const READS: u32 = 14;
 pub const CHANGES: u32 = 15;
 /// Has the store free what nobody needs any more, for ever.
 pub const TIDIES: u32 = 16;
+/// Its program is in the store alone. It tells its epoch, and stays.
+pub const STORED: u32 = 17;
+/// The program of this one is in the store with one byte changed, which
+/// would do no harm; and of another one it is not there. Neither ever runs.
+pub const SPOILED: u32 = 18;
 /// How many there are.
-pub const ROLES: usize = 17;
+pub const ROLES: usize = 19;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -175,7 +180,16 @@ pub const FILES_READS: u32 = 1;
 pub const FILES_CHANGES: u32 = 1 << PLACE | 3;
 /// To have what nobody needs freed, and nothing else.
 pub const FILES_TIDIES: u32 = 4;
+/// To read in that of [`crate::places::PROGRAMS`], for whoever brings
+/// programs from there.
+pub const FILES_PROGRAMS: u32 = 2 << PLACE | 1;
 const PLACE: u32 = 8;
+
+/// The numbers by which whoever brings programs knows the store and the
+/// log (`columen_fetch`).
+pub const FETCH_TO_STORE: u32 = 1;
+/// See [`FETCH_TO_STORE`].
+pub const FETCH_LOG: u32 = 2;
 
 /// The numbers by which the disk driver knows the device manager and the
 /// log, and the rights it knows (`columen_disk::calls`).

@@ -10,7 +10,10 @@
 /// A new cell. Words: its number, how many bytes its file has, the
 /// limit of its account in chunks of the memory manager's, the slots
 /// of its CNode and the bytes of its stack, each as a power of two,
-/// and whether it gets a way to its account (1 or 0). Answer: the
+/// and whether it gets a way to its account (1 or 0); and the hash its
+/// file must have, in four words, the first byte the lowest. With one that
+/// is not on the list the answer is [`NOT_ALLOWED`], and there is no cell.
+/// Answer: the
 /// numbers of the two accounts with the memory manager that it is
 /// made from, its own and that of its file's copy, for whoever has a
 /// way there that reaches every account: to end the cell when the
@@ -99,8 +102,9 @@ pub const REFUSED: u16 = 1;
 /// The answer when the cell's limit, or what the memory manager has,
 /// is not enough. The cell can only be ended now.
 pub const LIMIT: u16 = 2;
-/// The answer to the last part of a file that is not on the list, or
-/// is on it and is no program. The cell can only be ended now.
+/// The answer to [`BEGIN`] with a hash that is not on the list; or to the
+/// last part of a file that has not the hash which was named there, or has
+/// it and is no program: then the cell can only be ended.
 pub const NOT_ALLOWED: u16 = 3;
 /// The answer when something failed that must not fail. Word: why, as
 /// [`columen_rt::Error::word`] has it. The cell can only be ended

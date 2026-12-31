@@ -17,10 +17,11 @@ use super::*;
 use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, START, STATE, STOP};
 use crate::events::Event;
 use crate::manage::{How, Request, MOST_NAME, RATE};
-use crate::plan::{Machine, Serves, Time, Uses, MOST_USES};
+use crate::plan::{Machine, Program, Serves, Time, Uses, MOST_USES};
 use columen_abi::boot::{Info, Memory};
 use columen_abi::{buffer as at, MessageInfo, ObjectType, Taking, Transfer, Trap, REPLIED};
 use columen_loader as loader;
+use columen_loader::client::Named;
 use columen_memory as memory;
 use columen_memory::calls::OPENER;
 use columen_memory::client::Opener;
@@ -154,6 +155,8 @@ struct World {
     says: Cell<Option<(Id, u64)>>,
     /// What was asked of the loader but for files: the label and words.
     asked: RefCell<Vec<(u16, Vec<u64>)>>,
+    /// Who was held and told which file is wanted.
+    wanted: Cell<Option<(Id, [u64; 6])>>,
     /// Who was answered that waited: the label and words.
     late: RefCell<Vec<(Id, u16, [u64; 6])>>,
     /// The root CNodes.
@@ -302,6 +305,10 @@ impl Gate for World {
                 let label = MessageInfo::from_raw(r.info).unwrap().label();
                 self.late.borrow_mut().push((who, label, r.words));
             }
+            let label = MessageInfo::from_raw(r.info).unwrap().label();
+            if let Some(who) = there.filter(|_| label == crate::calls::WANTED) {
+                self.wanted.set(Some((who, r.words)));
+            }
             r.trap = match there {
                 Some(_) => u64::from(Status::NotReady.raw()) | REPLIED,
                 None => u64::from(Status::ReplyUsed.raw()),
@@ -407,7 +414,7 @@ fn manager(small: &'static Small, buffer: &'static [AtomicU64; BUFFER_WORDS]) ->
 }
 
 /// A program of one page, of which no two are the same.
-fn file(n: u8, length: usize) -> &'static [u8] {
+fn file(n: u8, length: usize) -> Program {
     let mut f = vec![0u8; 120];
     f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
     f[16] = 2;
@@ -428,7 +435,14 @@ fn file(n: u8, length: usize) -> &'static [u8] {
         f[to..to + 8].copy_from_slice(&u64::to_le_bytes(word));
     }
     f.extend((0..length).map(|i| (i as u8).wrapping_mul(7).wrapping_add(n)));
-    f.leak()
+    let named = Named {
+        length: f.len(),
+        hash: Sha256::of(&f),
+    };
+    Program {
+        named,
+        bytes: Some(f.leak()),
+    }
 }
 
 // ---- the plan -------------------------------------------------------------
@@ -487,6 +501,7 @@ fn plan() -> &'static Plan {
         serves: None,
         uses: uses(&[("namer", 0, 0), ("store", ALL_RIGHTS, 0)]),
         again: true,
+        fetches: false,
         devices: plan::Devices::None,
         stops: false,
         interrupts: 0,
@@ -503,7 +518,7 @@ fn plan() -> &'static Plan {
         app,
         Entry {
             name: "honest",
-            file: file(1, 200),
+            file: file(1, 2500),
             account: false,
             memory: true,
             uses: uses(&[("store", 1 << 7, 12)]),
@@ -637,7 +652,7 @@ impl Bench {
             let id = small.fresh(thing);
             small.hang(here(slot), id, 0, false, None);
         }
-        let hashes = plan.entries().iter().map(|e| Sha256::of(e.file));
+        let hashes = plan.entries().iter().map(|e| e.file.named.hash);
         let own = loader::Own {
             root: Cap::at(SlotAddr::root(HERE)),
             manager: Opener(Cap::at(SlotAddr::root(TO_MANAGER))),
@@ -734,6 +749,7 @@ impl Bench {
             says: Cell::new(None),
             asked: RefCell::default(),
             late: RefCell::default(),
+            wanted: Cell::new(None),
             supervisor: supervisor_root,
             schedulers,
             to_loader,
@@ -1230,23 +1246,29 @@ fn everybody_gets_what_the_plan_says() {
     // 700 milliseconds are 10.7 times 2^16 counts.
     let service = u64::from(Given::Service.raw());
     let shared = u64::from(Given::Shared.raw());
-    let app = b.plan.entries()[0].file.len() as u64;
+    let begin = |n: usize, rest: [u64; 4]| {
+        let named = b.plan.entries()[n].file.named;
+        let mut words = vec![n as u64 + 1, named.length as u64];
+        words.extend(rest);
+        let hash = named.hash.as_chunks::<8>().0;
+        words.extend(hash.iter().map(|w| u64::from_le_bytes(*w)));
+        (BEGIN, words)
+    };
     assert_eq!(
         of(1),
         [
-            (BEGIN, vec![1, app, 4, 5, 14, 1]),
+            begin(0, [4, 5, 14, 1]),
             (GIVE, vec![1, service, 0]),
             (GIVE, vec![1, service, 11 << 32 | 1]),
             (GIVE, vec![1, service, 11 << 32 | 2]),
             (START, vec![1, 0]),
         ]
     );
-    let store = b.plan.entries()[STORE].file.len() as u64;
     let takes = 1 | 256 << ObjectType::Frame.raw();
     assert_eq!(
         of(4),
         [
-            (BEGIN, vec![4, store, 4, 5, 14, 0]),
+            begin(STORE, [4, 5, 14, 0]),
             (GIVE, vec![4, u64::from(Given::Memory.raw()), 0]),
             (GIVE, vec![4, u64::from(Given::Serves.raw()), takes]),
             // The namer's and the honest one's, by their entries.
@@ -2409,6 +2431,9 @@ fn anything_at_any_time_c() {
 fn anything_at_any_time_d() {
     (400..410).for_each(random);
 }
+
+#[path = "fetch_tests.rs"]
+mod fetch_tests;
 
 #[path = "device_tests.rs"]
 mod device_tests;

@@ -13,7 +13,7 @@
 #   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (800; the
 #                          software machine takes about 400)
 #   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
-#                          whole state (2000)
+#                          whole state (3000)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
 #                          time (1; nine before a push)
@@ -51,11 +51,12 @@ cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-
 goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
 who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share who-breaks-off-pays-for-it
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
-supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell a-driver-has-its-device a-disk-is-read-and-written files-are-read files-are-changed a-cell-says-at-whose-work-it-is
+supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell a-driver-has-its-device a-disk-is-read-and-written files-are-read files-are-changed a-program-comes-from-the-store a-cell-says-at-whose-work-it-is
 a-manager-is-told-what-there-is a-manager-is-told-who-was-cut-off a-manager-is-told-what-happened who-is-stopped-stays-down who-is-started-runs-anew who-asks-without-a-pause-waits
 last-words-are-kept a-damaged-file-is-in-the-log who-says-too-much-pushes-out-its-own who-says-may-not-read log-starts-again
 a-device-that-is-not-there-is-said a-device-goes-to-the-next-driver drivers-start-again-with-who-manages a-device-is-no-other-entrys a-disk-goes-on-in-another-epoch what-two-share-outlives-both files-outlast-their-disks-driver files-outlast-the-store a-device-that-strays-is-told-of
-supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again device-again disk-again files-again changes-again no-number-twice all-it-started-is-ended
+a-changed-file-never-runs a-file-that-is-not-there-is-said who-waits-for-its-program-is-seen a-program-comes-again-from-the-store
+supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again device-again disk-again files-again changes-again program-again no-number-twice all-it-started-is-ended
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
@@ -70,7 +71,7 @@ handler-issued handler-bell handler-ack port-range port-read-back port-outside t
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=22; else MORE=20; fi
+if [ "$ACCEL" = kvm ]; then MORE=23; else MORE=21; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -115,11 +116,16 @@ root_task() { # features, where to
 }
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
-    -p columen-probe -p columen-memory -p columen-scheduler -p columen-log -p columen-devices -p columen-disk -p columen-tessera --target x86_64-unknown-none >&2 \
+    -p columen-memory -p columen-scheduler -p columen-log -p columen-devices -p columen-disk -p columen-tessera -p columen-fetch --target x86_64-unknown-none >&2 \
     || gate_abort "the root task's cells did not build"
 # The first cell of the system's plan, and in the trial's too.
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-log" "$RUN/log"
 export COLUMEN_CELL_LOG="$RUN/log"
+# The probe has cells begun by the name of that file.
+RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+    -p columen-probe --target x86_64-unknown-none >&2 \
+    || gate_abort "the cells of the tests did not build"
 # Whoever manages the devices: the root task holds its hash, and gives the
 # device box to no cell of another file.
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-devices" "$RUN/devices"
@@ -128,6 +134,19 @@ objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-disk" "$RUN/di
 export COLUMEN_CELL_DISK="$RUN/disk"
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-tessera" "$RUN/store"
 export COLUMEN_CELL_STORE="$RUN/store"
+objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-fetch" "$RUN/fetch"
+export COLUMEN_CELL_FETCH="$RUN/fetch"
+# A program that is on the volume and not in the image; the same and one
+# byte, which there is another one, though nobody ever reads it: it would run;
+# and the same and another byte, which is not there.
+objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-stored" "$RUN/stored"
+{ cat "$RUN/stored"; printf 1; } > "$RUN/spoiled"
+{ cat "$RUN/stored"; printf 2; } > "$RUN/absent"
+export COLUMEN_CELL_STORED="$RUN/stored" COLUMEN_CELL_SPOILED="$RUN/spoiled" COLUMEN_CELL_ABSENT="$RUN/absent"
+mkdir "$RUN/programs"
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+cp "$RUN/stored" "$RUN/programs/$(sha_of "$RUN/stored")"
+{ cat "$RUN/stored"; printf 3; } > "$RUN/programs/$(sha_of "$RUN/spoiled")"
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
     -p columen-supervisor --target x86_64-unknown-none >&2 \
@@ -147,8 +166,8 @@ COLUMEN_CELL_TRIAL="$RUN/trial" RUSTFLAGS="-D warnings -C relocation-model=stati
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-supervisor" "$RUN/supervisor-trial"
 # The loader with a list of the probe, and of the probe with its first
 # segment to be written and run (the byte the tour changes), and of the
-# trial, the log, the device manager, the disk driver and the store of
-# files; and the loader to run, whose list is of what the system's plan has:
+# trial, the log, the device manager, the disk driver, the store of files,
+# whoever brings programs from there and the three of those; and the loader to run, whose list is of what the system's plan has:
 # the log.
 cp "$RUN/probe" "$RUN/both"
 printf '\007' | dd of="$RUN/both" bs=1 seek=68 conv=notrunc 2>/dev/null
@@ -160,16 +179,16 @@ cells_loader() { # the files on its list, where to
     cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-loader" "$2"
 }
 cells_loader "$RUN/log" "$RUN/loader-to-run"
-cells_loader "$RUN/probe:$RUN/both:$RUN/trial:$RUN/log:$RUN/devices:$RUN/disk:$RUN/store" "$RUN/loader"
+cells_loader "$RUN/probe:$RUN/both:$RUN/trial:$RUN/log:$RUN/devices:$RUN/disk:$RUN/store:$RUN/fetch:$RUN/stored:$RUN/spoiled:$RUN/absent" "$RUN/loader"
 bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 listed() { # loader
     has=""
-    for file in probe both trial log devices disk store; do
+    for file in probe both trial log devices disk store fetch stored spoiled absent; do
         bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && has="$has $file"
     done
     echo "$has"
 }
-check "the loader holds the hashes of its seven files, and the one to run that of the log alone" " probe both trial log devices disk store, log" \
+check "the loader holds the hashes of its eleven files, and the one to run that of the log alone" " probe both trial log devices disk store fetch stored spoiled absent, log" \
     "$(listed "$RUN/loader"),$(listed "$RUN/loader-to-run")"
 export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-to-run" COLUMEN_CELL_SCHEDULER="$RUN/scheduler" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor"
 # The same root tasks with something in the memory manager's place that
@@ -192,14 +211,14 @@ COLUMEN_CELL_LOADER="$RUN/loader" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor-trial
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0,0,0,0,0 \
-    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial"),$(calls "$RUN/log"),$(calls "$RUN/devices"),$(calls "$RUN/disk"),$(calls "$RUN/store")"
+check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0,0,0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial"),$(calls "$RUN/log"),$(calls "$RUN/devices"),$(calls "$RUN/disk"),$(calls "$RUN/store"),$(calls "$RUN/fetch"),$(calls "$RUN/stored")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 # Whoever could write there could move a device's registers over another's.
 check "what is written to a device's configuration space is written in one place" "devices/src/writes.rs" \
     "$(cd "$ROOT/columen/cells" && grep -rlE '\.write(_command)?\((self|segment|at)' --include=*.rs devices/src | grep -v tests | tr '\n' ' ' | sed 's/ $//')"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" "$RUN/log" "$RUN/devices" "$RUN/disk" "$RUN/store" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" "$RUN/log" "$RUN/devices" "$RUN/disk" "$RUN/store" "$RUN/fetch" "$RUN/stored" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to, kernel
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="${3:-$KERNEL}" COLUMEN_ROOT="$1" \
@@ -219,6 +238,9 @@ for pair in "$KERNEL $RUN/test.efi" "$RUN/test $RUN/test.efi" "$KERNEL $RUN/ordi
     [ "${#sum}" = 64 ] && grep -a -q "$sum" "${pair#* }" && held=$((held + 1))
 done
 check "each loader holds this kernel and its root task" 4 "$held"
+# Every byte of it, one after the other, as those of the others are there.
+inside() { python3 -c 'import sys; print(int(open(sys.argv[1], "rb").read() in open(sys.argv[2], "rb").read()))' "$1" "$RUN/test.efi"; }
+check "the program from the store is not in the image, and who brings it is" 0,1 "$(inside "$RUN/stored"),$(inside "$RUN/fetch")"
 
 # A volume of files, by the C code that Atrium writes them with.
 sh "$SOURCE/tessera/volume/build.sh" "$RUN/volume-maker" && \
@@ -233,7 +255,7 @@ fi
 [ -x "$TESSERA_FSCK" ] || gate_abort "no checker of volumes at $TESSERA_FSCK"
 if [ -n "${COLUMEN_CELLS_KEEP:-}" ]; then
     mkdir -p "$COLUMEN_CELLS_KEEP"
-    cp "$RUN/test.efi" "$RUN/volume-maker" "$TESSERA_FSCK" "$COLUMEN_CELLS_KEEP/"
+    cp -R "$RUN/test.efi" "$RUN/volume-maker" "$RUN/programs" "$TESSERA_FSCK" "$COLUMEN_CELLS_KEEP/"
 fi
 # Whether the volume of a boot is whole and as its cells say: all the rounds
 # of changes that the changer had an answer for are there, and nothing else is
@@ -374,7 +396,7 @@ wait
 # The kernel that checks itself takes its time over it, so of this run
 # only the kernel is asked: that it went to its end, and that every
 # sweep on the way and the last one found the state whole.
-boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-2000}" "$RUN/swept.log"
+boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-3000}" "$RUN/swept.log"
 cp "$RUN/swept.log" "$LOG.swept"
 grep -a '^columen: TEST the state was swept' "$RUN/swept.log" || true
 swept=$(sed -n 's/^columen: TEST the state was swept \([0-9]*\) times and is whole: .*/\1/p' "$RUN/swept.log")

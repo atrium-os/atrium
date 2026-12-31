@@ -215,6 +215,74 @@ fn load_attestation_key() -> Result<Option<([u8; ATTESTATION_KEY_BYTES], u64)>, 
     Ok(key)
 }
 
+/// Maximum wall-clock seconds allowed for reading a compile request from stdin.
+const COMPILE_STDIN_TIMEOUT_SECS: u64 = 15;
+/// Hard wall-clock SIGALRM cap (seconds) for a single one-shot compile jail.
+const COMPILE_WALL_CLOCK_ALARM_SECS: u32 = 30;
+
+/// Bounded wall-clock reader over a raw fd using `poll(POLLIN)` so an idle or
+/// slow-loris peer cannot hold a compile jail slot indefinitely (RLIMIT_CPU
+/// consumes zero CPU while sleeping).
+struct TimeoutReader {
+    fd: RawFd,
+    deadline: std::time::Instant,
+}
+
+impl TimeoutReader {
+    fn new(fd: RawFd, timeout: std::time::Duration) -> Self {
+        Self {
+            fd,
+            deadline: std::time::Instant::now() + timeout,
+        }
+    }
+}
+
+impl Read for TimeoutReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let now = std::time::Instant::now();
+            if now >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "compile request wall-clock read deadline exceeded",
+                ));
+            }
+            let rem = self.deadline.saturating_duration_since(now);
+            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack `pollfd` passed for one descriptor.
+            let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if prc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if prc == 0 {
+                continue;
+            }
+            // SAFETY: `buf` is a valid mutable slice and `self.fd` is an open fd.
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+}
+
 fn run_stdio() -> ExitCode {
     let attest_key = match load_attestation_key() {
         Ok(k) => k,
@@ -224,6 +292,13 @@ fn run_stdio() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    // Arm hard wall-clock alarm BEFORE sandboxing so even a blocked write or
+    // non-CPU stall terminates the one-shot compile jail cleanly.
+    // SAFETY: `libc::alarm` sets a standard process-wide SIGALRM timer with no pointers.
+    unsafe {
+        libc::alarm(COMPILE_WALL_CLOCK_ALARM_SECS);
+    }
 
     // Enter sandbox BEFORE reading a single byte of untrusted SPIR-V from stdin.
     let level = match sandbox::enter_all() {
@@ -245,10 +320,12 @@ fn run_stdio() -> ExitCode {
     }
     let _ = level;
 
-    // Bound total bytes read from stdin to prevent memory exhaustion.
-    let mut stdin = io::stdin()
-        .lock()
-        .take((MAX_COMPILE_REQUEST_BYTES as u64) + 64);
+    // Bound both total bytes and wall-clock time spent reading stdin.
+    let mut stdin = TimeoutReader::new(
+        libc::STDIN_FILENO,
+        std::time::Duration::from_secs(COMPILE_STDIN_TIMEOUT_SECS),
+    )
+    .take((MAX_COMPILE_REQUEST_BYTES as u64) + 64);
     let req = match read_compile_request(&mut stdin) {
         Ok(req) => req,
         Err(e) => {
@@ -442,4 +519,27 @@ fn run_aot_ludus(args: &[String]) -> ExitCode {
         target
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn timeout_reader_fails_closed_on_idle_peer() {
+        let (_tx, rx) = UnixStream::pair().expect("pair");
+        let mut reader = TimeoutReader::new(rx.as_raw_fd(), Duration::from_millis(60));
+        let t0 = Instant::now();
+        let mut buf = [0u8; 16];
+        let err = reader.read(&mut buf).expect_err("idle peer must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "TimeoutReader stalled for {:?}",
+            t0.elapsed()
+        );
+    }
 }

@@ -53,6 +53,8 @@ pub struct Memory {
 pub const LEFT: u64 = 0xdead_beef_dead_beef;
 
 impl Words for Memory {
+    type Arch = columen_core::X86_64;
+    fn order(&mut self, _: columen_core::Order) {}
     fn load(&self, at: u64) -> u64 {
         assert_eq!(at % 8, 0);
         self.loads.set(self.loads.get() + 1);

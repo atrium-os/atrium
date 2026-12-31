@@ -2887,3 +2887,133 @@ fn set_visbuf_roundtrip_and_validation() {
     assert!(v.validate(&Request::SetVisbuf { enabled: true }).is_err());
     assert!(v.is_poisoned());
 }
+
+#[test]
+fn lookup_shader_and_cached_source_roundtrip_and_validation() {
+    use atrium_gpu_native_proto::{
+        vertex_attrs_for_pipeline, vertex_layout_hash, Opcode, ShaderRef, ShaderStage,
+        CAP_SHADER_SOURCE_CACHE, DEFAULT_MRT_REMAP, ERR_SHADER_CACHE_MISS,
+        SHADER_CACHE_COMPILER_VERSION,
+    };
+
+    assert_eq!(CAP_SHADER_SOURCE_CACHE, 1 << 6);
+    assert_eq!(ERR_SHADER_CACHE_MISS, 6);
+    assert_eq!(Opcode::LookupShader as u16, 0x0018);
+    assert_eq!(Opcode::ReplyLookupShader as u16, 0x8018);
+
+    let attrs = vertex_attrs_for_pipeline(32, Some(12), Some(20), false, None).unwrap();
+    let vhash = vertex_layout_hash(&attrs);
+    let fhash = vertex_layout_hash(&[]);
+    let src_vs = [0x11u8; 32];
+    let src_fs = [0x22u8; 32];
+
+    let req = Request::LookupShader {
+        stage: ShaderStage::Vertex,
+        source_spirv_sha256: src_vs,
+        vertex_layout_hash: vhash,
+        mrt_remap: DEFAULT_MRT_REMAP,
+        compiler_version: SHADER_CACHE_COMPILER_VERSION,
+    };
+    let frame = req.encode_frame().expect("encode LookupShader");
+    assert_eq!(Request::decode_frame(&frame).expect("decode LookupShader"), req);
+
+    for hit in [false, true] {
+        let resp = Response::LookupShader { hit };
+        let rframe = resp.encode_frame().expect("encode ReplyLookupShader");
+        assert_eq!(
+            Response::decode_frame(&rframe).expect("decode ReplyLookupShader"),
+            resp
+        );
+    }
+
+    // PipelineCreateDesc with ShaderRef::CachedSource roundtrips and validates cleanly.
+    let desc = PipelineCreateDesc {
+        vertex: ShaderRef::CachedSource {
+            source_spirv_sha256: src_vs,
+            vertex_layout_hash: vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: SHADER_CACHE_COMPILER_VERSION,
+        },
+        fragment: Some(ShaderRef::CachedSource {
+            source_spirv_sha256: src_fs,
+            vertex_layout_hash: fhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: SHADER_CACHE_COMPILER_VERSION,
+        }),
+        vertex_stride: 32,
+        uv_offset: Some(12),
+        normal_offset: Some(20),
+        draw_constants: 128,
+        rows: false,
+        skin_offset: None,
+        blend: None,
+        show: false,
+        own: false,
+        finish: false,
+        cut: false,
+        depth_only: false,
+        depth_equal: false,
+    };
+    let p_req = Request::LoadCompiledPipeline {
+        id: 1,
+        desc: Box::new(desc.clone()),
+    };
+    let p_frame = p_req.encode_frame().expect("encode LoadCompiledPipeline");
+    assert_eq!(Request::decode_frame(&p_frame).expect("decode"), p_req);
+
+    let mut v = SessionValidator::new(ValidatorConfig::default());
+    v.validate(&Request::Handshake {
+        client_version: PROTOCOL_VERSION,
+        width: 64,
+        height: 64,
+        flags: 0,
+    })
+    .unwrap();
+    v.validate(&req).expect("valid LookupShader");
+    v.validate(&p_req).expect("valid CachedSource pipeline");
+
+    // Reject compiler_version == 0 and vertex_layout_hash mismatch.
+    let mut v_bad_ver = SessionValidator::new(ValidatorConfig::default());
+    v_bad_ver
+        .validate(&Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 64,
+            height: 64,
+            flags: 0,
+        })
+        .unwrap();
+    assert!(v_bad_ver
+        .validate(&Request::LookupShader {
+            stage: ShaderStage::Vertex,
+            source_spirv_sha256: src_vs,
+            vertex_layout_hash: vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: 0,
+        })
+        .is_err());
+    assert!(v_bad_ver.is_poisoned());
+
+    let mut v_bad_hash = SessionValidator::new(ValidatorConfig::default());
+    v_bad_hash
+        .validate(&Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 64,
+            height: 64,
+            flags: 0,
+        })
+        .unwrap();
+    let mut bad_desc = desc;
+    bad_desc.vertex = ShaderRef::CachedSource {
+        source_spirv_sha256: src_vs,
+        vertex_layout_hash: [0x99u8; 32],
+        mrt_remap: DEFAULT_MRT_REMAP,
+        compiler_version: SHADER_CACHE_COMPILER_VERSION,
+    };
+    assert!(v_bad_hash
+        .validate(&Request::LoadCompiledPipeline {
+            id: 1,
+            desc: Box::new(bad_desc),
+        })
+        .is_err());
+    assert!(v_bad_hash.is_poisoned());
+}

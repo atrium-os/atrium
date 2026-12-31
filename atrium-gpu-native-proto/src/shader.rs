@@ -1495,6 +1495,15 @@ pub enum ShaderRef {
         key_gen: u64,
         shader: Box<CompiledShader>,
     },
+    /// Reference to a previously HMAC-verified app shader persisted in the
+    /// executor's own persona-key-group cache, keyed by source SPIR-V hash,
+    /// vertex layout hash, MRT remap, and compiler version (Finding 3).
+    CachedSource {
+        source_spirv_sha256: [u8; 32],
+        vertex_layout_hash: [u8; 32],
+        mrt_remap: [u8; 4],
+        compiler_version: u32,
+    },
 }
 
 impl ShaderRef {
@@ -1523,6 +1532,23 @@ impl ShaderRef {
                 w.write_u64(*key_gen)?;
                 shader.encode(w)
             }
+            ShaderRef::CachedSource {
+                source_spirv_sha256,
+                vertex_layout_hash,
+                mrt_remap,
+                compiler_version,
+            } => {
+                if *compiler_version == 0 {
+                    return Err(ProtoError::InvalidShader(
+                        "CachedSource compiler_version must be non-zero",
+                    ));
+                }
+                w.write_u8(4)?;
+                w.write_raw(source_spirv_sha256)?;
+                w.write_raw(vertex_layout_hash)?;
+                w.write_raw(mrt_remap)?;
+                w.write_u32(*compiler_version)
+            }
         }
     }
 
@@ -1548,6 +1574,23 @@ impl ShaderRef {
                 Ok(ShaderRef::CompiledGen {
                     key_gen,
                     shader: Box::new(CompiledShader::decode(r)?),
+                })
+            }
+            4 => {
+                let source_spirv_sha256 = r.read_fixed::<32>()?;
+                let vertex_layout_hash = r.read_fixed::<32>()?;
+                let mrt_remap = r.read_fixed::<4>()?;
+                let compiler_version = r.read_u32()?;
+                if compiler_version == 0 {
+                    return Err(ProtoError::InvalidShader(
+                        "CachedSource compiler_version must be non-zero",
+                    ));
+                }
+                Ok(ShaderRef::CachedSource {
+                    source_spirv_sha256,
+                    vertex_layout_hash,
+                    mrt_remap,
+                    compiler_version,
                 })
             }
             other => Err(ProtoError::InvalidTag {

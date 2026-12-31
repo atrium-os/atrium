@@ -318,7 +318,10 @@ impl Bench {
         self.gave = answer.gives();
         assert!(self.gave.is_none() || (label, answer.label) == (OPEN, DONE));
         // What failed can only be ended, unless it runs.
-        if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
+        if (label, answer.label) == (BEGIN, NOT_ALLOWED) {
+            let theirs = |r: &Row| r.stage != Stage::Free && (r.asker, r.name) == (badge, words[0]);
+            assert!(!self.loader.rows.iter().any(theirs));
+        } else if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
             let row = self.row(badge, *name);
             let runs = matches!(label, RETIME | AT_WORK) && row.stage == Stage::Running;
             assert!(row.failed() || runs, "{:?}", row.stage);
@@ -335,7 +338,19 @@ impl Bench {
     }
 
     fn begin(&mut self, badge: u64, name: u64, file: &[u8], limit: u64, account: u64) -> u16 {
-        let words = [name, file.len() as u64, limit, 5, 14, account];
+        self.begin_as(badge, name, (file.len(), file), (limit, account))
+    }
+
+    /// So many bytes, that are said to be this file.
+    fn begin_as(
+        &mut self,
+        badge: u64,
+        name: u64,
+        (length, file): (usize, &[u8]),
+        (limit, account): (u64, u64),
+    ) -> u16 {
+        let mut words = vec![name, length as u64, limit, 5, 14, account];
+        words.extend(hash_words(file));
         let (label, words) = self.ask(badge, BEGIN, &words, &[]);
         if label == DONE {
             let row = self.row(badge, name);
@@ -698,6 +713,12 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
     let other = if both { 3 } else { 3 - badge };
     let length = file.len() as u64;
     let next = Bench::part(name, file, cell.sent.min(file.len() - 1), 1);
+    let begin = |name: u64, rest: &[u64]| {
+        let mut words = vec![name];
+        words.extend(rest);
+        words.extend(hash_words(file));
+        words
+    };
     let mut asked = vec![
         (0, STATE, vec![]),
         (0, END, vec![name]),
@@ -709,8 +730,11 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         (badge, 99, vec![name]),
         (badge, 0, vec![name]),
         // The same cell again.
-        (badge, BEGIN, vec![name, length, 9, 5, 14, 0]),
-        (badge, BEGIN, vec![name, length, 9, 5, 14]),
+        (badge, BEGIN, begin(name, &[length, 9, 5, 14, 0])),
+        // Too few words for a hash, and one too many.
+        (badge, BEGIN, vec![name + 1000, length, 9, 5, 14, 0]),
+        (badge, BEGIN, begin(name + 1000, &[length, 9, 5, 14])),
+        (badge, BEGIN, begin(name + 1000, &[length, 9, 5, 14, 0, 0])),
         (badge, START, vec![name, 2]),
         (badge, FILE, vec![name]),
         (badge, FILE, vec![name, cell.sent as u64]),
@@ -727,9 +751,7 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         [length, 9, 5 + (1 << 32), 14, 0],
         [length, 9, 5, 14, 2],
     ] {
-        let mut words = vec![name + 1000];
-        words.extend(bad);
-        asked.push((badge, BEGIN, words));
+        asked.push((badge, BEGIN, begin(name + 1000, &bad)));
     }
     if cell.how != How::Filling {
         asked.push((badge, FILE, next));
@@ -1445,7 +1467,9 @@ fn only_what_is_on_the_list_and_a_program_is_started() {
     for bit in (0..good.len() * 8).step_by(4099) {
         let mut file = good.clone();
         file[bit / 8] ^= 1 << (bit % 8);
-        assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+        assert_eq!(b.begin(1, 1, &file, 40, 0), NOT_ALLOWED);
+        let named = (file.len(), &good[..]);
+        assert_eq!(b.begin_as(1, 1, named, (40, 0)), DONE);
         assert_eq!(b.send(1, 1, &file), NOT_ALLOWED, "bit {bit}");
         b.end(1, 1);
     }
@@ -1544,12 +1568,48 @@ fn the_longest_file_is_started() {
 /// The words of an [`OPEN`]: a cell of asker `asker`'s, of this file.
 fn open(asker: u64, name: u64, account: u64, file: &[u8]) -> Vec<u64> {
     let mut words = vec![asker, name, account, Given::DeviceBox.raw().into()];
-    let hash = Sha256::of(file);
-    words.extend(
-        hash.chunks(8)
-            .map(|w| u64::from_le_bytes(w.try_into().unwrap())),
-    );
+    words.extend(hash_words(file));
     words
+}
+
+/// The hash of a file, as it is said.
+fn hash_words(file: &[u8]) -> Vec<u64> {
+    let hash = Sha256::of(file);
+    let words = hash.chunks(8);
+    words
+        .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+        .collect()
+}
+
+/// A cell is made of the file that was named for it: another one of the
+/// list, whole and good, is refused in its place, and so are its first
+/// bytes and it with one more. What is not on the list is refused before a
+/// byte of it comes, and takes nothing.
+#[test]
+fn a_cell_is_made_of_the_file_that_was_named() {
+    let files = [small_file(), large_file()];
+    let mut b = Bench::new(81, 3, &files);
+    let before = b.shared.state.get();
+    let asked = b.shared.calls.get();
+    let mut longer = files[0].clone();
+    longer.push(0);
+    assert_eq!(b.begin(1, 1, &longer, 40, 0), NOT_ALLOWED);
+    assert_eq!(b.shared.calls.get(), asked);
+    b.nothing_left(&before);
+    let shorter = &files[0][..files[0].len() - 1];
+    for (wanted, sent) in [
+        (&files[0], &files[1][..]),
+        (&files[1], &files[0][..]),
+        (&files[0], &longer[..]),
+        (&files[0], shorter),
+    ] {
+        assert_eq!(b.begin_as(1, 1, (sent.len(), wanted), (40, 0)), DONE);
+        assert_eq!(b.send(1, 1, sent), NOT_ALLOWED);
+        assert_eq!(b.ask(1, STEP, &[1], &[]).0, REFUSED);
+        b.end(1, 1);
+        b.nothing_left(&before);
+    }
+    assert!(whole_life(&mut b, &files[1]));
 }
 
 /// Whoever started the loader gets a way into a cell of another asker's:

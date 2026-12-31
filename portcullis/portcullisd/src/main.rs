@@ -1451,6 +1451,10 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             handle_session_state_dir(uid, of, &persona, &shared, &mut writer)?;
             continue;
         }
+        if let Request::PersonaServiceDir { uid: of, persona, leaf } = req {
+            handle_persona_service_dir(uid, of, &persona, &leaf, &shared, &mut writer)?;
+            continue;
+        }
         let resp = handle(req, &user, &shared);
         write_response(&mut writer, &resp)?;
     }
@@ -4830,6 +4834,68 @@ fn handle_session_state_dir(peer: u32, of: u32, persona: &str, shared: &Mutex<Te
     }
 }
 
+fn handle_persona_service_dir(
+    peer: u32,
+    of: u32,
+    persona: &str,
+    leaf: &str,
+    shared: &Mutex<Tenants>,
+    writer: &mut UnixStream,
+) -> std::io::Result<()> {
+    let refuse = |w: &mut UnixStream, why: String| {
+        eprintln!("portcullisd: PersonaServiceDir of uid {of} ({persona}/{leaf}): {why}");
+        write_response(w, &Response::Error { message: why })
+    };
+    let manifests = match portcullisd::system_services::load_dir(std::path::Path::new(SERVICES_DIR))
+    {
+        Ok(o) => o.manifests,
+        Err(e) => return refuse(writer, format!("services.d load: {e}")),
+    };
+    let Some(m) = manifests.iter().find(|m| {
+        m.enabled
+            && m.exec
+                .as_ref()
+                .is_some_and(|e| e.uid != 0 && e.gid != 0 && e.uid == peer)
+            && m.capabilities.persona_state_dir.is_some()
+    }) else {
+        return refuse(
+            writer,
+            format!("cap.persona_state_dir.denied: uid {peer} has no persona_state_dir grant"),
+        );
+    };
+    let Some(top_dir) = m.capabilities.persona_state_dir.as_deref() else {
+        return refuse(writer, "missing persona_state_dir".into());
+    };
+    let (svc_uid, svc_gid) = match m.exec.as_ref() {
+        Some(e) => (e.uid, e.gid),
+        None => return refuse(writer, "service manifest missing [exec]".into()),
+    };
+    let group_rw = m.capabilities.persona_state_group_rw;
+    let person = match username_for_uid(of) {
+        Ok(p) => p,
+        Err(e) => return refuse(writer, format!("uid {of}: {e}")),
+    };
+    if persona != "personal" {
+        let known = portcullis_peer::valid_person_persona(persona) && {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_or_load(&person)
+                .map(|tp| tp.policy.has_persona(Some(persona)))
+                .unwrap_or(false)
+        };
+        if !known {
+            return refuse(writer, format!("{persona:?} is not one of {person}'s personas"));
+        }
+    }
+    match stoa_state::service_dir_for(svc_uid, svc_gid, of, &person, persona, top_dir, leaf, group_rw)
+    {
+        Ok(fd) => {
+            write_response(writer, &Response::PersonaServiceDirReady)?;
+            portcullis_ipc::send_fds(writer, &[fd.as_raw_fd()])
+        }
+        Err(why) => refuse(writer, why),
+    }
+}
+
 fn handle_exec_in_jail(uid: u32, req: Request, writer: &mut UnixStream) -> std::io::Result<()> {
     use portcullisd::jaild_client::Client;
     use portcullisd::system_services;
@@ -5613,6 +5679,9 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         },
         Request::SessionStateDir { .. } => Response::Error {
             message: "internal: SessionStateDir must go through handle_session_state_dir".into(),
+        },
+        Request::PersonaServiceDir { .. } => Response::Error {
+            message: "internal: PersonaServiceDir must go through handle_persona_service_dir".into(),
         },
         Request::ExecInJail { .. } => Response::Error {
             /* Caught by serve() before reaching here (routed to

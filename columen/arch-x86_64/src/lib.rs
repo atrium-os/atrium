@@ -714,6 +714,14 @@ impl Direct {
 }
 
 impl Words for Direct {
+    type Arch = columen_hal::ram::X86_64;
+
+    /// Nothing: this processor shows its stores in their order, its
+    /// instruction caches see them, and a place may be written again
+    /// while another core remembers what was there (that core is
+    /// asked to forget, and only the program itself can be misled).
+    fn order(&mut self, _: columen_hal::ram::Order) {}
+
     /// A word that is not under the direct map reads as all ones, as
     /// memory that is not there does.
     fn load(&self, at: u64) -> u64 {

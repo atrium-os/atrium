@@ -69,7 +69,10 @@ impl Backend {
 
     /// Post-Stage-1.3 default backend (Decision D1):
     /// - Atrium (FreeBSD) defaults to the native direct executor (`AGNP`),
-    ///   proven at 0.2785x vs. Vulkan on RDNA2 silicon (Gates 1.1–1.3 green).
+    ///   faster on RDNA2 silicon in pure GPU (`-8.7%`), CPU (`-49.6%`), and
+    ///   RSS (`-53.5%`); the initial `0.2785x` total-frame ratio was measured
+    ///   under `Readback::Check` (readback-dominated) pending the symmetric
+    ///   `LUDUS_READBACK=none` Gate 1.3 rerun.
     /// - Development hosts (Linux/macOS) keep `vulkan` for Lavapipe/MoltenVK
     ///   and Road 2 compatibility tests unless `--backend native` / `LUDUS_BACKEND=native` is passed.
     fn default_for_platform() -> Self {
@@ -158,6 +161,24 @@ fn parse_env_quality() -> io::Result<Option<QualityMode>> {
         Err(std::env::VarError::NotUnicode(_)) => Err(err("bad LUDUS_QUALITY")),
         Ok(v) if v.is_empty() => Ok(None),
         Ok(v) => QualityMode::parse(v.as_str(), "bad LUDUS_QUALITY").map(Some),
+    }
+}
+
+fn parse_readback(value: &str, bad_msg: &'static str) -> io::Result<ludus_render::device::Readback> {
+    match value {
+        "check" => Ok(ludus_render::device::Readback::Check),
+        "shown" => Ok(ludus_render::device::Readback::Shown),
+        "none" => Ok(ludus_render::device::Readback::None),
+        _ => Err(err(bad_msg)),
+    }
+}
+
+fn parse_env_readback() -> io::Result<Option<ludus_render::device::Readback>> {
+    match std::env::var("LUDUS_READBACK") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(err("bad LUDUS_READBACK")),
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) => parse_readback(v.as_str(), "bad LUDUS_READBACK").map(Some),
     }
 }
 
@@ -357,6 +378,7 @@ fn main() -> io::Result<()> {
                 | "--shadow-distance"
                 | "--backend"
                 | "--quality"
+                | "--readback"
                 | "--depth-prepass"
                 | "--visbuf"
                 | "--time-parts"
@@ -382,6 +404,10 @@ fn main() -> io::Result<()> {
     let quality_mode = match opts.get("--quality").copied() {
         Some(v) => Some(QualityMode::parse(v, "bad --quality")?),
         None => parse_env_quality()?,
+    };
+    let readback_override = match opts.get("--readback").copied() {
+        Some(v) => Some(parse_readback(v, "bad --readback")?),
+        None => parse_env_readback()?,
     };
 
     // Depth pre-pass defaults to on after Gate 1.1 (+14.5% faster on RDNA2 silicon);
@@ -484,6 +510,7 @@ fn main() -> io::Result<()> {
     let run_cfg = RunConfig {
         backend,
         quality_mode,
+        readback_override,
         width,
         height,
         shadow_side,
@@ -517,6 +544,7 @@ fn main() -> io::Result<()> {
 struct RunConfig<'a> {
     backend: Backend,
     quality_mode: Option<QualityMode>,
+    readback_override: Option<ludus_render::device::Readback>,
     width: u32,
     height: u32,
     shadow_side: u32,
@@ -544,6 +572,7 @@ fn run_with_device<D: Device>(
     let RunConfig {
         backend,
         quality_mode,
+        readback_override,
         width,
         height,
         shadow_side,
@@ -573,7 +602,7 @@ fn run_with_device<D: Device>(
     let adapter = renderer.device().name();
     eprintln!("ludus-worker: backend: {}", backend.as_str());
     eprintln!("ludus-worker: adapter: {adapter}");
-    let display = match display {
+    let mut display = match display {
         None if embedded => {
             let (mut child, embed, compositor) = attached()?;
             let (display, window) = Display::open(compositor, width, height, generation)?;
@@ -590,6 +619,18 @@ fn run_with_device<D: Device>(
             Some(display)
         }
     };
+    let display_hz = display
+        .as_mut()
+        .and_then(|d| d.query_refresh_hz())
+        .or_else(|| {
+            std::env::var("LUDUS_DISPLAY_HZ")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&hz| hz > 0)
+        });
+    if let Some(hz) = display_hz {
+        renderer.set_display_refresh_hz(hz);
+    }
     if let Some(mut control) = supervised.as_ref() {
         writeln!(control, "READY {adapter}")?;
     }
@@ -604,8 +645,16 @@ fn run_with_device<D: Device>(
     };
     let keep = dump_last.is_some();
     // A frame that is only shown is read back as it is shown; one that is
-    // kept for a check or a dump, as drawn and with its visibility.
-    if display.is_some() && !keep {
+    // kept for a check or a dump, as drawn and with its visibility. An explicit
+    // `--readback` / `LUDUS_READBACK` override allows symmetric readback-free
+    // headless benchmarks (`Readback::None`), refused when a display or dump needs pixels.
+    if let Some(rb) = readback_override {
+        if rb == ludus_render::device::Readback::None && (display.is_some() || keep) {
+            return Err(err("readback=none cannot be used with display or --dump-last"));
+        }
+        renderer.set_readback(rb);
+        eprintln!("ludus-worker: readback: {:?}", rb);
+    } else if display.is_some() && !keep {
         renderer.set_readback(ludus_render::device::Readback::Shown);
     }
     let hand_over = measure.as_deref().is_some_and(|m| m.starts_with(b"hand-over"));
@@ -651,8 +700,12 @@ fn run_with_device<D: Device>(
     if resolved_quality == QualityMode::Auto {
         match renderer.set_live_quality_sync(true) {
             Some(budget) => eprintln!(
-                "ludus-worker: quality: auto target_frame_us={} bias={:?} thermal={:?}",
-                budget.target_frame_us, budget.quality_bias, budget.thermal_tier
+                "ludus-worker: quality: auto target_frame_us={} effective_us={} display_hz={} bias={:?} thermal={:?}",
+                budget.target_frame_us,
+                renderer.quality_controller().effective_target_us(),
+                display_hz.unwrap_or(60),
+                budget.quality_bias,
+                budget.thermal_tier
             ),
             None => eprintln!("ludus-worker: quality: auto (device budget unavailable; fixed)"),
         }

@@ -35,6 +35,7 @@ pub trait Counter {
 
 impl Counter for AtomicU32 {
     fn add(&self) -> u32 {
+        // Relaxed: a number is all it hands out.
         self.fetch_add(1, Ordering::Relaxed)
     }
     fn put(&self, word: u32) {

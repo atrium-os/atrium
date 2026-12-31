@@ -19,10 +19,18 @@ use crate::memory::Free;
 use columen_core::{Fault, Mem, Phys};
 use core::cell::{Cell, RefCell};
 
+/// For who writes a [`Words`].
+pub use columen_core::{Aarch64, Architecture, Order, X86_64};
+
 /// Memory by physical address, as the architecture crate gives it:
 /// one aligned word at a time through the direct map. The caller of
 /// these has made sure the address is one that may be used.
 pub trait Words {
+    /// The processor whose translation tables lie in this memory.
+    type Arch: Architecture;
+    /// What that processor has to be told of the order of what is
+    /// written ([`columen_core::Order`]).
+    fn order(&mut self, what: Order);
     /// Read the word at a physical address, a multiple of 8.
     fn load(&self, at: u64) -> u64;
     /// Write it.
@@ -134,6 +142,13 @@ impl<W: Words> Ram<W> {
 }
 
 impl<W: Words> Mem for Ram<W> {
+    type Arch = W::Arch;
+
+    #[inline]
+    fn order(&mut self, what: Order) {
+        self.words.order(what);
+    }
+
     #[inline]
     fn load(&self, at: Phys) -> Result<u64, Fault> {
         self.check(at, 1)?;
@@ -318,6 +333,8 @@ mod tests {
     }
 
     impl Words for Anywhere {
+        type Arch = columen_core::X86_64;
+        fn order(&mut self, _: Order) {}
         fn load(&self, at: u64) -> u64 {
             assert_eq!(at % 8, 0);
             self.touched.borrow_mut().push(at);

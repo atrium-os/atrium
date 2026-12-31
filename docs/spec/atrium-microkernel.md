@@ -1540,8 +1540,13 @@ not used in v1 (§15.3).
 
 ### 5.2 Entry
 
-- **arm64:** `SVC`, trap number in `x7`, capability index in `x0`, up to six message words
-  in registers; longer messages in the thread's IPC buffer, read once.
+- **arm64:** `SVC`. Registers: trap number in `x7`, capability in `x0`, message header in `x1`,
+  second capability in `x2`, timeout in `x3`, message words in `x4`, `x5`, `x6`, `x8`, `x9`, `x10`;
+  out, the status in `x7`, the badge in `x0`, the header and the words where they came in. All
+  from `x11` on are left as they were, the stack pointer and the flags with them
+  (`columen_abi::aarch64`). A fault's cause is the exception class with 0x40 added, since class 0 is
+  an instruction the processor does not know and a cause of 0 is a trap. On both, a longer
+  message goes through the thread's IPC buffer, read once.
 - **x86-64:** FRED where the CPU has it (one hardware-defined entry, which removes the
   `swapgs` and stack-switch bug classes); otherwise `SYSCALL`, returning through `IRET`
   whenever the return address is not provably canonical. The first version uses
