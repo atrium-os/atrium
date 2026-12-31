@@ -300,6 +300,10 @@ impl GpuHwBackend for MockHwBackend {
         }
     }
 
+    fn is_compositor_jail(&self, jail_id: i32) -> bool {
+        jail_id == self.compositor_jail
+    }
+
     fn vm_create(&self, account_blame: i32) -> Result<Self::HwVm, Errno> {
         Ok(MockVm {
             id: self.next_hw_id.fetch_add(1, Ordering::Relaxed),
@@ -1172,10 +1176,13 @@ fn cwsr_long_running_and_sched_jail_and_resp_lease() {
     fe.queue_submit_ib(&compositor_cred(), &comp_q, &mut comp_sub, &[], vec![])
         .unwrap();
 
+    let ctl_owner = fe.open_control();
+
     // SCHED_JAIL refuses targeting compositor jail (H5)
     assert_eq!(
         fe.ctl_sched_jail(
             &broker_cred(),
+            ctl_owner,
             &AtriumGpuSchedJail {
                 struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
                 flags: ATRIUM_GPU_SCHED_JAIL_SUSPEND_OCCLUDED,
@@ -1192,6 +1199,7 @@ fn cwsr_long_running_and_sched_jail_and_resp_lease() {
     assert_eq!(
         fe.ctl_sched_jail(
             &broker_cred(),
+            ctl_owner,
             &AtriumGpuSchedJail {
                 struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
                 flags: 0,
@@ -1206,6 +1214,7 @@ fn cwsr_long_running_and_sched_jail_and_resp_lease() {
     assert_eq!(
         fe.ctl_sched_jail(
             &broker_cred(),
+            ctl_owner,
             &AtriumGpuSchedJail {
                 struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
                 flags: 0,
@@ -1221,6 +1230,7 @@ fn cwsr_long_running_and_sched_jail_and_resp_lease() {
     // Apply SCHED_JAIL_SUSPEND_OCCLUDED (6 s TTL) -> U2 LONG_RUNNING submission refused EAGAIN
     fe.ctl_sched_jail(
         &broker_cred(),
+        ctl_owner,
         &AtriumGpuSchedJail {
             struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
             flags: ATRIUM_GPU_SCHED_JAIL_SUSPEND_OCCLUDED,
@@ -1245,6 +1255,7 @@ fn cwsr_long_running_and_sched_jail_and_resp_lease() {
     // Also acquire RESP_LEASE (8 s TTL), advance 3 s with no activity -> RESP_LEASE auto-reverts at 2 s!
     fe.ctl_resp_lease(
         &compositor_cred(),
+        ctl_owner,
         &AtriumGpuRespLease {
             struct_size: std::mem::size_of::<AtriumGpuRespLease>() as u32,
             flags: 0,
@@ -2024,4 +2035,190 @@ fn review_regressions_live_import_evict_vcn_pin_and_gpu_reset() {
     assert_eq!(out_so.snapshot().error, ATRIUM_GPU_ERR_RESET);
     assert_eq!(app1.account.ban_until_ns(), 0, "M2: innocent account not blamed on device reset");
     assert!(imported.is_lost(), "B2: imported BO must see live BOQ_LOST after GPU reset");
+}
+
+// ==========================================================================
+// 10. Finding 12 parity: pre-mint compositor protection, 128-slot lease cap,
+//     control-fd owner revert-on-close, and host jail_id == 0 refusal
+// ==========================================================================
+#[test]
+fn sched_jail_parity_compositor_pre_mint_cap_owner_revert_and_host_refused() {
+    let fe = GpuFrontEnd::new(1, MockHwBackend::rdna4_full());
+    let ctl_a = fe.open_control();
+    let ctl_b = fe.open_control();
+
+    // (a) Compositor jail (jail_id = 2) MUST be refused EPERM BEFORE frescod ever mints a client.
+    assert_eq!(
+        fe.ctl_sched_jail(
+            &broker_cred(),
+            ctl_a,
+            &AtriumGpuSchedJail {
+                struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+                flags: 0,
+                jail_id: 2,
+                priority: ATRIUM_GPU_PRIORITY_LOW,
+                weight: 10,
+                ttl_ms: 6000,
+            }
+        ),
+        Err(Errno::Eperm)
+    );
+    let mut comp_evict = AtriumGpuVramEvictJail {
+        struct_size: std::mem::size_of::<AtriumGpuVramEvictJail>() as u32,
+        target_jail: 2,
+        max_priority: ATRIUM_GPU_PRIORITY_HIGH,
+        ..Default::default()
+    };
+    assert_eq!(
+        fe.ctl_vram_evict_jail(&broker_cred(), &mut comp_evict),
+        Err(Errno::Eperm)
+    );
+
+    // (d) Host jail_id == 0 and negative jail_ids MUST be refused EINVAL on set and release.
+    for bad_jid in [0i32, -1] {
+        assert_eq!(
+            fe.ctl_sched_jail(
+                &broker_cred(),
+                ctl_a,
+                &AtriumGpuSchedJail {
+                    struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+                    flags: 0,
+                    jail_id: bad_jid,
+                    priority: ATRIUM_GPU_PRIORITY_LOW,
+                    weight: 50,
+                    ttl_ms: 6000,
+                }
+            ),
+            Err(Errno::Einval)
+        );
+        assert_eq!(
+            fe.ctl_sched_jail(
+                &broker_cred(),
+                ctl_a,
+                &AtriumGpuSchedJail {
+                    struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+                    flags: ATRIUM_GPU_SCHED_JAIL_RELEASE,
+                    jail_id: bad_jid,
+                    priority: 0,
+                    weight: 0,
+                    ttl_ms: 0,
+                }
+            ),
+            Err(Errno::Einval)
+        );
+    }
+
+    // (c) Control-fd close reverts all SCHED_JAIL and RESP_LEASE entries owned by ctl_a,
+    // leaving ctl_b's leases untouched.
+    fe.ctl_sched_jail(
+        &broker_cred(),
+        ctl_a,
+        &AtriumGpuSchedJail {
+            struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+            flags: ATRIUM_GPU_SCHED_JAIL_SUSPEND_OCCLUDED,
+            jail_id: 100,
+            priority: ATRIUM_GPU_PRIORITY_LOW,
+            weight: 10,
+            ttl_ms: 8000,
+        },
+    )
+    .unwrap();
+    fe.ctl_sched_jail(
+        &broker_cred(),
+        ctl_b,
+        &AtriumGpuSchedJail {
+            struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+            flags: ATRIUM_GPU_SCHED_JAIL_SUSPEND_OCCLUDED,
+            jail_id: 101,
+            priority: ATRIUM_GPU_PRIORITY_LOW,
+            weight: 20,
+            ttl_ms: 8000,
+        },
+    )
+    .unwrap();
+    fe.ctl_resp_lease(
+        &broker_cred(),
+        ctl_a,
+        &AtriumGpuRespLease {
+            struct_size: std::mem::size_of::<AtriumGpuRespLease>() as u32,
+            flags: 0,
+            ttl_ms: 8000,
+            _pad: 0,
+        },
+    )
+    .unwrap();
+    assert!(fe.is_jail_occluded_suspended(100));
+    assert!(fe.is_jail_occluded_suspended(101));
+    assert!(fe.is_resp_lease_active());
+
+    fe.on_control_close(ctl_a);
+    assert!(!fe.is_jail_occluded_suspended(100));
+    assert!(!fe.is_resp_lease_active());
+    assert!(fe.is_jail_occluded_suspended(101));
+    fe.on_control_close(ctl_b);
+    assert!(!fe.is_jail_occluded_suspended(101));
+
+    // (b) 128-slot SCHED_JAIL cap: 128 distinct jails succeed, 129th fails ENOSPC,
+    // updating an existing slot succeeds, and expired slots are reclaimed on demand.
+    let ctl_cap = fe.open_control();
+    for i in 0..128i32 {
+        fe.ctl_sched_jail(
+            &broker_cred(),
+            ctl_cap,
+            &AtriumGpuSchedJail {
+                struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+                flags: 0,
+                jail_id: 200 + i,
+                priority: ATRIUM_GPU_PRIORITY_LOW,
+                weight: 50,
+                ttl_ms: 5000,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        fe.ctl_sched_jail(
+            &broker_cred(),
+            ctl_cap,
+            &AtriumGpuSchedJail {
+                struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+                flags: 0,
+                jail_id: 999,
+                priority: ATRIUM_GPU_PRIORITY_LOW,
+                weight: 50,
+                ttl_ms: 5000,
+            }
+        ),
+        Err(Errno::Enospc)
+    );
+    // Refreshing an existing jail still succeeds at capacity.
+    fe.ctl_sched_jail(
+        &broker_cred(),
+        ctl_cap,
+        &AtriumGpuSchedJail {
+            struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+            flags: 0,
+            jail_id: 200,
+            priority: ATRIUM_GPU_PRIORITY_HIGH,
+            weight: 200,
+            ttl_ms: 6000,
+        },
+    )
+    .unwrap();
+    // Advance past 5000 ms TTL -> expired slots reclaimed so jail 999 now succeeds.
+    fe.hw().advance_ns(5_500_000_000);
+    fe.ctl_sched_jail(
+        &broker_cred(),
+        ctl_cap,
+        &AtriumGpuSchedJail {
+            struct_size: std::mem::size_of::<AtriumGpuSchedJail>() as u32,
+            flags: 0,
+            jail_id: 999,
+            priority: ATRIUM_GPU_PRIORITY_LOW,
+            weight: 50,
+            ttl_ms: 5000,
+        },
+    )
+    .unwrap();
+    fe.on_control_close(ctl_cap);
 }

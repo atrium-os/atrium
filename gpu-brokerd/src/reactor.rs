@@ -21,9 +21,9 @@ use log::{info, warn};
 use crate::ctl::GpuManager;
 use crate::doors::{peer_eid, AuthoritySnapshot, DoorInfo, LaunchJob, LaunchPool};
 use crate::proto::{
-    decode_focus_lease, decode_frame_slice, read_frame, write_error, write_frame,
-    write_json_frame, BrokerStatus, CompositorCapsReply, GpuFocusRelease, GpuMemUsageEntry,
-    GpuMemUsageReply, MemPressureLevel, MemPressureReq, MintCompositorReq, MintF6ClientReq,
+    decode_focus_lease, decode_frame_slice, write_error, write_frame, write_json_frame,
+    BrokerStatus, CompositorCapsReply, Frame, GpuFocusRelease, GpuMemUsageEntry, GpuMemUsageReply,
+    MemPressureLevel, MemPressureReply, MemPressureReq, MintCompositorReq, MintF6ClientReq,
     MintOkReply, SetGpuQuotaReq, ThermalTier, ERR_BUSY, ERR_DENIED, ERR_INTERNAL, ERR_INVALID,
     HEADER_BYTES, MAX_FRAME_BYTES, MAX_STATUS_SUBSCRIBERS, MAX_USAGE_ENTRIES, OP_COMPOSITOR_CAPS,
     OP_COMPOSITOR_CAPS_REPLY, OP_FOCUS_LEASE, OP_FOCUS_RELEASE, OP_GET_GPU_MEM_USAGE,
@@ -36,6 +36,9 @@ use crate::proto::{
 const MAX_STATUS_PER_UID: usize = 4;
 /// Upper bound on concurrent root/watchdog `status.sock` connections.
 const MAX_WATCHDOG_CONNS: usize = 8;
+/// Short TTL for caching `portcullisd` `AuthoritySnapshot` on the control reactor
+/// so repeated control frames never stall 2 s per request (Finding 9).
+const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Peer UID allowlist policy for the control sockets (resolved at startup from
 /// env/passwd; configurable for host unit tests).
@@ -85,6 +88,82 @@ struct ActiveFocusLease {
     posture_hint: u8,
 }
 
+/// Non-blocking incremental-rx connection shared by `compositor.sock`,
+/// `moderamen.sock`, and `memfed.sock` so a stalled/hostile peer sending 1 byte
+/// never blocks the single-threaded reactor (Finding 9).
+struct BufferedConn {
+    stream: UnixStream,
+    rx_buf: Vec<u8>,
+}
+
+impl BufferedConn {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            rx_buf: Vec::new(),
+        })
+    }
+
+    /// Drain all currently available bytes non-blockingly and decode any complete
+    /// validated frames. Returns `Ok((frames, eof))` or `Err(reason)` on protocol
+    /// or I/O violation (caller should drop the connection).
+    fn drain_frames(&mut self) -> Result<(Vec<Frame>, bool), &'static str> {
+        let mut eof = false;
+        let mut scratch = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut scratch) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if self.rx_buf.len().saturating_add(n) > HEADER_BYTES + MAX_FRAME_BYTES {
+                        return Err("control rx buffer exceeded");
+                    }
+                    self.rx_buf.extend_from_slice(&scratch[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err("control socket read error"),
+            }
+        }
+
+        let mut frames = Vec::new();
+        loop {
+            if self.rx_buf.len() < HEADER_BYTES {
+                break;
+            }
+            if self.rx_buf[0..4] != WIRE_MAGIC {
+                return Err("bad control frame magic");
+            }
+            let version = u16::from_le_bytes([self.rx_buf[4], self.rx_buf[5]]);
+            if version != WIRE_VERSION {
+                return Err("unsupported control frame version");
+            }
+            let declared_len = u32::from_le_bytes([
+                self.rx_buf[8],
+                self.rx_buf[9],
+                self.rx_buf[10],
+                self.rx_buf[11],
+            ]) as usize;
+            if declared_len > MAX_FRAME_BYTES {
+                return Err("control frame exceeds 16 KiB");
+            }
+            let total = HEADER_BYTES + declared_len;
+            if self.rx_buf.len() < total {
+                break;
+            }
+            let (frame, consumed) =
+                decode_frame_slice(&self.rx_buf[..total]).map_err(|_| "invalid control frame")?;
+            self.rx_buf.drain(..consumed);
+            frames.push(frame);
+        }
+
+        Ok((frames, eof))
+    }
+}
+
 /// Non-blocking incremental-rx connection on `status.sock` (H4).
 struct StatusConn {
     stream: UnixStream,
@@ -104,13 +183,14 @@ pub struct ControlReactor {
     hmac_key_gen: u64,
     stop: Arc<AtomicBool>,
 
-    compositor_conn: Option<UnixStream>,
-    moderamen_conn: Option<UnixStream>,
-    memfed_conns: Vec<UnixStream>,
+    compositor_conn: Option<BufferedConn>,
+    moderamen_conn: Option<BufferedConn>,
+    memfed_conns: Vec<BufferedConn>,
     status_conns: Vec<StatusConn>,
     active_focus: Option<ActiveFocusLease>,
     thermal_tier: ThermalTier,
     last_telemetry_poll: Option<Instant>,
+    cached_snapshot: Option<(Instant, AuthoritySnapshot)>,
 }
 
 impl ControlReactor {
@@ -145,6 +225,7 @@ impl ControlReactor {
             active_focus: None,
             thermal_tier: ThermalTier::Nominal,
             last_telemetry_poll: None,
+            cached_snapshot: None,
         })
     }
 
@@ -227,19 +308,19 @@ impl ControlReactor {
         push_fd(&mut pfds, self.listeners.memfed.as_raw_fd());
         push_fd(&mut pfds, self.listeners.status.as_raw_fd());
 
-        let comp_idx = self.compositor_conn.as_ref().map(|s| {
+        let comp_idx = self.compositor_conn.as_ref().map(|c| {
             let idx = pfds.len();
-            push_fd(&mut pfds, s.as_raw_fd());
+            push_fd(&mut pfds, c.stream.as_raw_fd());
             idx
         });
-        let mod_idx = self.moderamen_conn.as_ref().map(|s| {
+        let mod_idx = self.moderamen_conn.as_ref().map(|c| {
             let idx = pfds.len();
-            push_fd(&mut pfds, s.as_raw_fd());
+            push_fd(&mut pfds, c.stream.as_raw_fd());
             idx
         });
         let mem_start = pfds.len();
-        for s in &self.memfed_conns {
-            push_fd(&mut pfds, s.as_raw_fd());
+        for c in &self.memfed_conns {
+            push_fd(&mut pfds, c.stream.as_raw_fd());
         }
         let status_start = pfds.len();
         for c in &self.status_conns {
@@ -316,19 +397,28 @@ impl ControlReactor {
         }
     }
 
-    fn fetch_snapshot(&self) -> io::Result<AuthoritySnapshot> {
+    fn fetch_snapshot(&mut self) -> io::Result<AuthoritySnapshot> {
         if let Some(ref snap) = self.auth.test_snapshot {
             return Ok(snap.clone());
         }
-        AuthoritySnapshot::fetch(&self.portcullis_sock)
+        let now = Instant::now();
+        if let Some((at, ref snap)) = self.cached_snapshot {
+            if now.saturating_duration_since(at) < SNAPSHOT_CACHE_TTL {
+                return Ok(snap.clone());
+            }
+        }
+        let fresh = AuthoritySnapshot::fetch(&self.portcullis_sock)?;
+        self.cached_snapshot = Some((now, fresh.clone()));
+        Ok(fresh)
     }
 
     fn accept_compositor(&mut self) {
         let Ok((mut stream, _)) = self.listeners.compositor.accept() else {
             return;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
         let Ok((uid, _)) = peer_eid(&stream) else {
             return;
         };
@@ -359,57 +449,72 @@ impl ControlReactor {
             let _ = write_error(&mut stream, ERR_BUSY, "compositor already connected");
             return;
         }
+        let Ok(conn) = BufferedConn::new(stream) else {
+            return;
+        };
         info!("gpu-brokerd: accepted verified compositor connection (uid={uid})");
-        self.compositor_conn = Some(stream);
+        self.compositor_conn = Some(conn);
     }
 
     fn service_compositor(&mut self) {
-        let Some(mut stream) = self.compositor_conn.take() else {
+        let Some(mut conn) = self.compositor_conn.take() else {
             return;
         };
-        let keep = match read_frame(&mut stream) {
-            Ok(frame) => {
-                match frame.op {
-                    OP_COMPOSITOR_CAPS => {
-                        let reply = CompositorCapsReply {
-                            gpus: self.gpu_mgr.compositor_caps(),
-                        };
-                        write_json_frame(&mut stream, OP_COMPOSITOR_CAPS_REPLY, &reply).is_ok()
-                    }
-                    OP_MINT_COMPOSITOR => {
-                        match serde_json::from_slice::<MintCompositorReq>(&frame.payload) {
-                            Ok(req) => self.handle_mint_compositor(&mut stream, req),
-                            Err(_) => {
-                                let _ = write_error(&mut stream, ERR_INVALID, "bad MintCompositorReq");
-                                false
-                            }
+        let (frames, eof) = match conn.drain_frames() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let _ = write_error(&mut conn.stream, ERR_INVALID, msg);
+                info!("gpu-brokerd: compositor.sock disconnected ({msg})");
+                return;
+            }
+        };
+        let mut keep = !eof;
+        for frame in frames {
+            let ok = match frame.op {
+                OP_COMPOSITOR_CAPS => {
+                    let reply = CompositorCapsReply {
+                        gpus: self.gpu_mgr.compositor_caps(),
+                    };
+                    write_json_frame(&mut conn.stream, OP_COMPOSITOR_CAPS_REPLY, &reply).is_ok()
+                }
+                OP_MINT_COMPOSITOR => {
+                    match serde_json::from_slice::<MintCompositorReq>(&frame.payload) {
+                        Ok(req) => self.handle_mint_compositor(&mut conn.stream, req),
+                        Err(_) => {
+                            let _ =
+                                write_error(&mut conn.stream, ERR_INVALID, "bad MintCompositorReq");
+                            false
                         }
-                    }
-                    OP_MINT_F6_CLIENT => {
-                        match serde_json::from_slice::<MintF6ClientReq>(&frame.payload) {
-                            Ok(req) => self.handle_mint_f6_client(&mut stream, req),
-                            Err(_) => {
-                                let _ = write_error(&mut stream, ERR_INVALID, "bad MintF6ClientReq");
-                                false
-                            }
-                        }
-                    }
-                    _ => {
-                        let _ = write_error(&mut stream, ERR_INVALID, "unknown compositor op");
-                        false
                     }
                 }
+                OP_MINT_F6_CLIENT => {
+                    match serde_json::from_slice::<MintF6ClientReq>(&frame.payload) {
+                        Ok(req) => self.handle_mint_f6_client(&mut conn.stream, req),
+                        Err(_) => {
+                            let _ =
+                                write_error(&mut conn.stream, ERR_INVALID, "bad MintF6ClientReq");
+                            false
+                        }
+                    }
+                }
+                _ => {
+                    let _ = write_error(&mut conn.stream, ERR_INVALID, "unknown compositor op");
+                    false
+                }
+            };
+            if !ok {
+                keep = false;
+                break;
             }
-            Err(_) => false,
-        };
+        }
         if keep {
-            self.compositor_conn = Some(stream);
+            self.compositor_conn = Some(conn);
         } else {
             info!("gpu-brokerd: compositor.sock disconnected");
         }
     }
 
-    fn handle_mint_compositor(&self, stream: &mut UnixStream, req: MintCompositorReq) -> bool {
+    fn handle_mint_compositor(&mut self, stream: &mut UnixStream, req: MintCompositorReq) -> bool {
         let frescod_jid = match self.fetch_snapshot() {
             Ok(snap) => match snap.verify_service("atrium-frescod", self.auth.frescod_uid) {
                 Some(svc) => svc.jid,
@@ -419,6 +524,7 @@ impl ControlReactor {
                 }
             },
             Err(e) => {
+                warn!("gpu-brokerd: mint_compositor authority snapshot failed: {e}");
                 let _ = write_error(stream, ERR_INTERNAL, &format!("snapshot failed: {e}"));
                 return true;
             }
@@ -446,7 +552,7 @@ impl ControlReactor {
         }
     }
 
-    fn handle_mint_f6_client(&self, stream: &mut UnixStream, req: MintF6ClientReq) -> bool {
+    fn handle_mint_f6_client(&mut self, stream: &mut UnixStream, req: MintF6ClientReq) -> bool {
         if req.app_uid == 0 || req.app_jid < 0 {
             let _ = write_error(stream, ERR_INVALID, "invalid F6 app_uid/app_jid");
             return true;
@@ -478,6 +584,7 @@ impl ControlReactor {
                     }
                 }
                 Err(e) => {
+                    warn!("gpu-brokerd: mint_f6_client authority snapshot failed: {e}");
                     let _ = write_error(stream, ERR_DENIED, &format!("snapshot unavailable: {e}"));
                     return true;
                 }
@@ -508,8 +615,9 @@ impl ControlReactor {
         let Ok((mut stream, _)) = self.listeners.moderamen.accept() else {
             return;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
         let Ok((uid, _)) = peer_eid(&stream) else {
             return;
         };
@@ -521,28 +629,54 @@ impl ControlReactor {
         if self.auth.require_service_snapshot {
             match self.fetch_snapshot() {
                 Ok(snap) if snap.verify_service("atrium-moderamend", uid).is_some() => {}
-                _ => {
+                Ok(_) => {
                     let _ = write_error(&mut stream, ERR_DENIED, "moderamen snapshot mismatch");
+                    return;
+                }
+                Err(e) => {
+                    warn!("gpu-brokerd: ServiceSnapshot error verifying moderamen: {e}");
+                    let _ = write_error(&mut stream, ERR_DENIED, "service snapshot unavailable");
                     return;
                 }
             }
         }
-        self.moderamen_conn = Some(stream);
+        let Ok(conn) = BufferedConn::new(stream) else {
+            return;
+        };
+        self.moderamen_conn = Some(conn);
     }
 
     fn service_moderamen(&mut self) {
-        let Some(mut stream) = self.moderamen_conn.take() else {
+        let Some(mut conn) = self.moderamen_conn.take() else {
             return;
         };
-        let keep = match read_frame(&mut stream) {
-            Ok(frame) => match frame.op {
+        let (frames, eof) = match conn.drain_frames() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let _ = write_error(&mut conn.stream, ERR_INVALID, msg);
+                // Spec §6.1.5: fail-closed revert immediately on moderamen.sock error/EOF.
+                self.clear_focus_lease("moderamen.sock error");
+                return;
+            }
+        };
+        let mut keep = !eof;
+        for frame in frames {
+            let ok = match frame.op {
                 OP_FOCUS_LEASE => match decode_focus_lease(&frame.payload) {
-                    Ok(lease) => {
-                        self.apply_focus_lease(lease);
-                        write_frame(&mut stream, OP_OK, &[]).is_ok()
-                    }
+                    Ok(lease) => match self.apply_focus_lease(lease) {
+                        Ok(()) => write_frame(&mut conn.stream, OP_OK, &[]).is_ok(),
+                        Err(e) => {
+                            warn!("gpu-brokerd: FocusLease refused (authority failure): {e}");
+                            write_error(
+                                &mut conn.stream,
+                                ERR_INTERNAL,
+                                &format!("authority snapshot unavailable: {e}"),
+                            )
+                            .is_ok()
+                        }
+                    },
                     Err(e) => {
-                        let _ = write_error(&mut stream, ERR_INVALID, &format!("{e}"));
+                        let _ = write_error(&mut conn.stream, ERR_INVALID, &format!("{e}"));
                         false
                     }
                 },
@@ -556,32 +690,36 @@ impl ControlReactor {
                             {
                                 self.clear_focus_lease("explicit release");
                             }
-                            write_frame(&mut stream, OP_OK, &[]).is_ok()
+                            write_frame(&mut conn.stream, OP_OK, &[]).is_ok()
                         }
                         Err(_) => {
-                            let _ = write_error(&mut stream, ERR_INVALID, "bad FocusRelease");
+                            let _ = write_error(&mut conn.stream, ERR_INVALID, "bad FocusRelease");
                             false
                         }
                     }
                 }
                 _ => {
-                    let _ = write_error(&mut stream, ERR_INVALID, "unknown moderamen op");
+                    let _ = write_error(&mut conn.stream, ERR_INVALID, "unknown moderamen op");
                     false
                 }
-            },
-            Err(_) => {
-                // Spec §6.1.5: fail-closed revert immediately on moderamen.sock EOF.
-                self.clear_focus_lease("moderamen.sock EOF");
-                false
+            };
+            if !ok {
+                keep = false;
+                break;
             }
-        };
+        }
         if keep {
-            self.moderamen_conn = Some(stream);
+            self.moderamen_conn = Some(conn);
+        } else {
+            // Spec §6.1.5: fail-closed revert immediately on moderamen.sock EOF/disconnect.
+            self.clear_focus_lease("moderamen.sock EOF");
         }
     }
 
-    fn apply_focus_lease(&mut self, lease: crate::proto::GpuFocusLease) {
-        let snap = self.fetch_snapshot().unwrap_or_default();
+    fn apply_focus_lease(&mut self, lease: crate::proto::GpuFocusLease) -> io::Result<()> {
+        // Fail closed on authority lookup failure (Finding 10): never record an
+        // active focus lease with an empty fallback snapshot.
+        let snap = self.fetch_snapshot()?;
         let frescod_jid = snap
             .verify_service("atrium-frescod", self.auth.frescod_uid)
             .map(|s| s.jid);
@@ -626,6 +764,7 @@ impl ControlReactor {
             posture_hint: lease.posture_hint,
         });
         self.broadcast_status();
+        Ok(())
     }
 
     fn clear_focus_lease(&mut self, why: &str) {
@@ -653,8 +792,9 @@ impl ControlReactor {
         let Ok((mut stream, _)) = self.listeners.memfed.accept() else {
             return;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
         let Ok((uid, _)) = peer_eid(&stream) else {
             return;
         };
@@ -671,8 +811,13 @@ impl ControlReactor {
             };
             match self.fetch_snapshot() {
                 Ok(snap) if snap.verify_service(expected_jail, uid).is_some() => {}
-                _ => {
+                Ok(_) => {
                     let _ = write_error(&mut stream, ERR_DENIED, "memfed snapshot mismatch");
+                    return;
+                }
+                Err(e) => {
+                    warn!("gpu-brokerd: ServiceSnapshot error verifying memfed: {e}");
+                    let _ = write_error(&mut stream, ERR_DENIED, "service snapshot unavailable");
                     return;
                 }
             }
@@ -681,116 +826,251 @@ impl ControlReactor {
             let _ = write_error(&mut stream, ERR_BUSY, "too many memfed connections");
             return;
         }
-        self.memfed_conns.push(stream);
+        let Ok(conn) = BufferedConn::new(stream) else {
+            return;
+        };
+        self.memfed_conns.push(conn);
     }
 
     fn service_memfed(&mut self, idx: usize) -> bool {
-        let frame = match read_frame(&mut self.memfed_conns[idx]) {
-            Ok(f) => f,
-            Err(_) => return false,
-        };
-        match frame.op {
-            OP_GET_GPU_MEM_USAGE => {
-                let snap = self.fetch_snapshot().unwrap_or_default();
-                let raw = self.gpu_mgr.enum_all_usage();
-                let mut total_sys = 0u64;
-                let mut total_vram = 0u64;
-                let mut entries = Vec::with_capacity(raw.len().min(MAX_USAGE_ENTRIES));
-                for u in raw.into_iter().take(MAX_USAGE_ENTRIES) {
-                    total_sys = total_sys.saturating_add(u.system_bytes);
-                    total_vram = total_vram.saturating_add(u.vram_bytes);
-                    let (jail_name, jail_gen) = snap
-                        .lookup_by_jid(u.jail_id)
-                        .unwrap_or_else(|| (format!("jid-{}", u.jail_id), 0));
-                    entries.push(GpuMemUsageEntry {
-                        jail_name,
-                        jail_gen,
-                        vram_bytes: u.vram_bytes,
-                        system_bytes: u.system_bytes,
-                        pinned_bytes: u.pinned_bytes,
-                        reclaimable_bytes: u.reclaimable_bytes,
-                        active_queues: u.active_queues,
-                    });
-                }
-                let reply = GpuMemUsageReply {
-                    total_gpu_system_bytes: total_sys,
-                    total_gpu_vram_bytes: total_vram,
-                    entries,
-                };
-                write_json_frame(&mut self.memfed_conns[idx], OP_GPU_MEM_USAGE, &reply).is_ok()
+        let (frames, eof) = match self.memfed_conns[idx].drain_frames() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let _ = write_error(&mut self.memfed_conns[idx].stream, ERR_INVALID, msg);
+                return false;
             }
-            OP_SET_GPU_QUOTA => {
-                let Ok(req) = serde_json::from_slice::<SetGpuQuotaReq>(&frame.payload) else {
-                    let _ = write_error(&mut self.memfed_conns[idx], ERR_INVALID, "bad SetGpuQuotaReq");
-                    return false;
-                };
-                if req.validate().is_err() || req.jail_name == "atrium-frescod" {
-                    let _ = write_error(&mut self.memfed_conns[idx], ERR_DENIED, "invalid/protected jail");
-                    return true;
+        };
+        for frame in frames {
+            let ok = match frame.op {
+                OP_GET_GPU_MEM_USAGE => {
+                    let snap = match self.fetch_snapshot() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!("gpu-brokerd: GET_GPU_MEM_USAGE authority snapshot failed: {e}");
+                            let _ = write_error(
+                                &mut self.memfed_conns[idx].stream,
+                                ERR_INTERNAL,
+                                &format!("authority snapshot unavailable: {e}"),
+                            );
+                            continue;
+                        }
+                    };
+                    let raw = self.gpu_mgr.enum_all_usage();
+                    let mut total_sys = 0u64;
+                    let mut total_vram = 0u64;
+                    let mut entries = Vec::with_capacity(raw.len().min(MAX_USAGE_ENTRIES));
+                    for u in raw.into_iter().take(MAX_USAGE_ENTRIES) {
+                        total_sys = total_sys.saturating_add(u.system_bytes);
+                        total_vram = total_vram.saturating_add(u.vram_bytes);
+                        let (jail_name, jail_gen) = snap
+                            .lookup_by_jid(u.jail_id)
+                            .unwrap_or_else(|| (format!("jid-{}", u.jail_id), 0));
+                        entries.push(GpuMemUsageEntry {
+                            jail_name,
+                            jail_gen,
+                            vram_bytes: u.vram_bytes,
+                            system_bytes: u.system_bytes,
+                            pinned_bytes: u.pinned_bytes,
+                            reclaimable_bytes: u.reclaimable_bytes,
+                            active_queues: u.active_queues,
+                        });
+                    }
+                    let reply = GpuMemUsageReply {
+                        total_gpu_system_bytes: total_sys,
+                        total_gpu_vram_bytes: total_vram,
+                        entries,
+                    };
+                    write_json_frame(
+                        &mut self.memfed_conns[idx].stream,
+                        OP_GPU_MEM_USAGE,
+                        &reply,
+                    )
+                    .is_ok()
                 }
-                let snap = self.fetch_snapshot().unwrap_or_default();
-                let Some(jid) = snap.resolve_app_jid(&req.jail_name, req.jail_gen) else {
-                    let _ = write_error(&mut self.memfed_conns[idx], ERR_INVALID, "stale jail_gen");
-                    return true;
-                };
-                match self
-                    .gpu_mgr
-                    .set_jail_quota(jid, req.system_bytes_cap, req.vram_bytes_cap)
-                {
-                    Ok(()) => write_frame(&mut self.memfed_conns[idx], OP_OK, &[]).is_ok(),
-                    Err(e) => {
+                OP_SET_GPU_QUOTA => {
+                    let Ok(req) = serde_json::from_slice::<SetGpuQuotaReq>(&frame.payload) else {
                         let _ = write_error(
-                            &mut self.memfed_conns[idx],
-                            ERR_INTERNAL,
-                            &format!("set_quota failed: {e}"),
+                            &mut self.memfed_conns[idx].stream,
+                            ERR_INVALID,
+                            "bad SetGpuQuotaReq",
                         );
-                        true
+                        return false;
+                    };
+                    if req.validate().is_err() || req.jail_name == "atrium-frescod" {
+                        let _ = write_error(
+                            &mut self.memfed_conns[idx].stream,
+                            ERR_DENIED,
+                            "invalid/protected jail",
+                        );
+                        continue;
+                    }
+                    let snap = match self.fetch_snapshot() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!("gpu-brokerd: SET_GPU_QUOTA authority snapshot failed: {e}");
+                            let _ = write_error(
+                                &mut self.memfed_conns[idx].stream,
+                                ERR_INTERNAL,
+                                &format!("authority snapshot unavailable: {e}"),
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(jid) = snap.resolve_app_jid(&req.jail_name, req.jail_gen) else {
+                        let _ = write_error(
+                            &mut self.memfed_conns[idx].stream,
+                            ERR_INVALID,
+                            "stale jail_gen",
+                        );
+                        continue;
+                    };
+                    match self
+                        .gpu_mgr
+                        .set_jail_quota(jid, req.system_bytes_cap, req.vram_bytes_cap)
+                    {
+                        Ok(()) => {
+                            write_frame(&mut self.memfed_conns[idx].stream, OP_OK, &[]).is_ok()
+                        }
+                        Err(e) => {
+                            let _ = write_error(
+                                &mut self.memfed_conns[idx].stream,
+                                ERR_INTERNAL,
+                                &format!("set_quota failed: {e}"),
+                            );
+                            true
+                        }
                     }
                 }
-            }
-            OP_MEM_PRESSURE => {
-                let Ok(req) = serde_json::from_slice::<MemPressureReq>(&frame.payload) else {
-                    let _ = write_error(&mut self.memfed_conns[idx], ERR_INVALID, "bad MemPressureReq");
-                    return false;
-                };
-                if req.validate().is_err() || req.jail_name == "atrium-frescod" {
-                    let _ = write_error(&mut self.memfed_conns[idx], ERR_DENIED, "invalid/protected jail");
-                    return true;
-                }
-                if req.jail_name.is_empty() {
-                    // System-wide background pressure from memfed / memoryd.
-                    if req.level == MemPressureLevel::EvictOccluded {
-                        if let Some(ref focus) = self.active_focus {
-                            for &jid in &focus.occluded_jids {
-                                let _ = self
+                OP_MEM_PRESSURE => {
+                    let Ok(req) = serde_json::from_slice::<MemPressureReq>(&frame.payload) else {
+                        let _ = write_error(
+                            &mut self.memfed_conns[idx].stream,
+                            ERR_INVALID,
+                            "bad MemPressureReq",
+                        );
+                        return false;
+                    };
+                    if req.validate().is_err() || req.jail_name == "atrium-frescod" {
+                        let _ = write_error(
+                            &mut self.memfed_conns[idx].stream,
+                            ERR_DENIED,
+                            "invalid/protected jail",
+                        );
+                        continue;
+                    }
+                    if req.jail_name.is_empty() {
+                        // System-wide background pressure from memfed / memoryd.
+                        let mut total_freed = 0u64;
+                        let mut any_supported = false;
+                        let mut any_evict_attempted = false;
+                        let mut any_error = false;
+                        if req.level == MemPressureLevel::EvictOccluded {
+                            if let Some(ref focus) = self.active_focus {
+                                for &jid in &focus.occluded_jids {
+                                    any_evict_attempted = true;
+                                    let out = self
+                                        .gpu_mgr
+                                        .evict_jail_vram(jid, req.target_reclaim_bytes);
+                                    total_freed = total_freed.saturating_add(out.freed_bytes);
+                                    if !out.unsupported {
+                                        any_supported = true;
+                                    }
+                                    if out.had_error {
+                                        any_error = true;
+                                    }
+                                }
+                            }
+                        }
+                        if any_error && total_freed == 0 {
+                            write_error(
+                                &mut self.memfed_conns[idx].stream,
+                                ERR_INTERNAL,
+                                "vram eviction failed",
+                            )
+                            .is_ok()
+                        } else {
+                            let reply = MemPressureReply {
+                                freed_bytes: total_freed,
+                                unsupported: any_evict_attempted && !any_supported,
+                            };
+                            write_json_frame(&mut self.memfed_conns[idx].stream, OP_OK, &reply)
+                                .is_ok()
+                        }
+                    } else {
+                        let snap = match self.fetch_snapshot() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                warn!("gpu-brokerd: MEM_PRESSURE authority snapshot failed: {e}");
+                                let _ = write_error(
+                                    &mut self.memfed_conns[idx].stream,
+                                    ERR_INTERNAL,
+                                    &format!("authority snapshot unavailable: {e}"),
+                                );
+                                continue;
+                            }
+                        };
+                        let Some(jid) = snap.resolve_app_jid(&req.jail_name, req.jail_gen) else {
+                            let _ = write_error(
+                                &mut self.memfed_conns[idx].stream,
+                                ERR_INVALID,
+                                "stale jail_gen",
+                            );
+                            continue;
+                        };
+                        match req.level {
+                            MemPressureLevel::Trim => {
+                                let reply = MemPressureReply {
+                                    freed_bytes: 0,
+                                    unsupported: false,
+                                };
+                                write_json_frame(
+                                    &mut self.memfed_conns[idx].stream,
+                                    OP_OK,
+                                    &reply,
+                                )
+                                .is_ok()
+                            }
+                            MemPressureLevel::EvictOccluded => {
+                                let out = self
                                     .gpu_mgr
                                     .evict_jail_vram(jid, req.target_reclaim_bytes);
+                                if out.had_error && out.freed_bytes == 0 {
+                                    write_error(
+                                        &mut self.memfed_conns[idx].stream,
+                                        ERR_INTERNAL,
+                                        "vram eviction failed",
+                                    )
+                                    .is_ok()
+                                } else {
+                                    let reply = MemPressureReply {
+                                        freed_bytes: out.freed_bytes,
+                                        unsupported: out.unsupported,
+                                    };
+                                    write_json_frame(
+                                        &mut self.memfed_conns[idx].stream,
+                                        OP_OK,
+                                        &reply,
+                                    )
+                                    .is_ok()
+                                }
                             }
                         }
                     }
-                    return write_frame(&mut self.memfed_conns[idx], OP_OK, &[]).is_ok();
                 }
-                let snap = self.fetch_snapshot().unwrap_or_default();
-                let Some(jid) = snap.resolve_app_jid(&req.jail_name, req.jail_gen) else {
-                    let _ = write_error(&mut self.memfed_conns[idx], ERR_INVALID, "stale jail_gen");
-                    return true;
-                };
-                match req.level {
-                    MemPressureLevel::Trim => {
-                        // Trim is soft-advisory; acknowledged immediately.
-                        write_frame(&mut self.memfed_conns[idx], OP_OK, &[]).is_ok()
-                    }
-                    MemPressureLevel::EvictOccluded => {
-                        let _freed = self.gpu_mgr.evict_jail_vram(jid, req.target_reclaim_bytes);
-                        write_frame(&mut self.memfed_conns[idx], OP_OK, &[]).is_ok()
-                    }
+                _ => {
+                    let _ = write_error(
+                        &mut self.memfed_conns[idx].stream,
+                        ERR_INVALID,
+                        "unknown memfed op",
+                    );
+                    false
                 }
-            }
-            _ => {
-                let _ = write_error(&mut self.memfed_conns[idx], ERR_INVALID, "unknown memfed op");
-                false
+            };
+            if !ok {
+                return false;
             }
         }
+        !eof
     }
 
     fn is_watchdog_uid(&self, uid: u32) -> bool {
@@ -986,7 +1266,7 @@ fn send_single_fd(stream: &UnixStream, fd: OwnedFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{BrokerStatus, GpuFocusLease, JailRef, OP_ERROR};
+    use crate::proto::{read_frame, BrokerStatus, GpuFocusLease, JailRef, OP_ERROR};
     use portcullis_ipc::{InstanceSnapshotEntry, ServiceSnapshotEntry};
 
     fn my_uid() -> u32 {
@@ -1342,6 +1622,145 @@ mod tests {
         assert!(status.compile_paused);
         assert_eq!(status.thermal_tier, ThermalTier::Throttling as u8);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_control_peers_never_block_and_authority_errors_fail_closed() {
+        use std::io::Write;
+        let uid = my_uid();
+        let dir = std::env::temp_dir().join(format!("gpu-brokerd-f8910-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let comp_p = dir.join("compositor.sock");
+        let mod_p = dir.join("moderamen.sock");
+        let mem_p = dir.join("memfed.sock");
+        let stat_p = dir.join("status.sock");
+
+        let listeners = ControlListeners {
+            compositor: UnixListener::bind(&comp_p).unwrap(),
+            moderamen: UnixListener::bind(&mod_p).unwrap(),
+            memfed: UnixListener::bind(&mem_p).unwrap(),
+            status: UnixListener::bind(&stat_p).unwrap(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        // No test_snapshot AND nonexistent portcullis.sock -> authority lookups MUST fail closed!
+        let auth = ControlAuthConfig {
+            frescod_uid: uid,
+            moderamen_uid: uid,
+            memfed_uid: uid,
+            memoryd_uid: uid,
+            watchdog_uid: uid,
+            require_service_snapshot: false,
+            test_snapshot: None,
+        };
+        let mut reactor = ControlReactor::new(
+            listeners,
+            dir.join("missing-portcullis.sock"),
+            auth,
+            Arc::new(GpuManager::empty_for_test()),
+            None,
+            Arc::new(Mutex::new(Vec::new())),
+            11,
+            Arc::clone(&stop),
+        )
+        .expect("new reactor");
+        let handle = std::thread::spawn(move || reactor.run());
+
+        // Finding 9: stalled 1-byte peers on compositor.sock, moderamen.sock, and memfed.sock
+        // must NOT block a watchdog ping on status.sock (must finish well under 500 ms).
+        let mut comp_stall = UnixStream::connect(&comp_p).expect("comp stall");
+        let mut mod_stall = UnixStream::connect(&mod_p).expect("mod stall");
+        let mut mem_stall = UnixStream::connect(&mem_p).expect("mem stall");
+        comp_stall.write_all(&WIRE_MAGIC[..1]).unwrap();
+        mod_stall.write_all(&WIRE_MAGIC[..1]).unwrap();
+        mem_stall.write_all(&WIRE_MAGIC[..1]).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        let t0 = Instant::now();
+        let mut wd = UnixStream::connect(&stat_p).expect("wd connect");
+        wd.set_read_timeout(Some(Duration::from_millis(350))).unwrap();
+        write_frame(&mut wd, OP_WATCHDOG_PING, &[]).expect("wd ping");
+        let pong = read_frame(&mut wd).expect("wd pong despite stalled control sockets");
+        assert_eq!(pong.op, OP_WATCHDOG_PONG);
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "stalled control peers blocked reactor for {:?}",
+            t0.elapsed()
+        );
+
+        drop(comp_stall);
+        drop(mod_stall);
+        drop(mem_stall);
+
+        // Finding 10: authority lookup failure fails closed (OP_ERROR, never recording FocusLease
+        // or faking stale jail_gen).
+        {
+            let mut ms = UnixStream::connect(&mod_p).expect("moderamen");
+            ms.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let lease = crate::proto::GpuFocusLease {
+                lease_id: 99,
+                ttl_ms: 6000,
+                active_u0: vec![crate::proto::JailRef {
+                    jail_name: "app-game".into(),
+                    jail_gen: 1,
+                }],
+                companions_u1: vec![],
+                occluded_u2: vec![],
+                posture_hint: 8,
+                target_period_us: 16_667,
+                evict_background_vram_bytes: 0,
+            };
+            write_json_frame(&mut ms, OP_FOCUS_LEASE, &lease).unwrap();
+            let reply = read_frame(&mut ms).expect("focus reply");
+            assert_eq!(reply.op, OP_ERROR, "authority failure must reject FocusLease");
+
+            write_frame(&mut wd, OP_GET_STATUS, &[]).unwrap();
+            let st_f = read_frame(&mut wd).unwrap();
+            let st: BrokerStatus = serde_json::from_slice(&st_f.payload).unwrap();
+            assert_eq!(
+                st.active_high_perf_sessions, 0,
+                "failed FocusLease must not record active focus"
+            );
+        }
+
+        // Finding 8 & 10 on memfed.sock: missing authority returns ERR_INTERNAL (not stale jail_gen),
+        // and global OP_MEM_PRESSURE returns structured MemPressureReply.
+        {
+            let mut mf = UnixStream::connect(&mem_p).expect("memfed");
+            mf.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+
+            let q = SetGpuQuotaReq {
+                jail_name: "app-game".into(),
+                jail_gen: 1,
+                system_bytes_cap: 1 << 20,
+                vram_bytes_cap: 0,
+            };
+            write_json_frame(&mut mf, OP_SET_GPU_QUOTA, &q).unwrap();
+            let qr = read_frame(&mut mf).unwrap();
+            assert_eq!(qr.op, OP_ERROR);
+            let qerr = String::from_utf8_lossy(&qr.payload);
+            assert!(
+                qerr.contains("authority snapshot unavailable"),
+                "expected authority error, got {qerr:?}"
+            );
+
+            let p = MemPressureReq {
+                jail_name: String::new(),
+                jail_gen: 0,
+                level: MemPressureLevel::EvictOccluded,
+                target_reclaim_bytes: 4096,
+            };
+            write_json_frame(&mut mf, OP_MEM_PRESSURE, &p).unwrap();
+            let pr = read_frame(&mut mf).unwrap();
+            assert_eq!(pr.op, OP_OK);
+            let mpr: MemPressureReply =
+                serde_json::from_slice(&pr.payload).expect("MemPressureReply json");
+            assert_eq!(mpr.freed_bytes, 0);
+        }
+
+        stop.store(true, Ordering::Release);
+        handle.join().expect("reactor join");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -150,6 +150,18 @@ impl BackendError {
         self.code == atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE
     }
 
+    /// Create a non-fatal source-hash cache miss error (`ERR_SHADER_CACHE_MISS = 6`)
+    /// so the client can fall back to compiling and uploading `ShaderRef::Compiled`.
+    pub fn shader_cache_miss(message: impl Into<String>) -> Self {
+        Self::new(atrium_gpu_native_proto::ERR_SHADER_CACHE_MISS, message)
+    }
+
+    /// True when this error indicates a `ShaderRef::CachedSource` miss that must
+    /// be reported non-fatally without poisoning the live session.
+    pub fn is_shader_cache_miss(&self) -> bool {
+        self.code == atrium_gpu_native_proto::ERR_SHADER_CACHE_MISS
+    }
+
     /// Create an unsupported-operation error (code 4).
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4, message)
