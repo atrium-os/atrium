@@ -63,6 +63,20 @@ for kind in frame cycle move probe gap; do
     fi
 done
 
+# A group's wires on the GIC (lines design step 2): the host tests hold,
+# and each plant of the order of §3 fails them.
+LINES="aarch64::lines"
+CARGO_TARGET_DIR="$TARGET/host" cargo "+$TOOLCHAIN" test --quiet --manifest-path "$ROOT/columen/hal/Cargo.toml" \
+    --lib "$LINES" >"$WORK/lines.log" 2>&1 || { cat "$WORK/lines.log"; echo "  FAIL the lines' host tests"; exit 1; }
+for plant in plant-end-first plant-edge-told; do
+    if CARGO_TARGET_DIR="$TARGET/host" cargo "+$TOOLCHAIN" test --quiet --manifest-path "$ROOT/columen/hal/Cargo.toml" \
+        --lib --features "$plant" "$LINES" >"$WORK/lines-$plant.log" 2>&1; then
+        echo "  FAIL the lines' host tests passed the $plant plant"
+        exit 1
+    fi
+done
+echo "  ok a line is held from its arrival to its Ack and switched on unpended, on the host; both plants fail it"
+
 failed=0
 run() {
     name=$1
@@ -111,8 +125,8 @@ fi
 for cores in 1 4 2-el2; do
     case "$cores" in
     1) flags="--smp 1"; others="no other core to run a second thread on" ;;
-    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each" ;;
-    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each|it moved itself to another core and timed out" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each|it moved itself to another core and timed out" ;;
     esac
     status=0
     # shellcheck disable=SC2086
@@ -386,5 +400,125 @@ else
     tail -20 "$WORK/fault.log"
     echo "  FAIL a fault at EL1 (status $status, used [$used], measured [$FAULT_DEPTH])"
     failed=1
+fi
+# A device of lines alone (columen-lines.md step 3): Vaahana's second
+# PL011 (`--uart2`), its transmit level up while it is unmasked, handed
+# to the first program in a group with one line and no IOMMU. Its driver
+# hears it once, not again until it acknowledges, then once for each
+# `Ack`, and nothing once it is masked. The plant `ack-kept` (an `Ack`
+# deactivates nothing) must fail at the first `Ack`. Only a test image
+# has such a device: the image that ships must not name it.
+if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--uart2'; then
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/plain" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat
+    names() { strings -a "$1/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" | grep -q "a device of lines alone"; }
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-root-aarch64 --target aarch64-unknown-none-softfloat --features line-device
+    cp "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-root-aarch64" "$WORK/wire-root.elf"
+    for plant in line-device ack-kept; do
+        RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+            cargo "+$TOOLCHAIN" build --quiet --release \
+            --manifest-path "$ROOT/columen/image/Cargo.toml" \
+            -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$plant"
+        "$OBJCOPY" -O binary "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$plant.img"
+        # The check below can see the name where it is.
+        names "$TARGET/wire" || { echo "  FAIL the test image $plant does not name its device of lines alone"; failed=1; }
+        for cores in 1 2; do
+            status=0
+            "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --uart2 --kernel "$WORK/$plant.img" \
+                --initrd "$WORK/wire-root.elf" >"$WORK/$plant-$cores.log" 2>&1 || status=$?
+            heard=
+            grep -q "EL0: for each of 4 Acks; masked, it heard nothing" "$WORK/$plant-$cores.log" && heard=1
+            case "$plant" in
+            line-device)
+                if [ -n "$heard" ] && [ "$status" = 0 ] && grep -q "group 0 has 1 lines of its own" "$WORK/$plant-$cores.log" \
+                    && ! grep -q "STOP" "$WORK/$plant-$cores.log"; then
+                    echo "  ok a line's driver on $cores cores heard it once, then once for each of 4 Acks, and nothing masked"
+                else
+                    grep -A1 "EL0: a line's\|STOP" "$WORK/$plant-$cores.log" | tail -4
+                    echo "  FAIL a line's driver on $cores cores (status $status)"
+                    failed=1
+                fi
+                ;;
+            ack-kept)
+                # Step 24 at the first Ack: no second signal.
+                if [ -z "$heard" ] && grep -A1 "EL0: a line's driver: wrong at step" "$WORK/$plant-$cores.log" | grep -q "EL0: 00000000018 00000000000"; then
+                    echo "  ok the plant ack-kept on $cores cores is caught: no signal after the first Ack"
+                else
+                    grep -A1 "EL0: a line's\|STOP" "$WORK/$plant-$cores.log" | tail -4
+                    echo "  FAIL the plant ack-kept on $cores cores was not caught (status $status)"
+                    failed=1
+                fi
+                ;;
+            esac
+        done
+    done
+    # The line let go while another core takes it, and bound again
+    # (reviews C-LN-7, C-LN-11), and an interrupt no line is, left
+    # pending at the boot. With `late-take` the other core waits a
+    # fiftieth of a second between taking the line and the lock: the
+    # unbinding must land there (the line is off at its end, which is
+    # a drop alone, and the handler let go heard nothing), or the run
+    # fails. With `late-read` it waits before it takes it: under HVF
+    # the GIC takes back what the unbinding switched off, so the core
+    # finds nothing; a late take would be said. Neither may stop.
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-root-aarch64 --target aarch64-unknown-none-softfloat --features late
+    cp "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-root-aarch64" "$WORK/late-root.elf"
+    for knob in late-take late-read pend-ungiven; do
+        RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+            cargo "+$TOOLCHAIN" build --quiet --release \
+            --manifest-path "$ROOT/columen/image/Cargo.toml" \
+            -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$knob"
+        "$OBJCOPY" -O binary "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$knob.img"
+        root="$WORK/late-root.elf"
+        [ "$knob" = pend-ungiven ] && root="$WORK/wire-root.elf"
+        status=0
+        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 2 --uart2 --kernel "$WORK/$knob.img" \
+            --initrd "$root" >"$WORK/$knob.log" 2>&1 || status=$?
+        log="$WORK/$knob.log"
+        ok=
+        if [ "$status" = 0 ] && ! grep -q "STOP" "$log" && grep -q "EL0: for each of 4 Acks; masked, it heard nothing" "$log"; then
+            case "$knob" in
+            late-take)
+                grep -q "EL0: let go and bound again while taken: heard once" "$log" \
+                    && grep -q "line 38 was taken before it was unbound: its end a drop alone" "$log" && ok=1 ;;
+            late-read)
+                grep -q "EL0: let go and bound again while taken: heard once" "$log" && ok=1 ;;
+            pend-ungiven)
+                grep -q "interrupt 40, which no line is, left pending: true" "$log" && ok=1 ;;
+            esac
+        fi
+        if [ -z "$ok" ]; then
+            grep -A1 "EL0: a line's\|STOP\|taken late\|unbound" "$log" | tail -6
+            echo "  FAIL the line with $knob (status $status)"
+            failed=1
+            continue
+        fi
+        case "$knob" in
+        late-take) echo "  ok a line taken while another core let it go ends with its drop alone, its old handler hearing nothing, and nothing stops" ;;
+        late-read)
+            if grep -q "taken late" "$log"; then
+                echo "  ok a line taken late, after it was bound again elsewhere, ended whole for nobody: $(grep -c 'taken late' "$log") times"
+            else
+                echo "  note a line read late: HVF took it back when it was let go, so no core took it late; nothing stopped"
+            fi ;;
+        pend-ungiven) echo "  ok an interrupt that no line is, left pending at the boot, never came" ;;
+        esac
+    done
+    if names "$TARGET/plain"; then
+        echo "  FAIL the image that ships names the test's device of lines alone"
+        failed=1
+    else
+        echo "  ok the image that ships has no device of lines alone"
+    fi
+else
+    echo "  skipped a device of lines alone: this vaahana has no --uart2"
 fi
 exit $failed

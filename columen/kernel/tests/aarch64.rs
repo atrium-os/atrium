@@ -152,6 +152,7 @@ fn with_file(
         fenced: &fenced,
         times: [3, 4],
         kept: &[(0x4000_0000, 0x20_0000)],
+        devices: columen_kernel::aarch64::boot::Devices::NONE,
     };
     let mut log = String::new();
     let made = boot(&mut m, &mut log, &given)
@@ -218,4 +219,79 @@ fn a_file_the_tree_puts_out_of_memory_stops_the_boot() {
         assert_eq!(made.map(|_| ()), Err(Stopped::Found(why)), "{log}");
         assert!(log.contains(why), "{log}");
     }
+}
+
+/// A test image's group of one device that masters nothing, with a
+/// line of its own and no IOMMU (columen-lines.md §2): its registers
+/// and its function are told, the group is told it has the line, and
+/// the group is made for the image to give it the line once.
+#[test]
+fn a_group_of_lines_alone_is_told_and_given() {
+    use columen_abi::boot::Function;
+    use columen_kernel::aarch64::boot::Devices;
+    use columen_kernel::handed::{Handed, Of, Range, Sends};
+    let handed = Handed::one(
+        Range {
+            base: 0x0b00_3000,
+            bits: 12,
+            of: Of::Registers {
+                segment: 0,
+                number: 0,
+                bar: 0,
+            },
+        },
+        Function {
+            segment: 0,
+            number: 0,
+            group: Some(0),
+        },
+        Sends::Lines { lines: 1 },
+    );
+    let mut m = Machine {
+        memory: Memory::default(),
+        next: None,
+        now: 9,
+        offs: 0,
+    };
+    let tree = tree(SEED);
+    let mut free = Ranges::none();
+    free.push(0x4020_0000, (64 << 20) - (2 << 20) - 0x1000)
+        .unwrap();
+    let fenced = [Owned {
+        base: Phys::new(0x0800_0000).unwrap(),
+        bytes: 0x1_0000,
+    }];
+    let given = Given {
+        tree: &tree,
+        free: &free,
+        mpidr: 0x8000_0000,
+        rate: 24_000_000,
+        generator: false,
+        fenced: &fenced,
+        times: [3, 4],
+        kept: &[(0x4000_0000, 0x20_0000)],
+        devices: Devices {
+            handed: &handed,
+            groups: 1,
+            vectors: 4,
+        },
+    };
+    let mut log = String::new();
+    let mut b = boot(&mut m, &mut log, &given).unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert_eq!(b.told.sends, Sends::Lines { lines: 1 });
+    assert_eq!((b.told.device_count, b.told.function_count), (1, 1));
+    assert_eq!(b.told.devices[0].base, 0x0b00_3000);
+    let mut groups = columen_kernel::first::NO_GROUPS;
+    let count = columen_kernel::first::groups_of(
+        &b.told.functions[..b.told.function_count],
+        b.told.sends,
+        &mut groups,
+    );
+    assert_eq!(count, Some(1));
+    assert_eq!((groups[0].lines, groups[0].entries), (1, 0));
+    assert!(b.kernel.give_lines(0, 1).is_ok(), "the group is made");
+    assert!(
+        b.kernel.give_lines(0, 1).is_err(),
+        "and its line given once"
+    );
 }

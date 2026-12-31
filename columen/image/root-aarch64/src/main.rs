@@ -247,14 +247,291 @@ pub extern "C" fn _start(at: u64) -> ! {
                 let next = others.next();
                 let step = second::run(kernel, &info, (block, bell, thread), (core, next), hz);
                 second::said(kernel, step);
+                kernel.say(moved_self(kernel, &info, bell, core, hz));
             }
             None => kernel.say("no other core to run a second thread on"),
         }
+    }
+    #[cfg(feature = "line-device")]
+    {
+        let step = wire::run(kernel, &info, (block, bell + 40), hz);
+        wire::said(kernel, step);
     }
     // Nothing more to do: the thread stops itself, and the call does
     // not return while nobody resumes it.
     kernel.method(thread, Method::ThreadSuspend);
     stop()
+}
+
+/// A device of lines alone (columen-lines.md, step 3): Vaahana's second
+/// PL011, whose transmit interrupt is a level that stays up for as long
+/// as it is unmasked, its FIFO being empty. Its driver is this thread:
+/// it takes the group's Device, a handler for the group's line 0 on its
+/// own core, and maps the registers. Masked, nothing comes. Unmasked,
+/// one signal, and no second while it does not `Ack`; then one for each
+/// `Ack`; masked again, an `Ack` brings none. The plant `ack-kept`
+/// fails it at its second signal.
+#[cfg(feature = "line-device")]
+mod wire {
+    use super::{now, Info, Kernel, ObjectType, SlotAddr};
+    use columen_abi::arguments::NO_SLOT;
+    use columen_abi::boot::{Device, Group, Processor, What};
+    use columen_abi::{Access, Error, Method, ENDLESS};
+
+    /// Where its registers are mapped.
+    const REGISTERS: u64 = 0x401f_0000;
+    /// The PL011's interrupt mask, and its transmit bit.
+    const IMSC: u64 = 0x038;
+    const TXIM: u32 = 1 << 5;
+    /// Where the kernel says the device is.
+    const BASE: u64 = 0x0b00_3000;
+    /// The first line of a group, as `IssueHandler` names it.
+    const LINE: u64 = 96;
+    /// How many `Ack`s, each followed by its signal.
+    const ACKS: u64 = 4;
+
+    fn write32(at: u64, value: u32) {
+        let place = usize::try_from(at).unwrap_or(0);
+        let place: *mut u32 = core::ptr::with_exposed_provenance_mut(place);
+        // SAFETY: the device's registers, which `run` mapped at
+        // `REGISTERS` from the capability the kernel handed it, as
+        // device memory; no Rust value is there.
+        unsafe { place.write_volatile(value) };
+    }
+
+    /// The steps; `0` all, or the step that failed, and in the bits
+    /// above 16 what it saw.
+    pub fn run(kernel: Kernel, info: &Info<'_>, (block, free): (u32, u32), hz: u64) -> u64 {
+        let slot = |what| super::object(info, what).map(|o| o.slot);
+        let (Some(space), Some(irq), Some(iommu)) = (
+            slot(What::Space),
+            slot(What::IrqControl),
+            slot(What::IommuControl),
+        ) else {
+            return 1;
+        };
+        let lines = info.entries::<Group>().find(|g| g.number == 0).map(|g| g.lines);
+        if lines != Some(1) {
+            return 2 | u64::from(lines.unwrap_or(0xff)) << 16;
+        }
+        let Some(range) = info.entries::<Device>().find(|d| d.base == BASE) else {
+            return 3;
+        };
+        let Some(core) = info
+            .entries::<Processor>()
+            .zip(0u64..)
+            .find(|(p, _)| p.boot)
+            .map(|(_, n)| n)
+        else {
+            return 4;
+        };
+        let (device, bell, handler, page) = (free, free + 1, free + 2, free + 3);
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let make = |kind: ObjectType, bits: u64, from: u32, to: u32| loop {
+            let status = kernel.call(
+                from,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), bits, at(to)],
+            );
+            if status != u64::from(Error::Preempted.raw()) {
+                break status;
+            }
+        };
+        let write = u64::from(Access::Write.raw());
+        let steps = [
+            kernel.call(iommu, Method::IommuControlIssueDevice, &[0, at(device)]),
+            make(ObjectType::Notification, 0, block, bell),
+            kernel.call(
+                irq,
+                Method::IrqControlIssueHandler,
+                &[at(block), at(device), LINE, 1, core, at(handler)],
+            ),
+            kernel.call(handler, Method::IrqHandlerSetNotification, &[at(bell)]),
+            make(ObjectType::Frame, 12, range.slot, page),
+            kernel.call(page, Method::FrameMap, &[at(space), REGISTERS | write, NO_SLOT]),
+        ];
+        if let Some(n) = steps.iter().position(|s| *s != 0) {
+            let status = steps.get(n).copied().unwrap_or(0);
+            return (10 + u64::try_from(n).unwrap_or(0)) | (status << 16);
+        }
+        let tick = hz / 100;
+        let came = || kernel.wait_until(bell, now().saturating_add(tick)) == 0;
+        // Masked: the line is down, and nothing comes.
+        write32(REGISTERS + IMSC, 0);
+        if came() {
+            return 20;
+        }
+        // Up: one signal, and none again while it is not acknowledged.
+        write32(REGISTERS + IMSC, TXIM);
+        if !came() {
+            return 21;
+        }
+        if came() || came() {
+            return 22;
+        }
+        // Each `Ack` lets it come again, as it is still up.
+        for n in 0..ACKS {
+            if kernel.method(handler, Method::IrqHandlerAck) != 0 {
+                return 23 | n << 16;
+            }
+            if !came() {
+                return 24 | n << 16;
+            }
+            if came() {
+                return 25 | n << 16;
+            }
+        }
+        // An `Ack` from another core lets it come again, on this one.
+        let other = info
+            .entries::<Processor>()
+            .zip(0u64..)
+            .find(|(p, _)| !p.boot && p.left == 0)
+            .map(|(_, n)| n);
+        let (Some(sched), Some(control)) = (slot(What::Sched), slot(What::SchedControl)) else {
+            return 5;
+        };
+        let move_to = |to: u64| {
+            kernel.call(control, Method::SchedControlConfigure, &[at(sched), ENDLESS, 0, to])
+        };
+        if let Some(other) = other {
+            // Moved there and back: no wait with a deadline is made
+            // there (a thread that moved itself is not woken by its
+            // deadline on the core it moved to; told to the kernel).
+            if move_to(other) != 0 {
+                return 30;
+            }
+            let acked = kernel.method(handler, Method::IrqHandlerAck);
+            if move_to(core) != 0 {
+                return 31;
+            }
+            let heard = came();
+            let again = came();
+            if acked != 0 || !heard || again {
+                return 32 | u64::from(acked != 0) << 16 | u64::from(heard) << 17 | u64::from(again) << 18;
+            }
+        }
+        // Down again: the last `Ack` brings nothing.
+        write32(REGISTERS + IMSC, 0);
+        if kernel.method(handler, Method::IrqHandlerAck) != 0 {
+            return 26;
+        }
+        if came() || came() {
+            return 27;
+        }
+        // The line let go on this core while the other core takes it
+        // (with the kernel image's delays, late), and bound again here
+        // at once: whatever the other core does with what it took,
+        // nothing stops, the handler let go hears nothing, and the new
+        // one hears the line, which is still up, once.
+        #[cfg(feature = "late")]
+        if let Some(other) = other {
+            let Some(root) = slot(What::Root) else {
+                return 6;
+            };
+            let (bell2, second, third) = (free + 4, free + 5, free + 6);
+            let delete = |slot: u32| kernel.call(root, Method::CNodeDelete, &[u64::from(slot)]);
+            let issue = |on: u64, to: u32| {
+                kernel.call(
+                    irq,
+                    Method::IrqControlIssueHandler,
+                    &[at(block), at(device), LINE, 1, on, at(to)],
+                )
+            };
+            let steps = [
+                delete(handler),
+                make(ObjectType::Notification, 0, block, bell2),
+                issue(other, second),
+                kernel.call(second, Method::IrqHandlerSetNotification, &[at(bell2)]),
+            ];
+            if let Some(n) = steps.iter().position(|s| *s != 0) {
+                let status = steps.get(n).copied().unwrap_or(0);
+                return (40 + u64::try_from(n).unwrap_or(0)) | (status << 16);
+            }
+            // Up, to the other core; let go and bound here while it is
+            // on its way there.
+            write32(REGISTERS + IMSC, TXIM);
+            // A two-hundredth of a second for it to be taken there,
+            // within the kernel image's delay of a fiftieth.
+            let until = now().saturating_add(tick / 2);
+            while now() < until {}
+            let let_go = delete(second);
+            let bound = issue(core, third);
+            let told = kernel.call(third, Method::IrqHandlerSetNotification, &[at(bell)]);
+            if let_go != 0 || bound != 0 || told != 0 {
+                return 44 | (let_go << 16) | (bound << 24) | (told << 32);
+            }
+            let heard = came();
+            let again = came();
+            write32(REGISTERS + IMSC, 0);
+            let acked = kernel.method(third, Method::IrqHandlerAck);
+            let after = came();
+            let gone = kernel.wait_until(bell2, now()) == 0;
+            if !heard || again || acked != 0 || after || gone {
+                return 45
+                    | u64::from(heard) << 16
+                    | u64::from(again) << 17
+                    | u64::from(acked != 0) << 18
+                    | u64::from(after) << 19
+                    | u64::from(gone) << 20;
+            }
+            if delete(third) != 0 {
+                return 46;
+            }
+        }
+        0
+    }
+
+
+    /// Say how it went.
+    pub fn said(kernel: Kernel, step: u64) {
+        if step == 0 {
+            kernel.say("a line's driver heard it once, and once more");
+            kernel.say("for each of 4 Acks; masked, it heard nothing");
+            #[cfg(feature = "late")]
+            kernel.say("let go and bound again while taken: heard once");
+        } else {
+            kernel.say("a line's driver: wrong at step (and saw):");
+            super::second::say_words(kernel, [step & 0xffff, step >> 16, 0, 0]);
+        }
+    }
+}
+
+/// This thread moves itself to `core` (`SchedControl.Configure` of
+/// its own SchedContext), waits there a hundredth of a second on its
+/// notification, which nothing signals, and comes back: the wait must
+/// time out where it was made (the deadline is that core's, and the
+/// test image's end must not take the run for over meanwhile).
+#[cfg(feature = "test")]
+fn moved_self(kernel: Kernel, info: &Info<'_>, bell: u32, core: u64, hz: u64) -> &'static str {
+    let slot = |what| object(info, what).map(|o| o.slot);
+    let (Some(sched), Some(control)) = (slot(What::Sched), slot(What::SchedControl)) else {
+        return "it could not move itself: no SchedContext";
+    };
+    let boot = info
+        .entries::<boot::Processor>()
+        .zip(0u64..)
+        .find(|(p, _)| p.boot)
+        .map_or(0, |(_, n)| n);
+    let at = SlotAddr::root(sched).raw();
+    let to = |c: u64| {
+        kernel.call(
+            control,
+            Method::SchedControlConfigure,
+            &[at, columen_abi::ENDLESS, 0, c],
+        )
+    };
+    if to(core) != 0 {
+        return "it could not move itself to another core";
+    }
+    let waited = kernel.wait_until(bell, now().saturating_add(hz / 100));
+    if to(boot) != 0 {
+        return "it could not move itself back";
+    }
+    if waited == u64::from(Error::TimedOut.raw()) {
+        "it moved itself to another core and timed out"
+    } else {
+        "it moved itself, and its wait there did not time out"
+    }
 }
 
 /// Whose a thread's vector registers are (review A64-14), the whole

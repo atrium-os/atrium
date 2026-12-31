@@ -455,6 +455,7 @@ mod arm {
             }],
             times: [3, 4],
             kept: &[],
+            devices: columen_kernel::aarch64::boot::Devices::NONE,
         };
         let mut log = String::new();
         let mut b = boot(&mut m, &mut log, &given).unwrap_or_else(|e| panic!("{e:?}\n{log}"));

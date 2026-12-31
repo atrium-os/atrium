@@ -38,6 +38,17 @@ plant-table-by-page = []
 # forgetting this core's alone, or its last barrier this core's alone.
 plant-local-forget = []
 plant-nsh = []
+# A plant (lines design §7, step 2): a line switched on for a new
+# handler without its pending state cleared, so an edge of the earlier
+# owner's time is told to the new one. The host tests show it. Never
+# in a kernel that ships.
+plant-edge-told = []
+# A plant (the same step): an arrival's end told before the line is
+# held, so a level that is still up comes again at once.
+plant-end-first = []
+# A plant: `Ack` of a held line deactivates nothing, so it never comes
+# again; the test image's driver must see its second signal missing.
+plant-ack-kept = []
 # A test image's knob: every space loaded and forgotten as the shared
 # number 0. Never in a kernel that ships.
 all-shared = []

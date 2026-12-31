@@ -18,6 +18,9 @@ Design, 2026-12-31, for the kernel's first machine that has devices with lines o
   its kind (level or edge, and which way). The kind is never a caller's to say: a level line set as an edge loses interrupts, and which it is is a fact of the board.
 - **L-2. A line that two groups share is given to nobody.** Whoever held it could keep the other's interrupt off for as long as it liked. The boot leaves it out of both lists and says so. PCI's
   four old lines (INTx) are such: they stay off, a PCI function uses messages.
+- **A group that has only lines, with no IOMMU before it, is not in Columen proper** (Shankar, 2026-12-31): the kernel cannot tell by itself that a device starts no transfers. Such a group is allowed in test
+  images and in the variant for boards without full protection, built in by a feature, and the check looks that no other image has it. A short list of kinds of device in the kernel may come back when a real
+  board needs it. In such a build nothing is ever attached to the group: no unit would answer.
 - **L-3. No new method and no new object.** `IrqControl.IssueHandler` takes the index in the group's table: 0 to 63 are its messages, 64 is "the IOMMU refused an access", and **96 to 127 are the
   group's lines**, in the order of the description. The count is one. So the caller names "the second line of my device", never a number of the machine's, and another driver's line cannot be named at
   all. An index past the group's lines is `BadArgument`, as on every machine that has none, so x86-64 stays as it is; a line with a handler is `AlreadyBound`. The index has seven bits in a
@@ -49,7 +52,20 @@ Design, 2026-12-31, for the kernel's first machine that has devices with lines o
 ## 4. Unbinding
 
 As for a message: the handler is unbound, the line is off, and the record holds the handler until every core has answered. A core that had taken the interrupt before finds the vector names nobody and ends it,
-and the line is left not active. The IOMMU has nothing to forget for a line, so `irq_forget` does nothing, but the wait for the cores stays.
+and the line is left not active. The IOMMU has nothing to forget for a line: `irq_forget` is not called and the record does not wait for it, but it waits for every core. (This is so because a line goes to the GIC past the IOMMU. A pin of a PC's
+I/O APIC goes through the interrupt table of the IOMMU: if x86-64 is ever given lines, unbinding one must ask it to forget and wait, C-LN-10. A record that unbinds a line and a message waits for it already.)
+
+**The wait for the cores is what keeps a late interrupt off the next owner's line (C-LN-7), and must never be narrowed.** A core can have taken the interrupt from the controller and stand at the lock while
+another core unbinds the handler and wants to bind the line again. Three things together make that safe:
+
+1. `IssueHandler` answers `Busy` for the whole group while any record names an unbound handler of it (`Kernel::irq_kept`), so the line gets no new owner before the core it went to has answered.
+2. That core answers in the entry in which it handles the interrupt: `Kernel::arrive` answers what waits for the core before it returns, and the interrupt is ended (`Enters::handled`) right after it, with the
+   lock still held. Nobody else holds the lock between the answer and the end, so no end can come after the line is somebody else's.
+3. Which handler a line leads to is decided with the lock held. The hardware layer says the core and vector of the line's last handler (`Lines::taken`); if the line was switched off while the core stood at the
+   lock, that vector names nobody, `arrive` says `Unbound`, and the priority is dropped and nothing more: the unbinding has made the line not active already. It is no interrupt that nothing asked for, which
+   stops the machine.
+
+`irq_set(irq, false)` comes from two places. In an arrival it is for the very interrupt this core is taking and for no other; from an unbinding it comes in a call, where the core is taking none.
 
 ## 5. What the root task sees
 
@@ -74,6 +90,10 @@ device manager gives a driver its handler from the plan, as for messages.
 - **What a driver writes into its device** is not the same everywhere: an address and a first number, one pair for each group. The boot information says them, beside how many entries the group's table has: on
   x86-64 0xfee00000, 0 and 64 for every group; with an ITS the address the kernel mapped its page at, 0 and 64; with a frame that frame's address, its first number and its count. Then a cell needs no code of an
   architecture for it, and `message(n)` in the cells' runtime goes.
+  *As built (2026-12-31):* the table `Group` of the boot information, one entry for each group a listed function is in. Besides the address and the first number it says how many table entries and how many lines
+  the group has. The count is a power of two and the first number a multiple of it, else the entry is not read: plain MSI puts the entry into the low bits of its number. Whether a function can use the pair is
+  looked at by whoever sets it up: MSI has 16 bits for the number and MSI-X 32, and a function without 64-bit messages needs an address below 4 GiB. A group that is not in the table has no messages and no lines.
+  On arm64 a group is told of a frame only if that frame meets (a) to (e); one whose device sits on a frame it shares gets no entry and so no messages, never the shared frame's address.
 - A driver's DMA domain must hold no mapping of the frame or the ITS register that it can also use as memory; how the message's address is reached through stage 1 of the SMMU is for the driver's own note.
 
 ## 7. Steps and tests

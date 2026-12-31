@@ -19,12 +19,12 @@ use columen_hal::aarch64::asid::{self, Step};
 use columen_hal::aarch64::control::{self, Sctlr};
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
-use columen_hal::aarch64::gic;
 use columen_hal::aarch64::order::{self, Domain, Kind, Plan, Tlbi};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
 #[cfg(feature = "entry")]
 use columen_hal::aarch64::tables::KernelRoot;
 use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
+use columen_hal::aarch64::{gic, lines};
 use columen_hal::ram::{Order, Words};
 use core::arch::asm;
 
@@ -585,6 +585,18 @@ impl Core {
         gic::taken(iar)
     }
 
+    /// The interrupt the CPU interface would give this core next
+    /// (`ICC_HPPIR1_EL1`), taking nothing; none for a spurious one. For
+    /// a test image's delays.
+    #[must_use]
+    pub fn highest_pending(&self) -> Option<u32> {
+        let hppir: u64;
+        // SAFETY: reading the highest priority pending interrupt changes
+        // nothing.
+        unsafe { asm!("mrs {}, icc_hppir1_el1", out(reg) hppir, options(nostack, nomem)) };
+        gic::taken(hppir)
+    }
+
     /// A random number from the processor's generator (`RNDR`), if it
     /// gave one. Asked only where `ID_AA64ISAR0_EL1.RNDR` says the
     /// processor has it: elsewhere it is an undefined instruction.
@@ -624,9 +636,8 @@ impl Core {
         unsafe { asm!("msr icc_ctlr_el1, {}", "isb", in(reg) value, options(nostack)) }
     }
 
-    /// Deactivate an interrupt whose priority was dropped
-    /// (`ICC_DIR_EL1`), for the probe (`gic-probe`), with `EOImode = 1`.
-    #[cfg(feature = "gic-probe")]
+    /// Deactivate an interrupt this core took whose priority was
+    /// dropped (`ICC_DIR_EL1`; `EOImode = 1`).
     pub fn deactivate(&mut self, number: u32) {
         // SAFETY: deactivates the interrupt this core took; nothing in
         // memory changes.
@@ -647,11 +658,23 @@ impl Core {
         unsafe { asm!("msr daifset, #2", options(nomem, nostack)) }
     }
 
-    /// End an interrupt this core took (`ICC_EOIR1_EL1`). With
-    /// `EOImode = 0` this also deactivates it: a level interrupt whose
-    /// condition still holds is pending again at once, so its source is
-    /// quieted first (`gic::TIMER_END` for the timer).
-    pub fn ended(&mut self, number: u32) {
+    /// End an interrupt this core took as `ends` says, in order
+    /// (`lines::End`): its priority dropped, then, unless it is a line
+    /// held until `Ack`, deactivated. Deactivated, a level interrupt
+    /// whose condition still holds is pending again at once, so its
+    /// source is quieted first (`gic::TIMER_END` for the timer).
+    pub fn end(&mut self, number: u32, ends: [Option<lines::End>; 2]) {
+        for end in ends.into_iter().flatten() {
+            match end {
+                lines::End::Drop => self.dropped(number),
+                lines::End::Deactivate => self.deactivate(number),
+            }
+        }
+    }
+
+    /// Drop the priority of an interrupt this core took
+    /// (`ICC_EOIR1_EL1`); with `EOImode = 1` it stays active.
+    pub fn dropped(&mut self, number: u32) {
         // SAFETY: ends the interrupt this core took; nothing in memory
         // changes.
         unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(number), options(nostack)) }
@@ -1038,6 +1061,19 @@ impl DeviceFrame {
             return false;
         };
         let place: *mut u32 = core::ptr::with_exposed_provenance_mut(place);
+        // SAFETY: as for `read`; this value's holder alone writes them.
+        unsafe { place.write_volatile(value) };
+        true
+    }
+
+    /// Write the 64-bit register at `offset` in one access (as
+    /// `GICD_IROUTER<n>` is); false, and nothing written, for one
+    /// outside.
+    pub fn write64(&mut self, offset: u64, value: u64) -> bool {
+        let Some(place) = self.place(offset, 8) else {
+            return false;
+        };
+        let place: *mut u64 = core::ptr::with_exposed_provenance_mut(place);
         // SAFETY: as for `read`; this value's holder alone writes them.
         unsafe { place.write_volatile(value) };
         true

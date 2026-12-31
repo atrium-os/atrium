@@ -90,6 +90,8 @@ pub struct Told {
     pub functions: [told::Function; handed::MOST_LISTED],
     /// How many of them there are.
     pub function_count: usize,
+    /// How the devices send their interrupts.
+    pub sends: handed::Sends,
 }
 
 /// One number of `tries` from a source of the processor's that is
@@ -474,6 +476,7 @@ const NOTHING_TOLD: Told = Told {
         group: None,
     }; handed::MOST_LISTED],
     function_count: 0,
+    sends: handed::Sends::Nothing,
 };
 
 /// What the root task is told of what the kernel is about to be made
@@ -514,6 +517,7 @@ fn tell(
     for (to, from) in told.functions.iter_mut().zip(handed.functions()) {
         *to = *from;
     }
+    told.sends = handed.sends;
     for (n, range) in (0u32..).zip(handed.ranges()) {
         let slot = boot.device_index_of(n);
         match range.of {

@@ -311,7 +311,7 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
     let taken = core.take_interrupt();
     core.write(Sys::CntvCtl, 0);
     if let Some(number) = taken {
-        core.ended(number);
+        core.end(number, gic::WHOLE);
     }
     // Then with DAIF open: one interrupt, taken once by the vector
     // (`columen_aarch64_irq` counts in TPIDRRO_EL0, written 0 again
@@ -376,7 +376,7 @@ fn probe_gic(core: &mut Core, redistributor: (u64, u64), rate: u64) {
     };
     let first = take(core);
     if let (_, Some(n)) = first {
-        core.ended(n);
+        core.dropped(n);
     }
     let after_end = active(&frame);
     if let (_, Some(n)) = first {
@@ -385,14 +385,14 @@ fn probe_gic(core: &mut Core, redistributor: (u64, u64), rate: u64) {
     let after_dir = active(&frame);
     let second = take(core);
     if let (_, Some(n)) = second {
-        core.ended(n);
+        core.dropped(n);
     }
     let after_end2 = active(&frame);
     let _ = frame.write(ICACTIVER0, bit);
     let after_mmio = active(&frame);
     let third = take(core);
     if let (_, Some(n)) = third {
-        core.ended(n);
+        core.dropped(n);
         core.deactivate(n);
     }
     let last = active(&frame);
@@ -422,14 +422,14 @@ extern "C" fn columen_aarch64_irq() {
             for step in gic::TIMER_END {
                 match step {
                     gic::TimerEnd::Clear => core.write(Sys::CntvCtl, 0),
-                    gic::TimerEnd::End => core.ended(gic::VIRTUAL_TIMER),
+                    gic::TimerEnd::End => core.end(gic::VIRTUAL_TIMER, gic::WHOLE),
                 }
             }
             let count = core.read(Sys::Tpidrro).saturating_add(1);
             core.write(Sys::Tpidrro, count);
         }
         Some(other) => {
-            core.ended(other);
+            core.end(other, gic::WHOLE);
             let conduit = conduit_of(core_word(WORD));
             stop(
                 &mut core,
@@ -826,6 +826,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
             (tree, tree_bytes),
         ],
     );
+    // The lines the description gives, before any thread runs.
+    run::give(&mut core, conduit);
     #[cfg(feature = "fault")]
     {
         say!("columen: TEST IMAGE: an unmapped address of the kernel's is read on purpose");
@@ -1017,6 +1019,45 @@ impl columen_kernel::aarch64::Platform for Machine<'_> {
     }
 }
 
+/// The devices handed to the root task: none, but in a test image's
+/// group of a device of lines alone (`line-device`, `run::LINE_DEVICE`).
+fn devices() -> columen_kernel::aarch64::boot::Devices<'static> {
+    #[cfg(feature = "line-device")]
+    {
+        use columen_abi::boot::Function;
+        use columen_kernel::handed::{Handed, Of, Range, Sends};
+        static ONE: Handed = Handed::one(
+            Range {
+                base: run::LINE_DEVICE.0,
+                bits: 12,
+                of: Of::Registers {
+                    segment: 0,
+                    number: 0,
+                    bar: 0,
+                },
+            },
+            Function {
+                segment: 0,
+                number: 0,
+                group: Some(0),
+            },
+            Sends::Lines { lines: 1 },
+        );
+        say!(
+            "columen: TEST a device of lines alone at {:#x}, its line {}",
+            run::LINE_DEVICE.0,
+            run::LINE_DEVICE.1
+        );
+        columen_kernel::aarch64::boot::Devices {
+            handed: &ONE,
+            groups: 1,
+            vectors: 4,
+        }
+    }
+    #[cfg(not(feature = "line-device"))]
+    columen_kernel::aarch64::boot::Devices::NONE
+}
+
 /// `columen_kernel::aarch64::boot` on this machine: the kernel proper
 /// and the root task's first objects in the memory handed out, the
 /// GIC's frames fenced.
@@ -1067,6 +1108,7 @@ fn kernel_boot(
         fenced: &fenced,
         times,
         kept: image_kept,
+        devices: devices(),
     };
     let mut machine = Machine {
         core: &mut *core,

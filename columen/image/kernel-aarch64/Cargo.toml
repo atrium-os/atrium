@@ -70,6 +70,22 @@ all-shared = ["test", "columen-hal/all-shared"]
 # see either.
 wrong-number = ["test", "columen-hal/plant-wrong-number"]
 table-by-page = ["test", "columen-hal/plant-table-by-page"]
+# A test image with one group of a device that masters nothing and has
+# a line of its own: Vaahana's second PL011 (`--uart2`), with no IOMMU
+# (columen-lines.md §2). Never in a kernel that ships: main Columen has
+# no device that is not behind an IOMMU until it drives the SMMU.
+line-device = ["test"]
+# With it, a plant: `Ack` deactivates nothing (`plant-ack-kept`).
+ack-kept = ["line-device", "columen-hal/plant-ack-kept"]
+# With it, delays of a fiftieth of a second for the line's interrupt,
+# so that another core's unbinding and binding come in between: after
+# it is taken and before the lock (`late-take`, review C-LN-7), or
+# before it is taken at all (`late-read`, C-LN-11).
+late-take = ["line-device"]
+late-read = ["line-device"]
+# With it, an interrupt that no line has left pending at the boot: it
+# is off, and must never come (C-LN-11).
+pend-ungiven = ["line-device"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -23,6 +23,7 @@ use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::CPUS;
 use columen_hal::aarch64::firmware;
 use columen_hal::aarch64::gic;
+use columen_hal::aarch64::lines::{self as wires, Kind, Lines, Step, Steps, Take};
 use columen_hal::aarch64::registers::{self, Features, Registers, USER_END, WORDS};
 use columen_hal::aarch64::timer::{self, Timer, Write as TimerWrite};
 use columen_hal::aarch64::trap::{self, Again};
@@ -48,9 +49,9 @@ struct Shared {
     /// The kernel proper and what it was told at the boot, or why the
     /// boot stopped.
     booted: Result<Booted<Direct>, Stopped>,
-    /// Whether each core's timer is set, or will be as it leaves: told
-    /// under the lock, for the test image's end.
-    armed: [bool; CPUS],
+    /// The lines the description gave, where each stands and whose it
+    /// is (`columen_hal::aarch64::lines`).
+    lines: Lines,
 }
 
 /// A ticket lock: a core takes the next number and waits for it to be
@@ -143,6 +144,8 @@ struct Held {
     empty: u64,
     /// The interrupt taken and not yet ended.
     taken: Option<u32>,
+    /// How many lines this core took late, for nobody (C-LN-11).
+    late: u64,
     /// The fault last run again (C-SF-1).
     retry: trap::Retry,
     /// How many calls and answers went the short path on this core, for
@@ -176,9 +179,42 @@ fn leaves(core: &mut Core, held: &mut Held) {
 struct On<'a> {
     core: &'a mut Core,
     held: &'a mut Held,
+    /// The machine's lines, under the lock.
+    lines: &'a mut Lines,
 }
 
+/// How long a line's switch waits for `GICD_CTLR.RWP` with the kernel's
+/// lock held: a hundredth of a second (the counter's rate over this),
+/// far more than the distributor takes, and short enough that the cores
+/// waiting at the lock (a second) see this core stop and say why, not
+/// stop first themselves.
+const SETTLE_PARTS: u64 = 100;
+
 impl On<'_> {
+    /// The distributor told what switches line `number`, in order. A
+    /// line that does not settle stops the machine: the next owner's
+    /// safety rests on its being off.
+    fn told(&mut self, number: u32, steps: &Steps) {
+        let mut distributor = crate::frame(crate::DISTRIBUTOR.0, crate::DISTRIBUTOR.1);
+        let bound = self.core.id(Id::Cntfrq) / SETTLE_PARTS;
+        for step in steps.iter().flatten() {
+            let done = match *step {
+                Step::Write(w) => distributor.write(w.offset, w.value),
+                Step::Route { offset, value } => distributor.write64(offset, value),
+                Step::Settle => crate::until(self.core, bound, || {
+                    distributor.read(gic::GICD_CTLR) & gic::RWP == 0
+                }),
+            };
+            if !done {
+                stop(
+                    self.core,
+                    self.held.conduit,
+                    format_args!("line {number}: the distributor was not told {step:?}"),
+                );
+            }
+        }
+    }
+
     /// The serve interrupt to each core whose bit is set, this one
     /// too if it asks it of itself.
     fn serve(&mut self, cores: u64) {
@@ -393,7 +429,44 @@ impl Hardware for On<'_> {
                 .get(columen_abi::aarch64::STACK_WORD..=columen_abi::aarch64::INSTRUCTION_WORD)
                 .is_some_and(|w| w.iter().all(|a| *a < USER_END))
     }
-    fn irq_set(&mut self, _: &Irq, _: bool) {}
+    // A line on for its handler, or off: by the arrival this core is
+    // taking, which holds it, or by unbinding. Under the lock, as every
+    // look at the table is. Nothing but a line is sent on arm64 yet.
+    fn irq_set(&mut self, irq: &Irq, on: bool) {
+        if !irq.of_line() {
+            return;
+        }
+        let Some(number) = wire(irq.group, irq.index) else {
+            stop(
+                self.core,
+                self.held.conduit,
+                format_args!(
+                    "line {} of group {} is none the description gave",
+                    irq.index, irq.group
+                ),
+            );
+        };
+        let steps = if on {
+            let Some(mpidr) = self.held.processors.mpidr(u32::from(irq.core)) else {
+                stop(
+                    self.core,
+                    self.held.conduit,
+                    format_args!("line {number} on for core {}, which is none", irq.core),
+                );
+            };
+            self.lines.on(number, (irq.core, irq.vector), mpidr)
+        } else {
+            self.lines.off(number, self.held.taken == Some(number))
+        };
+        match steps {
+            Ok(steps) => self.told(number, &steps),
+            Err(why) => stop(
+                self.core,
+                self.held.conduit,
+                format_args!("line {number} switched {on}: {why:?}"),
+            ),
+        }
+    }
     fn irq_forget(&mut self, _: &Irq) {}
 }
 
@@ -446,9 +519,14 @@ impl Enters for On<'_> {
             }
         }
     }
+    // Whole but for a line held, or off since it was taken
+    // (`Lines::end`).
     fn handled(&mut self) {
         if let Some(number) = self.held.taken.take() {
-            self.core.ended(number);
+            if cfg!(feature = "test") && self.lines.state(number) == Some(wires::State::Off) {
+                say!("columen: line {number} was taken before it was unbound: its end a drop alone");
+            }
+            self.core.end(number, self.lines.end(number));
         }
     }
     fn path_stands(&mut self, _: u16) -> bool {
@@ -503,15 +581,145 @@ fn other(r: &Registers) -> bool {
     true
 }
 
+/// A test image's device of lines alone (`line-device`): Vaahana's
+/// second PL011, group 0's line 0, at SPI 6. Main Columen gives no line
+/// until it drives the SMMU, as no device it may not see is handed out.
+#[cfg(feature = "line-device")]
+pub const LINE_DEVICE: (u64, u32) = (0x0b00_3000, 38);
+
+/// The GIC's interrupt for line `index` of `group`, if the description
+/// gave it.
+fn wire(group: u16, index: u8) -> Option<u32> {
+    #[cfg(feature = "line-device")]
+    if (group, index) == (0, columen_core::FIRST_LINE) {
+        return Some(LINE_DEVICE.1);
+    }
+    let _ = (group, index);
+    None
+}
+
+/// Each group's lines, as the description says them: how many, and
+/// which way each is raised.
+#[cfg(feature = "line-device")]
+const GIVEN: &[(u16, u32, Kind)] = &[(0, LINE_DEVICE.1, Kind::Level)];
+#[cfg(not(feature = "line-device"))]
+const GIVEN: &[(u16, u32, Kind)] = &[];
+
+/// The lines the description gives: to the kept table, the edges'
+/// settings to the distributor (every other interrupt is a level, and
+/// every one is off), and each group's count to the kernel
+/// (`Kernel::give_lines`). Once, on the boot core, after [`keep`] and
+/// before another core or the first thread runs. The table is written
+/// here, not by `keep`, whose frame is the boot's and has no room for
+/// it.
+#[inline(never)]
+pub fn give(core: &mut Core, conduit: Conduit) {
+    let place = place();
+    // SAFETY: the linker's memory for `Kept`, mapped, aligned and
+    // writable (`keep`); only the field's place is taken, and it is
+    // written before any reference to `Shared` is made again: no other
+    // core runs, and no entry has come.
+    let table = unsafe { &raw mut (*place).shared.lines };
+    // SAFETY: as above.
+    unsafe { table.write(Lines::new()) };
+    let guard = lock(core);
+    let shared = &mut *guard.shared;
+    let Ok(booted) = shared.booted.as_mut() else {
+        return;
+    };
+    let mut count = [0u8; 1];
+    for &(group, number, kind) in GIVEN {
+        let place = count.get_mut(usize::from(group));
+        let (Ok(()), Some(place)) = (shared.lines.give(number, kind), place) else {
+            stop(core, conduit, format_args!("line {number} of group {group} cannot be given"));
+        };
+        *place = place.saturating_add(1);
+    }
+    let mut distributor = crate::frame(crate::DISTRIBUTOR.0, crate::DISTRIBUTOR.1);
+    for w in shared.lines.config() {
+        if !distributor.write(w.offset, w.value) {
+            stop(core, conduit, format_args!("the lines' settings were not written"));
+        }
+    }
+    // A test image's interrupt that no line is, left pending: off since
+    // the boot, it must never come.
+    #[cfg(feature = "pend-ungiven")]
+    {
+        const UNGIVEN: u32 = 40;
+        let (word, bit) = (0x0200 + u64::from(UNGIVEN / 32) * 4, 1 << (UNGIVEN % 32));
+        let _ = distributor.write(word, bit);
+        let pending = distributor.read(word) & bit != 0;
+        say!("columen: TEST interrupt {UNGIVEN}, which no line is, left pending: {pending}");
+    }
+    for (group, lines) in (0u16..).zip(count).filter(|(_, n)| *n != 0) {
+        if let Err(fault) = booted.kernel.give_lines(group, lines) {
+            stop(core, conduit, format_args!("group {group}'s {lines} lines: {fault:?}"));
+        }
+        say!("columen: group {group} has {lines} lines of its own");
+    }
+}
+
 /// Where [`Kept`] is.
 fn place() -> *mut Kept {
     core::ptr::with_exposed_provenance_mut(usize::try_from(tables::kernel_state()).unwrap_or(0))
 }
 
+/// The line this core took (`held.taken`), looked up under the lock
+/// (`Lines::took`), so that an unbinding on another core is either
+/// before it (the vector then names nobody, `Arrived::Unbound`, and the
+/// end is a drop alone) or after it (review C-LN-7). A late one (review
+/// C-LN-11, `lines::Take::Late`) is ended whole at once, counted, and
+/// delivered to nobody: `None`. Its deactivation must stay: where the
+/// line is now on for another core, it is what lets that core take a
+/// level that is still up. Only an interrupt that no line is and nothing
+/// asked for stops the machine.
+fn line_taken(core: &mut Core, held: &mut Held, lines: &Lines) -> Take {
+    let Some(t) = held.taken else {
+        return Take::NotLine;
+    };
+    let took = lines.took(t, u8::try_from(held.core).unwrap_or(u8::MAX));
+    if let Take::Late(whose) = took {
+        held.taken = None;
+        core.end(t, gic::WHOLE);
+        held.late = held.late.saturating_add(1);
+        if cfg!(feature = "test") {
+            say!(
+                "columen: line {t} taken late on core {}, its handler's {whose:?}: ended whole, for nobody ({} so far)",
+                held.core,
+                held.late
+            );
+        }
+    }
+    took
+}
+
+/// A test image's delay (`late-read`) of a fiftieth of a second before
+/// the line's interrupt is taken at all, while it is the one pending
+/// here: another core lets the line go and binds it again meanwhile.
+fn before_read(core: &Core) {
+    #[cfg(feature = "late-read")]
+    if core.highest_pending() == Some(LINE_DEVICE.1) {
+        let _ = crate::until(core, core.id(Id::Cntfrq) / 50, || false);
+    }
+    let _ = core;
+}
+
+/// A test image's delay (`late-take`) of a fiftieth of a second once
+/// the line's interrupt is taken, before the lock: another core lets
+/// the line go meanwhile.
+fn before_lock(core: &Core, held: &Held) {
+    #[cfg(feature = "late-take")]
+    if held.taken == Some(LINE_DEVICE.1) {
+        let _ = crate::until(core, core.id(Id::Cntfrq) / 50, || false);
+    }
+    let _ = (core, held);
+}
+
 /// What the boot makes, made where entries find it: written there by
 /// the boot itself (its result is returned into this place), never
 /// through a frame of the stack, where it would take a second 13 KiB.
-/// The lock with it, free. Before any other core starts.
+/// The lock with it, free; the lines' table is written by [`give`]. Before
+/// any other core starts.
 pub fn keep(
     made: impl FnOnce() -> Result<Booted<Direct>, Stopped>,
 ) -> Result<&'static Booted<Direct>, Stopped> {
@@ -520,15 +728,13 @@ pub fn keep(
     // mapped, aligned, at least as large (asserted above); only the
     // fields' places are taken, nothing is read.
     let booted = unsafe { &raw mut (*place).shared.booted };
-    // SAFETY: as above.
-    let armed = unsafe { &raw mut (*place).shared.armed };
+
     // SAFETY: as above.
     let lock = unsafe { &raw mut (*place).lock };
     // SAFETY: as above, and writable; written once, at the boot,
     // before anything reads it, and before a second core runs.
     unsafe { booted.write(made()) };
-    // SAFETY: as above.
-    unsafe { armed.write([false; CPUS]) };
+
     // SAFETY: as above.
     unsafe {
         lock.write(Lock {
@@ -571,6 +777,7 @@ impl Start {
             registers: None,
             empty: self.empty,
             taken: None,
+            late: 0,
             shorts: [0; 2],
             retry: trap::Retry::default(),
             timer: Timer::new(self.least),
@@ -739,6 +946,7 @@ pub fn arrives(core: &mut Core) -> ! {
     let mut on = On {
         core: &mut *core,
         held: &mut *held,
+        lines: &mut guard.shared.lines,
     };
     let idle = k
         .start_core(n)
@@ -833,6 +1041,7 @@ pub fn begin(core: &mut Core, start: &Start, direct: u64) -> ! {
     let mut on = On {
         core: &mut *core,
         held: &mut *held,
+        lines: &mut guard.shared.lines,
     };
     // Every processor runs by now: `start_others` stopped the boot
     // where one did not. The first cell is told so.
@@ -856,6 +1065,7 @@ pub fn begin(core: &mut Core, start: &Start, direct: u64) -> ! {
     let mut on = On {
         core: &mut *core,
         held: &mut *held,
+        lines: &mut guard.shared.lines,
     };
     match booted.kernel.look_again(n, &mut on) {
         Ok(true) => {}
@@ -914,6 +1124,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
     let cores = u32::try_from(held.processors.count()).unwrap_or(1);
     held.registers = Some(frame.saved());
     let entry = if syndrome == INTERRUPTED {
+        before_read(core);
         match core.take_interrupt() {
             Some(gic::VIRTUAL_TIMER) => {
                 // The timer's condition cleared first, then the end
@@ -949,13 +1160,26 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
             trap::Entry::Outside { .. } | trap::Entry::Trap => Entry::Call,
         }
     };
+    before_lock(core, held);
     let mut guard = lock(core);
+    // A line's interrupt is its handler's vector: looked up under the
+    // lock, so that an unbinding on another core is either before it
+    // (the vector then names nobody, `Arrived::Unbound`, and the end is
+    // a drop alone) or after it (review C-LN-7).
+    let entry = match (entry, line_taken(core, held, &guard.shared.lines)) {
+        (Entry::Interrupt(Interrupt::Unknown), Take::Vector(vector)) => {
+            Entry::Interrupt(Interrupt::Outside(vector))
+        }
+        (Entry::Interrupt(Interrupt::Unknown), Take::Late(_)) => Entry::Interrupt(Interrupt::Gone),
+        (entry, _) => entry,
+    };
     let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(core, conduit, format_args!("an entry with no kernel"));
     };
     let mut on = On {
         core: &mut *core,
         held: &mut *held,
+        lines: &mut guard.shared.lines,
     };
     let mut went = call::entered(&mut booted.kernel, &mut on, n, cores, entry, |_, r| {
         other(r)
@@ -987,6 +1211,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
         let mut on = On {
             core: &mut *core,
             held: &mut *held,
+            lines: &mut guard.shared.lines,
         };
         went = call::waited(&mut booted.kernel, &mut on, n, cores, pending);
     }
@@ -1001,6 +1226,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
             let mut on = On {
                 core: &mut *core,
                 held: &mut *held,
+                lines: &mut guard.shared.lines,
             };
             match call::faulted(&mut booted.kernel, &mut on, n, why) {
                 Ok(told) => {
@@ -1019,13 +1245,6 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
         Ok(went) => went,
         Err(fault) => stop(core, conduit, format_args!("the kernel's entry: {fault:?}")),
     };
-    if let Some(armed) = guard
-        .shared
-        .armed
-        .get_mut(usize::try_from(n).unwrap_or(usize::MAX))
-    {
-        *armed = held.timer.will_be_set();
-    }
     drop(guard);
     match went {
         Went::Back => match held.registers {
@@ -1078,6 +1297,7 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
     loop {
         // Taken before the time is read: one that fires between the
         // two is not early.
+        before_read(core);
         let taken = core.take_interrupt();
         let fired = taken == Some(gic::VIRTUAL_TIMER);
         if fired {
@@ -1086,17 +1306,23 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             core.write(Sys::CntvCtl, 0);
             held.timer.fired();
         }
-        if let Some(other) = taken.filter(|t| *t != gic::VIRTUAL_TIMER && *t != gic::SERVE) {
-            stop(
+        held.taken = taken;
+        let device = taken.filter(|t| *t != gic::VIRTUAL_TIMER && *t != gic::SERVE);
+        before_lock(core, held);
+        let guard = lock(core);
+        // A device's interrupt is a line's, to its handler's vector here,
+        // or late; anything else stops the machine.
+        let vector = match (device, line_taken(core, held, &guard.shared.lines)) {
+            (None, _) | (Some(_), Take::Late(_)) => None,
+            (Some(_), Take::Vector(vector)) => Some(vector),
+            (Some(other), Take::NotLine) => stop(
                 core,
                 conduit,
                 format_args!(
                     "interrupt {other}, which the kernel did not ask for, where core {n} waits"
                 ),
-            );
-        }
-        held.taken = taken;
-        let guard = lock(core);
+            ),
+        };
         // Read with the lock held, as every count the kernel is told
         // (`Kernel::advance`): one read before it could be older than
         // what the holder before told.
@@ -1110,10 +1336,17 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
         let mut on = On {
             core: &mut *core,
             held: &mut *held,
+            lines: &mut shared.lines,
         };
         let looked = (|| {
             if fired {
                 k.expire(n, &mut on)?;
+            }
+            if let Some(vector) = vector.filter(|v| call::asked_for(k, *v)) {
+                let whose = call::outside(k, &mut on, n, vector)?;
+                on.handled();
+                let spent = on.core.id(Id::Cntvct).saturating_sub(now);
+                k.interrupt_cost(n, whose, spent)?;
             }
             on.handled();
             if fired {
@@ -1125,9 +1358,13 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             match k.thread_on(n)? {
                 Some(_) => Ok(Next::Runs),
                 None if k.is_idle(n)? => {
+                    // A deadline is looked for where the kernel keeps
+                    // it, not at the cores' timers: a thread can wait on
+                    // one core with its deadline on another, which has
+                    // yet to hear of it and set its own.
                     let mut all = true;
                     for c in 0..cores {
-                        all &= k.is_idle(c)?;
+                        all &= k.is_idle(c)? && k.timer_of(c)?.is_none();
                     }
                     Ok(Next::Halts(all))
                 }
@@ -1138,13 +1375,6 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             say!("columen: core {n} took the serve interrupt in its wait, looked, and went on");
         }
         let armed = held.timer.will_be_set();
-        if let Some(mine) = shared
-            .armed
-            .get_mut(usize::try_from(n).unwrap_or(usize::MAX))
-        {
-            *mine = armed;
-        }
-        let none_armed = !shared.armed.iter().any(|a| *a);
         match looked {
             Ok(Next::Runs) => {
                 let Some(r) = held.registers else {
@@ -1163,7 +1393,7 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             }
             Ok(Next::Looks) => drop(guard),
             Ok(Next::Halts(all)) => {
-                if boot && all && none_armed {
+                if boot && all {
                     // Nothing will wake any core: no thread anywhere,
                     // no timer set, and no device's interrupt is handed
                     // out yet. Once the GIC hands out SPIs, a core waits
@@ -1188,6 +1418,15 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
                         say!("columen: first program done");
                     }
                     end(core, conduit, 0)
+                }
+                // The boot core may have looked before this core let go
+                // of the last deadline, and sleep with no timer: the core
+                // that finds nothing left anywhere tells it to look again.
+                if all && !boot {
+                    let to = held.processors.mpidr(u32::from(held.processors.boot()));
+                    if let Some(value) = to.and_then(|mpidr| gic::sgi(mpidr, gic::SERVE)) {
+                        core.sgi(value);
+                    }
                 }
                 if boot && !said && armed {
                     say!("columen: no thread runs on the core: it waits for its timer");

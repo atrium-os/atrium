@@ -243,6 +243,8 @@ pub trait Hardware {
     /// line that is on, to that vector, or off; off, it holds as this
     /// returns: the line may still be up. On, an edge of before is
     /// not told unless it came since the line was last switched off.
+    /// A line goes off in an arrival, and then it is the one this core
+    /// is taking, or in a call that unbinds, and then it takes none.
     fn irq_set(&mut self, irq: &Irq, on: bool);
     /// Tell the IOMMU to forget what it has read of these entries of
     /// the group's interrupt table. It has when it says so, as for
@@ -705,13 +707,17 @@ impl<M: Mem> Kernel<M> {
 
     /// A handler is unbound: the IOMMU may remember its entries, and
     /// its core takes what arrives at its vector for its, until each
-    /// has answered. The handler stays until then.
+    /// has answered. The handler stays until then. Of a line the IOMMU
+    /// knows nothing and is not asked; every core is. That holds where
+    /// a line goes past the IOMMU, as to a GIC. On x86-64 an I/O APIC's
+    /// pin goes through the group's interrupt table: were lines given
+    /// there, the IOMMU would have to be asked (C-LN-10).
     pub(crate) fn note_handler(&mut self, h: Header, irq: &Irq) -> Result<(), Fault> {
         if self.cores.is_none() {
             return Ok(());
         }
         let born = h.born(&self.mem)?;
-        let mut e = Self::bare(What::Handler, h, born, true);
+        let mut e = Self::bare(What::Handler, h, born, !irq.of_line());
         e.vaddr = irq.word().ok_or(Fault::Corrupt(h.at()))?;
         self.name(e)
     }

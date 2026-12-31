@@ -104,6 +104,7 @@ fn words(functions: usize) -> Vec<u64> {
         objects: &[],
         firmware: &[],
         functions: &functions,
+        groups: &[],
     };
     let mut words = vec![0u64; contents.words().unwrap() as usize];
     contents

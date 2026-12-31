@@ -16,6 +16,13 @@ bench = false
 # The program of a test image: it says what it did through calls only
 # a test image's kernel answers.
 test = []
+# With a test image's device of lines alone (the kernel image's
+# `line-device`, Vaahana's `--uart2`): the driver's signals, once for
+# each `Ack` and once more.
+line-device = ["test"]
+# With it, the line let go while another core takes it, and bound again
+# on this one: for the kernel image's `late-take` and `late-read`.
+late = ["line-device"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
