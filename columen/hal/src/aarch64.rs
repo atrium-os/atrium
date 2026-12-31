@@ -7,6 +7,7 @@
 pub mod board;
 pub mod control;
 pub mod el2;
+pub mod fdt;
 pub mod firmware;
 pub mod order;
 pub mod places;

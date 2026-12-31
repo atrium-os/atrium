@@ -72,12 +72,15 @@ pub const fn plan(what: Order) -> Plan {
 /// (`CTR_EL0`), through a mapping that puts physical `at` at `at +
 /// offset` below physical `end` (review of 0538375d5, A64-8): the
 /// virtual range whose lines are cleaned, none where `CTR_EL0.IDC` says
-/// the data cache need not be cleaned for instructions to see it, for
-/// no bytes, or where the bytes are not all under the mapping; and whether the
-/// instruction caches must forget, which `CTR_EL0.DIC` says they need
-/// not.
-#[must_use]
-pub const fn code(ctr: u64, at: u64, bytes: u64, offset: u64, end: u64) -> Code {
+/// the data cache need not be cleaned for instructions to see it or for
+/// no bytes; and whether the instruction caches must forget, which
+/// `CTR_EL0.DIC` says they need not.
+///
+/// # Errors
+/// Bytes to clean that are not all under the mapping: never skipped,
+/// as stale instructions would run (review of 76da7eff4, A64-10); the
+/// caller stops.
+pub const fn code(ctr: u64, at: u64, bytes: u64, offset: u64, end: u64) -> Result<Code, Outside> {
     let idc = ctr & (1 << 28) != 0;
     let dic = ctr & (1 << 29) != 0;
     let clean = if idc || bytes == 0 {
@@ -86,16 +89,20 @@ pub const fn code(ctr: u64, at: u64, bytes: u64, offset: u64, end: u64) -> Code 
         match (at.checked_add(bytes), at.checked_add(offset)) {
             (Some(last), Some(from)) if last <= end => match from.checked_add(bytes) {
                 Some(to) => Some((from, to)),
-                None => None,
+                None => return Err(Outside),
             },
-            _ => None,
+            _ => return Err(Outside),
         }
     };
-    Code {
+    Ok(Code {
         clean,
         forget: !dic,
-    }
+    })
 }
+
+/// Code to clean that is not under the mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outside;
 
 /// How code is made what is run: see [`code`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +145,7 @@ mod tests {
         // A direct map high in the space: the lines cleaned are the
         // map's, never the physical address taken as virtual.
         let offset = 0xffff_8000_0000_0000;
-        let c = code(0, 0x4010_0000, 0x1000, offset, 0x8000_0000);
+        let c = code(0, 0x4010_0000, 0x1000, offset, 0x8000_0000).unwrap();
         assert_eq!(
             c,
             Code {
@@ -146,16 +153,21 @@ mod tests {
                 forget: true
             }
         );
-        // Not all under the map: nothing cleaned, still forgotten.
+        // Not all under the map: refused, never skipped.
         assert_eq!(
-            code(0, 0x7fff_f000, 0x2000, offset, 0x8000_0000).clean,
+            code(0, 0x7fff_f000, 0x2000, offset, 0x8000_0000),
+            Err(Outside)
+        );
+        // Unless no cleaning is needed at all.
+        assert!(code(1 << 28, 0x7fff_f000, 0x2000, offset, 0x8000_0000).is_ok());
+        // No bytes: no line, not even the one at the map's end.
+        assert_eq!(
+            code(0, 0x8000_0000, 0, offset, 0x8000_0000).unwrap().clean,
             None
         );
-        // No bytes: no line, not even the one at the map's end.
-        assert_eq!(code(0, 0x8000_0000, 0, offset, 0x8000_0000).clean, None);
         // IDC: no cleaning needed; DIC: no forgetting.
         assert_eq!(
-            code(1 << 28 | 1 << 29, 0x4010_0000, 0x1000, offset, 0x8000_0000),
+            code(1 << 28 | 1 << 29, 0x4010_0000, 0x1000, offset, 0x8000_0000).unwrap(),
             Code {
                 clean: None,
                 forget: false

@@ -67,16 +67,30 @@ const _: () = assert!(
 );
 
 /// `TCR_EL1`: `T0SZ`, `T1SZ`, 4 KiB granules in both halves, inner
-/// shareable write-back walks, `EPD1 = 1` (no upper half yet: the boot
-/// runs identity-mapped), `IPS` from `ID_AA64MMFR0_EL1.PARange`,
+/// shareable write-back walks in both, `EPD1 = 0` (the kernel is in the
+/// upper half), `IPS` from `ID_AA64MMFR0_EL1.PARange`,
 /// `TBI0 = 0` (review rule A64-4), `AS = 0` (8-bit ASIDs, which every
 /// processor has).
 #[must_use]
 pub const fn tcr(pa_range: u64) -> Tcr {
+    Tcr(TCR | ips(pa_range) << 32)
+}
+
+/// [`tcr`] but its `IPS`, for the entry, which adds it.
+pub const TCR: u64 = {
     let walks = 0b11 << 12 | 0b01 << 10 | 0b01 << 8; // SH0, ORGN0, IRGN0
-    let upper = 0b10 << 30 | 1 << 23 | TSZ << 16; // TG1 = 4 KiB, EPD1, T1SZ
-    let ips = if pa_range > 0b110 { 0b110 } else { pa_range };
-    Tcr(TSZ | walks | upper | ips << 32)
+    let upper = 0b10 << 30 | 0b11 << 28 | 0b01 << 26 | 0b01 << 24 | TSZ << 16; // TG1, SH1, ORGN1, IRGN1, T1SZ
+    TSZ | walks | upper
+};
+
+/// `IPS` for `PARange`: the same, up to 52 bits.
+#[must_use]
+pub const fn ips(pa_range: u64) -> u64 {
+    if pa_range > 0b110 {
+        0b110
+    } else {
+        pa_range
+    }
 }
 
 /// An entry that points to the next table.
@@ -174,11 +188,12 @@ pub const fn table(frame: u64) -> Option<u64> {
     }
 }
 
-/// The index of `address` at `level` (0 to 3) of a 48-bit space, or
-/// none for an address beyond it or a level there is not.
+/// The index of `address` at `level` (0 to 3) of either 48-bit half,
+/// or none for an address in neither or a level there is not.
 #[must_use]
 pub fn index(address: u64, level: u32) -> Option<usize> {
-    if address >> VA_BITS != 0 {
+    let top = address >> VA_BITS;
+    if top != 0 && top != 0xffff {
         return None;
     }
     let shift = match level {
@@ -191,15 +206,17 @@ pub fn index(address: u64, level: u32) -> Option<usize> {
     usize::try_from((address >> shift) & 0x1ff).ok()
 }
 
-/// Memory the boot's first tables are written in.
+/// Memory the boot's tables are written in, by physical address.
 pub trait Memory {
     /// Write `word` at `at`; false where `at` is not memory set aside
     /// for the tables.
     fn write(&mut self, at: u64, word: u64) -> bool;
+    /// The word at `at`, none where it is not memory set aside.
+    fn read(&self, at: u64) -> Option<u64>;
 }
 
-/// A top table made by [`make`], the only value `TTBR0_EL1` is loaded
-/// with: its mappings are the ones decided here, each with its rights.
+/// A top table made by [`user`], the only value `TTBR0_EL1` is loaded
+/// with: a program's pages and nothing of the kernel's.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Root(u64);
 
@@ -211,10 +228,55 @@ impl Root {
     }
 }
 
-/// Where the image's parts are, from its linker script, and where its
-/// first program goes.
+/// A top table made by [`kernel`], the only value `TTBR1_EL1` is
+/// loaded with after the boot's own: the direct map, the image, the
+/// devices.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KernelRoot(u64);
+
+impl KernelRoot {
+    /// The top table's physical address.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Where the kernel's direct map begins: physical `at` is at
+/// `DIRECT + at`, for every range the memory map calls memory and
+/// nothing else (review of 0538375d5). Never run.
+pub const DIRECT: u64 = 0xffff_8000_0000_0000;
+/// Where the device pages the kernel uses are mapped, each at this
+/// plus its physical address, which is in the first GiB: device memory,
+/// never run. The entry's tables map that whole GiB here until the
+/// kernel's are loaded; the kernel's map only the pages it is given
+/// (the kernel's thread, on 130ebf9b5).
+pub const DEVICES: u64 = 0xffff_ffff_8000_0000;
+/// The bytes of physical addresses [`DEVICES`] can show.
+pub const DEVICES_BYTES: u64 = 1 << 30;
+/// Where the boot's tables show the GiB the device tree is in,
+/// read-only, until the kernel's own are loaded.
+pub const TREE: u64 = 0xffff_ffff_4000_0000;
+/// The 2 MiB the image is linked in (at its `Image` offset 0x80000).
+pub const KERNEL: u64 = 0xffff_ffff_c000_0000;
+/// The boot's tables (`columen_arch_aarch64`'s entry): the image's
+/// 2 MiB as one block that can be written and run, for the few
+/// instructions until the kernel's own tables are made; `SCTLR_EL1.WXN`
+/// stays off until then ([`crate::aarch64::control::BOOT`]).
+pub const BOOT_IMAGE_BLOCK: u64 = AF | ISH | NORMAL << 2 | BLOCK;
+/// The boot's first GiB of devices.
+pub const BOOT_DEVICE_BLOCK: u64 = AF | DEVICE << 2 | UXN | PXN | BLOCK;
+/// The boot's window on the device tree: read-only, never run.
+pub const BOOT_TREE_BLOCK: u64 = AF | ISH | NORMAL << 2 | AP_RO | UXN | PXN | BLOCK;
+
+const _: () = assert!(
+    DEVICES >> 39 == KERNEL >> 39 && TREE >> 39 == KERNEL >> 39 && (KERNEL >> 30) & 0x1ff == 511
+);
+
+/// The image's parts, at their link addresses, and how far below them
+/// they are in physical memory: physical = virtual - `delta`.
 #[derive(Clone, Copy, Debug)]
-pub struct Layout {
+pub struct Image {
     /// The kernel's code: the image's start.
     pub code: u64,
     /// Its constants.
@@ -228,16 +290,27 @@ pub struct Layout {
     pub writable: u64,
     /// The image's end.
     pub end: u64,
-    /// The frames set aside for the tables, start.
-    pub frames: u64,
-    /// And end.
-    pub frames_end: u64,
+    /// Link address less physical address.
+    pub delta: u64,
+}
+
+impl Image {
+    /// The physical address of the image's `at`.
+    #[must_use]
+    pub const fn physical(&self, at: u64) -> u64 {
+        at.wrapping_sub(self.delta)
+    }
+}
+
+/// Where the first program goes in its space.
+#[derive(Clone, Copy, Debug)]
+pub struct Program {
     /// Where EL0's program runs.
-    pub user_code: u64,
+    pub code: u64,
     /// The top of its stack: the page below it is its stack.
-    pub user_stack: u64,
+    pub stack: u64,
     /// Where EL0 has the trap page.
-    pub user_trap: u64,
+    pub trap: u64,
 }
 
 /// Why the tables could not be made.
@@ -258,18 +331,27 @@ impl core::fmt::Display for Wrong {
     }
 }
 
-/// Pages taken in turn from the set-aside memory, each zeroed.
-struct Taker<'a, M: Memory> {
+/// Tables made in turn in the set-aside frames, each zeroed when taken.
+pub struct Frames<'a, M: Memory> {
     memory: &'a mut M,
     next: u64,
     end: u64,
 }
 
-impl<M: Memory> Taker<'_, M> {
+impl<'a, M: Memory> Frames<'a, M> {
+    /// The frames from `base` to `end`, physical, in `memory`.
+    pub const fn new(memory: &'a mut M, base: u64, end: u64) -> Frames<'a, M> {
+        Frames {
+            memory,
+            next: base,
+            end,
+        }
+    }
+
     fn take(&mut self) -> Result<u64, Wrong> {
         let page = self.next;
         let end = page.checked_add(PAGE).ok_or(Wrong::Room)?;
-        if end > self.end {
+        if end > self.end || !page.is_multiple_of(PAGE) {
             return Err(Wrong::Room);
         }
         let mut word = page;
@@ -283,102 +365,212 @@ impl<M: Memory> Taker<'_, M> {
         Ok(page)
     }
 
-    /// Write entry `index` of the table at `table`.
-    fn set(&mut self, table: u64, index: Option<usize>, entry: Option<u64>) -> Result<(), Wrong> {
-        let place = index
+    fn place(table: u64, index: Option<usize>) -> Result<u64, Wrong> {
+        index
             .and_then(|i| u64::try_from(i).ok())
             .and_then(|i| i.checked_mul(8))
             .and_then(|offset| table.checked_add(offset))
-            .ok_or(Wrong::Entry(table))?;
-        let entry = entry.ok_or(Wrong::Entry(place))?;
-        if self.memory.write(place, entry) {
-            Ok(())
-        } else {
-            Err(Wrong::Entry(place))
+            .ok_or(Wrong::Entry(table))
+    }
+
+    /// The table entry `index` of `table` points to, made if there is
+    /// none; refused where a leaf is.
+    fn next_table(&mut self, table: u64, index: Option<usize>) -> Result<u64, Wrong> {
+        let place = Self::place(table, index)?;
+        let entry = self.memory.read(place).ok_or(Wrong::Entry(place))?;
+        if entry & 0b11 == TABLE {
+            return Ok(entry & ADDRESS);
         }
+        if entry != 0 {
+            return Err(Wrong::Entry(place));
+        }
+        let new = self.take()?;
+        self.put(place, table_entry(new))?;
+        Ok(new)
+    }
+
+    fn put(&mut self, place: u64, entry: Option<u64>) -> Result<(), Wrong> {
+        let entry = entry.ok_or(Wrong::Entry(place))?;
+        let old = self.memory.read(place).ok_or(Wrong::Entry(place))?;
+        // Nothing is mapped twice.
+        if old != 0 || !self.memory.write(place, entry) {
+            return Err(Wrong::Entry(place));
+        }
+        Ok(())
+    }
+
+    /// Map the 4 KiB at virtual `at` to physical `frame`.
+    fn page(&mut self, root: u64, at: u64, frame: u64, kind: Kind) -> Result<(), Wrong> {
+        let l1 = self.next_table(root, index(at, 0))?;
+        let l2 = self.next_table(l1, index(at, 1))?;
+        let l3 = self.next_table(l2, index(at, 2))?;
+        self.put(Self::place(l3, index(at, 3))?, page(frame, kind))
+    }
+
+    /// Map the 2 MiB at virtual `at` to physical `frame`.
+    fn block2(&mut self, root: u64, at: u64, frame: u64, kind: Kind) -> Result<(), Wrong> {
+        let l1 = self.next_table(root, index(at, 0))?;
+        let l2 = self.next_table(l1, index(at, 1))?;
+        self.put(Self::place(l2, index(at, 2))?, block(frame, 2, kind))
     }
 }
 
-/// Make the boot core's first tables in `memory`, at `layout.frames`:
-/// the first GiB (devices) as device memory, the image page by page with
-/// each part's rights (code [`Kind::KernelCode`], constants and the
-/// program's page [`Kind::KernelConstant`], the rest
-/// [`Kind::KernelData`]), and EL0's program and one page of stack.
+const fn table_entry(frame: u64) -> Option<u64> {
+    table(frame)
+}
+
+const TWO_MIB: u64 = 1 << 21;
+
+use super::fdt::{self, Ranges};
+
+/// The ranges the direct map covers: each range of `memory`, its whole
+/// pages, less every page any range of `reserved` touches (a
+/// speculative read there can fault on a real board: the kernel's
+/// thread, on 130ebf9b5).
+///
+/// # Errors
+/// [`fdt::Wrong::TooMany`] where more ranges would come of it than are
+/// kept.
+pub fn direct(memory: &Ranges, reserved: &Ranges) -> Result<Ranges, fdt::Wrong> {
+    let mut out = Ranges::none();
+    for (base, bytes) in memory.iter() {
+        let from = base.saturating_add(PAGE - 1) & !(PAGE - 1);
+        let to = base.saturating_add(bytes) & !(PAGE - 1);
+        // Cut out each reservation, lowest first; what is left of the
+        // range after the last cut is kept too.
+        let mut at = from;
+        while at < to {
+            let next = reserved
+                .iter()
+                .map(|(r, n)| {
+                    (
+                        r & !(PAGE - 1),
+                        r.saturating_add(n).saturating_add(PAGE - 1) & !(PAGE - 1),
+                    )
+                })
+                .filter(|&(r, end)| end > at && r < to)
+                .min_by_key(|&(r, _)| r);
+            match next {
+                Some((r, end)) => {
+                    if r > at {
+                        out.push(at, r.saturating_sub(at))?;
+                    }
+                    at = end;
+                }
+                None => {
+                    out.push(at, to.saturating_sub(at))?;
+                    at = to;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Make the kernel's tables, for `TTBR1_EL1`: the direct map over each
+/// range of `memory` (page-aligned, as [`direct`] makes them; 2 MiB
+/// blocks where one fits and holds nothing of the image, 4 KiB pages at
+/// the edges and over the image, whose pages are read-only there), the
+/// image page by page at its link address with each part's rights, and
+/// each range of `devices` at [`DEVICES`] as device memory. Nothing of
+/// it can be run but the image's code.
 ///
 /// # Errors
 /// [`Wrong::Room`] if the frames are too few, [`Wrong::Entry`] for an
-/// address that cannot be mapped or written.
-pub fn make<M: Memory>(memory: &mut M, layout: &Layout) -> Result<Root, Wrong> {
-    let mut t = Taker {
-        memory,
-        next: layout.frames,
-        end: layout.frames_end,
-    };
-    let l0 = t.take()?;
-    let l1 = t.take()?;
-    let l2 = t.take()?;
-    let l3 = t.take()?;
-    let user_l2 = t.take()?;
-    let user_l3 = t.take()?;
-    let user_stack = t.take()?;
-
-    t.set(l0, index(0, 0), table(l1))?;
-    // The first GiB: devices.
-    t.set(l1, index(0, 1), block(0, 1, Kind::Device))?;
-    // The image, in one 2 MiB block's span.
-    let span = layout.code & !((1 << 21) - 1);
-    if layout.end.saturating_sub(span) > 1 << 21 {
-        return Err(Wrong::Entry(layout.end));
+/// address that cannot be mapped, or one mapped twice.
+pub fn kernel<M: Memory>(
+    frames: &mut Frames<'_, M>,
+    image: &Image,
+    memory: impl Iterator<Item = (u64, u64)>,
+    devices: &[(u64, u64)],
+) -> Result<KernelRoot, Wrong> {
+    let root = frames.take()?;
+    let image_from = image.physical(image.code) & !(PAGE - 1);
+    let image_to = image.physical(image.end);
+    for (base, bytes) in memory {
+        let end = base.checked_add(bytes).ok_or(Wrong::Entry(base))?;
+        if !base.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
+            return Err(Wrong::Entry(base));
+        }
+        let mut at = base;
+        while at < end {
+            let virt = DIRECT.checked_add(at).ok_or(Wrong::Entry(at))?;
+            let block_end = at.checked_add(TWO_MIB).ok_or(Wrong::Entry(at))?;
+            let clear_of_image = block_end <= image_from || at >= image_to;
+            if at.is_multiple_of(TWO_MIB) && block_end <= end && clear_of_image {
+                frames.block2(root, virt, at, Kind::KernelData)?;
+                at = block_end;
+            } else {
+                let kind = if at >= image_from && at < image_to {
+                    Kind::KernelConstant
+                } else {
+                    Kind::KernelData
+                };
+                frames.page(root, virt, at, kind)?;
+                at = at.checked_add(PAGE).ok_or(Wrong::Entry(at))?;
+            }
+        }
     }
-    t.set(l1, index(span, 1), table(l2))?;
-    t.set(l2, index(span, 2), table(l3))?;
     let parts = [
-        (layout.code, layout.constants, Kind::KernelCode),
-        (layout.constants, layout.user, Kind::KernelConstant),
-        (layout.user, layout.writable, Kind::KernelConstant),
-        (layout.writable, layout.end, Kind::KernelData),
+        (image.code, image.constants, Kind::KernelCode),
+        (image.constants, image.user, Kind::KernelConstant),
+        (image.user, image.writable, Kind::KernelConstant),
+        (image.writable, image.end, Kind::KernelData),
     ];
     for (start, end, kind) in parts {
         let mut at = start;
         while at < end {
-            t.set(l3, index(at, 3), page(at, kind))?;
+            frames.page(root, at, image.physical(at), kind)?;
             at = at.checked_add(PAGE).ok_or(Wrong::Room)?;
         }
     }
-    // EL0's program and stack.
-    if index(layout.user_code, 1) == index(span, 1) || index(layout.user_code, 0) != Some(0) {
-        return Err(Wrong::Entry(layout.user_code));
+    for &(base, bytes) in devices {
+        let end = base.checked_add(bytes).ok_or(Wrong::Entry(base))?;
+        if end > DEVICES_BYTES {
+            return Err(Wrong::Entry(base));
+        }
+        let mut at = base & !(PAGE - 1);
+        while at < end {
+            frames.page(root, DEVICES.wrapping_add(at), at, Kind::Device)?;
+            at = at.checked_add(PAGE).ok_or(Wrong::Entry(at))?;
+        }
     }
-    t.set(l1, index(layout.user_code, 1), table(user_l2))?;
-    t.set(user_l2, index(layout.user_code, 2), table(user_l3))?;
-    t.set(
-        user_l3,
-        index(layout.user_code, 3),
-        page(layout.user, Kind::UserCode),
-    )?;
-    if index(layout.user_trap, 2) != index(layout.user_code, 2)
-        || layout.user_trap == layout.user_code
-    {
-        return Err(Wrong::Entry(layout.user_trap));
+    Ok(KernelRoot(root))
+}
+
+/// Make the first program's tables, for `TTBR0_EL1`: its code page (the
+/// image's `user` page), the trap page and a page of stack taken from
+/// the frames. Nothing of the kernel's (review of 0538375d5).
+///
+/// # Errors
+/// As [`kernel`]'s.
+pub fn user<M: Memory>(
+    frames: &mut Frames<'_, M>,
+    image: &Image,
+    program: &Program,
+) -> Result<Root, Wrong> {
+    let root = frames.take()?;
+    let stack = frames.take()?;
+    let stack_page = program.stack.checked_sub(PAGE).ok_or(Wrong::Room)?;
+    for at in [program.code, program.trap, stack_page] {
+        if !(columen_core::MIN_USER_ADDRESS..super::registers::USER_END).contains(&at) {
+            return Err(Wrong::Entry(at));
+        }
     }
-    t.set(
-        user_l3,
-        index(layout.user_trap, 3),
-        page(layout.trap, Kind::UserCode),
+    frames.page(
+        root,
+        program.code,
+        image.physical(image.user),
+        Kind::UserCode,
     )?;
-    let stack_page = layout.user_stack.checked_sub(PAGE).ok_or(Wrong::Room)?;
-    if index(stack_page, 2) != index(layout.user_code, 2)
-        || stack_page == layout.user_code
-        || stack_page == layout.user_trap
-    {
-        return Err(Wrong::Entry(stack_page));
-    }
-    t.set(
-        user_l3,
-        index(stack_page, 3),
-        page(user_stack, Kind::UserData),
+    frames.page(
+        root,
+        program.trap,
+        image.physical(image.trap),
+        Kind::UserCode,
     )?;
-    Ok(Root(l0))
+    frames.page(root, stack_page, stack, Kind::UserData)?;
+    Ok(Root(root))
 }
 
 #[cfg(test)]
@@ -391,187 +583,260 @@ mod tests {
     use super::*;
 
     const WORDS: usize = 24 * 512;
+    const BASE: u64 = 0x4100_0000;
 
-    /// The frames as an array, for the host: from `base` to `end`.
+    /// The frames as an array, for the host.
     struct Fake {
         words: [u64; WORDS],
-        base: u64,
-        end: u64,
-    }
-
-    impl Fake {
-        fn new(l: &Layout) -> Fake {
-            Fake {
-                words: [0; WORDS],
-                base: l.frames,
-                end: l.frames_end,
-            }
-        }
-
-        fn get(&self, at: u64) -> Option<u64> {
-            let i = usize::try_from((at - self.base) / 8).ok()?;
-            self.words.get(i).copied()
-        }
     }
 
     impl Memory for Fake {
         fn write(&mut self, at: u64, word: u64) -> bool {
-            if at < self.base || at >= self.end || at % 8 != 0 {
-                return false;
+            match self.slot(at) {
+                Some(i) => {
+                    self.words[i] = word;
+                    true
+                }
+                None => false,
             }
-            let i = usize::try_from((at - self.base) / 8).unwrap();
-            self.words[i] = word;
-            true
+        }
+        fn read(&self, at: u64) -> Option<u64> {
+            self.slot(at).map(|i| self.words[i])
         }
     }
 
-    fn layout() -> Layout {
-        Layout {
-            code: 0x4008_0000,
-            constants: 0x4008_4000,
-            user: 0x4008_6000,
-            trap: 0x4008_7000,
-            writable: 0x4008_8000,
-            end: 0x400a_f000,
-            frames: 0x4009_7000,
-            frames_end: 0x400a_f000,
-            user_code: 0x8000_0000,
-            user_stack: 0x8000_2000,
-            user_trap: 0x8000_3000,
+    impl Fake {
+        fn slot(&self, at: u64) -> Option<usize> {
+            if at < BASE || at % 8 != 0 {
+                return None;
+            }
+            usize::try_from((at - BASE) / 8).ok().filter(|&i| i < WORDS)
         }
     }
 
-    /// Walk `memory`'s tables from `root` to the leaf of `address`.
-    fn walk(memory: &Fake, root: &Root, address: u64) -> Option<u64> {
-        let mut table = root.address();
+    fn image() -> Image {
+        let code = KERNEL + 0x8_0000;
+        Image {
+            code,
+            constants: code + 0x4000,
+            user: code + 0x6000,
+            trap: code + 0x7000,
+            writable: code + 0x8000,
+            end: code + 0x2f000,
+            delta: code - 0x4008_0000,
+        }
+    }
+
+    const PROGRAM: Program = Program {
+        code: 0x8000_0000,
+        stack: 0x8000_2000,
+        trap: 0x8000_3000,
+    };
+
+    const UART: [(u64, u64); 1] = [(0x0900_0000, 0x1000)];
+
+    const RAM: [(u64, u64); 2] = [(0x4000_0000, 0x4000_0000), (0x1_0000_1000, 0x40_0000)];
+
+    /// Walk `memory`'s tables from `root` to the leaf of `address`: the
+    /// leaf's bits but its address, and the address it maps to.
+    fn walk(memory: &Fake, root: u64, address: u64) -> Option<(u64, u64)> {
+        let mut table = root;
         for level in 0..4 {
             let i = u64::try_from(index(address, level)?).ok()?;
-            let entry = memory.get(table + i * 8)?;
+            let entry = memory.read(table + i * 8)?;
             if entry & 1 == 0 {
                 return None;
             }
             if level == 3 || entry & 0b10 == 0 {
-                return Some(entry);
+                let size = [0, 1 << 30, 1 << 21, PAGE][usize::try_from(level).unwrap()];
+                let out = (entry & ADDRESS & !(size - 1)) | (address & (size - 1));
+                return Some((entry & !ADDRESS & !0b11, out));
             }
             table = entry & ADDRESS;
         }
         None
     }
 
-    #[test]
-    fn the_tables_map_each_part_with_its_rights() {
-        let l = layout();
-        let mut m = Fake::new(&l);
-        let root = make(&mut m, &l).unwrap();
-        assert_eq!(root.address(), l.frames);
-        let leaf_of = |a| walk(&m, &root, a).unwrap() & !ADDRESS & !0b11;
-        assert_eq!(leaf_of(l.code), leaf(Kind::KernelCode));
-        assert_eq!(leaf_of(l.constants), leaf(Kind::KernelConstant));
-        assert_eq!(leaf_of(l.user), leaf(Kind::KernelConstant));
-        assert_eq!(leaf_of(l.writable), leaf(Kind::KernelData));
-        assert_eq!(leaf_of(0x0900_0000), leaf(Kind::Device));
-        assert_eq!(leaf_of(l.user_code), leaf(Kind::UserCode));
-        assert_eq!(walk(&m, &root, l.user_code).unwrap() & ADDRESS, l.user);
-        assert_eq!(leaf_of(l.user_stack - PAGE), leaf(Kind::UserData));
-        assert_eq!(leaf_of(l.user_trap), leaf(Kind::UserCode));
-        assert_eq!(walk(&m, &root, l.user_trap).unwrap() & ADDRESS, l.trap);
-        assert_eq!(leaf_of(l.trap), leaf(Kind::KernelConstant));
-        assert_eq!(walk(&m, &root, l.end), None);
-        assert_eq!(walk(&m, &root, l.user_stack), None);
+    fn made() -> (Fake, u64, u64) {
+        let mut m = Fake { words: [0; WORDS] };
+        let end = BASE + u64::try_from(WORDS * 8).unwrap();
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let kernel = kernel(&mut frames, &image(), RAM.into_iter(), &UART).unwrap();
+        let user = user(&mut frames, &image(), &PROGRAM).unwrap();
+        (m, kernel.address(), user.address())
     }
 
     #[test]
-    fn too_few_frames_or_a_clash_is_refused() {
-        let mut l = layout();
-        l.frames_end = l.frames + 3 * PAGE;
-        let mut m = Fake::new(&l);
-        assert_eq!(make(&mut m, &l), Err(Wrong::Room));
-        let mut l = layout();
-        l.user_code = 0x4010_0000;
-        let mut m = Fake::new(&l);
-        assert!(make(&mut m, &l).is_err());
-    }
-
-    #[test]
-    fn mair_matches_the_indices() {
-        assert_eq!((MAIR >> (NORMAL * 8)) & 0xff, 0xff);
-        assert_eq!((MAIR >> (DEVICE * 8)) & 0xff, 0x04);
-    }
-
-    #[test]
-    fn nothing_is_writable_and_executable() {
-        for kind in [
-            Kind::KernelCode,
-            Kind::KernelData,
-            Kind::KernelConstant,
-            Kind::Device,
-            Kind::UserCode,
-            Kind::UserData,
-        ] {
-            let bits = leaf(kind);
-            let writable = bits & AP_RO == 0;
-            let runs_el1 = bits & PXN == 0;
-            let runs_el0 = bits & UXN == 0;
-            assert!(!(writable && (runs_el1 || runs_el0)), "{kind:?}");
-            assert_ne!(bits & AF, 0, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn the_kernel_never_runs_what_el0_can_reach() {
-        for kind in [Kind::UserCode, Kind::UserData] {
-            let bits = leaf(kind);
-            assert_ne!(bits & AP_EL0, 0);
-            assert_ne!(bits & PXN, 0);
-            assert_ne!(bits & NG, 0);
-        }
-        for kind in [
-            Kind::KernelCode,
-            Kind::KernelData,
-            Kind::KernelConstant,
-            Kind::Device,
-        ] {
-            assert_eq!(leaf(kind) & AP_EL0, 0);
-            assert_ne!(leaf(kind) & UXN, 0);
-        }
-    }
-
-    #[test]
-    fn addresses_are_checked() {
+    fn the_direct_map_is_memory_alone_and_never_run() {
+        let (m, k, _) = made();
+        let i = image();
+        let at = |a| walk(&m, k, DIRECT + a);
+        let data = leaf(Kind::KernelData);
+        // A 2 MiB block where one fits, mapped to itself less DIRECT.
+        assert_eq!(at(0x4000_0000), Some((data, 0x4000_0000)));
+        assert_eq!(at(0x4060_1234), Some((data, 0x4060_1234)));
+        // The image's pages: read-only through it.
+        let p = i.physical(i.code);
+        assert_eq!(at(p), Some((leaf(Kind::KernelConstant), p)));
         assert_eq!(
-            page(0x4008_0000, Kind::KernelCode).map(|e| e & ADDRESS),
-            Some(0x4008_0000)
+            at(i.physical(i.writable)),
+            Some((leaf(Kind::KernelConstant), i.physical(i.writable)))
         );
-        assert_eq!(page(0x4008_0001, Kind::KernelCode), None);
-        assert_eq!(page(1 << 48, Kind::KernelCode), None);
-        assert!(block(0x4000_0000, 1, Kind::KernelData).is_some());
-        assert_eq!(block(0x4020_0000, 1, Kind::KernelData), None);
-        assert!(block(0x4020_0000, 2, Kind::KernelData).is_some());
-        assert_eq!(block(0x4000_0000, 3, Kind::KernelData), None);
-        assert_eq!(table(0x1001), None);
+        // The rest of the image's 2 MiB: pages, writable, not run.
+        assert_eq!(at(0x4000_0000 + 0x1000), Some((data, 0x4000_1000)));
+        assert_eq!(at(0x7fff_f000), Some((data, 0x7fff_f000)));
+        // The second range: pages at its edges, a block between.
+        assert_eq!(at(0x1_0000_1000), Some((data, 0x1_0000_1000)));
+        assert_eq!(at(0x1_001f_f000), Some((data, 0x1_001f_f000)));
+        assert_eq!(at(0x1_0020_0000), Some((data, 0x1_0020_0000)));
+        assert_eq!(at(0x1_0040_0000), Some((data, 0x1_0040_0000)));
+        // Nothing that is not memory.
+        for hole in [0, 0x0900_0000, 0x8000_0000, 0x1_0000_0000, 0x1_0040_1000] {
+            assert_eq!(at(hole), None, "{hole:#x}");
+        }
+        assert_ne!(data & PXN, 0);
+        assert_ne!(data & UXN, 0);
+        assert_ne!(leaf(Kind::KernelConstant) & PXN, 0);
     }
 
     #[test]
-    fn indices_split_a_48_bit_address() {
-        let a = 0x8040_2030_4000u64;
-        assert_eq!(index(a, 0), Some(0x100));
-        assert_eq!(index(a, 1), Some(0x100));
-        assert_eq!(index(a, 2), Some(0x101));
-        assert_eq!(index(a, 3), Some(0x104));
-        assert_eq!(index(1 << 48, 0), None);
-        assert_eq!(index(0, 4), None);
+    fn the_image_has_each_part_s_rights_at_its_link_address() {
+        let (m, k, _) = made();
+        let i = image();
+        let at = |a| walk(&m, k, a).map(|(bits, _)| bits);
+        assert_eq!(at(i.code), Some(leaf(Kind::KernelCode)));
+        assert_eq!(walk(&m, k, i.code).unwrap().1, 0x4008_0000);
+        assert_eq!(at(i.constants), Some(leaf(Kind::KernelConstant)));
+        assert_eq!(at(i.user), Some(leaf(Kind::KernelConstant)));
+        assert_eq!(at(i.trap), Some(leaf(Kind::KernelConstant)));
+        assert_eq!(at(i.writable), Some(leaf(Kind::KernelData)));
+        assert_eq!(at(i.end - PAGE), Some(leaf(Kind::KernelData)));
+        assert_eq!(at(i.end), None);
+        assert_eq!(at(i.code - PAGE), None);
+        // The devices: the pages given alone, device memory.
+        assert_eq!(
+            walk(&m, k, DEVICES + 0x0900_0000),
+            Some((leaf(Kind::Device), 0x0900_0000))
+        );
+        assert_eq!(walk(&m, k, DEVICES + 0x0900_1000), None);
+        assert_eq!(walk(&m, k, DEVICES + 0x0800_0000), None);
+        // No program's address in the kernel's tables.
+        assert_eq!(at(PROGRAM.code), None);
     }
 
     #[test]
-    fn tcr_has_tbi0_clear_and_ips_from_parange() {
-        // Vaahana's HVF guest: PARange 2 (40 bits).
+    fn a_program_s_tables_hold_nothing_of_the_kernel() {
+        let (m, k, u) = made();
+        let i = image();
+        let at = |a| walk(&m, u, a);
+        assert_eq!(
+            at(PROGRAM.code),
+            Some((leaf(Kind::UserCode), i.physical(i.user)))
+        );
+        assert_eq!(
+            at(PROGRAM.trap),
+            Some((leaf(Kind::UserCode), i.physical(i.trap)))
+        );
+        let (bits, _) = at(PROGRAM.stack - PAGE).unwrap();
+        assert_eq!(bits, leaf(Kind::UserData));
+        assert_eq!(at(PROGRAM.stack), None);
+        // Nothing but the program's three pages: no identity of the
+        // image, no device, no direct map.
+        for kernel in [
+            i.physical(i.code),
+            0x0900_0000,
+            i.code,
+            DIRECT + 0x4000_0000,
+        ] {
+            assert_eq!(at(kernel), None, "{kernel:#x}");
+        }
+        // Exactly one entry in the top table, the first.
+        let used = (0..512)
+            .filter(|&n| m.read(u + n * 8).unwrap() != 0)
+            .count();
+        assert_eq!(used, 1);
+        assert_ne!(k, u);
+    }
+
+    #[test]
+    fn what_cannot_be_made_is_refused() {
+        let mut m = Fake { words: [0; WORDS] };
+        let end = BASE + u64::try_from(WORDS * 8).unwrap();
+        // Two ranges over the same memory: mapped twice, refused.
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let twice = [(0x4000_0000, 0x20_0000), (0x4000_0000, 0x20_0000)];
+        assert!(matches!(
+            kernel(&mut frames, &image(), twice.into_iter(), &[]),
+            Err(Wrong::Entry(_))
+        ));
+        // Too few frames.
+        let mut frames = Frames::new(&mut m, BASE, BASE + 3 * PAGE);
+        assert_eq!(
+            kernel(&mut frames, &image(), RAM.into_iter(), &[]),
+            Err(Wrong::Room)
+        );
+        // A range not of whole pages; a device beyond the first GiB.
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let odd = [(0x4000_0800, 0x1000)];
+        assert!(kernel(&mut frames, &image(), odd.into_iter(), &[]).is_err());
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let far = [(0x4000_0000, 0x1000)];
+        assert!(kernel(&mut frames, &image(), core::iter::empty(), &far).is_err());
+        // A program in the upper half, or at 0.
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let high = Program {
+            code: DIRECT,
+            ..PROGRAM
+        };
+        assert!(user(&mut frames, &image(), &high).is_err());
+        let low = Program { code: 0, ..PROGRAM };
+        assert!(user(&mut frames, &image(), &low).is_err());
+    }
+
+    #[test]
+    fn reservations_come_out_of_the_direct_map() {
+        let mut memory = Ranges::none();
+        memory.push(0x4000_0000, 0x4000_0000).unwrap();
+        memory.push(0x1_0000_0800, 0x2000).unwrap();
+        let mut reserved = Ranges::none();
+        reserved.push(0x4800_0100, 0x10).unwrap();
+        reserved.push(0x4000_0000, 0x1000).unwrap();
+        reserved.push(0x7fff_f000, 0x2000).unwrap();
+        let d = direct(&memory, &reserved).unwrap();
+        let got: [(u64, u64); 3] = [
+            d.iter().next().unwrap(),
+            d.iter().nth(1).unwrap(),
+            d.iter().nth(2).unwrap(),
+        ];
+        assert_eq!(
+            got,
+            [
+                (0x4000_1000, 0x4800_0000 - 0x4000_1000),
+                (0x4800_1000, 0x7fff_f000 - 0x4800_1000),
+                (0x1_0000_1000, 0x1000),
+            ]
+        );
+        assert_eq!(d.iter().count(), 3);
+    }
+
+    #[test]
+    fn tcr_has_both_halves_walked() {
         let t = tcr(2).value();
-        assert_eq!(t & 0x3f, 16);
-        assert_eq!((t >> 16) & 0x3f, 16);
-        assert_eq!(t & 1 << 37, 0, "TBI0");
+        assert_eq!(t & 0x3f, TSZ);
+        assert_eq!((t >> 16) & 0x3f, TSZ);
+        assert_eq!(t & 1 << 23, 0, "EPD1 is 0");
+        assert_eq!((t >> 30) & 0b11, 0b10, "TG1 4 KiB");
         assert_eq!((t >> 32) & 0b111, 2);
-        assert_eq!((t >> 14) & 0b11, 0, "TG0 = 4 KiB");
-        assert_ne!(t & 1 << 23, 0, "EPD1");
-        assert_eq!((tcr(0xf).value() >> 32) & 0b111, 0b110);
+        assert_eq!((tcr(9).value() >> 32) & 0b111, 0b110);
+    }
+
+    #[test]
+    fn indexes_of_either_half() {
+        assert_eq!(index(KERNEL, 0), Some(511));
+        assert_eq!(index(KERNEL, 1), Some(511));
+        assert_eq!(index(DEVICES, 1), Some(510));
+        assert_eq!(index(TREE, 1), Some(509));
+        assert_eq!(index(DIRECT, 0), Some(256));
+        assert_eq!(index(1 << 48, 0), None);
     }
 }
