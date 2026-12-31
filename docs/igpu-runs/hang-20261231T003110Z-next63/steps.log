@@ -1,0 +1,57 @@
+00:32:10.999 guest 0: split: start
+00:32:37.614 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+00:32:38.387 guest 0: reboot into the atrium kernel
+00:33:06.693 guest 0: the run
+REPORT arm on: gfxjob 0 of 3; acted 0 0 0 times; us at the map and the job: 0/0 0/0 0/0 
+REPORT arm on run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm on run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm on run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm cx: gfxjob 0 of 3; acted 8 8 8 times; us at the map and the job: 23/18 10/18 16/18 
+REPORT arm cx run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm cx run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm cx run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm fl: gfxjob 0 of 3; acted 8 8 8 times; us at the map and the job: 6/19 7/18 6/14 
+REPORT arm fl run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm fl run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm fl run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm wr: gfxjob 0 of 3; acted 8 8 8 times; us at the map and the job: 0/0 0/1 0/0 
+REPORT arm wr run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm wr run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm wr run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm dl: gfxjob 0 of 3; acted 8 8 8 times; us at the map and the job: 28/23 28/23 28/23 
+REPORT arm dl run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm dl run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm dl run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm rd: gfxjob 0 of 3; acted 8 8 8 times; us at the map and the job: 1/15 1/21 1/8 
+REPORT arm rd run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm rd run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm rd run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm f1: gfxjob 0 of 3; acted 5 5 5 times; us at the map and the job: 6/0 6/0 6/0 
+REPORT arm f1 run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm f1 run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm f1 run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm f2: gfxjob 0 of 3; acted 3 3 3 times; us at the map and the job: 0/14 0/14 0/14 
+REPORT arm f2 run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm f2 run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm f2 run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm l2: gfxjob 0 of 3; acted 8 8 8 times; us at the map and the job: 1/12 1/12 1/9 
+REPORT arm l2 run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm l2 run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm l2 run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm ot (flushes VMID 0 only; 3 of 3: the stale state is the kernel's, the ring or MQD fetch, not the IB's VM): gfxjob 0 of 3; acted 3 3 3 times; us at the map and the job: 0/14 0/14 0/14 
+REPORT arm ot run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm ot run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm ot run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm rg: gfxjob 0 of 3; acted 4 4 4 times; us at the map and the job: 0/0 0/0 0/0 
+REPORT arm rg run 1: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm rg run 2: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm rg run 3: a queue kept open: 2 of 2, done;a new queue on its VM: 0 of 2, Input/output error;a new VM and queue: 0 of 2, Input/output error;
+REPORT arm cx is under 3 of 3: the cure needed its log lines' time or reads: read dl and rd
+REPORT arm hcx: hangclose 0 of 3
+REPORT arm hrg: hangclose 0 of 3
+gate FAIL: the run counts: next62's cure holds without its log lines, 3 of 3
+VGQ split: FAIL, 6 of 6 checks ran, 1 failed
+00:45:04.556 guest 0: split: rc 1
+00:45:04.567 guest 0: its results are on disk (252 files)
+00:45:11.747 down; iGPU driver: vfio-pci
+00:45:11.763 guest 0: stopped here, to look first
