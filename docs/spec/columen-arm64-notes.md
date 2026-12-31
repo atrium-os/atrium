@@ -123,6 +123,13 @@ to reach every core.
   belong to the thread's state).
 - **Messages of devices (GICv2m) name no sender,** so the rule of C-DV-1 cannot be kept: no cell is given a
   device's interrupt there, except under `--test-no-iommu`.
+- **The state of a thread:** what a program can set itself is kept, in what an entry saves and in what
+  `Thread.WriteRegisters` is given: the four flags, `DIT`, `SSBS`, `TCO` and `BTYPE`, each where the processor has it. An
+  exit that takes them for a fault of the kernel's would stop the machine for a program that wrote `DIT`; one that clears them would take the even timing from
+  it at the next interrupt. *Proposed:* a thread starts with `DIT` on, as even timing is on for all on x86-64.
+- **Open: the trap dispatch (kernel spec §5.2).** `SYSCALL` leaves the address after the trap in `rcx`; `SVC` leaves it only in `ELR_EL1`, which the
+  dispatch overwrites, and no register is free (Linux keeps them all). `TPIDRRO_EL0`, which programs can read and not write, is the place that
+  suggests itself; it would then belong to the thread. To be decided with the first Linux program there.
 - **The rate page's words for arm64:** an own list of what processors can do; `registers` is never
   nought, so bit 0 is NEON; `saved` is 528 bytes.
 

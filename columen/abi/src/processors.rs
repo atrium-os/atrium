@@ -24,12 +24,13 @@ pub const WORDS: usize = 3;
 /// What the words say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Processors {
-    /// What all of them can do: on x86-64 the bits of
-    /// [`crate::x86_64::Can`].
+    /// What all of them can do: the bits of [`crate::x86_64::Can`] or
+    /// [`crate::aarch64::Can`].
     pub can: u64,
     /// The registers beside the general ones that the kernel turned
     /// on and keeps for each thread: on x86-64 as the extended
-    /// control register has them. Never nought.
+    /// control register has them, on arm64
+    /// [`crate::aarch64::NEON`]. Never nought.
     pub registers: u64,
     /// How many bytes those registers take where a program saves
     /// them itself, in the form that does not depend on which of

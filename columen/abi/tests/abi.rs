@@ -766,6 +766,66 @@ fn on_x86_64_every_register_has_one_job_and_syscall_destroys_no_argument() {
 }
 
 #[test]
+fn on_arm64_every_register_has_one_job_and_the_image_has_a_place_for_each_word() {
+    use columen_abi::aarch64::{
+        Register, CAPABILITY, CAUSE, ERROR_MASK, FAULT, INFO, INSTRUCTION_WORD, KEPT_FROM,
+        OUTSIDE_ERROR, REGISTER_IMAGE, SAY, SECOND, STACK_WORD, STATE_WORD, THREAD_WORD, TIMEOUT,
+        TRAP, TRAP_PAGE_CODE, TRAP_PAGE_FILL, WORDS,
+    };
+    let mut carries = vec![TRAP, CAPABILITY, INFO, SECOND, TIMEOUT];
+    carries.extend(WORDS);
+    // Each of `x0` to `x30` carries one thing or is kept.
+    assert_eq!(Register::ALL.len(), 31);
+    for (n, r) in Register::ALL.iter().enumerate() {
+        assert_eq!((usize::from(r.raw()), r.name()), (n, &*format!("x{n}")));
+        let times = carries.iter().filter(|c| *c == r).count();
+        let kept = usize::from(r.raw() >= KEPT_FROM.raw());
+        assert_eq!(times + kept, 1, "{}", r.name());
+    }
+    for (n, r) in SAY.iter().enumerate() {
+        assert!(!SAY[..n].contains(r) && ![TRAP, CAPABILITY].contains(r));
+    }
+    assert!(FAULT.iter().all(|r| carries.contains(r)));
+    // The image: the general registers and four words after them.
+    let after = [STACK_WORD, INSTRUCTION_WORD, STATE_WORD, THREAD_WORD];
+    assert_eq!(after, [31, 32, 33, 34]);
+    assert_eq!(usize::from(REGISTER_IMAGE), 35);
+    // The instructions as the architecture encodes them: `SVC #0`,
+    // `RET` (through `x30`), `BRK #0`.
+    let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    assert_eq!(word(&TRAP_PAGE_CODE[..4]), 0b11010100_000 << 21 | 0b00001);
+    assert_eq!(word(&TRAP_PAGE_CODE[4..]), 0xd65f_0000 | 30 << 5);
+    assert_eq!(word(&TRAP_PAGE_FILL), 0b11010100_001 << 21);
+    // No class makes a cause that says a trap, and what is said of an
+    // address outside fits where the processor's words do.
+    assert!((0..64u64).all(|class| CAUSE | class != 0 && CAUSE & class == 0));
+    assert_eq!(OUTSIDE_ERROR & !ERROR_MASK, 0);
+    let spec = spec();
+    let flat = section(&spec, "### 5.2 Entry")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let named = |r: &Register| format!("`{}`", r.name());
+    let words: Vec<String> = WORDS.iter().map(named).collect();
+    for sentence in [
+        format!("trap number in {}", named(&TRAP)),
+        format!("capability in {}", named(&CAPABILITY)),
+        format!("message header in {}", named(&INFO)),
+        format!("second capability in {}", named(&SECOND)),
+        format!("timeout in {}", named(&TIMEOUT)),
+        format!("message words in {}", words.join(", ")),
+        format!("status in {}", named(&TRAP)),
+        format!("badge in {}", named(&CAPABILITY)),
+        format!("from {} on are left as they were", named(&KEPT_FROM)),
+    ] {
+        assert!(
+            flat.contains(&sentence),
+            "the spec does not say: {sentence}"
+        );
+    }
+}
+
+#[test]
 fn every_method_has_a_row_of_arguments_and_the_spec_has_the_same() {
     use columen_abi::arguments::{layout, Reach, Word, LAYOUTS};
     // A row for every method, in the methods' order.
