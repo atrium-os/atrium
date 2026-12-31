@@ -4098,6 +4098,8 @@ layer gives it the time and one timer for each core.
   into the rate page's next three words (`columen_abi::processors`), under the same version. A jump of the counter writes the first five again and leaves those three.
   In the same steps each processor sets the bit that keeps data out of the time of its instructions, where it has one (`secret_timing`, one more
   name in `Refusable`). The why is in [columen-vectors.md](columen-vectors.md).
+  No processor can arrive after those words are written: the boot core has waited for each to say how it went, and the start page halts whoever still begins there.
+  If processors are ever added to a running machine, one that lacks an instruction programs were told of must be refused.
 - **The rate page (C-T-2), built 2026-12-24.** `columen_abi::rate`: five words of
   one page, the version (even; odd while the kernel writes), a multiplier, a shift,
   an offset and the rate itself. Nanoseconds are `((count + offset) * multiplier) >>
