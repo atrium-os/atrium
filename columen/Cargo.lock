@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-arch-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-hal",
+]
+
+[[package]]
 name = "columen-arch-x86_64"
 version = "0.0.1"
 dependencies = [
