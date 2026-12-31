@@ -62,6 +62,9 @@ numbered! {
         Firmware = 7, "firmware";
         /// The PCI functions and their groups ([`Function`]).
         Function = 8, "functions";
+        /// What the devices of each group send their interrupts by
+        /// ([`Group`]).
+        Group = 9, "groups";
     }
 }
 
@@ -389,6 +392,73 @@ impl Entry for Function {
     }
 }
 
+/// How the devices of a group send their interrupts. A group stands in
+/// this table once or not at all; one that does not has no messages
+/// and no lines.
+///
+/// For entry `n` of the group's interrupt table a device writes
+/// `first + n` to `address`. [`Group::entries`] is a power of two or
+/// nought and [`Group::first`] a multiple of it, so that a device
+/// that puts the entry into the low bits of the number, as plain MSI
+/// does, says the same. Whoever sets a device up looks whether both fit
+/// it: MSI has 16 bits for the number, and some functions 32 for the
+/// address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Group {
+    /// The group's number, as in [`Function::group`].
+    pub number: u16,
+    /// How many entries its interrupt table has: at most 64.
+    pub entries: u8,
+    /// How many lines it has, wires of its own to the interrupt
+    /// controller: at most 32. The first is index 96 of
+    /// [`crate::Method::IrqControlIssueHandler`].
+    pub lines: u8,
+    /// What is written for entry 0.
+    pub first: u32,
+    /// Where it is written.
+    pub address: u64,
+}
+
+impl Group {
+    /// The most entries a group has.
+    pub const MOST_ENTRIES: u8 = 64;
+    /// The most lines a group has.
+    pub const MOST_LINES: u8 = 32;
+}
+
+impl Entry for Group {
+    const TABLE: Table = Table::Group;
+    const WORDS: u16 = 2;
+    fn put(&self) -> [u64; 3] {
+        [
+            u64::from(self.number)
+                | u64::from(self.entries) << 16
+                | u64::from(self.lines) << 24
+                | u64::from(self.first) << 32,
+            self.address,
+            0,
+        ]
+    }
+    fn get([w, address, _]: [u64; 3]) -> Option<Self> {
+        let [_, _, entries, lines, ..] = w.to_le_bytes();
+        let first = u32::try_from(w >> 32).ok()?;
+        let whole = match entries {
+            0 => (first, address) == (0, 0),
+            n => n.is_power_of_two() && first.checked_rem(u32::from(n)) == Some(0),
+        };
+        if !whole || entries > Self::MOST_ENTRIES || lines > Self::MOST_LINES {
+            return None;
+        }
+        Some(Group {
+            number: low16(w, 0),
+            entries,
+            lines,
+            first,
+            address,
+        })
+    }
+}
+
 /// A processor. Its place in the table is its number in the kernel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Processor {
@@ -595,10 +665,12 @@ pub struct Contents<'a> {
     pub firmware: &'a [Firmware],
     /// The PCI functions.
     pub functions: &'a [Function],
+    /// How each group's devices send their interrupts.
+    pub groups: &'a [Group],
 }
 
 /// How many tables [`Contents`] writes.
-const TABLES: u16 = 8;
+const TABLES: u16 = 9;
 
 fn table_words<E: Entry>(entries: &[E]) -> Option<u64> {
     u64::try_from(entries.len())
@@ -621,6 +693,7 @@ impl Contents<'_> {
             table_words(self.objects),
             table_words(self.firmware),
             table_words(self.functions),
+            table_words(self.groups),
         ]
         .into_iter()
         .try_fold(fixed, |sum, n| sum.checked_add(n?))?;
@@ -661,6 +734,7 @@ impl Contents<'_> {
             line(self.objects)?,
             line(self.firmware)?,
             line(self.functions)?,
+            line(self.groups)?,
         ];
         let mut next = first;
         let mut entry = u64::from(HEADER_WORDS);
@@ -679,6 +753,7 @@ impl Contents<'_> {
         next = entries(self.objects, next, &mut put)?;
         next = entries(self.firmware, next, &mut put)?;
         next = entries(self.functions, next, &mut put)?;
+        next = entries(self.groups, next, &mut put)?;
         (next == total).then_some(total)
     }
 }

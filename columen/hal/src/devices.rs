@@ -165,6 +165,10 @@ fn within((base, long): (u64, u64), at: u64, bytes: u64) -> bool {
             .is_some_and(|(end, last)| end <= last)
 }
 
+/// Where a device writes its messages on a PC: the processors'
+/// interrupt controllers take what comes there, an IOMMU before them.
+pub const MESSAGES: u32 = message::CONTROLLERS;
+
 /// The capability of a PCI function to interrupt by a message, as far
 /// as a unit's own is set (PCI Local Bus Specification 3.0, 6.8.1).
 mod message {

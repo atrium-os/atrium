@@ -16,7 +16,7 @@
 //!
 //! Each of those is counted and the count is said.
 
-use columen_abi::boot::Function;
+use columen_abi::boot::{Function, Group};
 use columen_hal::acpi::{ConfigSpaces, Iommus};
 use columen_hal::pci;
 
@@ -68,6 +68,8 @@ pub struct Handed {
     count: usize,
     functions: [Function; MOST_LISTED],
     listed: usize,
+    groups: [Group; pci::MOST_FUNCTIONS],
+    grouped: usize,
     /// Ranges of registers that are in no object: refused by the
     /// rule, over another range, or more than there is room to hand
     /// out.
@@ -97,6 +99,14 @@ impl Handed {
                 group: None,
             }; MOST_LISTED],
             listed: 0,
+            groups: [Group {
+                number: 0,
+                entries: 0,
+                lines: 0,
+                first: 0,
+                address: 0,
+            }; pci::MOST_FUNCTIONS],
+            grouped: 0,
             left_out: 0,
             unread: 0,
         }
@@ -113,6 +123,30 @@ impl Handed {
     #[must_use]
     pub fn functions(&self) -> &[Function] {
         self.functions.get(..self.listed).unwrap_or(&[])
+    }
+
+    /// How the devices of each group send their interrupts.
+    #[must_use]
+    pub fn groups(&self) -> &[Group] {
+        self.groups.get(..self.grouped).unwrap_or(&[])
+    }
+
+    /// `how` says it for the group with that number, once for each
+    /// group a listed function is in.
+    pub fn send_by(&mut self, how: impl Fn(u16) -> Group) {
+        self.grouped = 0;
+        for n in 0..self.listed {
+            let Some(number) = self.functions.get(n).and_then(|f| f.group) else {
+                continue;
+            };
+            if self.groups().iter().any(|g| g.number == number) {
+                continue;
+            }
+            if let Some(place) = self.groups.get_mut(self.grouped) {
+                *place = how(number);
+                self.grouped = self.grouped.saturating_add(1);
+            }
+        }
     }
 
     fn apart(&self, base: u64, bits: u8) -> bool {

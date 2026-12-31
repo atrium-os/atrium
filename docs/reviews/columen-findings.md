@@ -7002,11 +7002,11 @@ Review of 2de36fe (no High). Asked for and built:
   names the timer's own and says at each setting whether one of the timer's waits in the controller. Next: the same
   record once more, from the boots that run anyway. Nothing but the count is known to be wrong: the look finds
   nothing due and ends no wait.
-- **A64-14 (High, the reviewer's, 2026-12-31; arm64 only, open):** a program may use the vector registers, and the
+- **A64-14 (High, the reviewer's, 2026-12-31; arm64 only), fixed:** a program may use the vector registers, and the
   arm64 kernel neither saves nor loads them, so a thread could read what the one before it on the core left there.
   x86-64 is not affected. As it turned out nothing could be read: with `FPEN` at 01 a program's use traps, which
   we had taken for the kernel's. The registers are to be saved and loaded with the others
-  ([columen-vectors.md](../spec/columen-vectors.md) §8); built on the ARM thread's branch (9dc618690), for the round after this.
+  ([columen-vectors.md](../spec/columen-vectors.md) §8); built by the ARM thread (9dc618690), on main since c7824afc9.
 - **C-PS-1 (Medium-High while open, the reviewer's, 2026-12-31, on both architectures), fixed:** between a removal and
   the last core's answer another core could put a page table where a page of 2 MiB had been, or the other way round. A
   core that had not answered then had one address in two sizes, which stops some processors with a machine check: any

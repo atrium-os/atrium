@@ -39,6 +39,7 @@ fn told(bits: u8, first: u32, end: u32, memory: &[Memory]) -> Vec<u64> {
         objects: &[],
         firmware: &[],
         functions: &[],
+        groups: &[],
     };
     let mut words = vec![0u64; usize::try_from(contents.words().unwrap()).unwrap()];
     contents

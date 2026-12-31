@@ -2001,6 +2001,20 @@ mod test {
             let [Some((function, group)), other] = found else {
                 return Ok(false);
             };
+            // How its messages go is said once for its group.
+            let mut said = info
+                .entries::<boot::Group>()
+                .filter(|g| g.number == group);
+            let as_here = boot::Group {
+                number: group,
+                entries: 64,
+                lines: 0,
+                first: 0,
+                address: MESSAGES_AT,
+            };
+            if (said.next(), said.next()) != (Some(as_here), None) {
+                return Err((111, u64::from(group)));
+            }
             let was = self.open(info, function, config_at, registers)?;
             let command = config_at.wrapping_add(4);
 

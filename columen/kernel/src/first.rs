@@ -608,6 +608,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Enters>(
             .functions
             .get(..told.function_count)
             .ok_or(Refused::Info)?,
+        groups: told.groups.get(..told.group_count).ok_or(Refused::Info)?,
     };
     let info_words = contents.words().ok_or(Refused::Info)?;
     let bits = info_words

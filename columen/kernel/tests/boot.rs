@@ -10254,6 +10254,18 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
         groups,
         [(0x00, Some(0)), (0x08, None), (0x10, Some(1)), (0x02, None)]
     );
+    // Each group that is given is said once, with its whole table.
+    let sent = &b.told.groups[..b.told.group_count];
+    assert_eq!(
+        sent,
+        [0, 1].map(|number| columen_abi::boot::Group {
+            number,
+            entries: 64,
+            lines: 0,
+            first: 0,
+            address: 0xfee0_0000,
+        })
+    );
     // Its entry is the one every function begins with.
     let table = started.units().next().unwrap().table;
     for word in 0..4 {
@@ -10282,6 +10294,43 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
             told.iter().filter(|f| f.group.is_some()).count(),
             usize::from(given)
         );
+        let mut sent: Vec<u16> = b.told.groups[..b.told.group_count]
+            .iter()
+            .map(|g| g.number)
+            .collect();
+        let mut groups: Vec<u16> = told.iter().filter_map(|f| f.group).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        sent.sort_unstable();
+        assert_eq!(sent, groups);
+    }
+}
+
+/// The IOMMU's narrow entry names no processor numbered 255 or above.
+/// On a machine with one no handler can be made, and the root task is
+/// told of no message a device could send.
+#[test]
+fn where_no_interrupt_is_delivered_no_message_is_said() {
+    for (id, sent) in [(254, 3), (255, 0), (256, 0)] {
+        let mut m = one_iommu();
+        let mut body = (LOCAL_APIC as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&1u32.to_le_bytes());
+        for id in [0, 1, id] {
+            body.extend_from_slice(&[9, 16, 0, 0]);
+            body.extend_from_slice(&u32::to_le_bytes(id));
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&u32::to_le_bytes(id));
+        }
+        m.memory.put(ACPI + 0x100, &table(b"APIC", &body));
+        let (booted, log) = run(&mut m);
+        let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        assert_eq!(
+            log.contains("no device's interrupt is delivered"),
+            sent == 0,
+            "{log}"
+        );
+        assert_eq!(b.told.group_count, sent);
+        assert!(b.told.function_count > 0);
     }
 }
 
@@ -10327,6 +10376,8 @@ fn a_function_is_kept_under_every_number_it_speaks_under_for_every_unit() {
     // for two units; one group, since they speak under one number,
     // and so one number to give out.
     assert_eq!((places, kept.len()), (1, 16), "{kept:?}");
+    // How it sends its interrupts is said once for the four.
+    assert_eq!(b.told.group_count, 1);
     for id in [0x00u16, 0x08, 0x10, 0x18] {
         for unit in [0u8, 1] {
             let own: Vec<_> = kept
