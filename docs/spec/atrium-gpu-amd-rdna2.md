@@ -1115,7 +1115,8 @@ below about 0.4 %):
 - after each wake `gfx_ping` asks the KIQ for a fence, through memory and a
   doorbell, before any GC register is touched (the slowest took 1.0 ms). With no
   answer in 100 ms GFX is taken as lost: no GC register is touched again until the
-  host is power cycled. Inject 0x80000000 loses the ping. sysctls `pings`,
+  host is power cycled. Inject 0x80000000 loses that ping, and only that one: the ping
+  before an allow is asked with GFX up and still goes out. sysctls `pings`,
   `ping_max_us`. A KIQ that goes silent later, under a hold, is a GPU hang with GFX
   up, so a GPU reset (`turns_test` 0x10000 makes it silent for one app's unmap), and
   GFXOFF is not allowed while a reset is owed, or its wake would ask that KIQ: the
@@ -1133,6 +1134,15 @@ next wake's ping was lost and the device with it. `turns_test` 0x20000 makes the
 silent from an allow until the reset. sysctls `allow_pings`, and `gfxoff_ms`: how long
 GFXOFF was allowed, up to the last wake (the SMU doesn't say when GFX was really off).
 Both ran on the iGPU (kit next70, 2026-12-31).
+
+A KIQ silent at every allow costs three GPU resets, then the device: each reset brings
+the KIQ back, the next allow finds it silent again, and at the fourth within 60 s the
+driver gives up and client work fails until detach (`gpu_dead` 1, `gpu_resets` 3, no
+wake). Seen in next74, whose lost-ping guest lost this ping by mistake (2026-12-31).
+
+next74 (one warm boot, `2ecbfa010`): 4363 wakes, no freeze, no first job lost, 1700 of
+them in the soak against 1 lost of 257 in the armed control. The change to the
+injection since then does nothing unless `inject` is set.
 
 After a GPU reset the gating goes back on only once a graphics queue has read its
 preamble (`recover_gating`): put on before that, the CP never read the preamble, and

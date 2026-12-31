@@ -600,7 +600,8 @@ struct rdna2_softc {
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
-/* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping). */
+/* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping).
+ * The ping before an allow, with GFX up, is not touched. */
 #define RDNA2_INJECT_PING_LOST	0x80000000u
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill

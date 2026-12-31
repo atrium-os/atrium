@@ -1102,7 +1102,8 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q, bool ping)
 	if (sc->db_on) {
 		wmb();
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0 &&
-		    !(ping && (sc->inject & RDNA2_INJECT_PING_LOST) != 0) &&
+		    !(ping && sc->gfx_off &&
+		    (sc->inject & RDNA2_INJECT_PING_LOST) != 0) &&
 		    !(q->kiq && sc->kiq_mute))
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
