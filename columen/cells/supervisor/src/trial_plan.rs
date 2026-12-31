@@ -309,7 +309,7 @@ const ENTRIES: &[Entry] = &[
         time: Time {
             class: Class::Shared,
             budget: 1_000,
-            period: 4_000,
+            period: 1_000,
         },
         uses: &[
             Uses {
