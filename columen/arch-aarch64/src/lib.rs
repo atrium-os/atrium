@@ -617,6 +617,22 @@ impl Core {
         }
     }
 
+    /// Forget every EL1&0 translation on this core alone (`TLBI
+    /// VMALLE1`): for a test image's plant only, which must show that
+    /// a missing broadcast is seen.
+    pub fn forget_here(&mut self) {
+        // SAFETY: as for `forget_everywhere`.
+        unsafe {
+            asm!(
+                "dsb nshst",
+                "tlbi vmalle1",
+                "dsb nsh",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        }
+    }
+
     /// Write every cached line of `bytes` bytes at `at` (a link address
     /// of the kernel's) back to memory (`DC CVAC`, to the point of
     /// coherency), and wait until it is there: for what a core reads
@@ -958,6 +974,29 @@ impl Words for Direct {
             Plan::Stores => unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) },
             // SAFETY: as above.
             Plan::Entries => unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) },
+            // A plant: nothing forgotten, or on this core alone.
+            Plan::Forget(_) if cfg!(feature = "plant-no-forget") => {}
+            // SAFETY: as below, on this core alone.
+            Plan::Forget(Forget::Page(operand)) if cfg!(feature = "plant-local-forget") => unsafe {
+                asm!(
+                    "dsb nshst",
+                    "tlbi vaae1, {}",
+                    "dsb nsh",
+                    "isb",
+                    in(reg) operand,
+                    options(nostack, preserves_flags)
+                )
+            },
+            // SAFETY: as below, on this core alone.
+            Plan::Forget(Forget::All) if cfg!(feature = "plant-local-forget") => unsafe {
+                asm!(
+                    "dsb nshst",
+                    "tlbi vmalle1",
+                    "dsb nsh",
+                    "isb",
+                    options(nostack, preserves_flags)
+                )
+            },
             // SAFETY: forgetting a translation every core keeps only
             // makes them walk the tables again; nothing in memory changes.
             Plan::Forget(Forget::Page(operand)) => unsafe {

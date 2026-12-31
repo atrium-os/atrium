@@ -202,14 +202,15 @@ pub extern "C" fn _start(at: u64) -> ! {
     let _ = (yielded, timed_out);
     #[cfg(feature = "test")]
     {
-        let others = info
+        let mut others = info
             .entries::<boot::Processor>()
             .zip(0u64..)
-            .find(|(p, _)| !p.boot && p.left == 0)
+            .filter(|(p, _)| !p.boot && p.left == 0)
             .map(|(_, n)| n);
-        match others {
+        match others.next() {
             Some(core) => {
-                let step = second::run(kernel, &info, (block, bell, thread), core, hz);
+                let next = others.next();
+                let step = second::run(kernel, &info, (block, bell, thread), (core, next), hz);
                 second::said(kernel, step);
             }
             None => kernel.say("no other core to run a second thread on"),
@@ -298,6 +299,7 @@ mod second {
                 kernel.say("a second thread ran on another core");
                 kernel.say("it was moved in its wait and timed out");
                 kernel.say("its page went at once when it was unmapped");
+                kernel.say("three times: after a wake, a start, a move");
             }
             n => {
                 let mut line = *b"the second thread failed at step   ";
@@ -318,7 +320,7 @@ mod second {
         kernel: Kernel,
         info: &Info<'_>,
         (block, bell, me): (u32, u32, u32),
-        core: u64,
+        (core, next): (u64, Option<u64>),
         hz: u64,
     ) -> u64 {
         let slot = |what| super::object(info, what).map_or(0, |o| o.slot);
@@ -465,26 +467,103 @@ mod second {
             return 29;
         }
         let count = word(MINE, COUNT);
-        // Relaxed: only whether it moves is looked at.
-        if !until(hz, || count.load(Ordering::Relaxed) > 1000) {
-            return 30;
-        }
-        // Its mapping taken away while it writes through it, on its
-        // core: once the call is back no write can be made through it.
-        if !ok(kernel.method(page, Method::FrameUnmap)) {
-            return 31;
-        }
-        // Relaxed: as above.
-        let stood = count.load(Ordering::Relaxed);
-        let soon = now().saturating_add(hz / 100);
-        while now() < soon {
-            core::hint::spin_loop();
-        }
-        // Relaxed: as above.
-        if count.load(Ordering::Relaxed) != stood {
-            return 32;
+        // Three windows: after the move back and the wake; started
+        // again on its core; and started again and then moved, while
+        // it counts, to another core (the third; with two cores, to the
+        // boot core's queue and back while it is stopped).
+        for window in 0..3u64 {
+            let base = 30 + window * 10;
+            if window > 0 {
+                // Its mapping again, and its registers at the loop.
+                count.store(0, Ordering::Relaxed);
+                if !ok(kernel.call(
+                    page,
+                    Method::FrameMap,
+                    &[at(space), THEIRS | write, NO_SLOT],
+                )) {
+                    return base;
+                }
+                for n in 0..u64::from(columen_abi::aarch64::REGISTER_IMAGE) {
+                    image(n).store(0, Ordering::Relaxed);
+                }
+                image(0).store(THEIRS, Ordering::Relaxed);
+                image(columen_abi::aarch64::STACK_WORD as u64)
+                    .store(STACK + 0x4000, Ordering::Relaxed);
+                let counts = counts as extern "C" fn(u64) -> ! as usize;
+                image(columen_abi::aarch64::INSTRUCTION_WORD as u64)
+                    .store(u64::try_from(counts).unwrap_or(0), Ordering::Relaxed);
+                if !ok(kernel.method(thread, Method::ThreadWriteRegisters)) {
+                    return base + 1;
+                }
+                if window == 2 && next.is_none() {
+                    let there = [
+                        kernel.call(
+                            control,
+                            Method::SchedControlConfigure,
+                            &[at(sched), ENDLESS, 0, 0],
+                        ),
+                        kernel.call(
+                            control,
+                            Method::SchedControlConfigure,
+                            &[at(sched), ENDLESS, 0, core],
+                        ),
+                    ];
+                    if there != [0, 0] {
+                        return base + 2;
+                    }
+                }
+                if !ok(kernel.method(thread, Method::ThreadResume)) {
+                    return base + 3;
+                }
+            }
+            // Relaxed: only whether it moves is looked at.
+            if !until(hz, || count.load(Ordering::Relaxed) > 1000) {
+                return base + 4;
+            }
+            if let (2, Some(to)) = (window, next) {
+                if !ok(kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(sched), ENDLESS, 0, to],
+                )) {
+                    return base + 5;
+                }
+                // Relaxed: as above.
+                let there = count.load(Ordering::Relaxed);
+                if !until(hz, || {
+                    count.load(Ordering::Relaxed) > there.saturating_add(1000)
+                }) {
+                    return base + 6;
+                }
+            }
+            // Its mapping taken away while it writes through it, on its
+            // core, with no call and no timer of its own: once the call
+            // is back no write can be made through it. The count is read
+            // the moment the call is back, and must stand from there.
+            if !ok(kernel.method(page, Method::FrameUnmap)) {
+                return base + 7;
+            }
+            // Relaxed: as above.
+            let stood = count.load(Ordering::Relaxed);
+            let soon = now().saturating_add(hz / 100);
+            while now() < soon {
+                core::hint::spin_loop();
+            }
+            // Relaxed: as above.
+            if count.load(Ordering::Relaxed) != stood {
+                return base + 8;
+            }
         }
         0
+    }
+
+    /// The other thread started again: it only counts, through `page`.
+    extern "C" fn counts(page: u64) -> ! {
+        let count = word(page, COUNT);
+        loop {
+            // Relaxed: the other thread only looks whether it moves.
+            count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
