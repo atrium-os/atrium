@@ -1,0 +1,3 @@
+next65: one guest, about 11 minutes, power saving on. Does one graphics ring kept for all clients avoid the fault? keep.sh says what decides.
+mod-vgq.ko is main's driver (9da010570); mod-trial.ko is rdna2-gate-probe's, for the waits and the probe only.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 35m -- env LIMIT=2100 bash run.sh   (crash recording on; it can freeze the host)
