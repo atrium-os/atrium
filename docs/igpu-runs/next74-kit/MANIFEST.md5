@@ -14,10 +14,10 @@ ad214e6dd0e0f279a38c5c14727bd4f8  hostrec
 cdedaec74432730b9c32a96c5273afd9  mod-vgq.ko
 e038d6b0771600aa8316fb06fe66caab  powerlog.sh
 31e69d5a4c7462d941e5be56dcd91e3b  power.py
-bdf0d22a6e21452ae404e875515ca7a1  power.sh
+2fc1dd2cfc460859e1d264c0c50377c3  power.sh
 10d013df7369632aef8560d2c363bd77  quick.sh
-2eba11339d3f9c63cfb58e8a920dfb71  README
-54b26543c7229b7e63a42e36d631e50e  run.sh
+6d72ccba6557c98cc152744ebf6c2c3a  README
+c5671e1bf96c6afb883c58fa9fc7060c  run.sh
 b50fb9e793d3cf2d094e5e69d48eb9f7  si-leftover
 961dede8369b0741997e31b4f8c582fd  silent.sh
 e6563293775503213b5cf22164d4a0cc  syncer.py

@@ -34,7 +34,7 @@ power() { say "THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the rese
 # number, script, its limit in seconds, does a failed check end the run (stop) or not (go).
 while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
   [ $((SECONDS + t + 840)) -le $LIMIT ] || { say "guest $n: not started, $((SECONDS / 60)) min gone and it can take $(((t + 840) / 60)): stopped cleanly"; FAILED="$FAILED $s:not-run"; break; }
-  [ $s != power ] || quiet || { say "guest $n: not started, the machine is busy: stopped cleanly"; FAILED="$FAILED $s:busy"; break; }
+  [ $s != power ] || quiet || { say "guest $n: not started, the machine is busy: on to the next"; FAILED="$FAILED $s:busy"; continue; }
   R=$D/$n; mkdir $R; say "guest $n: $s: start"
   $G up $R bg || { say "guest $n did not start"; $G down $R; exit 1; }
   state "at the start of guest $n"
@@ -50,7 +50,9 @@ while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
     $G get /root/next.txt $R/; $G get '/root/out/*' $R/; fi
   grep -a -E '^VGQ|^gate FAIL|^STOP|^REPORT (power|wakes|queues by|busy apps|compute stops|handover, middle|allows put off|arm|power|gap|probe|copies|silent|soak)' $R/next.txt | cut -c1-400 | tee -a $D/steps.log; say "guest $n: $s: rc $rc"
   [ $s != power ] || { cp $H/power.log $R/power.log; cp $D/cpu.log $R/cpu.log; python3 -I $H/power.py $R/power.log $R/next.txt $R/clock $R/cpu.log | tee -a $D/steps.log $R/power.txt
-    grep -q '^POWER: SAVES' $R/power.txt || [ "${DRY:-}" = 1 ] || rc=1; }
+    # NO SAVING ends the run. NO RESULT (too noisy, or cut short because the host was busy) does not: the other guests are needed whatever the watts say.
+    if grep -q '^POWER: NO SAVING' $R/power.txt; then rc=1; elif ! grep -q '^POWER: SAVES' $R/power.txt; then FAILED="$FAILED power:no-result"
+      [ $rc != 1 ] || ! grep -q '^REPORT power: STOPPED before' $R/next.txt || ! grep -q '^gate ok: witness' $R/next.txt || rc=0; fi; }
   # A wake that found RLC power gating on is a finding in itself, whatever else passed.
   b=$(grep -a -H 'pg_found: [1-9]' $R/*.txt | sed 's#.*/##' | head -5 | tr '\n' ';'); [ -z "$b" ] || { say "guest $n: A WAKE FOUND GATING ON: $b"; [ $rc != 0 ] || rc=1; }
   sync -f $R; say "guest $n: its results are on disk ($(ls $R | wc -l) files)"
