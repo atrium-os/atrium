@@ -1,0 +1,20 @@
+next74 (run 2): the driver that would ship with GFXOFF on by default and RLC power gating never set: mod-vgq.ko = rdna2-gfxoff-default 2ecbfa010, si-leftover the same
+commit. Kernel ATRIUM. mod-armed.ko: next72's module (97f075343), which sets gating for each allow: the soak's control. mod-main.ko: main's old driver, as in next44 on.
+Seven guests, about 2 h 30 min: quick 4 min, power 60, wake 35 (these end the run if they fail), silent 3 (the same), full 30, follow 8, lost 2.
+THE MACHINE MUST BE LEFT ALONE for quick and power, about the first 70 minutes. run.sh does not start the power guest when more than 0.4 of a core is in use over a minute
+(it tries for 10 min), and ends it before its next arm when more than half of the last 10 min was busy.
+Before: crash recording on; sudo bash powerlog.sh > power.log   in this folder, left running (it ends by itself after 3 h). run.sh refuses to start without them.
+Start: /data/booking/box run --who atrium-igpu --mem 14 -q alone --gpu --time 4h -- bash run.sh
+AFTER IT: A FULL POWER-OFF. lost loses a wake's ping on purpose and the driver then gives the device up; no iGPU guest before the power-off.
+Decided before the run (each script's top says its own):
+ - quick runs with gfxoff=0, silent with both. wake, full and follow run with the default, on, and each of their runs of this module must show wakes, every one answered.
+ - pg_found must be 0 in every run: a wake that found gating on is a finding even if no job was lost (run.sh looks at every guest's results).
+ - wake: 1700 soak wakes and the set times: no job lost; the control must lose one, or the soak proves nothing.
+ - lost: the driver gives the device up at once and never asks for a GPU reset.
+ - Power, the rule in power.py, with the reviewer 2026-12-31. Figure: package less cores (it sees this GPU: next72, 3 of 3). 10 s windows, dropped with their neighbours only
+   for other programs' CPU use (0.5 core in all, 0.25 for one) or a hole in the log. One straight line a round, watts = arm + k * cores' watts, each arm read at the round's
+   median cores' watts. An arm counts with 6 windows; all 7 rounds must count.
+   A/A: three pairs of off arms side by side, at the start, in the middle and at the end. NO RESULT unless the median of their differences' sizes is under 0.25 W and the saving's
+   median at least twice the largest. SAVES if the median is 0.5 W or more and at most 1 round of 7 is under that; else NO SAVING. Anything but SAVES ends the run there.
+   dry-run-on-next73.txt: the same code on next73's logs, the exploration. Its stand-in pairs were 5 to 11 minutes apart and it says NO RESULT; two halves of one arm there differ by 0.11 W
+   (median, 16 of 20 under 0.25), so pairs side by side should do, but one run in ten or so may be too noisy.

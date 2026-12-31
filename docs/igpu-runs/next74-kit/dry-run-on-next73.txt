@@ -1,0 +1,28 @@
+the guest's clock less the host's: +0.1, +0.5 s
+off 1 less off 2: -0.01 W
+off 2 less off 3: +0.31 W
+off 3 less off 4: -0.12 W
+off 4 less off 5: -0.32 W
+off 5 less off 6: +0.55 W
+off 6 less off 7: -0.32 W
+two halves of one arm, 20 arms: apart by 0.11 W (median), 1.13 at most, 16 under 0.25
+round 1: a 29.36 W (7 of 11 windows, cores 0.39), b 28.64 W (11 of 11 windows, cores 0.48), c 28.34 W (11 of 11 windows, cores 0.56); 7.6 W a W of cores; a less b +0.72
+round 2: b 27.14 W (11 of 11 windows, cores 0.47), c 26.31 W (11 of 11 windows, cores 0.33), a 28.44 W (11 of 11 windows, cores 0.35); 5.8 W a W of cores; a less b +1.30
+round 3: c 25.96 W (11 of 11 windows, cores 0.24), a 27.39 W (11 of 11 windows, cores 0.21), b 26.42 W (11 of 11 windows, cores 0.22); 0.6 W a W of cores; a less b +0.97
+round 4: c 26.08 W (11 of 11 windows, cores 0.21), b 26.48 W (11 of 11 windows, cores 0.21), a 27.58 W (11 of 11 windows, cores 0.29); 5.6 W a W of cores; a less b +1.09
+round 5: b 26.82 W (11 of 11 windows, cores 0.26), a 28.27 W (11 of 11 windows, cores 0.43), c 26.30 W (11 of 11 windows, cores 0.23); 2.5 W a W of cores; a less b +1.45
+round 6: a 27.73 W (11 of 11 windows, cores 0.23), c 26.07 W (11 of 11 windows, cores 0.24), b 26.38 W (11 of 11 windows, cores 0.28); 4.5 W a W of cores; a less b +1.35
+round 7: a 27.92 W (11 of 11 windows, cores 0.27), b 27.02 W (11 of 11 windows, cores 0.31), c 24.64 W (11 of 11 windows, cores 0.16); 0.3 W a W of cores; a less b +0.90
+off less on, as shipped then: median +1.09 W over 7 rounds (+0.72 to +1.45), 0 under 0.5 W
+A/A pairs, off less off: -0.01, -0.32, -0.32 W
+POWER: NO RESULT: too noisy, the middle A/A difference is 0.32 W
+round 1: a 29.36 W (7 of 11 windows, cores 0.39), b 28.64 W (11 of 11 windows, cores 0.48), c 28.34 W (11 of 11 windows, cores 0.56); 7.6 W a W of cores; a less c +1.02
+round 2: b 27.14 W (11 of 11 windows, cores 0.47), c 26.31 W (11 of 11 windows, cores 0.33), a 28.44 W (11 of 11 windows, cores 0.35); 5.8 W a W of cores; a less c +2.13
+round 3: c 25.96 W (11 of 11 windows, cores 0.24), a 27.39 W (11 of 11 windows, cores 0.21), b 26.42 W (11 of 11 windows, cores 0.22); 0.6 W a W of cores; a less c +1.44
+round 4: c 26.08 W (11 of 11 windows, cores 0.21), b 26.48 W (11 of 11 windows, cores 0.21), a 27.58 W (11 of 11 windows, cores 0.29); 5.6 W a W of cores; a less c +1.50
+round 5: b 26.82 W (11 of 11 windows, cores 0.26), a 28.27 W (11 of 11 windows, cores 0.43), c 26.30 W (11 of 11 windows, cores 0.23); 2.5 W a W of cores; a less c +1.97
+round 6: a 27.73 W (11 of 11 windows, cores 0.23), c 26.07 W (11 of 11 windows, cores 0.24), b 26.38 W (11 of 11 windows, cores 0.28); 4.5 W a W of cores; a less c +1.66
+round 7: a 27.92 W (11 of 11 windows, cores 0.27), b 27.02 W (11 of 11 windows, cores 0.31), c 24.64 W (11 of 11 windows, cores 0.16); 0.3 W a W of cores; a less c +3.27
+off less on, gating never set: median +1.66 W over 7 rounds (+1.02 to +3.27), 0 under 0.5 W
+A/A pairs, off less off: -0.01, -0.32, -0.32 W
+POWER: NO RESULT: too noisy, the middle A/A difference is 0.32 W
