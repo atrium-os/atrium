@@ -2269,6 +2269,12 @@ fn user(
 ) -> Result<(), &'static str> {
     // A kernel that checks itself uses no register of a program's from
     // here to the way out, or the processor stops it.
+    // Every way out to a program allows them again (`Local::leaves`):
+    // nothing else makes a program's use of them this fault.
+    #[cfg(feature = "sweep")]
+    if matches!(entry, Entry::Fault { vector: 7, .. }) {
+        return Err("a program was left with its floating-point and vector registers forbidden");
+    }
     #[cfg(feature = "sweep")]
     local.hw.cpu_mut().forbid_extended();
     #[cfg(feature = "smoke-sweep-touch")]

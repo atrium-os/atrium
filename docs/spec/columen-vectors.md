@@ -31,9 +31,13 @@ the hash of the store.
 - The image script (`scripts/columen-vectors.py`) goes through the finished kernel function by function, and refuses it if any but the few that save, load and set up
   holds an instruction that touches this state: x87 and MMX too, and those that only load a control word. A list of who may, not of what
   to look for. What it read must cover every section that can run, whole, so bytes written out by hand or data between functions can't slip by unseen.
-  Five faults put into what it read are its control at every build.
+  Every jump and call that names its target, every name and each of the processor's 256 entries must be where an instruction that was read begins, so that no bytes run that were read another way.
+  A target in a register can't be checked. Writes of CR4 are held to their functions like those of CR0.
+  Seven faults put into what it read are its control at every build.
 - The kernel for tests that sweeps its memory also makes the processor stop at such an instruction while it is in the kernel (`CR0.TS`), but for the save and the load.
   A smoke image that runs one x87 instruction in the kernel is its control: it stops there with the processor's fault 7.
+  A program that is let go with its registers still forbidden faults the same way at its first use, and that kernel then stops and says so. Only an entry from a program and the loop of a waiting core forbid them: an interrupt that finds the kernel at work
+  leaves the bit as it was.
 
 On arm64 the same is to be had from the processor: its access control can make a use in the kernel a fault.
 
