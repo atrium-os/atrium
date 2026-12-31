@@ -863,6 +863,8 @@ pub(crate) mod space {
     /// that frame's birth stamp.
     pub(crate) const FRAME: u64 = 1;
     pub(crate) const FRAME_BORN: u64 = 2;
+    /// Word 3: the space's number (`numbers.rs`).
+    pub(crate) const NUMBER: u64 = 3;
     const _: () = assert!(PAGE.end() == crate::pte::LEVELS_BITS && OFFSET.end() <= 64);
 }
 

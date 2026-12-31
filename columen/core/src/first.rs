@@ -271,7 +271,7 @@ mod tests {
         fn device_forget_domain<N: Mem>(&mut self, _: &N, _: Header, _: &crate::GroupSet) {}
         fn device_set<N: Mem>(&mut self, _: &N, _: u16, _: Option<(Header, Header)>) {}
         fn device_wait(&mut self, _: u64) {}
-        fn load_root<N: Mem>(&mut self, _: &N, _: u32, _: Option<Header>) {}
+        fn load_root<N: Mem>(&mut self, _: &N, _: u32, _: Option<(Header, Header)>) {}
         fn load_registers<N: Mem>(&mut self, _: &N, _: u32, _: Header) {}
         fn unload_registers<N: Mem>(&mut self, _: &N, _: u32, _: Option<Header>) {}
         fn wake(&mut self, _: u64) {}

@@ -9,6 +9,7 @@ use crate::handle::{CapWord, GrantFor, Header, SlotAt};
 use crate::kernel::{has, Kernel, MAX_DEPTH, PAGE_BITS};
 use crate::layout::{handler, header, slot, thread, SLOT_WORDS};
 use crate::mem::{Fault, Mem};
+use crate::numbers::take;
 use crate::ports;
 use crate::pte::{Architecture, Format};
 
@@ -347,8 +348,13 @@ impl<M: Mem> Kernel<M> {
 
     /// A space and its top table name each other, and a table lies in
     /// the entry its record says.
-    pub(super) fn sweep_table(&self, h: Header) -> Check {
+    pub(super) fn sweep_table(&self, h: Header, swept: &mut Swept) -> Check {
         if h.kind(&self.mem)? != ObjectType::PageTable {
+            if h.kind(&self.mem)? == ObjectType::AddressSpace {
+                let number = h.space_number(&self.mem)?;
+                let one = number == 0 || take(&mut swept.numbers, number);
+                must(one, Rule::Number, h.at())?;
+            }
             if let Some(p) = h.trap_page(&self.mem)? {
                 must(
                     p.frame != 0 && p.frame_born < self.clock(),

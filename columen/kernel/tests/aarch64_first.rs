@@ -154,8 +154,8 @@ impl Hardware for Hw {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, mem: &M, _: u32, root: Option<Header>) {
-        self.root = root.map(|r| r.body(mem).unwrap().raw());
+    fn load_root<M: Mem>(&mut self, mem: &M, _: u32, root: Option<(Header, Header)>) {
+        self.root = root.map(|(_, r)| r.body(mem).unwrap().raw());
     }
     fn load_registers<M: Mem>(&mut self, mem: &M, _: u32, thread: Header) {
         let at = thread.body(mem).unwrap().raw() + THREAD_REGISTERS;
