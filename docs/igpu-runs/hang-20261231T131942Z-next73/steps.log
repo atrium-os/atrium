@@ -1,0 +1,120 @@
+13:21:42.344 quiet: 0.14 cores in use over 60 s: claude-desktop[8642] 0.07, gnome-shell[5602] 0.03, claude-desktop[8063] 0.02, firefox[2805085] 0.02
+13:21:42.370 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+13:21:42.379 guest 0: never: start
+13:22:09.236 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+13:22:10.409 guest 0: reboot into the atrium kernel
+13:22:38.878 guest 0: the run
+REPORT gap bc1: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 9976 us, ping 53 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap bc1: LOST (5): gap 0 us, cleared 59 us after the OK, SMU 9869 us, ping 53 us, RLC_GPM_STAT 0x140017 before, 0x140016 after, wakes 1
+REPORT gap bc1: LOST (5): gap 0 us, cleared 60 us after the OK, SMU 9900 us, ping 54 us, RLC_GPM_STAT 0x140016 before, 0x140016 after, wakes 1
+REPORT gap bc1: 0 us: 3 of 1000 lost, cleared 18 to 94 us after the OK
+REPORT gap bc1: cleared within 100 us: 3 of 1000 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc0037 then 0x140016: 0 of 341 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc0017 then 0x140016: 0 of 465 lost
+REPORT gap bc1: RLC_GPM_STAT 0x140017 then 0x140016: 1 of 50 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc0037 then 0x140017: 0 of 3 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc0016 then 0x140016: 0 of 117 lost
+REPORT gap bc1: RLC_GPM_STAT 0x140117 then 0x140016: 0 of 4 lost
+REPORT gap bc1: RLC_GPM_STAT 0x140097 then 0x140016: 0 of 2 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc001a then 0x140016: 0 of 13 lost
+REPORT gap bc1: RLC_GPM_STAT 0x140016 then 0x140016: 2 of 2 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc003b then 0x140016: 0 of 1 lost
+REPORT gap bc1: RLC_GPM_STAT 0xc0097 then 0x140016: 0 of 2 lost
+REPORT gap bc1: SMU's OK after 9935 us (9761 to 10622), ping 11 us (10 to 54)
+REPORT gap bc1: 3 of 1000 lost, 0 left out, setup 0
+REPORT gap n1: 0 us: 0 of 600 lost, cleared 16 to 61 us after the OK
+REPORT gap n1: 300 us: 0 of 600 lost, cleared 338 to 367 us after the OK
+REPORT gap n1: cleared within 100 us: 0 of 600 lost
+REPORT gap n1: cleared within 400 us: 0 of 600 lost
+REPORT gap n1: RLC_GPM_STAT 0xc0016 then 0x140016: 0 of 587 lost
+REPORT gap n1: RLC_GPM_STAT 0xc001a then 0x140016: 0 of 610 lost
+REPORT gap n1: RLC_GPM_STAT 0xc0017 then 0x140016: 0 of 1 lost
+REPORT gap n1: RLC_GPM_STAT 0xc0033 then 0x140016: 0 of 1 lost
+REPORT gap n1: RLC_GPM_STAT 0xc003b then 0x140016: 0 of 1 lost
+REPORT gap n1: SMU's OK after 281 us (30 to 933), ping 12 us (11 to 36)
+REPORT gap n1: 0 of 1200 lost, 0 left out, setup 0
+REPORT gap n2: 0 us: 0 of 600 lost, cleared 17 to 73 us after the OK
+REPORT gap n2: 300 us: 0 of 600 lost, cleared 339 to 359 us after the OK
+REPORT gap n2: cleared within 100 us: 0 of 600 lost
+REPORT gap n2: cleared within 400 us: 0 of 600 lost
+REPORT gap n2: RLC_GPM_STAT 0xc0016 then 0x140016: 0 of 589 lost
+REPORT gap n2: RLC_GPM_STAT 0xc001a then 0x140016: 0 of 606 lost
+REPORT gap n2: RLC_GPM_STAT 0xc0037 then 0x140016: 0 of 4 lost
+REPORT gap n2: RLC_GPM_STAT 0xc0033 then 0x140016: 0 of 1 lost
+REPORT gap n2: SMU's OK after 303 us (30 to 940), ping 12 us (11 to 27)
+REPORT gap n2: 0 of 1200 lost, 0 left out, setup 0
+REPORT gap n3: 0 us: 0 of 600 lost, cleared 17 to 61 us after the OK
+REPORT gap n3: 300 us: 0 of 600 lost, cleared 337 to 385 us after the OK
+REPORT gap n3: cleared within 100 us: 0 of 600 lost
+REPORT gap n3: cleared within 400 us: 0 of 600 lost
+REPORT gap n3: RLC_GPM_STAT 0xc0037 then 0x140016: 0 of 3 lost
+REPORT gap n3: RLC_GPM_STAT 0xc001a then 0x140016: 0 of 605 lost
+REPORT gap n3: RLC_GPM_STAT 0xc0016 then 0x140016: 0 of 591 lost
+REPORT gap n3: RLC_GPM_STAT 0xc0033 then 0x140016: 0 of 1 lost
+REPORT gap n3: SMU's OK after 252 us (26 to 933), ping 12 us (11 to 41)
+REPORT gap n3: 0 of 1200 lost, 0 left out, setup 0
+REPORT gap bp1: LOST (5): gap 0 us, cleared 73 us after the OK, SMU 1328 us, ping 52 us, RLC_GPM_STAT 0x140017 before, 0x140016 after, wakes 1
+REPORT gap bp1: LOST (5): gap 0 us, cleared 73 us after the OK, SMU 1605 us, ping 53 us, RLC_GPM_STAT 0x140017 before, 0x140016 after, wakes 1
+REPORT gap bp1: 0 us: 2 of 278 lost, cleared 19 to 73 us after the OK
+REPORT gap bp1: cleared within 100 us: 2 of 278 lost
+REPORT gap bp1: RLC_GPM_STAT 0xc0017 then 0x140016: 0 of 129 lost
+REPORT gap bp1: RLC_GPM_STAT 0xc0037 then 0x140016: 0 of 73 lost
+REPORT gap bp1: RLC_GPM_STAT 0xc0016 then 0x140016: 0 of 69 lost
+REPORT gap bp1: RLC_GPM_STAT 0x140017 then 0x140016: 2 of 2 lost
+REPORT gap bp1: RLC_GPM_STAT 0xc001a then 0x140016: 0 of 5 lost
+REPORT gap bp1: SMU's OK after 56 us (31 to 1605), ping 10 us (10 to 53)
+REPORT gap bp1: 2 of 278 lost, 0 left out, setup 0
+REPORT gap control: lost and tried: 3 1000
+VGQ never: PASS, 4 of 4 checks ran, 0 failed
+13:32:18.445 guest 0: never: rc 0
+13:32:18.454 guest 0: its results are on disk (37 files)
+13:32:25.618 down; iGPU driver: vfio-pci
+13:32:25.632 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+13:32:25.645 host healthy after guest 0
+13:33:25.671 quiet: 0.09 cores in use over 60 s: claude-desktop[8642] 0.05, claude-desktop[8063] 0.03, gnome-shell[5602] 0.03, claude-desktop[7982] 0.01
+13:33:25.688 guest 1: power: start
+13:33:52.326 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+13:33:53.145 guest 1: reboot into the atrium kernel
+13:34:19.520 guest 1: the run
+VGQ power: PASS, 2 of 2 checks ran, 0 failed
+14:27:49.460 guest 1: power: rc 0
+the guest's clock less the host's: +0.1, +0.5 s
+arm a1: 0 of 11 windows quiet: NOT USED (all of it 29.10); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b1: 0 of 11 windows quiet: NOT USED (all of it 28.79); gfxoff_ms 150907 allows 1 wakes 1 armed 1
+arm c1: 0 of 11 windows quiet: NOT USED (all of it 28.47); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm b2: 0 of 11 windows quiet: NOT USED (all of it 27.29); gfxoff_ms 150907 allows 1 wakes 1 armed 1
+arm c2: 0 of 11 windows quiet: NOT USED (all of it 27.06); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm a2: 0 of 11 windows quiet: NOT USED (all of it 28.28); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm c3: 0 of 11 windows quiet: NOT USED (all of it 26.00); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm a3: 0 of 11 windows quiet: NOT USED (all of it 27.42); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b3: 0 of 11 windows quiet: NOT USED (all of it 26.42); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm c4: 0 of 11 windows quiet: NOT USED (all of it 25.99); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm b4: 0 of 11 windows quiet: NOT USED (all of it 26.40); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm a4: 0 of 11 windows quiet: NOT USED (all of it 27.81); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b5: 0 of 11 windows quiet: NOT USED (all of it 26.83); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm a5: 0 of 11 windows quiet: NOT USED (all of it 28.44); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm c5: 0 of 11 windows quiet: NOT USED (all of it 26.24); gfxoff_ms 150908 allows 1 wakes 1 armed 0
+arm a6: 0 of 11 windows quiet: NOT USED (all of it 27.65); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm c6: 0 of 11 windows quiet: NOT USED (all of it 26.04); gfxoff_ms 150906 allows 1 wakes 1 armed 0
+arm b6: 0 of 11 windows quiet: NOT USED (all of it 26.38); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm a7: 0 of 11 windows quiet: NOT USED (all of it 27.95); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b7: 0 of 11 windows quiet: NOT USED (all of it 27.02); gfxoff_ms 150901 allows 1 wakes 1 armed 1
+arm c7: 0 of 11 windows quiet: NOT USED (all of it 24.61); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+231 windows of 10 s; not quiet: cores 228, and their neighbours
+by the cores' watts, every window, not used for the verdict:
+  under 0.12 W: a none, b none, c 24.59 (3)
+  0.12 to 0.2 W: a 27.50 (9), b 26.40 (7), c 25.85 (19)
+  0.2 to 0.3 W: a 27.79 (45), b 26.54 (43), c 26.05 (35)
+  0.3 to 0.5 W: a 28.92 (16), b 28.05 (22), c 27.38 (12)
+  0.5 and up W: a 30.30 (7), b 28.88 (5), c 30.04 (8)
+quiet windows: a 0, b 0, c 0
+busiest programs, mean cores: claude-desktop 0.07, gnome-shell 0.03, antigravity-app 0.01, firefox 0.01, Isolated Web Co 0.00, localsearch-3 0.00
+GFXOFF as shipped: TOO FEW QUIET WINDOWS (0 and 0, 30 needed each; 0 usable rounds of 7, 5 needed)
+GFXOFF, gating never armed: TOO FEW QUIET WINDOWS (0 and 0, 30 needed each; 0 usable rounds of 7, 5 needed)
+never armed against as shipped (no verdict): TOO FEW QUIET WINDOWS (0 and 0, 30 needed each; 0 usable rounds of 7, 5 needed)
+POWER: TOO FEW QUIET WINDOWS: the default stays off, measure again on a quiet machine
+14:27:49.503 guest 1: its results are on disk (157 files)
+14:27:56.672 down; iGPU driver: vfio-pci
+14:27:56.689 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+14:27:56.701 host healthy after guest 1
+14:27:56.705 finished and the host did not freeze; every part passed

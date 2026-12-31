@@ -1,0 +1,35 @@
+the guest's clock less the host's: +0.1, +0.5 s
+arm a1: 0 of 11 windows quiet: NOT USED (all of it 29.10); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b1: 0 of 11 windows quiet: NOT USED (all of it 28.79); gfxoff_ms 150907 allows 1 wakes 1 armed 1
+arm c1: 0 of 11 windows quiet: NOT USED (all of it 28.47); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm b2: 0 of 11 windows quiet: NOT USED (all of it 27.29); gfxoff_ms 150907 allows 1 wakes 1 armed 1
+arm c2: 0 of 11 windows quiet: NOT USED (all of it 27.06); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm a2: 0 of 11 windows quiet: NOT USED (all of it 28.28); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm c3: 0 of 11 windows quiet: NOT USED (all of it 26.00); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm a3: 0 of 11 windows quiet: NOT USED (all of it 27.42); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b3: 0 of 11 windows quiet: NOT USED (all of it 26.42); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm c4: 0 of 11 windows quiet: NOT USED (all of it 25.99); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+arm b4: 0 of 11 windows quiet: NOT USED (all of it 26.40); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm a4: 0 of 11 windows quiet: NOT USED (all of it 27.81); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b5: 0 of 11 windows quiet: NOT USED (all of it 26.83); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm a5: 0 of 11 windows quiet: NOT USED (all of it 28.44); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm c5: 0 of 11 windows quiet: NOT USED (all of it 26.24); gfxoff_ms 150908 allows 1 wakes 1 armed 0
+arm a6: 0 of 11 windows quiet: NOT USED (all of it 27.65); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm c6: 0 of 11 windows quiet: NOT USED (all of it 26.04); gfxoff_ms 150906 allows 1 wakes 1 armed 0
+arm b6: 0 of 11 windows quiet: NOT USED (all of it 26.38); gfxoff_ms 150906 allows 1 wakes 1 armed 1
+arm a7: 0 of 11 windows quiet: NOT USED (all of it 27.95); gfxoff_ms 0 allows 0 wakes 0 armed 0
+arm b7: 0 of 11 windows quiet: NOT USED (all of it 27.02); gfxoff_ms 150901 allows 1 wakes 1 armed 1
+arm c7: 0 of 11 windows quiet: NOT USED (all of it 24.61); gfxoff_ms 150907 allows 1 wakes 1 armed 0
+231 windows of 10 s; not quiet: cores 228, and their neighbours
+by the cores' watts, every window, not used for the verdict:
+  under 0.12 W: a none, b none, c 24.59 (3)
+  0.12 to 0.2 W: a 27.50 (9), b 26.40 (7), c 25.85 (19)
+  0.2 to 0.3 W: a 27.79 (45), b 26.54 (43), c 26.05 (35)
+  0.3 to 0.5 W: a 28.92 (16), b 28.05 (22), c 27.38 (12)
+  0.5 and up W: a 30.30 (7), b 28.88 (5), c 30.04 (8)
+quiet windows: a 0, b 0, c 0
+busiest programs, mean cores: claude-desktop 0.07, gnome-shell 0.03, antigravity-app 0.01, firefox 0.01, Isolated Web Co 0.00, localsearch-3 0.00
+GFXOFF as shipped: TOO FEW QUIET WINDOWS (0 and 0, 30 needed each; 0 usable rounds of 7, 5 needed)
+GFXOFF, gating never armed: TOO FEW QUIET WINDOWS (0 and 0, 30 needed each; 0 usable rounds of 7, 5 needed)
+never armed against as shipped (no verdict): TOO FEW QUIET WINDOWS (0 and 0, 30 needed each; 0 usable rounds of 7, 5 needed)
+POWER: TOO FEW QUIET WINDOWS: the default stays off, measure again on a quiet machine
