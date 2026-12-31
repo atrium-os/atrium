@@ -6069,7 +6069,8 @@ wake_new(void)
  * queue waits for it), then 0 us to 200 ms after. SI_WA (20) of each, one of each in
  * turn; a time that lost SI_WA_LOST (2) is not tried again. Every job is on a new
  * queue. By the driver: off, from RLC power gating armed to the wake; smu and
- * ping, the middle time the wake's DisallowGfxOff and KIQ ping took.
+ * ping, the middle time the wake's DisallowGfxOff (with any retry) and KIQ ping
+ * took; a sample counts only when ours was the one wake since. Run it alone.
  */
 #define WA_MAX	100
 static int
@@ -6088,6 +6089,7 @@ wake_at(void)
 	static long dis[nitems(at)][WA_MAX], ping[nitems(at)][WA_MAX];
 	int n = env_int("SI_WA", 20), most = env_int("SI_WA_LOST", 2);
 	int done[nitems(at)] = { 0 }, lost[nitems(at)] = { 0 };
+	int m[nitems(at)] = { 0 }, first = 0, other = 0;
 	long lo[nitems(at)], hi[nitems(at)], off, a, w;
 	int i, r, e, setup = 0, all = 0, tried = 0;
 	const char *leaf;
@@ -6131,10 +6133,19 @@ wake_at(void)
 				break;
 			}
 			off = dev_sysctl("off_last_us");
-			dis[i][done[i]] = dev_sysctl("dis_last_us");
-			ping[i][done[i]] = dev_sysctl("ping_last_us");
-			if (dev_sysctl("gfxoff_wakes") == w)
+			dis[i][m[i]] = dev_sysctl("dis_last_us");
+			ping[i][m[i]] = dev_sysctl("ping_last_us");
+			w = dev_sysctl("gfxoff_wakes") - w;
+			if (w == 0)
 				setup = 4;	/* it woke nothing */
+			/* The three are the last wake's: ours only if it is the one. */
+			if (w == 1) {
+				if (m[i]++ == 0)
+					lo[i] = hi[i] = off;
+				lo[i] = off < lo[i] ? off : lo[i];
+				hi[i] = off > hi[i] ? off : hi[i];
+				first += off < 1000;
+			}
 			if ((e = cl_pass(&c, 1, 0, 0)) == 0)
 				e = cl_wait(&c, 5000);
 			if (e != 0) {
@@ -6142,10 +6153,7 @@ wake_at(void)
 				printf("wakeat: lost (%d): at %d us, off %ld "
 				    "us\n", e, at[i], off);
 			}
-			if (done[i]++ == 0)
-				lo[i] = hi[i] = off;
-			lo[i] = off < lo[i] ? off : lo[i];
-			hi[i] = off > hi[i] ? off : hi[i];
+			done[i]++;
 			close(c.q);
 			c.q = -1;
 		}
@@ -6153,17 +6161,25 @@ wake_at(void)
 	for (i = 0; i < (int)nitems(at); i++) {
 		tried += done[i];
 		all += lost[i];
-		if (done[i] == 0)
+		other += done[i] - m[i];
+		if (m[i] == 0) {
+			if (done[i] != 0)
+				printf("RESULT: wakeat: %d us: %d of %d lost, "
+				    "no wake of ours alone\n", at[i], lost[i],
+				    done[i]);
 			continue;
-		qsort(dis[i], (size_t)done[i], sizeof(long), long_cmp);
-		qsort(ping[i], (size_t)done[i], sizeof(long), long_cmp);
+		}
+		qsort(dis[i], (size_t)m[i], sizeof(long), long_cmp);
+		qsort(ping[i], (size_t)m[i], sizeof(long), long_cmp);
 		printf("RESULT: wakeat: %d us: %d of %d lost, off %ld to %ld "
 		    "us; smu %ld (%ld to %ld), ping %ld (%ld to %ld) us\n",
 		    at[i], lost[i], done[i], lo[i], hi[i],
-		    dis[i][done[i] / 2], dis[i][0], dis[i][done[i] - 1],
-		    ping[i][done[i] / 2], ping[i][0], ping[i][done[i] - 1]);
+		    dis[i][m[i] / 2], dis[i][0], dis[i][m[i] - 1],
+		    ping[i][m[i] / 2], ping[i][0], ping[i][m[i] - 1]);
 	}
-	printf("RESULT: wakeat: %d of %d lost, setup %d\n", all, tried, setup);
+	printf("RESULT: wakeat: %d of %d lost, setup %d; %d woke in the first "
+	    "ms, %d not timed (another wake came too)\n", all, tried, setup,
+	    first, other);
 	cl_step = 0;
 	cl_close(&c);
 	check(setup == 0 && all == 0, "wakeat: no first job lost", NULL);
