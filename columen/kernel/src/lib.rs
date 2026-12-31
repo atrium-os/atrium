@@ -1615,6 +1615,14 @@ pub fn boot<P: x86_64::Platform>(
                         started.functions,
                         started.groups
                     );
+                    say!(
+                        "columen: the firmware {} that it kept devices from memory until now",
+                        if found.guarded() {
+                            "says"
+                        } else {
+                            "does not say"
+                        }
+                    );
                     if started.silent != 0 {
                         say!(
                             "columen: {} iommus cannot say by an interrupt that they refused something",

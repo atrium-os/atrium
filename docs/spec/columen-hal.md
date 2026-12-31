@@ -954,7 +954,11 @@ where it likes. Three things, in order of strength:
   its drivers to stop only then, and one that writes to its disk at that
   moment (EDK2 keeps its variables in a file on a writable FAT volume) waits
   for ever for a device that has lost the bit. What a device could do in the
-  moments between is no more than it could do while the kernel was copied;
+  moments between is no more than it could do while the kernel was copied.
+  Then it holds the kernel and the first program against its own copy, byte by
+  byte with the noughts behind them, and stops if one differs: a driver that
+  left its device running is found that way. That is for accidents. It guards
+  against nothing that means harm, which could have changed the loader too;
 - the kernel does the same walk again in step 6 and refuses a function whose
   enable is set;
 - what stays trusted and goes into the trusted-base table: a device that ignores
@@ -962,7 +966,12 @@ where it likes. Three things, in order of strength:
   hands over with the IOMMU off. Where the firmware hands over with it on, step
   2 shortens the window to the instructions between off and on; a later step can
   keep the firmware's unit on and switch tables with the entries invalidated
-  one by one, which is not built here.
+  one by one, which is not built here;
+- and until the loader has done its walk, the loader itself and all it has
+  checked rest on the firmware having kept devices from memory (C-BM-1). AMD's
+  table says whether it did (`IVinfo`, bit 1), and the kernel says that line in
+  every boot with an IOMMU. To refuse a machine that does not claim it would
+  turn away most; that is a choice for the measured boot.
 
 **H5-3. Coverage and aliases.** A request arrives with the number of the alias,
 not of the function, where the table says so (a conventional bridge, a quirked

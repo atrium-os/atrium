@@ -84,6 +84,21 @@ fn pages(firmware: &Firmware, count: u64) -> Option<u64> {
     Some(at)
 }
 
+/// The first word of the `count` pages at `at` that is not what
+/// [`copy`] put there: the bytes of `from`, and nought behind them.
+fn changed(at: u64, count: u64, from: &[u8]) -> Option<u64> {
+    let mut left = from.chunks(8);
+    (0..count.saturating_mul(PAGE / 8))
+        .map(|n| at.saturating_add(n.saturating_mul(8)))
+        .find(|word| {
+            let mut bytes = [0u8; 8];
+            for (to, byte) in bytes.iter_mut().zip(left.next().unwrap_or(&[])) {
+                *to = *byte;
+            }
+            get(*word) != Some(u64::from_le_bytes(bytes))
+        })
+}
+
 /// Memory at its own address, as the firmware maps all of it: the
 /// tables are built in pages from [`pages`].
 struct Tables<'a>(&'a Firmware);
@@ -244,6 +259,9 @@ struct Ready {
     direct: u64,
     acpi_root: u64,
     seeds: Option<[u64; 8]>,
+    /// The kernel's image, and where each segment of it was put.
+    image: elf::Image,
+    placed: [u64; elf::MAX_SEGMENTS],
     /// Where the first program's file is, and how many bytes.
     task: u64,
     task_bytes: u64,
@@ -305,8 +323,10 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
         paging::map_direct(&mut tables, root, base, end).map_err(no_tables)?;
         paging::map_low(&mut tables, root, base, end).map_err(no_tables)?;
     }
-    for s in image.segments() {
+    let mut placed = [0; elf::MAX_SEGMENTS];
+    for (s, place) in image.segments().zip(&mut placed) {
         let at = pages(firmware, s.pages()).ok_or("no room for the kernel's image")?;
+        *place = at;
         let end = s.offset.saturating_add(s.filled);
         copy(
             at,
@@ -361,6 +381,8 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
     Ok(Ready {
         root,
         entry: image.entry,
+        image,
+        placed,
         handover,
         map,
         direct,
@@ -431,19 +453,42 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
     // port the kernel speaks on next. A function that keeps the bit
     // is the kernel's to stop for, which looks at every one before it
     // touches an IOMMU.
-    if let Some(devices) = &ready.devices {
-        let quieted = quiet(devices);
-        // SAFETY: of the value only the I/O ports are used, which
-        // need no map; boot services are left, so no driver of the
-        // firmware writes to the port between these bytes.
-        let io = unsafe { columen_arch_x86_64::Core::take(0) }.io();
-        let mut serial = uart::Serial::start(io, uart::COM1);
+    let quieted = ready.devices.as_ref().map(quiet);
+    // SAFETY: of the value only the I/O ports are used, which need no
+    // map; boot services are left, so no driver of the firmware
+    // writes to the port between these bytes.
+    let io = unsafe { columen_arch_x86_64::Core::take(0) }.io();
+    let mut serial = uart::Serial::start(io, uart::COM1);
+    if let Some(quieted) = quieted {
         let _ = writeln!(
             serial,
             "columen-boot: after the firmware, bus mastering taken from {} of {} functions",
             quieted.cleared, quieted.functions
         );
     }
+    // Until now a device the firmware's drivers left running could
+    // write anywhere. That is an accident's check and not a guard: a
+    // device that means harm could have changed this loader too.
+    let segments = ready.image.segments().zip(ready.placed);
+    let task = ready.task_bytes.div_ceil(PAGE).max(1);
+    let differs = segments
+        .map(|(s, at)| {
+            let end = s.offset.saturating_add(s.filled);
+            (at, s.pages(), KERNEL.get(s.offset..end).unwrap_or(&[]))
+        })
+        .chain([(ready.task, task, ROOT)])
+        .find_map(|(at, count, from)| changed(at, count, from));
+    if let Some(at) = differs {
+        let _ = writeln!(
+            serial,
+            "columen-boot: STOP what was placed in memory was changed at {at:#x} before the devices were silent"
+        );
+        halt();
+    }
+    let _ = writeln!(
+        serial,
+        "columen-boot: the kernel and the first program are in memory as they were placed"
+    );
     // The firmware's descriptors become the hand-over's entries in
     // place. An entry is four words and a descriptor at least five
     // (`Firmware::map` refuses less), so entry n ends before
@@ -500,6 +545,11 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
 /// check of a debug build.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    halt()
+}
+
+/// Nothing more happens on this machine.
+fn halt() -> ! {
     loop {
         core::hint::spin_loop();
     }

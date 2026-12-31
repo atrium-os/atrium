@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 295; else gate_begin columen-smoke 289; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 297; else gate_begin columen-smoke 291; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -491,6 +491,10 @@ check "the firmware wrote its variables to the disk, and the loader left it all 
     "$(grep -a -c -i nvvars "$RUN/volume" || true),$(has '^columen-boot: leaving the firmware$')"
 check "the loader took bus mastering once the firmware was left, from the functions that had it" 1 \
     "$(has '^columen-boot: after the firmware, bus mastering taken from [1-9][0-9]* of [1-9][0-9]* functions$')"
+check "it looked at what it had placed after that, and nothing was changed" 1 \
+    "$(has '^columen-boot: the kernel and the first program are in memory as they were placed$')"
+check "the kernel said whether the firmware claims to have guarded memory before" 1 \
+    "$(has '^columen: the firmware \(says\|does not say\) that it kept devices from memory until now$')"
 check "the kernel said where the unit is" 1 \
     "$(has "^columen: an iommu's registers are at 0x[0-9a-f]*, its table at 0x[0-9a-f]*$")"
 check "the kernel switched the IOMMU on with every device blocked, and it answered" 1 \
