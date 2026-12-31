@@ -1,0 +1,62 @@
+#!/bin/bash
+# next68, host side: seven guests. See README. A failed check, a given-up GPU or a host that is not healthy ends the run.
+# Everything is under $D and on disk as it happens: steps.log, host.log (per-CPU heartbeat), kernel.log, N/serial.log (the driver's own lines and each step).
+set -u; H=$HOME/atrium-vm-amd64/igpu-tools/next68; cd $H; G="bash $H/guest.sh"; T=$HOME/atrium-vm-amd64/igpu-tools
+D=$HOME/atrium-vm-amd64/hang-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p $D
+say() { echo "$(date -u +%T.%3N) $*" | tee -a $D/steps.log; sync -d $D/steps.log; }
+md5sum -c --quiet MANIFEST.md5 || { say "the kit is not the sealed one"; exit 1; }
+if [ "${DRY:-}" != 1 ]; then
+bash capture.sh status > $D/capture.txt 2>&1; tail -1 $D/capture.txt
+grep -q '^CAPTURE ON' $D/capture.txt || { say "crash recording is not on: nothing started"; exit 1; }
+[ "$(basename $(readlink /sys/bus/pci/devices/0000:7c:00.0/driver))" = vfio-pci ] || { say "the iGPU is not on vfio-pci"; exit 1; }
+[ "${BOX_LOCKS:-}" = "cpu:exclusive gpu:exclusive" ] || { say "not under box with both locks: ${BOX_LOCKS:-none}"; exit 1; }
+for i in 1 2 3 4 5 6; do b=$(ps -eo comm=,args= | grep -E '^(vaahana|qemu)|UnrealEditor|gamescope|[Hh]eroic/.*\.exe|wineserver|vkmark|glmark|steamapps' | grep -v grep | head -1 | cut -c1-90)
+  [ -z "$b" ] && [ $(free -g | awk '/Mem:/{print $7}') -ge 24 ] || { say "the machine is in use: ${b:-memory}"; exit 1; }; sleep 10; done
+fi
+(cd $T/fw && md5sum *.bin) > $D/firmware.md5; say "firmware: $(wc -l < $D/firmware.md5) files, md5 of the list $(md5sum < $D/firmware.md5 | cut -c1-32)"
+./hostrec $D/host.log & HR=$!
+python3 -I dsync.py $D/kernel.log journalctl -k -f -n 0 -o short-precise & JR=$!
+trap 'kill $HR $JR 2>/dev/null; sync' EXIT
+# DRY=1: the guests without the iGPU, to try the plumbing; every attach there fails, and so does every part.
+PCI=/sys/bus/pci/devices/0000:7c:00.0
+# Read only, from sysfs and the kernel log; nothing of the iGPU's own registers is read from the host.
+state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PCI/driver)); last reset lines: $(grep -a '7c:00.0' $D/kernel.log | tail -2 | sed 's/.*kernel: //' | tr '\n' ';')"; }
+. $H/health.sh
+# No guest starts unless its worst case still fits the slot: up to 6 min to come up, 7 for the reboot, its own limit, and some copying.
+LIMIT=${LIMIT:-7500}; FAILED=
+power() { say "THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)"; }
+# number, script, its limit in seconds, does a failed check end the run (stop) or not (go).
+while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
+  [ $((SECONDS + t + 840)) -le $LIMIT ] || { say "guest $n: not started, $((SECONDS / 60)) min gone and it can take $(((t + 840) / 60)): stopped cleanly"; FAILED="$FAILED $s:not-run"; break; }
+  R=$D/$n; mkdir $R; say "guest $n: $s: start"
+  $G up $R bg || { say "guest $n did not start"; $G down $R; exit 1; }
+  state "at the start of guest $n"
+  $G run 'mkdir -p /boot/atrium /boot/firmware/amdgpu' && $G put ~/obj-amd64/home/user/freebsd-src/amd64.amd64/sys/ATRIUM/kernel $H/mod-vgq.ko /boot/atrium/ && $G run "cp /boot/atrium/mod-vgq.ko /boot/atrium/atrium_gpu_amd_rdna2.ko" &&
+    $G put $T/fw/*.bin /boot/firmware/amdgpu/ && $G put $H/{lib,$s}.sh $H/si-leftover $H/si-leftover-park $H/mod-vgq.ko $H/mod-main.ko $H/mod-park.ko /root/ || { say "guest $n: copy failed"; $G down $R; exit 1; }
+  say "guest $n: reboot into the atrium kernel"; $G run 'nextboot -k atrium && sync && (sleep 1; shutdown -r now) >/dev/null 2>&1 &'; sleep 25
+  k=0; until $G run 'kenv kernelname' 2>/dev/null | grep -q /boot/atrium/; do k=$((k+1)); [ $k -gt 30 ] && { say "guest $n: no reboot"; $G down $R; exit 1; }; sleep 3; done
+  say "guest $n: the run"; timeout $t $G run "SOAK=${SOAK:-25} sh /root/$s.sh > /root/next.txt 2>&1"; rc=$?
+  # 124: over its limit; 255: the guest does not answer. An ELF core of it, taken before it is reset.
+  if [ $rc = 255 ]; then say "guest $n does not answer: a core of it first"; printf 'pause\ndump %s/guest.core\n' "$R" | timeout 600 socat - UNIX-CONNECT:$R/ctl.sock > $R/ctl.txt 2>&1; ls -la $R/guest.core; else
+    $G get /root/next.txt $R/; $G get '/root/out/*' $R/; fi
+  grep -a -E '^VGQ|^gate FAIL|^STOP|^REPORT (power|wakes|queues by|busy apps|compute stops|handover, middle|allows put off|arm|power|gap|probe|copies|silent)' $R/next.txt | cut -c1-400 | tee -a $D/steps.log; say "guest $n: $s: rc $rc"
+  sync -f $R; say "guest $n: its results are on disk ($(ls $R | wc -l) files)"
+  say "$($G down $R)"
+  [ $rc = 0 ] || FAILED="$FAILED $s:$rc"
+  case $s in lost) [ $rc = 0 ] || { [ "${DRY:-}" = 1 ] || { say "guest $n: a lost ping was not caught: stopped"; power; exit 1; }; };; *)
+    [ $rc != 3 ] || { say "guest $n: GFX TAKEN AS LOST, OR THE SMU SILENT: everything stops"; power; exit 1; };; esac
+  case $rc in 0|1) ;; *) [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; };; esac
+  [ $rc = 0 ] || [ $w = go ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }
+  state "after guest $n"; health $n
+done 3< <(cat ${TABLE:-/dev/stdin} <<'L'
+0 quick 600 stop
+1 hold 900 stop
+2 on 1800 stop
+3 silent 600 go
+4 park 420 go
+5 full 2700 go
+6 follow 1800 go
+L
+)
+say "finished and the host did not freeze; ${FAILED:-every part passed}"; echo $D
+[ -z "$FAILED" ]

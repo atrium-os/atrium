@@ -1,0 +1,5 @@
+next68: the full run of the cure, branch rdna2-pg-hold 597070e07 (mod-vgq.ko, si-leftover): RLC power gating only while GFX may go off. No trial code.
+mod-main.ko is main 79f6eb9f0; mod-park.ko and si-leftover-park are rdna2-flush-park e2af9439a, the small memory-safety fix for main.
+Guests: quick (gfxoff=0); hold, on, silent (gfxoff=1; these can freeze the host; on has the wake soak); park, full, follow (gfxoff=0; follow has the handover against main).
+A failed check in quick, hold or on ends the run. Expected: about 75 minutes, the first 35 with power saving on.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 130m -- env LIMIT=7500 bash run.sh   (crash recording on)
