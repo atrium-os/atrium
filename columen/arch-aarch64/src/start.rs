@@ -42,7 +42,8 @@ use core::arch::global_asm;
 /// The byte offset in its table of the entry for `at` at the level
 /// whose index begins at bit `shift`.
 const fn index(at: u64, shift: u32) -> u64 {
-    ((at >> shift) & 0x1ff) * 8
+    // At most 511 * 8: no overflow.
+    ((at >> shift) & 0x1ff).wrapping_mul(8)
 }
 
 unsafe extern "C" {
@@ -593,6 +594,16 @@ global_asm!(
     ".irp n, 3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
     "mov x\\n, xzr",
     ".endr",
+    // A checking build (`vector-guard`) takes the vector registers from
+    // EL1 too while the kernel runs (`FPEN = 00`), so that one of the
+    // kernel's would fault (the kernel thread's guard, review A64-14);
+    // the plain build leaves `FPEN` at `11` and pays nothing.
+    ".if {guard}",
+    "mov x3, #{cpacr_guarded}",
+    "msr cpacr_el1, x3",
+    "isb",
+    "mov x3, xzr",
+    ".endif",
     "mov x0, sp",
     "cbnz x1, 1f",
     "mrs x1, esr_el1",
@@ -607,6 +618,12 @@ global_asm!(
     // `Frame::set` writes, from a `Clean`.
     ".global columen_back_to_el0",
     "columen_back_to_el0:",
+    // And gives them back to the program as it goes.
+    ".if {guard}",
+    "mov x0, #{cpacr}",
+    "msr cpacr_el1, x0",
+    "isb",
+    ".endif",
     "ldr x0, [sp, #{instruction_at}]",
     "msr elr_el1, x0",
     "ldr x0, [sp, #{state_at}]",
@@ -674,4 +691,7 @@ global_asm!(
     instruction_at = const columen_abi::aarch64::INSTRUCTION_WORD * 8,
     state_at = const columen_abi::aarch64::STATE_WORD * 8,
     thread_at = const columen_abi::aarch64::THREAD_WORD * 8,
+    guard = const if cfg!(feature = "vector-guard") { 1 } else { 0 },
+    cpacr = const control::CPACR,
+    cpacr_guarded = const control::CPACR_GUARDED,
 );

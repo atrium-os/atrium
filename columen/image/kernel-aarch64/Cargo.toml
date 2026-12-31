@@ -16,7 +16,10 @@ bench = false
 # A test image: it ends the run through Vaahana's test exit with the
 # status of what it found. It says what it is, and the image script
 # refuses it as a kernel.
-test = []
+test = ["columen-arch-aarch64/vector-guard"]
+# A plant: the kernel runs a vector instruction at its first call from
+# a program; the checking build must stop there.
+kernel-vector = ["test"]
 # A test image that runs its stack over on purpose once the kernel has
 # booted: it must stop on the fault stack and say so (A64-12).
 overflow = ["test"]
@@ -38,6 +41,21 @@ nsh = ["test", "columen-hal/plant-nsh"]
 # what it found and goes on, so that the second thread's windows run
 # against the plant (for a KVM host or a board, where they can see it).
 tell-check = ["test"]
+# A plant: a thread's vector registers are not saved when it leaves the
+# core, so the next thread there sees them and its own come back as
+# nought; the first program's check of two threads on one core must
+# fail.
+no-vector-save = ["test"]
+# A plant: only q0 to q15 are saved; the same check must fail.
+half-vector-save = ["test", "columen-arch-aarch64/plant-half-vector-save"]
+# A test image for QEMU's `virt` machine under TCG (a reference only):
+# its serial line, and the end said and then `SYSTEM_OFF`, as QEMU has
+# no test exit.
+qemu = ["test", "columen-hal/qemu-virt"]
+# A probe of the GIC at boot: whether `EOImode = 1` is honoured (the end
+# a priority drop only, `ICC_DIR_EL1` the deactivation), and whether a
+# write of the redistributor's `GICR_ICACTIVER0` deactivates.
+gic-probe = ["test", "columen-arch-aarch64/gic-probe"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 # A plant: TCR_EL1.AS read as clear, which the boot must refuse where
 # the ASIDs have sixteen bits.

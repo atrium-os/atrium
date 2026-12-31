@@ -406,6 +406,43 @@ pub(crate) unsafe fn take_seed(at: usize) -> Seed {
     seed
 }
 
+/// The ABI of this processor's registers, which `start`, `log` and
+/// `buffer` take a trap's registers and a thread's image from.
+pub use columen_abi::x86_64 as abi;
+
+/// How many words a thread's registers are (`Thread.WriteRegisters`).
+pub const IMAGE: usize = 20;
+const _: () = assert!(abi::REGISTER_IMAGE == 20);
+
+/// The word of a thread's registers that is where it runs next: after
+/// the sixteen general ones.
+pub const INSTRUCTION: usize = 16;
+
+/// The registers a thread begins with at `entry`, of [`Entry`]'s form,
+/// called with `with` on a stack that ends at `stack_end` (the general
+/// registers by number, the instruction, the flags, two bases): as a
+/// function that was called finds them, a return address, here
+/// nought, on a stack that was a multiple of 16, and the two words in
+/// `rdi` and `rsi`. Nothing for a stack that does not end at a
+/// multiple of 16.
+#[must_use]
+pub fn begin(entry: u64, stack_end: u64, with: [u64; 2]) -> Option<[u64; IMAGE]> {
+    if stack_end & 15 != 0 {
+        return None;
+    }
+    let mut image = [0u64; IMAGE];
+    let [first, second] = with;
+    for (register, value) in [
+        (abi::Register::Rsp, stack_end.checked_sub(8)?),
+        (abi::Register::Rdi, first),
+        (abi::Register::Rsi, second),
+    ] {
+        *image.get_mut(usize::from(register.raw()))? = value;
+    }
+    *image.get_mut(INSTRUCTION)? = entry;
+    Some(image)
+}
+
 /// What a thread of a program begins in: a function that is given two
 /// words and does not return.
 pub type Entry = extern "sysv64" fn(u64, u64) -> !;

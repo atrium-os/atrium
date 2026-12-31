@@ -2002,6 +2002,16 @@ and a cell that never waits kept the core from it: the root task is above the ce
 - **The model** has the same place (`irq::REFUSED`) and the step `JoinStep::Refused`, for any set of groups at once. The lockstep walk of interrupts issues such handlers among the others
   and has the IOMMU speak on any core; after every step the set of groups whose refusals are to be said is the model's. The sweep asks that each name leads to a live handler of that group and that place, and that each such handler is named.
 
+## 4zc. The lines of a group (2026-12-31; [columen-lines.md](columen-lines.md), step 1)
+
+A handler for index `FIRST_LINE + n` (96 and up), count one, is one for the group's `n`th wire. It has a core and a vector as one for a message has.
+
+- **How many lines a group has** is a word beside its group's others, written once at boot by `Kernel::give_lines` and read when a handler is issued. No boot calls it yet, so no group has one, and the call says `BadArgument`.
+- **One arrival for each `Ack`.** The first arrival signals and enters the state a storm leads to, with a count of nought, and `irq_set` switches the line off in that same step. `Ack` switches it on and says "no", for there was no storm.
+  The sweep and the model hold for a line: switched off exactly while it waits for `Ack`, and never a count.
+- **The IOMMU has no part in it:** `irq_forget` is not called. The record that unbinds a handler still waits for the cores, which is what frees the vector and the line for the next.
+- **The model** raises a line by what it is set to now and remembers nothing of it. The lockstep walk of interrupts issues, raises, takes, acknowledges and unbinds lines beside messages; when a core has taken one it must be off.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

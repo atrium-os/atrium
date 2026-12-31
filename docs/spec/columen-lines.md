@@ -1,6 +1,6 @@
 # Columen: wired interrupts (lines)
 
-Design, 2026-12-31, for the kernel's first machine that has devices with lines of their own (arm64). Not built. It fills in what the
+Design, 2026-12-31, for the kernel's first machine that has devices with lines of their own (arm64). Step 1 (§7) is built ([columen-core.md](columen-core.md) §4zc); no machine's boot uses it yet. It fills in what the
 [kernel spec](atrium-microkernel.md) §3.2 and §7.1 say of lines in two sentences each. Messages (MSI, MSI-X) are as built; what arm64 changes for them is §6.
 
 ## 1. What differs from a message
@@ -84,7 +84,7 @@ device manager gives a driver its handler from the plan, as for messages.
 3. A boot case with a device whose level stays up until its register is written: the driver gets exactly as many signals as it acknowledged, plus one, while another thread on that core keeps its time. Then one that
    never acknowledges: one signal, and the core goes on. And one whose `Ack` comes from another core than the one that took the interrupt: the next arrival comes.
 
-Step 1 is the kernel thread's, step 2 the ARM thread's. It needs a device with a line on Vaahana's machine: the serial port (PL011) has one.
+Step 1 is the kernel thread's, step 2 the ARM thread's. Of step 1, seven planted faults were tried and seven found; the last of them, `Ack` calling an ordinary arrival a storm, only after the walks compared that answer at all. It needs a device with a line on Vaahana's machine: the serial port (PL011) has one.
 
 ## 8. Open
 

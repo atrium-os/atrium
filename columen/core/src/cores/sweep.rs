@@ -458,6 +458,7 @@ impl<M: Mem> Kernel<M> {
             must(
                 h.caps(&self.mem)? != 0
                     && group == Some(i.group)
+                    && (!i.of_line() || (i.count == 1 && self.is_line(i.group, i.index)?))
                     && match i.of_refusals() {
                         true => {
                             (i.count, i.core, i.vector) == (1, 0, NO_VECTOR)
@@ -477,7 +478,10 @@ impl<M: Mem> Kernel<M> {
         must(
             (tells || state == IrqState::default())
                 && (state.pending || (!state.stormed && state.arrivals == 0))
-                && state.stormed == (state.arrivals >= MOST_UNANSWERED),
+                && match irq.is_some_and(|i| i.of_line()) {
+                    true => state.arrivals == 0 && state.stormed == state.pending,
+                    false => state.stormed == (state.arrivals >= MOST_UNANSWERED),
+                },
             Rule::Core,
             h.at(),
         )

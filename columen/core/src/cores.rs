@@ -239,10 +239,14 @@ pub trait Hardware {
     /// (`on`), or is refused (not `on`). Written to the table at
     /// once. What the IOMMU has read of the entries before, it may go
     /// by until it is told to forget ([`Hardware::irq_forget`]).
+    /// For one of the group's lines ([`crate::FIRST_LINE`]) it is the
+    /// line that is on, to that vector, or off; off, it holds as this
+    /// returns: the line may still be up. On, an edge of before is
+    /// not told unless it came since the line was last switched off.
     fn irq_set(&mut self, irq: &Irq, on: bool);
     /// Tell the IOMMU to forget what it has read of these entries of
     /// the group's interrupt table. It has when it says so, as for
-    /// [`Hardware::device_forget`].
+    /// [`Hardware::device_forget`]. Never for a line.
     fn irq_forget(&mut self, irq: &Irq);
 }
 
@@ -2098,7 +2102,9 @@ impl<M: Mem> Kernel<M> {
                 }
                 if devices {
                     hw.irq_set(&irq, false);
-                    hw.irq_forget(&irq);
+                    if !irq.of_line() {
+                        hw.irq_forget(&irq);
+                    }
                 }
                 continue;
             }

@@ -4,4 +4,8 @@
 //! anything but the serial line.
 
 /// The PL011's registers.
+#[cfg(not(feature = "qemu-virt"))]
 pub const VAAHANA_PL011: u64 = 0x0b00_0000;
+/// The PL011's registers on QEMU's `virt` machine (`qemu-virt`).
+#[cfg(feature = "qemu-virt")]
+pub const VAAHANA_PL011: u64 = 0x0900_0000;

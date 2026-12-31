@@ -4,9 +4,13 @@
 //! `columen/TRUSTED.md`. A wrong line here harms the cell it runs in
 //! and nothing of the kernel's.
 
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
+#[cfg(target_arch = "aarch64")]
+pub use aarch64 as own;
 /// The module of the processor this is built for. Everything outside this
 /// directory uses that name and no processor's.
 #[cfg(target_arch = "x86_64")]

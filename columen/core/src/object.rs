@@ -1693,6 +1693,13 @@ impl Irq {
         self.index == crate::irq::REFUSED
     }
 
+    /// Whether it is for one of the group's lines: no entry of its
+    /// table, and nothing the IOMMU remembers.
+    #[must_use]
+    pub fn of_line(&self) -> bool {
+        self.index >= crate::irq::FIRST_LINE
+    }
+
     /// The word a handler's header and a record's entry keep it in.
     pub(crate) fn word(&self) -> Option<u64> {
         header::IRQ_BOUND

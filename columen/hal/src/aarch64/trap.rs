@@ -243,6 +243,17 @@ mod tests {
                 address: 0x8000_0010
             }
         );
+        // NEON at EL0 while `CPACR_EL1.FPEN` keeps it (class 7): a
+        // fault of the thread's, cause 0x47, which its handler hears
+        // (review A64-14), never anything the kernel goes on from.
+        assert_eq!(
+            entry(0x07 << 26 | 1 << 25 | 0x1e0_0000, 0x8000_0010, 0, PAGE),
+            Entry::Fault {
+                cause: 0x47,
+                error: 0x1e0_0000 & columen_abi::aarch64::ERROR_MASK,
+                address: 0x8000_0010
+            }
+        );
         // FAR not valid (an external abort): no address, whatever FAR
         // still held.
         let esr = DATA_ABORT << 26 | FNV | 0b01_0000;

@@ -12,7 +12,7 @@
 //! | `CNTKCTL_EL1` | read the virtual counter | the physical counter, either timer, the event stream |
 //! | `PMUSERENR_EL0` | nothing | any performance counter |
 //! | `MDSCR_EL1` | nothing | debug events into the kernel (`KDE`, `MDE`), single step (`SS`), the debug channel (`TDCC`) |
-//! | `CPACR_EL1` | NEON | SVE (`ZEN`), SME (`SMEN`), trace (`TTA`); the kernel itself has no NEON (`FPEN = 01`) |
+//! | `CPACR_EL1` | NEON | SVE (`ZEN`), SME (`SMEN`), trace (`TTA`); EL0 has NEON once the kernel saves it (`FPEN = 11`); the kernel is built without it |
 //!
 //! `SCTLR_EL1` holds more than what EL0 may: [`sctlr`] decides all of
 //! it, the MMU's bits as the boot asks.
@@ -128,12 +128,25 @@ pub const fn has_pmu(dfr0: u64) -> bool {
 /// `MDSCR_EL1`: `TDCC` on (EL0's debug channel traps); `SS`, `KDE`
 /// and `MDE` off.
 pub const MDSCR: u64 = 1 << 12;
-/// `CPACR_EL1` at rest: `FPEN = 01` (EL0 uses NEON, EL1 traps on it:
-/// the kernel is built without it), `ZEN = 00`, `SMEN = 00`,
-/// `TTA = 1`. The save and load of a thread's vector registers open
-/// `FPEN` to `11` around themselves and close it again, with an `ISB`
-/// each way.
-pub const CPACR: u64 = 0b01 << 20 | 1 << 28;
+/// Whether the kernel saves and loads a thread's vector registers on
+/// every switch (vectors §8). Until it does, no thread may have them:
+/// one thread's would be the next one's on that core, a leak between
+/// cells (review A64-14).
+pub const SAVES_VECTORS: bool = true;
+
+/// `CPACR_EL1` at rest: `FPEN = 11` once the kernel saves a thread's
+/// vector registers ([`SAVES_VECTORS`]), so that EL0 has NEON, and
+/// `FPEN = 00` until then, so that NEON at EL0 is a fault the thread's
+/// handler hears of; `ZEN = 00`, `SMEN = 00`, `TTA = 1`. `FPEN = 01`
+/// would trap EL0 and leave EL1 alone, the other way round from what
+/// it was once taken for here: no value traps EL1 alone. EL1 having
+/// them changes nothing, since the kernel is built without them and
+/// every word of its image is read to show it
+/// (`scripts/columen-vectors-aarch64.py`), but for the two functions
+/// that save and load a thread's.
+pub const CPACR: u64 = if SAVES_VECTORS { 0b11 << 20 } else { 0 } | 1 << 28;
+// No thread has the vector registers unless the kernel keeps them.
+const _: () = assert!(SAVES_VECTORS || CPACR >> 20 & 0b11 == 0);
 /// `CPACR_EL1.TTA`, which is RES0 where the processor has no trace
 /// unit reached by system registers (`ID_AA64DFR0_EL1.TraceVer`, bits
 /// 7:4, is 0; so on Vaahana's HVF guest): there it reads back 0, and
@@ -156,8 +169,16 @@ pub const fn has_random(isar0: u64) -> bool {
 }
 
 /// `CPACR_EL1` while the kernel saves or loads a thread's vector
-/// registers.
+/// registers: as at rest, once it does ([`CPACR`]).
 pub const CPACR_SAVING: u64 = 0b11 << 20 | 1 << 28;
+const _: () = assert!(!SAVES_VECTORS || CPACR == CPACR_SAVING);
+/// `CPACR_EL1` while the kernel runs in a checking build
+/// (`vector-guard`): `FPEN = 00`, so that a vector instruction at EL1
+/// faults, as `CR0.TS` makes one on x86-64; set again at each entry
+/// from EL0 and by the save and load, and [`CPACR`] again on the way
+/// back to EL0.
+pub const CPACR_GUARDED: u64 = 1 << 28;
+const _: () = assert!(CPACR_GUARDED >> 20 & 0b11 == 0 && CPACR_GUARDED & !CPACR == 0);
 
 /// The registers as read back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -195,10 +216,11 @@ pub enum Wrong {
 /// every bit of them is EL0's or the debugger's; `CNTKCTL_EL1` and
 /// `CPACR_EL1` whole too, since a bit this layer does not know is one
 /// it did not mean to set, but for `TTA` where there is no trace unit
-/// ([`has_trace`]).
+/// ([`has_trace`]): RES0 there, it may read back 0 (Vaahana's HVF
+/// guest) or as written (QEMU's `virt` under TCG).
 #[must_use]
 pub const fn wrong(read: &Control, trace: bool, mmu: bool) -> Option<Wrong> {
-    let cpacr = if trace { CPACR } else { CPACR & !CPACR_TTA };
+    let tta = if trace { 0 } else { CPACR_TTA };
     if read.sctlr != sctlr(mmu).value() {
         return Some(Wrong::Sctlr(read.sctlr));
     }
@@ -213,7 +235,7 @@ pub const fn wrong(read: &Control, trace: bool, mmu: bool) -> Option<Wrong> {
     if read.mdscr != MDSCR {
         return Some(Wrong::Mdscr(read.mdscr));
     }
-    if read.cpacr != cpacr {
+    if read.cpacr & !tta != CPACR & !tta {
         return Some(Wrong::Cpacr(read.cpacr));
     }
     None
@@ -294,10 +316,6 @@ mod tests {
                 cpacr: CPACR | 0b11 << 24,
                 ..good
             },
-            Control {
-                cpacr: CPACR_SAVING,
-                ..good
-            },
         ];
         for c in cases {
             assert!(wrong(&c, true, false).is_some(), "{c:x?}");
@@ -306,7 +324,7 @@ mod tests {
 
     #[test]
     fn the_kernel_has_no_neon_at_rest_and_nobody_has_sve_or_sme() {
-        assert_eq!(CPACR >> 20 & 0b11, 0b01);
+        assert_eq!(CPACR >> 20 & 0b11, if SAVES_VECTORS { 0b11 } else { 0 });
         assert_eq!(CPACR >> 16 & 0b11, 0);
         assert_eq!(CPACR >> 24 & 0b11, 0);
         assert_eq!(CPACR_SAVING >> 16 & 0b11, 0);
@@ -329,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn tta_reads_back_0_without_a_trace_unit() {
+    fn tta_alone_may_read_back_either_way_without_a_trace_unit() {
         // What Vaahana's HVF guest reports: no trace unit.
         assert!(!has_trace(0x1030_5006));
         assert!(has_trace(0x10));
@@ -342,8 +360,23 @@ mod tests {
             wrong(&read, true, false),
             Some(Wrong::Cpacr(CPACR & !CPACR_TTA))
         );
+        // Or as written.
+        read.cpacr = CPACR;
+        assert_eq!(wrong(&read, false, false), None);
         // Without one, every other bit still counts.
-        read.cpacr = CPACR_SAVING & !CPACR_TTA;
+        read.cpacr = (CPACR | 0b01 << 16) & !CPACR_TTA;
         assert!(wrong(&read, false, false).is_some());
+        read.cpacr = CPACR | 0b01 << 16;
+        assert!(wrong(&read, false, false).is_some());
+        // With a trace unit (`TraceVer` not 0), `TTA` read back clear
+        // is wrong, as is any other bit, and only `CPACR` passes.
+        let traced = has_trace(0x1030_5016);
+        assert!(traced);
+        read.cpacr = CPACR & !CPACR_TTA;
+        assert_eq!(wrong(&read, traced, false), Some(Wrong::Cpacr(read.cpacr)));
+        read.cpacr = CPACR | 0b01 << 16;
+        assert!(wrong(&read, traced, false).is_some());
+        read.cpacr = CPACR;
+        assert_eq!(wrong(&read, traced, false), None);
     }
 }

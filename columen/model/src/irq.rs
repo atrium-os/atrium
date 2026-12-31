@@ -40,6 +40,14 @@ pub const ENTRIES: u8 = 64;
 /// kernel reads the unit's log and makes the signal itself. So it has
 /// no vector, and its core is given as nought.
 pub const REFUSED: u8 = ENTRIES;
+/// The first index that means a line of the group's: a wire to the
+/// interrupt controller, which stays up until the driver has seen to
+/// the device, or an edge on one. It has one arrival for each `Ack`.
+pub const FIRST_LINE: u8 = 96;
+/// The most lines a group has.
+pub const MOST_LINES: u8 = 32;
+/// How many groups have lines in this model.
+pub(crate) const LINED: usize = 4;
 /// The vector of a handler that has none.
 pub const NO_VECTOR: u8 = u8::MAX;
 /// The most entries one handler spans.
@@ -76,6 +84,12 @@ impl Irq {
     #[must_use]
     pub fn of_refusals(&self) -> bool {
         self.index == REFUSED
+    }
+
+    /// Whether it is for one of the group's lines.
+    #[must_use]
+    pub fn of_line(&self) -> bool {
+        self.index >= FIRST_LINE
     }
 
     /// The index after the last.
@@ -287,6 +301,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// A state in which `group` has `count` lines.
+    ///
+    /// # Errors
+    /// `BadArgument` for a group this model gives none, or too many.
+    pub fn with_lines(mut self, group: u16, count: u8) -> Result<Self, Error> {
+        let lines = self.lines.get_mut(usize::from(group));
+        *lines
+            .filter(|_| count <= MOST_LINES)
+            .ok_or(Error::BadArgument)? = count;
+        Ok(self)
+    }
+
+    /// Whether `index` is one of the group's lines.
+    #[must_use]
+    pub fn is_line(&self, group: u16, index: u8) -> bool {
+        let has = self.lines.get(usize::from(group)).copied().unwrap_or(0);
+        index.checked_sub(FIRST_LINE).is_some_and(|line| line < has)
+    }
+
     /// What [`State::issue_handler`] checks before it looks at the
     /// memory the handler is made from or the slot it goes to, and
     /// what the handler would be bound to. With all of this in order
@@ -312,7 +345,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             && count <= MOST_SPAN
             && index.checked_rem(count) == Some(0)
             && u16::from(index).saturating_add(u16::from(count)) <= u16::from(ENTRIES);
-        if !(in_table || refusals && count == 1 && core == 0) {
+        let line = count == 1 && self.is_line(group, index);
+        if !(in_table || line || refusals && count == 1 && core == 0) {
             return Err(Error::BadArgument);
         }
         let mut irq = Irq {
@@ -376,7 +410,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     fn acknowledge(&mut self, handler: ObjId) -> Result<bool, Error> {
         let h = self.obj_mut(handler)?;
-        let was = h.stormed;
+        // Every arrival switches a line off, so that says nothing.
+        let was = h.stormed && !h.irq.is_some_and(|i| i.of_line());
         h.pending = false;
         h.arrivals = 0;
         h.stormed = false;
@@ -497,7 +532,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .ok_or(Error::Internal)?;
         let bits = if cap.badge == 0 { 1 } else { cap.badge };
         let signalled = self.signal_object(cap.obj, bits)?;
-        self.obj_mut(handler)?.pending = true;
+        let h = self.obj_mut(handler)?;
+        h.pending = true;
+        h.stormed = h.irq.is_some_and(|i| i.of_line());
         Ok(Fired::Delivered(handler, signalled))
     }
 

@@ -158,7 +158,7 @@ impl<'a> Buffer<'a> {
     }
 }
 
-/// The words of a thread's registers
-/// ([`columen_abi::x86_64::REGISTER_IMAGE`]).
-pub const IMAGE: usize = 20;
-const _: () = assert!(columen_abi::x86_64::REGISTER_IMAGE == 20 && IMAGE <= MOST_WORDS);
+/// The words of a thread's registers, this processor's
+/// (`arch::own::IMAGE`).
+pub const IMAGE: usize = crate::arch::own::IMAGE;
+const _: () = assert!(IMAGE <= MOST_WORDS);

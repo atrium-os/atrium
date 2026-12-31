@@ -2900,12 +2900,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Fire { group, index } => {
-                // A device can name no index beyond its table.
-                let named = Some(index).filter(|i| *i < crate::irq::ENTRIES);
+                // A device can name no index beyond its table; and it
+                // raises a line that is its own.
+                let line = self.caps.is_line(group, index);
+                let named = Some(index).filter(|i| line || *i < crate::irq::ENTRIES);
                 let Some(handler) = named.and_then(|i| self.caps.handler_for(group, i)) else {
                     return Err(JoinError::NotEnabled);
                 };
                 let irq = self.caps.irq_of(handler).ok_or(JoinError::Internal)?;
+                // The controller goes by what a line is set to now:
+                // the IOMMU has no part in it.
+                if line {
+                    return self.fly(irq.core, irq.vector);
+                }
                 let born = self
                     .caps
                     .objs
