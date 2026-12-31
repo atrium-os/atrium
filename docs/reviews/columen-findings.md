@@ -7011,6 +7011,9 @@ Review of 2de36fe (no High). Asked for and built:
   for it (`Number`): no two spaces have one number, and every number given out is a space's. Planted: a number given
   back as the space is destroyed, before the cores have answered: found by the sweep in all seven of the walks among
   cores that were tried. x86-64 does not use the numbers (decision H-D2).
+  The lowest free number is found by a look at four words, under the lock of the call that makes the space, so nothing
+  that grows is added to the longest hold (the reviewer's Low). x86-64's PCIDs, if they are ever used, are the same
+  numbers under the same rule; that is said beside the numbering.
 - **Who is waited for (asked by the arm64 thread, 2026-12-31):** every core but the one that calls, whether or not it
   runs anything, so a core that sleeps with translations of a space it ran is waited for too. That was so already and
   is now tested by itself (`a_core_that_ran_a_space_and_sleeps_now_is_waited_for`); a kernel that skips cores that run

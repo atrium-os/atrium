@@ -1065,7 +1065,7 @@ fn walk(core: &mut Core, conduit: Conduit, ram: fdt::Ranges) {
 /// through it, a word beyond the map refused, and every `Order` done
 /// once, the instructions each takes run under Vaahana.
 fn words(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, image: &rules::Image) {
-    use columen_core::{Order, Phys};
+    use columen_core::{Order, Phys, Whose};
     use columen_hal::ram::Words;
     let (base, _) = tables::frames();
     let base = image.physical(base);
@@ -1092,11 +1092,13 @@ fn words(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, image: &rules::Ima
             at,
             count: 1,
             range: Some((0x7000_0000, 12)),
+            whose: Whose::Space(1),
         },
         Order::Cleared {
             at,
             count: 1,
             range: None,
+            whose: Whose::Space(1),
         },
         Order::Code {
             at: user,

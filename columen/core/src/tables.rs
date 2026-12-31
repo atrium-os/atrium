@@ -17,7 +17,7 @@
 
 use crate::handle::Header;
 use crate::kernel::{has, Kernel, SlotName, Stop, LEAF_ROUNDS};
-use crate::mem::{Fault, Mem, Order};
+use crate::mem::{Fault, Mem, Order, Whose};
 use crate::object::Place;
 use crate::pte;
 use columen_abi::{Error, ObjectType, Rights, MAX_TABLE_LEVELS};
@@ -255,6 +255,8 @@ impl<M: Mem> Kernel<M> {
     /// the table above still exists, the entry there and its count.
     fn forget_place(&mut self, t: Header) -> Result<(), Fault> {
         let above = self.above(t)?;
+        let root = self.reached_from(t)?;
+        let whose = self.whose(root)?;
         if t.place(&self.mem)?.is_some() {
             t.set_place(&mut self.mem, None)?;
         }
@@ -282,8 +284,21 @@ impl<M: Mem> Kernel<M> {
             at,
             count: 1,
             range: None,
+            whose,
         });
         Ok(())
+    }
+
+    /// Whose translations go through the tables of `space`, or of
+    /// none ([`Order::Cleared`]).
+    pub(crate) fn whose(&self, space: Option<Header>) -> Result<Whose, Fault> {
+        let Some(space) = space else {
+            return Ok(Whose::Nobody);
+        };
+        if space.kind(&self.mem)? == ObjectType::DmaDomain {
+            return Ok(Whose::Device);
+        }
+        Ok(Whose::Space(space.space_number(&self.mem)?))
     }
 
     /// Cut a page table loose from where it is installed, or an
