@@ -43,7 +43,7 @@ A client's badge has eight more bits: the number of its place, 1 to 31, or nough
 
 **Who makes the disk fail** too often is cut off by the supervisor, as before (§5 there): it is counted for each caller, and now that is what keeps one client from stopping all.
 
-**Flush** is for the whole disk. A refused flush is remembered for all clients (as it is today for one): each file system on that disk stops writing. That is right, since nobody knows whose sectors were lost.
+**Flush** is for the whole disk. A refused flush is remembered for all clients (as it is today for one): each file system on that disk stops writing. That is right, since nobody knows whose sectors were lost. It needs the right to write and no place that may be written: whoever asks for it without one does no more than have others' sectors kept sooner.
 
 ## 3. What is read
 

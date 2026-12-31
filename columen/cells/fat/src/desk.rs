@@ -114,6 +114,11 @@ impl Desk {
 
     /// Have this chain freed when nobody has it. If there is no room for
     /// that, its clusters are lost until a checker finds them.
+    ///
+    /// It is a chain of which nobody else can have a part: one that had a
+    /// name on a volume that was closed, or one that a draft has. All
+    /// clusters of a draft were taken here, also of one that began as a file:
+    /// that is a copy. So a draft's may go on any volume.
     pub(crate) fn owes(&mut self, chain: Chain, clusters: u32) {
         if chain.first == 0 || (chain.flat && clusters == 0) {
             return;
