@@ -102,8 +102,9 @@ impl ExecutorShaderCache {
     }
 
     /// Compute the domain-separated 32-byte cache key from source SPIR-V inputs
-    /// so warm sessions can query and load previously compiled shaders before
-    /// spawning `atrium-shader-compile`.
+    /// and this executor's own build-derived compiler identity so warm sessions
+    /// (including apps built against an older SDK/tree) hit the executor's disk
+    /// cache before spawning `atrium-shader-compile`.
     pub fn key_for_source(
         &self,
         target: ShaderTarget,
@@ -111,9 +112,8 @@ impl ExecutorShaderCache {
         source_spirv_sha256: &[u8; 32],
         layout_hash: &[u8; 32],
         mrt_remap: [u8; 4],
-        compiler_version: u32,
     ) -> [u8; 32] {
-        let ver_le = compiler_version.to_le_bytes();
+        let ver_le = SHADER_CACHE_COMPILER_VERSION.to_le_bytes();
         self.inner.compute_key(
             b"compiled-shader-src-v2",
             &[
@@ -146,7 +146,6 @@ impl ExecutorShaderCache {
                 &cs.manifest.source_spirv_sha256,
                 &layout_hash,
                 cs.manifest.mrt_remap,
-                SHADER_CACHE_COMPILER_VERSION,
             ))
         } else {
             self.key_for_compiled(cs)
@@ -154,10 +153,11 @@ impl ExecutorShaderCache {
     }
 
     /// Look up a cached `CompiledShader` by source SPIR-V hash + layout + MRT remap
-    /// + compiler version without requiring the client to compile first.
+    /// under this executor's own compiler build hash without requiring the client
+    /// to compile first or share the executor's build tree.
     ///
-    /// Returns `None` on miss, unsupported `compiler_version`, zero source hash, or
-    /// any corrupt/mismatched on-disk record (recording `rejects += 1, misses += 1`).
+    /// Returns `None` on miss, zero source hash, or any corrupt/mismatched
+    /// on-disk record (recording `rejects += 1, misses += 1`).
     pub fn lookup_by_source(
         &self,
         expected_target: ShaderTarget,
@@ -165,9 +165,8 @@ impl ExecutorShaderCache {
         source_spirv_sha256: &[u8; 32],
         expected_layout_hash: &[u8; 32],
         expected_mrt_remap: [u8; 4],
-        compiler_version: u32,
     ) -> Option<CompiledShader> {
-        if *source_spirv_sha256 == [0u8; 32] || compiler_version != SHADER_CACHE_COMPILER_VERSION {
+        if *source_spirv_sha256 == [0u8; 32] {
             return None;
         }
         let key = self.key_for_source(
@@ -176,7 +175,6 @@ impl ExecutorShaderCache {
             source_spirv_sha256,
             expected_layout_hash,
             expected_mrt_remap,
-            compiler_version,
         );
         self.inner.lookup_validated(&key, |raw| {
             let decoded = decode_and_verify_record_inner(raw, &key, expected_target)?;

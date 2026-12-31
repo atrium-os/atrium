@@ -484,8 +484,11 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                 source_spirv_sha256,
                 vertex_layout_hash,
                 mrt_remap,
-                compiler_version,
+                compiler_version: _,
             } => {
+                // Always key by this executor's own compiler build hash rather than the
+                // client's wire compiler_version hint so apps built from another tree/SDK
+                // still hit the on-disk shader cache.
                 let hit = ctx
                     .cache
                     .lookup_by_source(
@@ -494,7 +497,6 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                         &source_spirv_sha256,
                         &vertex_layout_hash,
                         mrt_remap,
-                        compiler_version,
                     )
                     .is_some();
                 if let Err(e) = send_response(writer, &Response::LookupShader { hit }) {
@@ -702,7 +704,7 @@ fn resolve_shader_ref(
             source_spirv_sha256,
             vertex_layout_hash,
             mrt_remap,
-            compiler_version,
+            compiler_version: _,
         } => {
             let resolved = cache
                 .lookup_by_source(
@@ -711,7 +713,6 @@ fn resolve_shader_ref(
                     source_spirv_sha256,
                     vertex_layout_hash,
                     *mrt_remap,
-                    *compiler_version,
                 )
                 .ok_or_else(|| {
                     BackendError::shader_cache_miss(
