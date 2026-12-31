@@ -54,6 +54,9 @@ pub struct State {
     /// Since when it waits for its program from the store, by the time
     /// counter, or nought.
     pub waits: u64,
+    /// In counts, the longest that one step of the supervisor's took so
+    /// far, whichever entry it was for.
+    pub longest: u64,
 }
 
 impl Manager {
@@ -105,7 +108,7 @@ impl Manager {
     /// # Errors
     /// [`No::Refused`] if there is none.
     pub fn state<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<State, No> {
-        let [how, epoch, number, failures, waits, _] = self.ask(k, STATE, n, deadline)?;
+        let [how, epoch, number, failures, waits, longest] = self.ask(k, STATE, n, deadline)?;
         let how = How::ALL.into_iter().find(|h| h.raw() == how);
         Ok(State {
             how: how.ok_or(No::Answer(0))?,
@@ -113,6 +116,7 @@ impl Manager {
             number,
             failures,
             waits,
+            longest,
         })
     }
 

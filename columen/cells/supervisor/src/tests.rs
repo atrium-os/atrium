@@ -147,6 +147,8 @@ struct World {
     now: &'static Cell<u64>,
     /// After so many traps, this.
     trouble: Cell<Option<(u32, Trouble)>>,
+    /// Whether a lost answer is waited for until the deadline.
+    waits_out: Cell<bool>,
     /// How many there were, and whether that came to pass.
     traps: Cell<u32>,
     /// Who is held by which Reply object: a thread, or somebody else.
@@ -351,6 +353,9 @@ impl Gate for World {
             }
         }
         if trouble == Some(Trouble::Lost) {
+            if self.waits_out.get() {
+                self.now.set(r.timeout);
+            }
             Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
         }
     }
@@ -749,6 +754,7 @@ impl Bench {
             buffer: [const { AtomicU64::new(0) }; BUFFER_WORDS],
             now,
             trouble: Cell::new(None),
+            waits_out: Cell::new(false),
             traps: Cell::new(0),
             held: RefCell::default(),
             says: Cell::new(None),
@@ -1664,6 +1670,7 @@ fn a_start_without_an_answer_is_told_as_that() {
     for n in (0..200).step_by(3) {
         let mut b = Bench::new(68);
         b.world.trouble.set(Some((n, Trouble::Lost)));
+        b.world.waits_out.set(true);
         b.all_up();
         for entry in 0..4 {
             assert_eq!(b.supervisor.rows[entry].stage, Stage::Ready);
@@ -1672,6 +1679,9 @@ fn a_start_without_an_answer_is_told_as_that() {
                     What::Wrong(wrong) => {
                         assert_eq!(wrong, Wrong::Unanswered);
                         told += 1;
+                        // How long that held it up is told with any state.
+                        let [.., longest] = b.managed(STATE, 0).unwrap();
+                        assert!((10 * HZ..11 * HZ).contains(&longest), "{longest}");
                     }
                     What::Runs(_) => {}
                     other => panic!("{other:?}"),
@@ -1947,7 +1957,7 @@ fn whoever_manages_is_told_what_there_is() {
     b.all_up();
     let number = b.cell(STORE).unwrap().number;
     let state = b.managed(STATE, STORE).unwrap();
-    assert_eq!(state, [How::Runs.raw(), 2, number, 1, 0, 0]);
+    assert_eq!(state[..5], [How::Runs.raw(), 2, number, 1, 0]);
     // Nothing that is not there, and nothing that is no request.
     for label in [LIST, STATE, STOP, START] {
         assert_eq!(b.managed(label, entries), None);
@@ -2140,7 +2150,7 @@ fn who_is_stopped_stays_down_until_it_is_started() {
     assert_eq!(b.managed(STOP, STORE), Some([0; 6]));
     b.all_up();
     let state = b.managed(STATE, STORE).unwrap();
-    assert_eq!(state, [How::Stopped.raw(), 1, cell.number, 0, 0, 0]);
+    assert_eq!(state[..5], [How::Stopped.raw(), 1, cell.number, 0, 0]);
     assert_eq!((b.settle(), b.cell(STORE)), (FOREVER, None));
     // Once more is nothing more.
     b.managed(STOP, STORE).unwrap();
@@ -2150,7 +2160,7 @@ fn who_is_stopped_stays_down_until_it_is_started() {
     let next = b.cell(STORE).unwrap().number;
     assert!(next > cell.number);
     let state = b.managed(STATE, STORE).unwrap();
-    assert_eq!(state, [How::Runs.raw(), 2, next, 0, 0, 0]);
+    assert_eq!(state[..5], [How::Runs.raw(), 2, next, 0, 0]);
     // One that runs goes on.
     b.managed(START, STORE).unwrap();
     b.all_up();

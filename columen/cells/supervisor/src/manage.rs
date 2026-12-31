@@ -208,7 +208,7 @@ impl<G: Gate> Supervisor<'_, G> {
             row.number,
             u64::try_from(failures).ok()?,
             row.waits.since,
-            0,
+            self.longest,
         ])
     }
 

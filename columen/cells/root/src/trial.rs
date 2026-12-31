@@ -29,8 +29,8 @@ use columen_supervisor::trial::{
     LINES, LOOK, LOOKS, LOUD, NEVER, PLACED, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED,
     STRAYS_TO, TIDIES, WIDE, WRITES,
 };
-use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
+use columen_supervisor::{Failures, Why};
 
 /// The log is the first of the trial's entries that serve.
 const LOG: usize = 0;
@@ -155,6 +155,15 @@ fn settled<G: Gate>(
         if seen.is_settled() && are_down() || counter() >= end {
             let line = Line::new().text("root trial times");
             line.hex(seen.times).say(k.gate);
+            // If this is late, whether the supervisor had no time left, or
+            // was held up by one call.
+            let its = root.cell(SUPERVISOR).map(|cell| cell.sched.consumed(&k));
+            let longest = by.state(&k, 0, after(10_000_000_000)).map(|s| s.longest);
+            if let (Some(Ok(its)), Ok(longest)) = (its, longest) {
+                let line = Line::new().text("root supervisor ran").hex(its.ran);
+                let line = line.text(" dry").hex(its.emptied);
+                line.text(" longest").hex(longest).say(k.gate);
+            }
             for (role, told) in (0u64..).zip(&seen.told) {
                 // Two to a line: more would be cut off at its end.
                 for (part, some) in (0u64..).zip(told.chunks(2)) {
@@ -341,6 +350,37 @@ struct Happens {
     odd: u64,
 }
 
+/// What is told of an entry that fails each time, held against the rule by
+/// which it is started again ([`Failures`]).
+#[derive(Clone, Copy)]
+struct Rules {
+    failures: Failures,
+    /// By the rule it is not to be started any more.
+    given_up: bool,
+    /// It was, or it was given up before.
+    odd: bool,
+}
+
+impl Rules {
+    const NEW: Rules = Rules {
+        failures: Failures::NONE,
+        given_up: false,
+        odd: false,
+    };
+
+    fn add(&mut self, event: &Happened, hz: u64) {
+        match event.what {
+            What::Fault(..) | What::Wrong(_) => {
+                self.odd |= self.given_up;
+                self.given_up = self.failures.one_more(event.at, hz).is_none();
+            }
+            What::Runs(_) => self.odd |= self.given_up,
+            What::Down(_) => self.odd |= !self.given_up,
+            _ => {}
+        }
+    }
+}
+
 impl Happens {
     fn add(&mut self, event: &Happened, (store, loud): (bool, bool), breaks: u64) {
         let count = match event.what {
@@ -401,6 +441,8 @@ fn manages<G: Gate>(
         entry_of(&k, by, b"store", until),
         entry_of(&k, by, b"loud", until),
     );
+    let hz = root.clock.as_ref().and_then(|c| c.after(0, 1_000_000_000));
+    let mut rules = [Rules::NEW; 2];
     let mut happened = Happens::default();
     let mut from = 0;
     // There are 16 at most of each.
@@ -416,6 +458,11 @@ fn manages<G: Gate>(
         let entry = InstanceBadge::from_raw(event.instance).entry();
         let entry = u64::try_from(entry).ok();
         happened.add(&event, (entry == store, entry == loud), breaks);
+        for (rules, whose) in rules.iter_mut().zip([loud, Some(never)]) {
+            if entry == whose {
+                rules.add(&event, hz.unwrap_or(0));
+            }
+        }
     }
     let all = Happens {
         stopped: BROKEN,
@@ -424,7 +471,10 @@ fn manages<G: Gate>(
         given_up: 1,
         odd: 0,
     };
-    said.check("a-manager-is-told-what-happened", happened == all);
+    // Each start of the two that fail was one that the supervisor's rule
+    // allows, and there was none after the last.
+    let kept = rules.iter().all(|rules| rules.given_up && !rules.odd);
+    said.check("a-manager-is-told-what-happened", happened == all && kept);
 
     let stop = by.stop(&k, asks, until);
     let down = comes_to(root, (by, asks), |s| s.how == How::Stopped);

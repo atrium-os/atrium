@@ -529,6 +529,8 @@ pub struct Supervisor<'a, G: Gate> {
     events: Events<'a>,
     /// When the last requests to manage were done, and one that waits.
     managed: Times<{ manage::RATE }>,
+    /// The longest one step took, with what it called and waited for.
+    longest: u64,
     waits: Option<manage::Waits>,
     fetch: Fetch,
 }
@@ -554,6 +556,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             cut_off: [None; KEPT],
             events: Events::after(own.starts, events),
             managed: Times::NONE,
+            longest: 0,
             waits: None,
             fetch: Fetch::NEW,
         })
@@ -587,6 +590,20 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         (self.own.now)().saturating_add(self.millis(ASK))
     }
 
+    /// It was at one thing since `from`. Whoever said meanwhile that it is
+    /// ready was not heard: what that took longer than a second is not on
+    /// them.
+    fn was_held_up(&mut self, from: u64) {
+        let took = (self.own.now)().saturating_sub(from);
+        self.longest = self.longest.max(took);
+        let more = took.saturating_sub(self.millis(ASK));
+        for row in &mut *self.rows {
+            if let Stage::Waiting(until) = &mut row.stage {
+                *until = until.saturating_add(more);
+            }
+        }
+    }
+
     /// Do the one thing that is due first, if it is due. When the next
     /// is: the deadline of the receive before it.
     pub fn step(&mut self) -> u64 {
@@ -600,6 +617,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let is_due = |(due, _): &(u64, usize)| *due <= now && *due != FOREVER;
         if let Some((_, n)) = first(self.rows).filter(is_due) {
             self.work(n, now);
+            self.was_held_up(now);
         }
         let due = first(self.rows).map_or(FOREVER, |(due, _)| due);
         let due = due.min(self.waits.map_or(FOREVER, |waits| waits.until));
@@ -1471,6 +1489,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// Something was heard, by the badge it came with.
     pub fn hear(&mut self, badge: u64, said: Said<'_>) -> Do {
         let now = (self.own.now)();
+        let done = self.heard(badge, said, now);
+        self.was_held_up(now);
+        done
+    }
+
+    fn heard(&mut self, badge: u64, said: Said<'_>, now: u64) -> Do {
         let n = usize::try_from(badge & bit_mask(ENTRY_BITS)).unwrap_or(usize::MAX);
         let Some(row) = self.rows.get_mut(n) else {
             return Do::Answer(REFUSED, 0);
