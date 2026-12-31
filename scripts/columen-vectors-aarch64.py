@@ -2,8 +2,10 @@
 """That Columen's arm64 kernel uses no floating-point or vector register
 (docs/spec/columen-vectors.md, section arm64; docs/spec/columen-arm64.md,
 A64-11): a program's registers are saved when its core goes to another
-thread, not at each entry, and CPACR_EL1.FPEN = 01 traps them at EL1, so
-an instruction of the kernel's that names one is a fault where it runs.
+thread, not at each entry, so an instruction of the kernel's that names
+one would change a program's. CPACR_EL1.FPEN cannot trap EL1 and not EL0
+(01 traps EL0 alone), so nothing at run time stops one: this check is
+what does.
 
 Usage: python3 scripts/columen-vectors-aarch64.py KERNEL [--planted KIND]
 
@@ -29,8 +31,14 @@ EL1 run: PXN) and refuses:
   SMSTOP);
 - an operand naming a vector or floating-point register.
 
-An allow-list of encoding classes, a list of refused registers. With
---planted KIND (name, data, class, sysreg, gap) a fault of that kind is
+An allow-list of encoding classes, a list of refused registers. The one
+exception (review A64-14): the two functions that save and load a
+thread's vector registers, `Core::save_vectors` and `Core::load_vectors`
+(never inlined), may hold, and must hold exactly, their eight `ST1` or
+`LD1` of four registers each (`v0` to `v31`, each once, the pointer
+going on by 64) and the `MRS` or `MSR` of `FPCR` and `FPSR`; anything
+else of a vector there is refused as anywhere. With --planted KIND
+(name, data, class, sysreg, gap, outside, short) a fault of that kind is
 added to what was read, and must be refused: the check's own control.
 """
 import re
@@ -85,6 +93,26 @@ def objdump():
         pass
     return ["llvm-objdump"]
 
+# The functions allowed their own vector words, by a part of their
+# (mangled) name: what each must hold, exactly.
+KEEPERS = {"save_vectors": 0x4C9F2C00, "load_vectors": 0x4CDF2C00}
+KEEPER_SYSREGS = {"save_vectors": {"MRS FPCR", "MRS FPSR"}, "load_vectors": {"MSR FPCR", "MSR FPSR"}}
+SYMBOL = re.compile(r"^([0-9a-f]+) <(.*)>:$")
+
+
+def kept(word, keeper):
+    """Whether `word` is one of `keeper`'s own vector words: its `ST1` or
+    `LD1` of four registers from `v<Rt>` (the number then), or the
+    system register it names (the name then)."""
+    base = KEEPERS[keeper]
+    if word & ~0x3FF == base:
+        return ("v", word & 0x1F)
+    why = refused_sysreg(word)
+    if why in KEEPER_SYSREGS[keeper]:
+        return ("s", why)
+    return None
+
+
 def refused_class(word):
     """Why `word`'s encoding class is not the kernel's, or None."""
     op0 = (word >> 25) & 0xF
@@ -138,16 +166,26 @@ def main():
     image_start = min((base for _, base, _ in sections), default=0)
 
     words = {}  # address -> (word, shown as data, text)
+    owner = {}  # address -> the keeper whose body it is in, if any
     current = None
+    function = None
     for line in out:
         if line.startswith("Disassembly of section "):
             current = line.split()[-1].rstrip(":")
+            function = None
             continue
         if current in SKIPPED:
             continue
+        m = SYMBOL.match(line.strip())
+        if m:
+            function = next((k for k in KEEPERS if k in m.group(2)), None)
+            continue
         m = INSTRUCTION.match(line)
         if m:
-            words[int(m.group(1), 16)] = (int(m.group(2), 16), False, m.group(3))
+            at = int(m.group(1), 16)
+            words[at] = (int(m.group(2), 16), False, m.group(3))
+            if function:
+                owner[at] = function
             continue
         m = DATA.match(line)
         if m:
@@ -166,9 +204,19 @@ def main():
             words[last] = (0xD51B4400, False, "msr\ts3_3_c4_c4_0, x0")  # FPCR
         elif planted == "gap":
             words.pop(last, None)
+        elif planted == "outside":
+            words[last] = (0x4C9F2C20, False, "st1\t{ v0.2d, v1.2d, v2.2d, v3.2d }, [x1], #64")
+            owner.pop(last, None)
+        elif planted == "short":
+            # One of the keepers' stores is no longer there.
+            for at in sorted(owner):
+                if owner[at] == "save_vectors" and words[at][0] & ~0x3FF == KEEPERS["save_vectors"]:
+                    words[at] = (0xD503201F, False, "nop")
+                    break
 
     bad = []
     read = 0
+    seen = {}
     for name, base, size in sections:
         for at in range(base, base + size, 4):
             if at < image_start + HEADER:
@@ -181,12 +229,22 @@ def main():
             if data or "<unknown>" in text:
                 bad.append(f"{at:#x}: a word shown as data: {text}")
                 continue
+            keeper = owner.get(at)
+            mine = kept(word, keeper) if keeper else None
+            if mine:
+                seen.setdefault(keeper, []).append(mine)
+                continue
             why = refused_class(word) or refused_sysreg(word)
             operands = text.partition("\t")[2].split("//")[0].split("<")[0]
             if not why and REGISTER.search(operands):
                 why = "names a vector or floating-point register"
             if why:
                 bad.append(f"{at:#x}: {why}: {word:08x} {text}")
+    for keeper in KEEPERS:
+        got = sorted(seen.get(keeper, []), key=str)
+        want = sorted([("v", n) for n in range(0, 32, 4)] + [("s", r) for r in KEEPER_SYSREGS[keeper]], key=str)
+        if got != want:
+            bad.append(f"{keeper}: its vector words are {got}, not {want}")
     if read < 100:
         print(f"columen-vectors-aarch64: only {read} words read")
         return 1

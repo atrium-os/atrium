@@ -15,7 +15,9 @@ use columen_abi::test_image;
 use columen_arch_aarch64::{
     own, Core, Direct, Frame, Id, Sys, INTERRUPTED, STATE_ROOT, STATE_SELF,
 };
-use columen_core::{GroupSet, Hardware, Header, Irq, Mem, Phys, THREAD_REGISTERS};
+use columen_core::{
+    GroupSet, Hardware, Header, Irq, Mem, NotShort, Phys, Short, THREAD_EXTENDED, THREAD_REGISTERS,
+};
 use columen_hal::aarch64::asid;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::CPUS;
@@ -143,6 +145,9 @@ struct Held {
     taken: Option<u32>,
     /// The fault last run again (C-SF-1).
     retry: trap::Retry,
+    /// How many calls and answers went the short path on this core, for
+    /// a test image to say the first of each.
+    shorts: [u32; 2],
     /// The core's timer: what the kernel last asked is written as the
     /// last thing before the core leaves for a program or waits, so
     /// that the least lead is not spent on the kernel's own way out
@@ -220,6 +225,14 @@ fn number<M: Mem>(mem: &M, space: Option<Header>) -> u8 {
         .unwrap_or(0)
 }
 
+/// The thread's vector area in its object (`THREAD_EXTENDED`, the
+/// page x86-64 keeps its extended registers in), as the direct map has
+/// it.
+fn vectors<M: Mem>(mem: &M, words: &Direct, thread: Header) -> Option<u64> {
+    let at = thread.body(mem).ok()?.raw().checked_add(THREAD_EXTENDED)?;
+    words.virtual_of(at, columen_arch_aarch64::VECTORS)
+}
+
 /// The thread's registers in its object, from its body.
 fn area<M: Mem>(mem: &M, thread: Header) -> Option<u64> {
     thread
@@ -289,6 +302,19 @@ impl Hardware for On<'_> {
         unsafe { self.core.load_program_root(&steps) };
     }
     fn load_registers<M: Mem>(&mut self, mem: &M, _: u32, thread: Header) {
+        // Its vector registers, every one: nothing of whoever ran here
+        // before is left (review A64-14). A thread that is none stops
+        // the machine, as no other state may be loaded in its place.
+        match vectors(mem, &self.held.words, thread) {
+            // SAFETY: the thread's vector area in its object, which the
+            // kernel keeps for this and nothing else, under the map.
+            Some(at) => unsafe { self.core.load_vectors(at) },
+            None => stop(
+                self.core,
+                self.held.conduit,
+                format_args!("the vector registers of a thread that is none"),
+            ),
+        }
         self.held.registers = area(mem, thread).and_then(|at| {
             let mut words = [0u64; WORDS];
             for (n, word) in (0u64..).zip(words.iter_mut()) {
@@ -300,6 +326,20 @@ impl Hardware for On<'_> {
         });
     }
     fn unload_registers<M: Mem>(&mut self, mem: &M, _: u32, into: Option<Header>) {
+        // The vector registers go with the others, or nowhere: the next
+        // load writes every one. A plant (`no-vector-save`) keeps them.
+        if let Some(thread) = into.filter(|_| !cfg!(feature = "no-vector-save")) {
+            match vectors(mem, &self.held.words, thread) {
+                // SAFETY: as in `load_registers`, the area of the thread
+                // whose registers these are.
+                Some(at) => unsafe { self.core.save_vectors(at) },
+                None => stop(
+                    self.core,
+                    self.held.conduit,
+                    format_args!("the vector registers of a thread that is none"),
+                ),
+            }
+        }
         let registers = self.held.registers.take();
         let (Some(r), Some(at)) = (registers, into.and_then(|t| area(mem, t))) else {
             return;
@@ -371,6 +411,23 @@ impl Enters for On<'_> {
     }
     fn registers_mut(&mut self) -> Option<&mut Registers> {
         self.held.registers.as_mut()
+    }
+    // A test image says the first call and the first answer on each
+    // core's short path, so that a check can show its switch was one.
+    fn went_short(&mut self, went: Result<&Short, NotShort>) {
+        let Ok(short) = went else { return };
+        let answers = short.answers();
+        let Some(n) = self.held.shorts.get_mut(usize::from(answers)) else {
+            return;
+        };
+        if cfg!(feature = "test") && *n == 0 {
+            say!(
+                "columen: the first {} on the short path, core {}",
+                if answers { "answer" } else { "call" },
+                self.held.core
+            );
+        }
+        *n = n.saturating_add(1);
     }
     fn runs_again(&mut self, asked: Option<(u64, u64, u64, bool)>) -> bool {
         let Some((thread, at, address, reaches)) = asked else {
@@ -514,6 +571,7 @@ impl Start {
             registers: None,
             empty: self.empty,
             taken: None,
+            shorts: [0; 2],
             retry: trap::Retry::default(),
             timer: Timer::new(self.least),
             conduit: self.conduit,

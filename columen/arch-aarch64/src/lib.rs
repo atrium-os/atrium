@@ -16,13 +16,15 @@
 #![cfg(target_arch = "aarch64")]
 
 use columen_hal::aarch64::asid::{self, Step};
-use columen_hal::aarch64::control::Sctlr;
+use columen_hal::aarch64::control::{self, Sctlr};
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
 use columen_hal::aarch64::gic;
 use columen_hal::aarch64::order::{self, Domain, Kind, Plan, Tlbi};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
-use columen_hal::aarch64::tables::{KernelRoot, Mair, Memory, Root, Tcr};
+#[cfg(feature = "entry")]
+use columen_hal::aarch64::tables::KernelRoot;
+use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
 use columen_hal::ram::{Order, Words};
 use core::arch::asm;
 
@@ -128,6 +130,19 @@ pub const FAULT_STACK: u64 = 0x2000;
 pub const STATE_SELF: u64 = 0xff0;
 /// The kernel's top table, as above.
 pub const STATE_ROOT: u64 = 0xff8;
+
+/// The bytes of a thread's vector registers as [`Core::save_vectors`]
+/// keeps them: 32 of 16, then `FPCR` and `FPSR`
+/// (`columen_abi::aarch64::NEON_SAVED`).
+pub const VECTORS: u64 = 528;
+/// `CPACR_EL1` while the kernel runs: closed to EL1 as well in a
+/// checking build (`vector-guard`).
+pub const AT_REST: u64 = if cfg!(feature = "vector-guard") {
+    control::CPACR_GUARDED
+} else {
+    control::CPACR
+};
+const _: () = assert!(VECTORS == columen_abi::aarch64::NEON_SAVED);
 
 impl Core {
     /// The core this code runs on.
@@ -599,6 +614,25 @@ impl Core {
         ctlr
     }
 
+    /// Write `ICC_CTLR_EL1`, for a test image's probe of the GIC
+    /// (`gic-probe`): its `EOImode` alone.
+    #[cfg(feature = "gic-probe")]
+    pub fn set_interrupt_control(&mut self, value: u64) {
+        // SAFETY: the CPU interface's control; with DAIF masked no
+        // interrupt is taken while it changes, and the probe writes the
+        // value read back after it.
+        unsafe { asm!("msr icc_ctlr_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Deactivate an interrupt whose priority was dropped
+    /// (`ICC_DIR_EL1`), for the probe (`gic-probe`), with `EOImode = 1`.
+    #[cfg(feature = "gic-probe")]
+    pub fn deactivate(&mut self, number: u32) {
+        // SAFETY: deactivates the interrupt this core took; nothing in
+        // memory changes.
+        unsafe { asm!("msr icc_dir_el1, {}", "isb", in(reg) u64::from(number), options(nostack)) }
+    }
+
     /// Let interrupts in (`DAIF.I` clear): the vector at EL1 takes them
     /// as the image says (`columen_aarch64_irq`).
     pub fn open_interrupts(&mut self) {
@@ -639,6 +673,146 @@ impl Core {
                 options(nostack, preserves_flags)
             )
         }
+    }
+
+    /// Save this core's vector registers, `q0` to `q31`, then `FPCR`
+    /// and `FPSR`, into the area at virtual address `at`
+    /// ([`VECTORS`] bytes), with `CPACR_EL1.FPEN` open (`11`) only
+    /// around it (review A64-14). Each block is one instruction: four
+    /// registers to a store, the pointer going on by 64.
+    ///
+    /// # Safety
+    /// `at` is a multiple of 16 at which [`VECTORS`] bytes of the
+    /// kernel's memory are mapped writable, hold no Rust object, and
+    /// are the area of the thread whose registers these are.
+    #[inline(never)]
+    pub unsafe fn save_vectors(&mut self, at: u64) {
+        self.write(Sys::Cpacr, control::CPACR_SAVING);
+        let mut p = at;
+        // SAFETY: (each block) by the contract, 64 bytes at `p` of the area;
+        // the kernel is built without the vector registers, so nothing
+        // it runs between these blocks changes one.
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v4.2d, v5.2d, v6.2d, v7.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v8.2d, v9.2d, v10.2d, v11.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v12.2d, v13.2d, v14.2d, v15.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v16.2d, v17.2d, v18.2d, v19.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v20.2d, v21.2d, v22.2d, v23.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v24.2d, v25.2d, v26.2d, v27.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        #[cfg(not(feature = "plant-half-vector-save"))]
+        unsafe {
+            asm!(".arch_extension simd", "st1 {{v28.2d, v29.2d, v30.2d, v31.2d}}, [{p}], #64", p = inout(reg) p, options(nostack, preserves_flags))
+        };
+        // The plant `plant-half-vector-save` saves `q0` to `q15` alone.
+        #[cfg(feature = "plant-half-vector-save")]
+        {
+            p = p.wrapping_add(256);
+        }
+        let (fpcr, fpsr): (u64, u64);
+        // SAFETY: reading the vector unit's control and status, open
+        // above, changes nothing.
+        unsafe {
+            asm!(".arch_extension fp", "mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension fp", "mrs {}, fpsr", out(reg) fpsr, options(nomem, nostack, preserves_flags))
+        };
+        // SAFETY: the last 16 bytes of the area, by the contract.
+        unsafe {
+            asm!("stp {}, {}, [{}]", in(reg) fpcr, in(reg) fpsr, in(reg) p, options(nostack, preserves_flags))
+        };
+        self.write(Sys::Cpacr, AT_REST);
+    }
+
+    /// Load this core's vector registers from the area at virtual
+    /// address `at`, as [`Core::save_vectors`] wrote it: every one of
+    /// them, so that nothing of whoever ran here before is left. An
+    /// area of zeros is a thread's first state (`FPCR` 0: round to
+    /// nearest, no traps; `FPSR` 0).
+    ///
+    /// # Safety
+    /// `at` is a multiple of 16 at which [`VECTORS`] bytes of the
+    /// kernel's memory are mapped readable, the area of the thread
+    /// about to run.
+    #[inline(never)]
+    pub unsafe fn load_vectors(&mut self, at: u64) {
+        self.write(Sys::Cpacr, control::CPACR_SAVING);
+        let mut p = at;
+        // SAFETY: (each block) by the contract, 64 bytes at `p` of the area;
+        // the registers written are the thread's, which the kernel
+        // does not use.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{p}], #64", p = inout(reg) p, out("v0") _, out("v1") _, out("v2") _, out("v3") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v4.2d, v5.2d, v6.2d, v7.2d}}, [{p}], #64", p = inout(reg) p, out("v4") _, out("v5") _, out("v6") _, out("v7") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v8.2d, v9.2d, v10.2d, v11.2d}}, [{p}], #64", p = inout(reg) p, out("v8") _, out("v9") _, out("v10") _, out("v11") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v12.2d, v13.2d, v14.2d, v15.2d}}, [{p}], #64", p = inout(reg) p, out("v12") _, out("v13") _, out("v14") _, out("v15") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v16.2d, v17.2d, v18.2d, v19.2d}}, [{p}], #64", p = inout(reg) p, out("v16") _, out("v17") _, out("v18") _, out("v19") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v20.2d, v21.2d, v22.2d, v23.2d}}, [{p}], #64", p = inout(reg) p, out("v20") _, out("v21") _, out("v22") _, out("v23") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v24.2d, v25.2d, v26.2d, v27.2d}}, [{p}], #64", p = inout(reg) p, out("v24") _, out("v25") _, out("v26") _, out("v27") _, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: as above.
+        unsafe {
+            asm!(".arch_extension simd", "ld1 {{v28.2d, v29.2d, v30.2d, v31.2d}}, [{p}], #64", p = inout(reg) p, out("v28") _, out("v29") _, out("v30") _, out("v31") _, options(readonly, nostack, preserves_flags))
+        };
+        let (fpcr, fpsr): (u64, u64);
+        // SAFETY: the last 16 bytes of the area, by the contract.
+        unsafe {
+            asm!("ldp {}, {}, [{}]", out(reg) fpcr, out(reg) fpsr, in(reg) p, options(readonly, nostack, preserves_flags))
+        };
+        // SAFETY: the vector unit's control, the thread's own; the
+        // kernel does no floating point. Its RES0 bits are written as
+        // the save read them, or as zeros.
+        unsafe {
+            asm!(".arch_extension fp", "msr fpcr, {}", in(reg) fpcr, options(nomem, nostack, preserves_flags))
+        };
+        // SAFETY: as above, the status.
+        unsafe {
+            asm!(".arch_extension fp", "msr fpsr, {}", in(reg) fpsr, options(nomem, nostack, preserves_flags))
+        };
+        self.write(Sys::Cpacr, AT_REST);
     }
 
     /// Forget on this core alone what `columen_hal::aarch64::asid`
@@ -991,6 +1165,18 @@ impl Direct {
                 at >= base && base.checked_add(bytes).is_some_and(|end| at < end)
             })
             .and_then(|(base, bytes)| base.checked_add(bytes))
+    }
+
+    /// The virtual address of the `bytes` from physical `at` on, if all
+    /// of them are in one range under the mapping and `at` is a multiple
+    /// of 16: a thread's vector area, for [`Core::save_vectors`].
+    #[must_use]
+    pub fn virtual_of(&self, at: u64, bytes: u64) -> Option<u64> {
+        let last = at.checked_add(bytes)?;
+        if !at.is_multiple_of(16) || last > self.end_of(at)? {
+            return None;
+        }
+        at.checked_add(self.offset)
     }
 
     fn inside(&self, at: u64) -> Option<*mut u64> {
