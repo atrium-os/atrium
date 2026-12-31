@@ -11,3 +11,4 @@ pub mod firmware;
 pub mod places;
 pub mod registers;
 pub mod tables;
+pub mod trap;

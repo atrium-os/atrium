@@ -15,9 +15,10 @@
 #![no_std]
 #![cfg(target_arch = "aarch64")]
 
+use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
-use columen_hal::aarch64::registers::Clean;
-use columen_hal::aarch64::tables::{Memory, Root};
+use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
+use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
 use core::arch::asm;
 
 #[cfg(feature = "entry")]
@@ -31,8 +32,6 @@ pub struct Core(());
 /// decides the value of (`columen_hal::aarch64::control`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sys {
-    /// `SCTLR_EL1`.
-    Sctlr,
     /// `CNTKCTL_EL1`: what EL0 may do with the counter and timers.
     Cntkctl,
     /// `PMUSERENR_EL0`: what EL0 may do with the performance monitors.
@@ -45,10 +44,6 @@ pub enum Sys {
     CntvCtl,
     /// `CNTV_TVAL_EL0`: the virtual timer's count down.
     CntvTval,
-    /// `MAIR_EL1`: the memory attributes the tables' entries name.
-    Mair,
-    /// `TCR_EL1`: how the tables are walked.
-    Tcr,
     /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
     /// cannot read.
     Tpidr,
@@ -59,6 +54,8 @@ pub enum Sys {
 pub enum Id {
     /// `CurrentEL`.
     CurrentEl,
+    /// `SCTLR_EL1`, written only as `control::Sctlr` ([`Core::write_sctlr`]).
+    Sctlr,
     /// `MIDR_EL1`.
     Midr,
     /// `MPIDR_EL1`.
@@ -94,13 +91,6 @@ impl Core {
     /// elsewhere it is an undefined instruction.
     pub fn write(&mut self, register: Sys, value: u64) {
         match register {
-            // SAFETY: EL1 by the contract of `take`. The value is the
-            // hardware layer's (`control::sctlr`), which keeps the MMU,
-            // caches and alignment as they are and decides only what
-            // EL0 may do; nothing in memory changes.
-            Sys::Sctlr => unsafe {
-                asm!("msr sctlr_el1, {}", "isb", in(reg) value, options(nostack))
-            },
             // SAFETY: what EL0 may read of the counter; nothing of the
             // kernel's changes.
             Sys::Cntkctl => unsafe {
@@ -129,13 +119,6 @@ impl Core {
             Sys::CntvTval => unsafe {
                 asm!("msr cntv_tval_el0, {}", "isb", in(reg) value, options(nostack))
             },
-            // SAFETY: the attributes the tables name; written while the
-            // MMU is off, or to the value the running tables were made for.
-            Sys::Mair => unsafe {
-                asm!("msr mair_el1, {}", "isb", in(reg) value, options(nostack))
-            },
-            // SAFETY: as for MAIR_EL1.
-            Sys::Tcr => unsafe { asm!("msr tcr_el1, {}", "isb", in(reg) value, options(nostack)) },
             // SAFETY: a word for the kernel's own use; nothing else reads it.
             Sys::Tpidr => unsafe {
                 asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
@@ -149,10 +132,6 @@ impl Core {
         let value: u64;
         match register {
             // SAFETY: reading a system register at EL1 changes nothing.
-            Sys::Sctlr => unsafe {
-                asm!("mrs {}, sctlr_el1", out(reg) value, options(nomem, nostack))
-            },
-            // SAFETY: as above.
             Sys::Cntkctl => unsafe {
                 asm!("mrs {}, cntkctl_el1", out(reg) value, options(nomem, nostack))
             },
@@ -177,12 +156,6 @@ impl Core {
                 asm!("mrs {}, cntv_tval_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
-            Sys::Mair => unsafe {
-                asm!("mrs {}, mair_el1", out(reg) value, options(nomem, nostack))
-            },
-            // SAFETY: as above.
-            Sys::Tcr => unsafe { asm!("mrs {}, tcr_el1", out(reg) value, options(nomem, nostack)) },
-            // SAFETY: as above.
             Sys::Tpidr => unsafe {
                 asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
             },
@@ -198,6 +171,10 @@ impl Core {
             // SAFETY: reading a system register at EL1 changes nothing.
             Id::CurrentEl => unsafe {
                 asm!("mrs {}, CurrentEL", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Sctlr => unsafe {
+                asm!("mrs {}, sctlr_el1", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
             Id::Midr => unsafe {
@@ -297,7 +274,8 @@ impl Core {
     /// The tables loaded map the code running at the address it runs
     /// at, and `from..to` holds nothing written with the caches on that
     /// is not yet in memory: with them off, nothing is.
-    pub unsafe fn mmu_on(&mut self, sctlr: u64, from: u64, to: u64) {
+    pub unsafe fn mmu_on(&mut self, sctlr: Sctlr, from: u64, to: u64) {
+        let sctlr = sctlr.value();
         // SAFETY: as the caller promises; forgetting a line of what was
         // written with the caches off loses nothing.
         unsafe {
@@ -329,6 +307,34 @@ impl Core {
         }
     }
 
+    /// Write `SCTLR_EL1` with a value the hardware layer made
+    /// (`control::sctlr`), then `ISB`. With the MMU's bits on, only by
+    /// [`Core::mmu_on`].
+    pub fn write_sctlr(&mut self, value: Sctlr) {
+        let value = value.value();
+        // SAFETY: a `Sctlr` is made only by `control::sctlr`, whose every
+        // bit is decided; written here with the MMU on only if it was on
+        // already (the boot writes `sctlr(false)` before its tables), so
+        // what runs next runs where it did.
+        unsafe { asm!("msr sctlr_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Write `MAIR_EL1` with the hardware layer's attributes, then `ISB`.
+    pub fn write_mair(&mut self, value: Mair) {
+        let value = value.value();
+        // SAFETY: the one value `tables::mair` makes, the attributes every
+        // table's entries are made for; nothing in memory changes.
+        unsafe { asm!("msr mair_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Write `TCR_EL1` with the hardware layer's table format, then `ISB`.
+    pub fn write_tcr(&mut self, value: Tcr) {
+        let value = value.value();
+        // SAFETY: a `Tcr` is made only by `tables::tcr`, the format every
+        // table `tables::make` writes is in; nothing in memory changes.
+        unsafe { asm!("msr tcr_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
     /// Load `TTBR0_EL1` with a top table the hardware layer made
     /// ([`Root`]: only `tables::make` makes one), ASID 0, then `ISB`.
     pub fn load_root(&mut self, root: &Root) {
@@ -339,33 +345,39 @@ impl Core {
         unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) }
     }
 
-    /// Go to EL0 with `registers`' instruction, stack and state. Comes
+    /// Go to EL0 with `registers`, every one of them: the kernel's stack
+    /// starts again at its top, with a [`Frame`] of them there, and the
+    /// way back from a trap (`columen_back_to_el0`) takes them. Comes
     /// back only by an exception, to the vectors.
+    #[cfg(feature = "entry")]
     pub fn to_el0(&mut self, registers: &Clean) -> ! {
-        let r = registers.registers();
-        let (instruction, stack, state) = (r.instruction, r.stack, r.state);
+        let words = registers.registers().words();
+        let from: *const u64 = words.as_ptr();
         // SAFETY: `Clean` is made only by
-        // `columen_hal::aarch64::registers::clean`, which keeps only what
-        // a program sets itself, so the `ERET` lands at EL0t with nothing
-        // masked; what EL0 can reach is what the loaded tables give it,
-        // as the hardware layer decides (`tables::leaf`). After the
-        // `ERET`, `DSB NSH` and `ISB`: a core that ran straight on in
-        // speculation stops there (the kernel's thread, 2026-12-31).
+        // `columen_hal::aarch64::registers::clean` or `resume`, which keep
+        // only what a program sets itself of the state, so the `ERET`
+        // lands at EL0t with nothing masked; what EL0 can reach is what
+        // the loaded tables give it, as the hardware layer decides
+        // (`tables::leaf`). Nothing on the kernel's stack is used again:
+        // this does not return. The words are copied from the last, as
+        // the frame at the stack's top may be above them and overlap.
         unsafe {
             asm!(
-                "msr sp_el0, {stack}",
-                "msr elr_el1, {instruction}",
-                "msr spsr_el1, {state}",
-                "isb",
-                "eret",
-                // Never run: a barrier only to a core that speculates
-                // past the ERET.
-                "dsb nsh",
-                "isb",
-                stack = in(reg) stack,
-                instruction = in(reg) instruction,
-                state = in(reg) state,
-                options(noreturn, nostack),
+                // x0: the words; x1 to x3 are free, never coming back.
+                "adrp x1, __columen_stack_top",
+                "add x1, x1, :lo12:__columen_stack_top",
+                "sub sp, x1, #{frame}",
+                "mov x2, #{words}",
+                "2:",
+                "sub x2, x2, #1",
+                "ldr x3, [x0, x2, lsl #3]",
+                "str x3, [sp, x2, lsl #3]",
+                "cbnz x2, 2b",
+                "b columen_back_to_el0",
+                in("x0") from,
+                frame = const core::mem::size_of::<Frame>(),
+                words = const WORDS,
+                options(noreturn),
             )
         }
     }
@@ -375,6 +387,31 @@ impl Core {
         // SAFETY: `WFI` waits and changes nothing; with DAIF masked a
         // pending interrupt ends it all the same.
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) }
+    }
+}
+
+/// A thread's registers as an entry from EL0 saved them on the kernel's
+/// stack, in `columen_abi::aarch64`'s order, and as they go back: only
+/// [`Frame::set`] writes them, from a `Clean`.
+#[derive(Debug)]
+#[repr(C, align(16))]
+pub struct Frame {
+    words: [u64; WORDS],
+    rest: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Frame>() == 288);
+
+impl Frame {
+    /// What was saved.
+    #[must_use]
+    pub const fn saved(&self) -> Registers {
+        Registers::from_words(&self.words)
+    }
+
+    /// What goes back.
+    pub const fn set(&mut self, registers: &Clean) {
+        self.words = registers.registers().words();
     }
 }
 

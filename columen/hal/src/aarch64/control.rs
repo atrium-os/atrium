@@ -78,9 +78,24 @@ pub const LSM: u64 = bit(28) | bit(29);
 /// 31 (no `BT0` or `BT1` until code pages carry `GP`, no tags
 /// (`ATA`, `ATA0`, `TCF`, `TCF0`), no `EnTP2`, `EPAN`, `MSCEn`).
 #[must_use]
-pub const fn sctlr(mmu: bool) -> u64 {
+pub const fn sctlr(mmu: bool) -> Sctlr {
     let on = if mmu { MMU } else { 0 };
-    LSM | EOS_EIS | ITD_SED | SA | SA0 | DZE | UCT | WXN | TSCXT | on
+    Sctlr(LSM | EOS_EIS | ITD_SED | SA | SA0 | DZE | UCT | WXN | TSCXT | on)
+}
+
+/// A value of `SCTLR_EL1` made by [`sctlr`], the only one the
+/// architecture crate writes there: a plain write of any value could take
+/// away what the kernel stands on (`WXN`, the MMU; the kernel's thread,
+/// 2026-12-31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sctlr(u64);
+
+impl Sctlr {
+    /// The register's value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
 }
 
 /// `CNTKCTL_EL1`: `EL0VCTEN` alone. `EL0PCTEN`, `EVNTEN`, `EL0VTEN`
@@ -164,7 +179,7 @@ pub enum Wrong {
 #[must_use]
 pub const fn wrong(read: &Control, trace: bool, mmu: bool) -> Option<Wrong> {
     let cpacr = if trace { CPACR } else { CPACR & !CPACR_TTA };
-    if read.sctlr != sctlr(mmu) {
+    if read.sctlr != sctlr(mmu).value() {
         return Some(Wrong::Sctlr(read.sctlr));
     }
     if read.cntkctl != CNTKCTL {
@@ -190,7 +205,7 @@ mod tests {
 
     fn written() -> Control {
         Control {
-            sctlr: sctlr(false),
+            sctlr: sctlr(false).value(),
             cntkctl: CNTKCTL,
             pmuserenr: Some(PMUSERENR),
             mdscr: MDSCR,
@@ -202,19 +217,19 @@ mod tests {
     fn what_is_written_reads_back_as_right() {
         assert_eq!(wrong(&written(), true, false), None);
         let on = Control {
-            sctlr: sctlr(true),
+            sctlr: sctlr(true).value(),
             ..written()
         };
         assert_eq!(wrong(&on, true, true), None);
         // Each compared whole: the MMU's bits are the boot's to ask for.
         assert!(wrong(&on, true, false).is_some());
         // What the kernel's Mac run read back with the MMU off.
-        assert_eq!(sctlr(false), 0x3058_c998);
+        assert_eq!(sctlr(false).value(), 0x3058_c998);
     }
 
     #[test]
     fn el0_cannot_mask_interrupts_or_maintain_caches() {
-        for s in [sctlr(false), sctlr(true)] {
+        for s in [sctlr(false).value(), sctlr(true).value()] {
             assert_eq!(s & (UMA | UCI | N_TWI | N_TWE | SPAN | E0E), 0);
             assert_eq!(s & (EN_IA | EN_IB | EN_DA | EN_DB), 0);
             assert_eq!(s >> 32, 0, "nothing above bit 31");

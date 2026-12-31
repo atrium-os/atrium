@@ -98,8 +98,9 @@ pub const fn first_state(features: Features) -> u64 {
 /// The words of a thread's saved registers: `x0` to `x30`, the stack
 /// pointer (`SP_EL0`), where it runs next (`ELR_EL1`), the saved
 /// state (`SPSR_EL1`) and the thread's pointer (`TPIDR_EL0`). Agreed
-/// with the kernel's thread: 35, without `TPIDRRO_EL0`.
-pub const WORDS: u64 = 35;
+/// with the kernel's thread: 35, without `TPIDRRO_EL0`, in
+/// `columen_abi::aarch64`'s order.
+pub const WORDS: usize = 35;
 const _: () = {
     use columen_abi::aarch64::{
         INSTRUCTION_WORD, REGISTER_IMAGE, STACK_WORD, STATE_WORD, THREAD_WORD,
@@ -127,6 +128,34 @@ pub struct Registers {
     pub state: u64,
     /// `TPIDR_EL0`: a program's own pointer to what is its thread's.
     pub thread: u64,
+}
+
+impl Registers {
+    /// From the words of the register image, in its order.
+    #[must_use]
+    pub const fn from_words(words: &[u64; WORDS]) -> Registers {
+        let [general @ .., stack, instruction, state, thread] = *words;
+        Registers {
+            general,
+            stack,
+            instruction,
+            state,
+            thread,
+        }
+    }
+
+    /// The words of the register image, in its order.
+    #[must_use]
+    pub const fn words(&self) -> [u64; WORDS] {
+        let mut words = [0; WORDS];
+        let [general @ .., stack, instruction, state, thread] = &mut words;
+        *general = self.general;
+        *stack = self.stack;
+        *instruction = self.instruction;
+        *state = self.state;
+        *thread = self.thread;
+        words
+    }
 }
 
 /// A value that cannot be a thread's.
@@ -179,6 +208,19 @@ pub fn clean(given: &Registers, features: Features) -> Result<Clean, Refused> {
         state: given.state & kept(features) | STATE_SET,
         ..*given
     }))
+}
+
+/// The registers an entry saved, to go back to EL0 with: the state cut
+/// as [`clean`] cuts it, and the addresses as they were, never refused
+/// (the kernel's thread, 2026-12-31). A program may set its own stack
+/// pointer to anything and jump above [`USER_END`]; at EL0 either only
+/// faults, to the program, where refusing it on the way out would let
+/// any program stop the machine (C-FW-2 on x86-64).
+#[must_use]
+pub const fn resume(saved: &Registers, features: Features) -> Clean {
+    let mut r = *saved;
+    r.state = saved.state & kept(features) | STATE_SET;
+    Clean(r)
 }
 
 /// Whether a saved state is one [`clean`] could have made: what the
@@ -283,10 +325,38 @@ mod tests {
     }
 
     #[test]
+    fn the_words_go_in_the_abis_order() {
+        let mut words = [0u64; WORDS];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = u64::try_from(i).unwrap() + 100;
+        }
+        let r = Registers::from_words(&words);
+        assert_eq!(r.general[30], 130);
+        assert_eq!(r.stack, 131);
+        assert_eq!(r.instruction, 132);
+        assert_eq!(r.state, 133);
+        assert_eq!(r.thread, 134);
+        assert_eq!(r.words(), words);
+    }
+
+    #[test]
+    fn what_was_saved_goes_back_whatever_its_addresses() {
+        let saved = Registers {
+            instruction: u64::MAX - 3,
+            stack: USER_END + 16,
+            state: 0x3c5 | NZCV | DIT,
+            ..Registers::default()
+        };
+        let back = resume(&saved, ALL);
+        assert_eq!(back.registers().instruction, u64::MAX - 3);
+        assert_eq!(back.registers().stack, USER_END + 16);
+        assert_eq!(back.registers().state, NZCV | DIT);
+        assert!(returns_to_el0(back.registers().state, ALL));
+        assert!(clean(&saved, ALL).is_err());
+    }
+
+    #[test]
     fn the_words_are_the_fields() {
-        assert_eq!(
-            WORDS,
-            u64::try_from(core::mem::size_of::<Registers>() / 8).unwrap()
-        );
+        assert_eq!(WORDS, core::mem::size_of::<Registers>() / 8);
     }
 }
