@@ -3,14 +3,18 @@
 //! are decided here; the architecture crate writes them and `ERET`s.
 //!
 //! EL2 is left with nothing a fault or a crafted call can use: no
-//! stage 2, no traps of EL1's work, a vector table of the image's
-//! that refuses every `HVC` and stops on anything else.
+//! stage 2, no traps of EL1's work, `HVC` undefined at EL1 (`HCD`),
+//! and a vector table of the image's that stops on anything that
+//! still arrives.
 
 /// `HCR_EL2.RW`: EL1 is AArch64.
 pub const HCR_RW: u64 = 1 << 31;
 /// `HCR_EL2.E2H`: the host is at EL2 (VHE). Fixed at 1 on Apple's
 /// cores, where it cannot be cleared.
 pub const HCR_E2H: u64 = 1 << 34;
+/// `HCR_EL2.HCD`: `HVC` is undefined at EL1, so nothing calls into
+/// the EL2 the kernel leaves behind (review of 624a26ea).
+pub const HCR_HCD: u64 = 1 << 29;
 /// `HCR_EL2.API` and `APK`: pointer authentication at EL1 and EL0 is
 /// not trapped to EL2 (EL1's own `SCTLR_EL1` decides).
 pub const HCR_API_APK: u64 = 1 << 41 | 1 << 40;
@@ -22,7 +26,7 @@ pub const HCR_API_APK: u64 = 1 << 41 | 1 << 40;
 #[must_use]
 pub const fn hcr(e2h_fixed: bool) -> u64 {
     let e2h = if e2h_fixed { HCR_E2H } else { 0 };
-    HCR_RW | HCR_API_APK | e2h
+    HCR_RW | HCR_HCD | HCR_API_APK | e2h
 }
 
 /// `CNTHCTL_EL2` without VHE: `EL1PCTEN` and `EL1PCEN`, the physical
@@ -52,6 +56,29 @@ pub const MDCR_TRAPS: u64 = 0;
 pub const VTTBR: u64 = 0;
 /// `SPSR_EL2` for the `ERET`: EL1h with `D`, `A`, `I` and `F` masked.
 pub const SPSR: u64 = 0b0101 | 0xf << 6;
+
+/// How the firmware is called for PSCI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Conduit {
+    /// `HVC`: to a hypervisor beneath the kernel.
+    Hvc,
+    /// `SMC`: to the secure firmware.
+    Smc,
+}
+
+/// Whether the conduit a description names can reach the firmware
+/// from a kernel that started at `entered`. One that started at EL2
+/// owns EL2 and has made `HVC` undefined, so only `SMC` reaches
+/// anything; one that started at EL1 has a hypervisor or firmware
+/// beneath it and either may be right.
+#[must_use]
+pub const fn conduit_reaches(entered: Level, conduit: Conduit) -> bool {
+    match entered {
+        Level::One => true,
+        Level::Two => matches!(conduit, Conduit::Smc),
+        Level::Other(_) => false,
+    }
+}
 
 /// What `CurrentEL` says: the level in bits 3:2.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +123,22 @@ mod tests {
         assert_eq!(SPSR & 0xf, 0b0101);
         assert_eq!(SPSR >> 6 & 0xf, 0xf);
         assert_eq!(level(SPSR & 0xc), Level::One);
+    }
+
+    #[test]
+    fn hvc_is_undefined_below_an_el2_the_kernel_left() {
+        assert_ne!(hcr(false) & HCR_HCD, 0);
+        assert_ne!(hcr(true) & HCR_HCD, 0);
+        assert!(!conduit_reaches(Level::Two, Conduit::Hvc));
+        assert!(conduit_reaches(Level::Two, Conduit::Smc));
+        assert!(conduit_reaches(Level::One, Conduit::Hvc));
+        assert!(!conduit_reaches(Level::Other(3), Conduit::Smc));
+    }
+
+    #[test]
+    fn el1_has_the_physical_counter_and_timer() {
+        assert_eq!(CNTHCTL & 0b11, 0b11);
+        assert_eq!(CNTHCTL_E2H >> 10 & 0b11, 0b11);
     }
 
     #[test]
