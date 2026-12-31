@@ -251,12 +251,14 @@ rdna2_gating_locked(struct rdna2_softc *sc, bool on)
 		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
 		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
 	pg = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_SMU_HANDSHAKE_OFF;
-	pg = on && (sc->gfxoff_test & RDNA2_GT_NO_PG) == 0 ?
+	pg = on && (sc->gfxoff_test & (RDNA2_GT_NO_PG | RDNA2_GT_PG_HOLD)) ==
+	    0 ?
 	    pg | RLC_PG_CNTL_GFX_PG_ENABLE :
 	    pg & ~RLC_PG_CNTL_GFX_PG_ENABLE;
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
-		gc1_w(sc, RLC_PG_DELAY_3, RLC_PG_DELAY_3_CGPG_HYST);
+		gc1_w(sc, RLC_PG_DELAY_3, sc->ga_hyst != 0 ?
+		    (uint32_t)sc->ga_hyst & 0xffff : RLC_PG_DELAY_3_CGPG_HYST);
 	if (sc->gfxoff_cg && !on)
 		gfx_cg(sc, false);
 	(void)rdna2_rlc_safe_mode(sc, false);
@@ -338,6 +340,53 @@ rdna2_pg_off(struct rdna2_softc *sc, const char *when)
 	return (safe != 0 ? ETIMEDOUT : 0);
 }
 
+/*
+ * RDNA2_GT_PG_HOLD: RLC power gating only while nobody holds GFX, so it can't
+ * start in the gap before a job. Set just before the allow, cleared after a
+ * wake's ping. gfx_sx held; GFX is up.
+ */
+static int
+gfx_pg(struct rdna2_softc *sc, bool on)
+{
+	uint32_t v;
+	int err;
+
+	mtx_lock(&sc->hq_mtx);
+	err = rdna2_rlc_safe_mode(sc, true);
+	if (err == 0) {
+		v = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_GFX_PG_ENABLE;
+		if (on)
+			v |= RLC_PG_CNTL_GFX_PG_ENABLE;
+		gc1_w(sc, RLC_PG_CNTL, v);
+		if (((gc1_r(sc, RLC_PG_CNTL) ^ v) &
+		    RLC_PG_CNTL_GFX_PG_ENABLE) != 0)
+			err = EIO;
+	}
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+	if (err != 0)
+		device_printf(sc->dev, "gfxoff: RLC power gating %s failed "
+		    "(%d)\n", on ? "on" : "off", err);
+	else if (on)
+		sc->pg_ons++;
+	else
+		sc->pg_offs++;
+	return (err);
+}
+
+/* If it can't be set no allow goes out, so it is cleared here, or GFX given up. */
+static bool
+gfx_pg_allow(struct rdna2_softc *sc)
+{
+	if (gfx_pg(sc, true) == 0)
+		return (true);
+	if (gfx_pg(sc, false) != 0) {
+		sc->gfx_off = sc->gfx_lost = true;
+		gfx_give_up(sc);
+	}
+	return (false);
+}
+
 /* 100 ms after the last hold went: let the SMU power GFX down. */
 static void
 gfx_allow(void *arg, int pending __unused)
@@ -360,7 +409,8 @@ gfx_allow(void *arg, int pending __unused)
 			    "is owed (skip %u)\n", sc->gfxoff_allow_skips);
 		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task, hz);
 	} else if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
-	    !sc->gpu_dead) {
+	    !sc->gpu_dead && ((sc->gfxoff_test & RDNA2_GT_PG_HOLD) == 0 ||
+	    gfx_pg_allow(sc))) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
@@ -414,6 +464,11 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		if (rdna2_gfxoff_forbid(sc, "a hold") == 0) {
 			sc->gfxoff_wakes++;
 			gfx_ping(sc);
+			if ((sc->gfxoff_test & RDNA2_GT_PG_HOLD) != 0 &&
+			    !sc->gfx_off && gfx_pg(sc, false) != 0) {
+				sc->gfx_off = sc->gfx_lost = true;
+				gfx_give_up(sc);
+			}
 		} else
 			gfx_give_up(sc);
 	}
@@ -485,6 +540,9 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_act_d2", &sc->ga_delay[1]);
 	sc->ga_delay[0] = MIN(MAX(sc->ga_delay[0], 0), 200000);
 	sc->ga_delay[1] = MIN(MAX(sc->ga_delay[1], 0), 200000);
+	sc->ga_hyst = 0;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_hyst", &sc->ga_hyst);
+	sc->pg_ons = sc->pg_offs = 0;
 	device_printf(sc->dev, "ga: act %#x at %d delays %d %d us\n", sc->ga_act,
 	    sc->ga_at, sc->ga_delay[0], sc->ga_delay[1]);
 	device_printf(sc->dev, "gfxoff: test %#x cg %d\n", sc->gfxoff_test,

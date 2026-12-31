@@ -1002,6 +1002,12 @@ rdna2_attach(device_t dev)
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0, "trial");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_offs", CTLFLAG_RD, &sc->pg_offs, 0, "trial");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ga_n", CTLFLAG_RD, &sc->ga_n, 0, "trial");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,

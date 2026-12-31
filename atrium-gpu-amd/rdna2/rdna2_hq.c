@@ -2494,8 +2494,10 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * once the CP has read it, within 100 ms.
 	 */
 	for (i = 0; i < 100000; i += 10) {
-		if (wb[WB_RPTR / 4] == q->wptr)
+		if (wb[WB_RPTR / 4] == q->wptr) {
+			sc->gq_read_t = sbinuptime();
 			return (0);
+		}
 		DELAY(10);
 	}
 	if ((sc->gfxoff_test & RDNA2_GT_PROBE) != 0)

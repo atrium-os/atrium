@@ -367,6 +367,9 @@ struct rdna2_softc {
 	bool			ibprobe_base;	/* a landed job's state was said */
 	int			ga_act, ga_at, ga_delay[2];	/* trial */
 	u_int			ga_n, ga_us[2];
+	int			ga_hyst;	/* RLC_PG_DELAY_3, 0: the default */
+	sbintime_t		gq_read_t;	/* the CP had read a preamble */
+	u_int			pg_ons, pg_offs;	/* RDNA2_GT_PG_HOLD */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
 	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
@@ -644,6 +647,8 @@ void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 #define RDNA2_GT_OLD_ORDER	0x4	/* after a reset gating first */
 #define RDNA2_GT_PROBE		0x8	/* a graphics ring not read is probed */
 #define RDNA2_GT_SAFE		0x10	/* a graphics queue changes in RLC safe mode */
+#define RDNA2_GT_PG_HOLD	0x100	/* RLC power gating only while nobody holds GFX */
+#define RDNA2_GT_GAP		0x200	/* say when a graphics queue's first job came */
 #define RDNA2_GT_OFF_UNMAPPED	0x20	/* no gating while none is mapped */
 /* gfxoff_act: what is done before a graphics map (gfxoff_at 1) and before a
  * graphics queue's first job (gfxoff_at 2), to split the cure of kit next62. */

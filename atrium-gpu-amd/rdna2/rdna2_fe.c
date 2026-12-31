@@ -1439,6 +1439,18 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	/* Trial: before this queue's first job, or from the ring before each. */
 	if (q->gfx && q->seq == 0)
 		rdna2_ga_act(sc, vmid);
+	if (q->gfx && q->seq == 0 && q->ring == NULL &&
+	    (sc->gfxoff_test & RDNA2_GT_GAP) != 0) {
+		/* RLC_GPM_STAT just before; said after, or its time would count. */
+		uint32_t st = gc1_r(sc, 0x4e6e);
+		sbintime_t t = sbinuptime() - sc->gq_read_t;
+
+		err = rdna2_hq_submit_locked(sc, q, ib, n, seq, NULL);
+		device_printf(sc->dev, "gqgap: first job %ju us after its "
+		    "preamble was read, RLC_GPM_STAT %#x (%d)\n",
+		    (uintmax_t)(t / SBT_1US), st, err);
+		return (err);
+	}
 	if (q->gfx) {
 		u_int m = rdna2_ga_ring(sc, vmid, gbuf);
 

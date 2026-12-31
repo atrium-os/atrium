@@ -5783,6 +5783,76 @@ gfx_job(void)
 	gate("gfxjob", bad[0] + bad[1] + bad[2] == 0);
 }
 
+static double
+us_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ((t.tv_sec - t0->tv_sec) * 1e6 +
+	    (t.tv_nsec - t0->tv_nsec) / 1e3);
+}
+
+/*
+ * gfxgap: one graphics queue kept open, a job after each gap of idle. A power
+ * gate that closes some 0.2 ms after the last job would lose the job that comes
+ * just then, and none after a longer gap. SI_GAP_N jobs of each gap (100), all
+ * gaps in each round. The gap is spun, from the last job's wait to the submit (the
+ * IB's write falls into it). A lost job is counted under its gap, and the
+ * queue made again: its own first job comes 10 ms later.
+ */
+static void
+gfx_gap(void)
+{
+	static const int gap[] = { 0, 50, 100, 130, 160, 180, 200, 220, 250,
+	    300, 400, 600, 1000, 3000 };
+	enum { NG = sizeof(gap) / sizeof(gap[0]) };
+	int n = env_int("SI_GAP_N", 100), i, g, r, lost = 0, setup = 0;
+	int nl[NG] = { 0 }, nr[NG] = { 0 };
+	long r0 = dev_sysctl("gpu_resets"), a0 = dev_sysctl("gfxoff_allows");
+	struct timespec t0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	for (i = 0; i < n && setup == 0 && lost < 8; i++)
+		for (g = 0; g < NG && lost < 8; g++) {
+			if (c.q < 0) {
+				if (cl_open(&c, fd,
+				    ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+					setup = errno;
+				usleep(10000);
+				if (setup == 0)
+					setup = cl_pass(&c, 1, 0x6a900000u, 1);
+				if (setup != 0)
+					break;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while (us_since(&t0) < gap[g])
+				;
+			r = cl_pass(&c, 1, 0x6a900001u, 1);
+			nr[g]++;
+			if (r != 0) {
+				lost++;
+				nl[g]++;
+				cl_close(&c);
+				cl_none(&c);
+				usleep(1000000);
+			}
+		}
+	cl_close(&c);
+	for (g = 0; g < NG; g++)
+		printf("RESULT: gfxgap: %d us: %d of %d lost\n", gap[g], nl[g],
+		    nr[g]);
+	printf("RESULT: gfxgap: setup %d, %d lost, %d rounds; gpu_resets +%ld, "
+	    "gfxoff_allows +%ld\n", setup, lost, i,
+	    dev_sysctl("gpu_resets") - r0, dev_sysctl("gfxoff_allows") - a0);
+	check(setup == 0 && lost == 0, "gfxgap: no job lost after any gap", NULL);
+	gate("gfxgap-ran", setup == 0 && nr[NG - 1] > 0);
+	gate("gfxgap", setup == 0 && lost == 0);
+}
+
 /*
  * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
  * first compute job since the attach. Prints 0, or 60 if it never landed.
@@ -6208,16 +6278,6 @@ gds_reg(void)
 	gate("gdsreg-method", r == 0 && method);
 	gate("gdsreg-reach", r != 0 || !method ? -1 : reach);
 	gate("gdsreg-crossed", r != 0 || !method || !seen ? -1 : crossed);
-}
-
-static double
-us_since(const struct timespec *t0)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return ((t.tv_sec - t0->tv_sec) * 1e6 +
-	    (t.tv_nsec - t0->tv_nsec) / 1e3);
 }
 
 /*
@@ -6693,6 +6753,8 @@ gfx_turn_modes(const char *mode)
 		turn_dummy();
 	else if (strcmp(mode, "drawexcl") == 0)
 		draw_excl();
+	else if (strcmp(mode, "gfxgap") == 0)
+		gfx_gap();
 	else if (strcmp(mode, "gfxjob") == 0)
 		gfx_job();
 	else if (strcmp(mode, "wakefirst") == 0)
