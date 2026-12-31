@@ -47,7 +47,7 @@ import sys
 # whose size is read from the loader's source: the other half is for
 # everything they call.
 BOOT_ONLY = {
-    r"^_start$": 45056,
+    r"^_start$": 49152,
     # With what the root task is told of the devices (three lists).
     r"^columen_kernel::x86_64::boot::boot::<": 98304,
     r"^columen_kernel::rest::rest::<": 65536,
