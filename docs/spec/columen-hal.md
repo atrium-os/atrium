@@ -4092,6 +4092,12 @@ layer gives it the time and one timer for each core.
 - **The `Wait` trap** takes its deadline in the ABI's `TIMEOUT` register (R10):
   nought only asks (`NotReady`), all ones waits without end, anything else is a
   count (`TimedOut` at once if it has passed and no bit is there).
+- **What the processors can do, built 2026-12-31.** `columen_hal::common` asks each processor for the
+  instructions on its list that need no register the kernel left off; `others::arrive` hands them to the boot
+  core, which keeps what all have, and `tell_processors` writes that, the registers that are on and the size of their standard form
+  into the rate page's next three words (`columen_abi::processors`), under the same version. A jump of the counter writes the first five again and leaves those three.
+  In the same steps each processor sets the bit that keeps data out of the time of its instructions, where it has one (`secret_timing`, one more
+  name in `Refusable`). The why is in [columen-vectors.md](columen-vectors.md).
 - **The rate page (C-T-2), built 2026-12-24.** `columen_abi::rate`: five words of
   one page, the version (even; odd while the kernel writes), a multiplier, a shift,
   an offset and the rate itself. Nanoseconds are `((count + offset) * multiplier) >>

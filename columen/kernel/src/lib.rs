@@ -322,6 +322,78 @@ pub fn fenced<P: Platform>(p: &mut P) -> Fence {
     how
 }
 
+/// The bit of the register [`features::Refusable::SecretTiming`] that
+/// makes the instructions on Intel's list take a time that does not
+/// depend on their data (`DOITM`).
+pub const SECRET_TIMING: u64 = 1;
+/// Where an Intel processor says that it has that register: bit 12 of
+/// `IA32_ARCH_CAPABILITIES`, which is there where CPUID leaf 7 says
+/// so (EDX bit 29).
+const ARCH_CAPABILITIES: u32 = 0x10a;
+
+/// Whether the time an instruction takes tells of the data it worked
+/// on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Timing {
+    /// The processor has no such setting: its maker says nothing, or
+    /// that the listed instructions never do.
+    NoSetting,
+    /// It has, and it is set to say nothing of the data.
+    Set,
+    /// It has, and did not take it (as a hypervisor may answer).
+    Refused,
+}
+
+/// Have the processor take the same time over the same instructions
+/// whatever the data, for everything that runs on it, where that is a
+/// setting (the note on vector registers, §6): a program that handles
+/// secrets cannot turn it on for itself, and could not be told apart
+/// from one that need not. Every processor does this for itself; the
+/// kernel goes on where it is refused and says so.
+pub fn secret_timing<P: Platform>(p: &mut P) -> Timing {
+    let [highest, ..] = p.cpuid(0, 0);
+    let [.., seventh] = if highest >= 7 { p.cpuid(7, 0) } else { [0; 4] };
+    if seventh & 1 << 29 == 0
+        || !p
+            .msr_if_there(ARCH_CAPABILITIES)
+            .is_some_and(|says| says & 1 << 12 != 0)
+    {
+        return Timing::NoSetting;
+    }
+    let register = features::Refusable::SecretTiming;
+    let Some(held) = p.msr_if_there(register.number()) else {
+        return Timing::Refused;
+    };
+    if held & SECRET_TIMING == 0 && !p.set_msr_if_taken(register, held | SECRET_TIMING) {
+        return Timing::Refused;
+    }
+    match p.msr_if_there(register.number()) {
+        Some(now) if now & SECRET_TIMING != 0 => Timing::Set,
+        _ => Timing::Refused,
+    }
+}
+
+/// Tell programs what the processors have in common, in the rate page
+/// ([`columen_abi::processors`]): once, when every processor that will
+/// run does, with the boot processor's and theirs already put
+/// together in `can`. Without a rate page there is nowhere to say it,
+/// and programs do without.
+///
+/// # Errors
+/// What [`Kernel::publish`] refuses.
+pub fn tell_processors<W: Words>(
+    booted: &mut Booted<W>,
+    cpuid: impl Fn(u32, u32) -> [u32; 4],
+    can: u64,
+) -> Result<columen_abi::processors::Processors, columen_core::Stop> {
+    let told = columen_hal::common::told(cpuid, can, booted.facts.extended.mask);
+    if booted.kernel.published()?.is_some() {
+        let from = u64::try_from(columen_abi::processors::AT).unwrap_or(0);
+        booted.kernel.publish_from(from, &told.words())?;
+    }
+    Ok(told)
+}
+
 /// Set the core's timer to interrupt at the kernel's vector, with no
 /// count yet: by a count of the time counter, or `once`, by a count
 /// that runs down.
@@ -722,6 +794,9 @@ pub struct Facts {
     /// The floating-point and vector registers that are on, and how
     /// they are saved.
     pub extended: extended::State,
+    /// What the processor that boots can do of what programs are
+    /// told ([`columen_hal::common`]).
+    pub can: u64,
     /// Whether the processor can be told to forget what its branch
     /// predictor learned. `false` only where a smoke build waived it.
     pub barrier: bool,
@@ -1462,6 +1537,12 @@ pub fn boot<P: Platform>(
         Fence::Other => "by the instruction that waits for what came before it: nothing says that this processor's fences order and they were not set to, and the kernel's other fences rest on nothing checked",
     };
     say!("columen: the time counter is read {fences}");
+    let timing = match secret_timing(p) {
+        Timing::NoSetting => "is as the processor has it: it names no setting for that",
+        Timing::Set => "was set to tell nothing of the data",
+        Timing::Refused => "may tell of the data: the processor did not take the setting",
+    };
+    say!("columen: the time that plain instructions take {timing}");
     // The one way in that is not an exception or interrupt, and the
     // two that are closed.
     let calls = p.calls();
@@ -2184,6 +2265,7 @@ pub fn boot<P: Platform>(
         page: made.segments,
         own: made.pages,
         extended: state,
+        can: columen_hal::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
         barrier,
         once,
         least,

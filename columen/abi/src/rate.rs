@@ -25,7 +25,8 @@
 
 /// How many nanoseconds a second has.
 pub const SECOND: u64 = 1_000_000_000;
-/// How many words of the page are used; the others are zero.
+/// How many words of the page say the rate. After them comes what the
+/// processors can do ([`crate::processors`]); the others are zero.
 pub const WORDS: usize = 5;
 /// The largest shift a page has.
 pub const MOST_SHIFT: u32 = 97;
@@ -39,6 +40,11 @@ mod at {
     pub const SHIFT: usize = 2;
     pub const OFFSET: usize = 3;
     pub const HZ: usize = 4;
+}
+
+/// Where the version is, for the other words under it.
+pub(crate) const fn version_at() -> usize {
+    at::VERSION
 }
 
 /// What the page says.

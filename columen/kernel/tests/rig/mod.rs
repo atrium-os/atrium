@@ -347,6 +347,14 @@ impl columen_hal::devices::Raw for Wires {
     }
 }
 
+/// What becomes of a write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Written {
+    Kept,
+    Dropped,
+    Refused,
+}
+
 pub struct Machine {
     pub memory: Memory,
     /// The devices' registers.
@@ -417,6 +425,10 @@ pub struct Machine {
     /// What a hypervisor says of the time counter, in kHz, if the
     /// processor runs under one.
     pub hosted_khz: Option<u32>,
+    /// The setting that keeps the data out of the instructions'
+    /// times: what the processor says of it, what its register
+    /// holds, and whether a write of it is kept, dropped or refused.
+    pub secret: Option<(u64, Option<u64>, Written)>,
     /// How many address bits the processor says it has.
     pub width: u32,
     /// The power management timer: its port, how often the time
@@ -603,9 +615,20 @@ impl Platform for Machine {
     type Words = Memory;
     type Raw = Wires;
     fn msr_if_there(&self, number: u32) -> Option<u64> {
+        match (number, self.secret) {
+            (0x10a, Some((says, _, _))) => return Some(says),
+            (0x1b01, Some((_, held, _))) => return held,
+            _ => {}
+        }
         Some(control::Registers::msr(self, number))
     }
     fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+        if let (0x1b01, Some((_, held, kept))) = (which.number(), self.secret.as_mut()) {
+            if *kept == Written::Kept {
+                *held = Some(value);
+            }
+            return *kept != Written::Refused;
+        }
         control::Registers::set_msr(self, which.number(), value);
         true
     }
@@ -661,6 +684,7 @@ impl Platform for Machine {
                 self.apic << 24,
                 1 << 21
                     | 1 << 24
+                    | 1 << 25
                     | 1 << 26
                     | 1 << 28
                     | 1 << 30
@@ -676,7 +700,12 @@ impl Platform for Machine {
                     | 1 << 16
                     | if self.has_ranges { 1 << 12 } else { 0 },
             ],
-            7 => [0, 1 << 0 | 1 << 7 | 1 << 16 | 1 << 18 | 1 << 20, 1 << 2, 0],
+            7 => [
+                0,
+                1 << 0 | 1 << 7 | 1 << 16 | 1 << 18 | 1 << 20,
+                1 << 2,
+                if self.secret.is_some() { 1 << 29 } else { 0 },
+            ],
             // What can be saved (x87, SSE, AVX, AVX-512, and
             // protection keys, which the kernel leaves off) and the
             // size of the standard form; in the second part, the
@@ -1027,6 +1056,7 @@ pub fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Mach
         apic: 0,
         power: None,
         hosted_khz: None,
+        secret: None,
         width: 0x3024,
         nanos: Cell::new(0),
         clock_looks: Cell::new(0),

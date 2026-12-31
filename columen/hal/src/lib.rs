@@ -13,6 +13,7 @@ pub mod acpi;
 pub mod alike;
 pub mod amdvi;
 pub mod apic;
+pub mod common;
 pub mod descriptors;
 pub mod devices;
 pub mod elf;

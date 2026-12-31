@@ -166,6 +166,10 @@ pub enum Refusable {
     /// The register of an AMD or Hygon processor that has the bit
     /// which makes `LFENCE` order (0xc001_1029).
     FenceSetting,
+    /// The register of an Intel processor that has the bit which
+    /// makes the time of the plain instructions independent of the
+    /// data they work on (0x1b01, `IA32_UARCH_MISC_CTL`).
+    SecretTiming,
     /// A register no processor has, for a test image.
     #[cfg(any(test, feature = "refusable-test"))]
     Absent,
@@ -182,6 +186,7 @@ impl Refusable {
     pub const fn number(self) -> u32 {
         match self {
             Refusable::FenceSetting => 0xc001_1029,
+            Refusable::SecretTiming => 0x1b01,
             #[cfg(any(test, feature = "refusable-test"))]
             Refusable::Absent => 0x8000_0000,
         }

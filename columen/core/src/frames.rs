@@ -561,6 +561,16 @@ impl<M: Mem> Kernel<M> {
     /// `BadArgument` for more words than the page has after the
     /// first.
     pub fn publish(&mut self, words: &[u64]) -> Result<(), Stop> {
+        self.publish_from(1, words)
+    }
+
+    /// [`Kernel::publish`] of the words from word `from` on, which is
+    /// not the first; the others stay as they are.
+    ///
+    /// # Errors
+    /// As [`Kernel::publish`]; `BadArgument` for the version's word
+    /// too.
+    pub fn publish_from(&mut self, from: u64, words: &[u64]) -> Result<(), Stop> {
         let f = self.published()?.ok_or(Error::NotConfigured)?;
         let corrupt = Fault::Corrupt(f.at());
         if !f.is_published(&self.mem)? {
@@ -571,13 +581,13 @@ impl<M: Mem> Kernel<M> {
             .checked_shl(u32::from(f.bits(&self.mem)?).saturating_sub(3))
             .ok_or(corrupt)?;
         let count = u64::try_from(words.len()).map_err(|_| Error::BadArgument)?;
-        if count >= room {
+        if from == 0 || from.checked_add(count).is_none_or(|end| end > room) {
             return Err(Error::BadArgument.into());
         }
         let first = page.word(0).ok_or(corrupt)?;
         let odd = self.mem.load(first)? | 1;
         self.mem.store(first, odd)?;
-        for (n, word) in (1u64..).zip(words) {
+        for (n, word) in (from..room).zip(words) {
             self.mem.store(page.word(n).ok_or(corrupt)?, *word)?;
         }
         self.mem.store(first, odd.wrapping_add(1))?;
