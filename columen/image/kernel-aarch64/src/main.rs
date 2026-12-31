@@ -347,6 +347,66 @@ fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate
     );
 }
 
+/// The probe of `gic-probe`, on the boot core with `DAIF` masked: the
+/// serve interrupt sent to itself and taken with `EOImode = 1`; whether
+/// it is still active after `ICC_EOIR1_EL1` and inactive after
+/// `ICC_DIR_EL1`; then again, deactivated by the redistributor's
+/// `GICR_ICACTIVER0` instead, and taken once more after. Memory-mapped,
+/// that register is no core's own: any core that writes it writes the
+/// same.
+#[cfg(feature = "gic-probe")]
+fn probe_gic(core: &mut Core, redistributor: (u64, u64), rate: u64) {
+    const ISACTIVER0: u64 = gic::SGI_FRAME + 0x300;
+    const ICACTIVER0: u64 = gic::SGI_FRAME + 0x380;
+    let bound = firmware::timer_bound(rate);
+    let mut frame = frame(redistributor.0, redistributor.1);
+    let bit = 1u32 << gic::SERVE;
+    let active = |f: &DeviceFrame| f.read(ISACTIVER0) & bit != 0;
+    let Some(to_me) = gic::sgi(core.id(Id::Mpidr), gic::SERVE) else {
+        say!("columen: GIC probe: no software interrupt to this core");
+        return;
+    };
+    let before = core.interrupt_control();
+    core.set_interrupt_control(before | 1 << 1);
+    let mode = core.interrupt_control() >> 1 & 1;
+    let take = |core: &mut Core| {
+        core.sgi(to_me);
+        let pending = until(core, bound, || core.interrupt_pending());
+        (pending, core.take_interrupt())
+    };
+    let first = take(core);
+    if let (_, Some(n)) = first {
+        core.ended(n);
+    }
+    let after_end = active(&frame);
+    if let (_, Some(n)) = first {
+        core.deactivate(n);
+    }
+    let after_dir = active(&frame);
+    let second = take(core);
+    if let (_, Some(n)) = second {
+        core.ended(n);
+    }
+    let after_end2 = active(&frame);
+    let _ = frame.write(ICACTIVER0, bit);
+    let after_mmio = active(&frame);
+    let third = take(core);
+    if let (_, Some(n)) = third {
+        core.ended(n);
+        core.deactivate(n);
+    }
+    let last = active(&frame);
+    core.set_interrupt_control(before);
+    say!(
+        "columen: GIC probe: EOImode read back {mode}; taken {:?}; active after EOIR {after_end}, after DIR {after_dir}",
+        first
+    );
+    say!(
+        "columen: GIC probe: taken {:?}; active after EOIR {after_end2}, after GICR_ICACTIVER0 {after_mmio}; taken again {:?}, active at the end {last}",
+        second, third
+    );
+}
+
 /// Where the vector for an interrupt at EL1 goes: the timer's is taken
 /// as `gic::TIMER_END` orders (its condition cleared, then ended) and
 /// counted; any other stops the boot, as none other is enabled.
@@ -735,6 +795,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     );
 
     interrupts(&mut core, conduit, redistributor, rate);
+    #[cfg(feature = "gic-probe")]
+    probe_gic(&mut core, redistributor, rate);
 
     // The direct map walked over every range it has, and the kernel's
     // memory as `columen_hal::ram` reaches it, each `Order` kept once.

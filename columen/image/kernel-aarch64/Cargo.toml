@@ -52,6 +52,10 @@ half-vector-save = ["test", "columen-arch-aarch64/plant-half-vector-save"]
 # its serial line, and the end said and then `SYSTEM_OFF`, as QEMU has
 # no test exit.
 qemu = ["test", "columen-hal/qemu-virt"]
+# A probe of the GIC at boot: whether `EOImode = 1` is honoured (the end
+# a priority drop only, `ICC_DIR_EL1` the deactivation), and whether a
+# write of the redistributor's `GICR_ICACTIVER0` deactivates.
+gic-probe = ["test", "columen-arch-aarch64/gic-probe"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 # A plant: TCR_EL1.AS read as clear, which the boot must refuse where
 # the ASIDs have sixteen bits.

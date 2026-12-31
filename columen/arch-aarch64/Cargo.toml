@@ -20,6 +20,9 @@ plant-local-forget = ["columen-hal/plant-local-forget"]
 # vector instruction of the kernel's faults. The plain build rests on
 # the image check alone.
 vector-guard = []
+# A test image's probe of the GIC: `ICC_CTLR_EL1` written and
+# `ICC_DIR_EL1`, for `EOImode = 1`.
+gic-probe = []
 # Save only q0 to q15 of a thread's vector registers: the first
 # program's check of the whole state must fail.
 plant-half-vector-save = []

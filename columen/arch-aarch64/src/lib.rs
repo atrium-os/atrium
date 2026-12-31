@@ -614,6 +614,25 @@ impl Core {
         ctlr
     }
 
+    /// Write `ICC_CTLR_EL1`, for a test image's probe of the GIC
+    /// (`gic-probe`): its `EOImode` alone.
+    #[cfg(feature = "gic-probe")]
+    pub fn set_interrupt_control(&mut self, value: u64) {
+        // SAFETY: the CPU interface's control; with DAIF masked no
+        // interrupt is taken while it changes, and the probe writes the
+        // value read back after it.
+        unsafe { asm!("msr icc_ctlr_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Deactivate an interrupt whose priority was dropped
+    /// (`ICC_DIR_EL1`), for the probe (`gic-probe`), with `EOImode = 1`.
+    #[cfg(feature = "gic-probe")]
+    pub fn deactivate(&mut self, number: u32) {
+        // SAFETY: deactivates the interrupt this core took; nothing in
+        // memory changes.
+        unsafe { asm!("msr icc_dir_el1, {}", "isb", in(reg) u64::from(number), options(nostack)) }
+    }
+
     /// Let interrupts in (`DAIF.I` clear): the vector at EL1 takes them
     /// as the image says (`columen_aarch64_irq`).
     pub fn open_interrupts(&mut self) {
