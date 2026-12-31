@@ -60,9 +60,12 @@ device manager gives a driver its handler from the plan, as for messages.
 
 - **With an ITS and an SMMU** (Columen proper asks for both: the identity an ITS goes by means something only where the SMMU goes by it too; the ITS is the machine's own table for messages) nothing in the core changes: a device's identity and the number it writes (its *event*) are looked up in a table per device, which is what a group's table
   is. The event is the index, 0 to 63.
-- **With a GICv2m frame**, as Vaahana's machine has today, there is no such table: whoever reaches the frame can raise any of its numbers. Then a group gets a fixed run of numbers at boot, by the description,
-  and its table has only that many entries. *One driver can raise another's interrupt*, so this is for the variant for boards without full protection and for tests, never for Columen proper (C-DV-1). The limit on
-  unanswered arrivals holds there by the distributor's enable bit.
+- **With one GICv2m frame for each group, behind an SMMU** (the ARM thread's proposal, 2026-12-31; fit for Columen proper): the frame does what a table per group does, for a device reaches no frame but its
+  own. It holds on these terms: (a) a frame has a page of its own, and the description gives it to one group; a frame two groups share, or one in a page with anything else, is refused at boot. (b) The kernel
+  alone maps that page into the domain the group is attached to, and hands out no capability to it. (c) A number outside the frame's own range does nothing. *Not yet checked in Arm's text*; the machine's model
+  gets a test that writes one. (d) The group's table has as many entries as the frame has numbers, fixed at boot, and the limit on unanswered arrivals is held by the distributor's enable bit.
+- **With one frame for all**, as Vaahana's machine has today, or with no SMMU: whoever reaches the frame can raise any of its numbers, so *one driver can raise another's interrupt*. That is for the variant
+  for boards without full protection and for tests, never for Columen proper (C-DV-1).
 - **The ITS reads its own tables from memory** (devices, collections, commands). Those pages are the kernel's, in no DMA domain and never handed out: whoever writes them writes its own identity. Of the ITS
   only the page of `GITS_TRANSLATER` may be mapped into a domain. That gets a check of its own, with a plant, in the step that builds the ITS (C-LN-3, Medium, open until then).
 - A driver's DMA domain must hold no mapping of the frame or the ITS register that it can also use as memory; how the message's address is reached through stage 1 of the SMMU is for the driver's own note.
