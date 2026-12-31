@@ -39,6 +39,13 @@ narrow-asid = ["test"]
 # A plant: a space that shares ASID 0 loaded with the number forgotten
 # first, while the old root is in; the boot must refuse it.
 forget-first = ["test", "columen-arch-aarch64/plant-forget-first"]
+# Every space loaded and forgotten as the shared number 0.
+all-shared = ["test", "columen-hal/all-shared"]
+# Plants: the table writer forgets the number after the space's, or a
+# cut table or a block by one page; the second thread's windows must
+# see either.
+wrong-number = ["test", "columen-hal/plant-wrong-number"]
+table-by-page = ["test", "columen-hal/plant-table-by-page"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

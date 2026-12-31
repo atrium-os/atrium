@@ -226,6 +226,58 @@ pub fn keeps_apart(steps: &Steps, empty: u64) -> bool {
     true
 }
 
+/// What one core forgets when it answers a record of the kernel's that
+/// a space was destroyed (`Hardware::forget_space`), on that core alone
+/// and for the space's number only, then `DSB NSH` and `ISB`: a
+/// destroyed space's entries are never cleared with an order, so this
+/// is all that forgets them. What a mapping's entries held is forgotten
+/// by the broadcast at the table writer's order (`order::plan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgets {
+    /// `TLBI VAE1` with this operand: one page of one number, every
+    /// level of its walk (never `VALE1`, which would leave the tables
+    /// above).
+    Page(u64),
+    /// `TLBI ASIDE1` with this operand: everything of one number.
+    Number(u64),
+}
+
+/// The operand of `TLBI ASIDE1` or `VAE1`: the number in bits 63:48.
+fn operand(number: u16, size: Size) -> u64 {
+    ttbr0(0, number, size)
+}
+
+/// What a core forgets of a whole space: its number ([`forgotten`]).
+#[must_use]
+pub fn forget_space(number: u8, size: Size) -> Forgets {
+    Forgets::Number(operand(forgotten(number), size))
+}
+
+/// The number a space is loaded as: the kernel's
+/// (`Header::space_number`), or, in a test image built `all-shared`,
+/// [`SHARED`] for every space.
+#[must_use]
+pub fn as_loaded(number: u8) -> u16 {
+    if cfg!(feature = "all-shared") {
+        SHARED
+    } else {
+        u16::from(number)
+    }
+}
+
+/// The number a space's translations are forgotten by: the one it is
+/// loaded as, or, in a test image's plant (`plant-wrong-number`), the
+/// one after it.
+#[must_use]
+pub fn forgotten(number: u8) -> u16 {
+    let number = as_loaded(number);
+    if cfg!(feature = "plant-wrong-number") {
+        number.wrapping_add(1)
+    } else {
+        number
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +386,19 @@ mod tests {
             );
             assert!(keeps_apart(&steps, EMPTY));
         }
+    }
+
+    #[test]
+    fn a_space_is_forgotten_by_its_number() {
+        assert_eq!(
+            forget_space(3, Size::Sixteen),
+            Forgets::Number(0x0003_0000_0000_0000)
+        );
+        assert_eq!(forget_space(0, Size::Sixteen), Forgets::Number(0));
+        assert_eq!(
+            forget_space(0xff, Size::Eight),
+            Forgets::Number(0x00ff_0000_0000_0000)
+        );
     }
 
     #[test]

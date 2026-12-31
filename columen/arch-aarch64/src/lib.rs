@@ -641,37 +641,34 @@ impl Core {
         }
     }
 
-    /// Forget every translation of EL1&0 on every core of the inner
-    /// shareable domain (`TLBI VMALLE1IS`), and wait until they all have:
-    /// with no ASIDs, a change to any program's tables is forgotten
-    /// everywhere at once.
-    pub fn forget_everywhere(&mut self) {
-        // SAFETY: barriers and an invalidation of translations change no
-        // memory; what is mapped after it is what the tables say.
-        unsafe {
-            asm!(
-                "dsb ishst",
-                "tlbi vmalle1is",
-                "dsb ish",
-                "isb",
-                options(nostack, preserves_flags)
-            )
-        }
-    }
-
-    /// Forget every EL1&0 translation on this core alone (`TLBI
-    /// VMALLE1`): for a test image's plant only, which must show that
-    /// a missing broadcast is seen.
-    pub fn forget_here(&mut self) {
-        // SAFETY: as for `forget_everywhere`.
-        unsafe {
-            asm!(
-                "dsb nshst",
-                "tlbi vmalle1",
-                "dsb nsh",
-                "isb",
-                options(nostack, preserves_flags)
-            )
+    /// Forget on this core alone what `columen_hal::aarch64::asid`
+    /// decided a record's answer forgets (`TLBI VAE1` or `ASIDE1`), then
+    /// `DSB NSH` and `ISB`, before the core returns to a program. The
+    /// table writes the record answers were made visible to every
+    /// walker at the order (`DSB ISHST`).
+    pub fn forget_number(&mut self, what: asid::Forgets) {
+        match what {
+            // SAFETY: forgetting translations of this core's only makes
+            // it walk the tables again; nothing in memory changes.
+            asid::Forgets::Page(operand) => unsafe {
+                asm!(
+                    "tlbi vae1, {}",
+                    "dsb nsh",
+                    "isb",
+                    in(reg) operand,
+                    options(nostack, preserves_flags)
+                )
+            },
+            // SAFETY: as above.
+            asid::Forgets::Number(operand) => unsafe {
+                asm!(
+                    "tlbi aside1, {}",
+                    "dsb nsh",
+                    "isb",
+                    in(reg) operand,
+                    options(nostack, preserves_flags)
+                )
+            },
         }
     }
 
@@ -1022,7 +1019,7 @@ impl Words for Direct {
             Plan::Forget(Forget::Page(operand)) if cfg!(feature = "plant-local-forget") => unsafe {
                 asm!(
                     "dsb nshst",
-                    "tlbi vaae1, {}",
+                    "tlbi vae1, {}",
                     "dsb nsh",
                     "isb",
                     in(reg) operand,
@@ -1030,12 +1027,13 @@ impl Words for Direct {
                 )
             },
             // SAFETY: as below, on this core alone.
-            Plan::Forget(Forget::All) if cfg!(feature = "plant-local-forget") => unsafe {
+            Plan::Forget(Forget::Number(operand)) if cfg!(feature = "plant-local-forget") => unsafe {
                 asm!(
                     "dsb nshst",
-                    "tlbi vmalle1",
+                    "tlbi aside1, {}",
                     "dsb nsh",
                     "isb",
+                    in(reg) operand,
                     options(nostack, preserves_flags)
                 )
             },
@@ -1044,7 +1042,7 @@ impl Words for Direct {
             Plan::Forget(Forget::Page(operand)) => unsafe {
                 asm!(
                     "dsb ishst",
-                    "tlbi vaae1is, {}",
+                    "tlbi vae1is, {}",
                     "dsb ish",
                     "isb",
                     in(reg) operand,
@@ -1052,12 +1050,13 @@ impl Words for Direct {
                 )
             },
             // SAFETY: as above.
-            Plan::Forget(Forget::All) => unsafe {
+            Plan::Forget(Forget::Number(operand)) => unsafe {
                 asm!(
                     "dsb ishst",
-                    "tlbi vmalle1is",
+                    "tlbi aside1is, {}",
                     "dsb ish",
                     "isb",
+                    in(reg) operand,
                     options(nostack, preserves_flags)
                 )
             },

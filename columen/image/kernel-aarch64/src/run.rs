@@ -174,24 +174,6 @@ struct On<'a> {
 }
 
 impl On<'_> {
-    /// Forget translations everywhere; a plant's test image forgets
-    /// them on this core alone (`local-forget`) or nowhere
-    /// (`no-forget`), and the smoke must see it.
-    fn forgets(&mut self) {
-        if cfg!(feature = "no-forget") {
-        } else if cfg!(feature = "local-forget") {
-            self.core.forget_here();
-            if self.held.core != 0 {
-                say!(
-                    "columen: core {} forgot its translations itself",
-                    self.held.core
-                );
-            }
-        } else {
-            self.core.forget_everywhere();
-        }
-    }
-
     /// The serve interrupt to each core whose bit is set, this one
     /// too if it asks it of itself.
     fn serve(&mut self, cores: u64) {
@@ -230,10 +212,12 @@ fn held() -> &'static mut Held {
 /// The ASID of the space being loaded, as the kernel proper gave it
 /// (`Header::space_number`): its own, or [`asid::SHARED`] when none
 /// was free. One the space cannot say is taken as the shared one, which
-/// is forgotten at every load and so mixes no two spaces.
-fn number<M: Mem>(mem: &M, root: Option<(Header, Header)>) -> u16 {
-    root.and_then(|(space, _)| space.space_number(mem).ok())
-        .map_or(asid::SHARED, u16::from)
+/// is forgotten at every load and so mixes no two spaces. What it is
+/// loaded and forgotten as is `asid::as_loaded`'s.
+fn number<M: Mem>(mem: &M, space: Option<Header>) -> u8 {
+    space
+        .and_then(|space| space.space_number(mem).ok())
+        .unwrap_or(0)
 }
 
 /// The thread's registers in its object, from its body.
@@ -249,11 +233,20 @@ impl Hardware for On<'_> {
         self.serve(cores);
     }
     // No ASIDs yet: every translation is forgotten, on every core.
-    fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {
-        self.forgets();
-    }
-    fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {
-        self.forgets();
+    // What a mapping's entries held is forgotten on every core at the
+    // table writer's order, by the space's number
+    // (`columen_hal::aarch64::order::plan`): nothing is left for the
+    // answer, and nothing here could hide a wrong number there.
+    fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {}
+    // A destroyed space has no order: each core forgets its number
+    // itself.
+    fn forget_space<M: Mem>(&mut self, mem: &M, _: u32, space: Header) {
+        if cfg!(feature = "no-forget") {
+            return;
+        }
+        let size = asid::Size::of(self.core.id(Id::Mmfr0));
+        let what = asid::forget_space(number(mem, Some(space)), size);
+        self.core.forget_number(what);
     }
     // No IOMMU on this board: no device is given to a program.
     fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet, _: u64, _: u8) {}
@@ -267,7 +260,7 @@ impl Hardware for On<'_> {
             Some(Err(_)) => self.held.empty,
         };
         let size = asid::Size::of(self.core.id(Id::Mmfr0));
-        let number = number(mem, root);
+        let number = number(mem, root.map(|(space, _)| space));
         // A plant's core keeps its translations on every load after its
         // first of a program's tables, even of a shared number: each
         // space keeps its number, so that only what the unmaps leave
@@ -276,8 +269,11 @@ impl Hardware for On<'_> {
         if crate::core_word(crate::PLANT) != 0 {
             // SAFETY: as below.
             unsafe {
-                self.core
-                    .load_program_root_keeping(asid::ttbr0(table, number, size))
+                self.core.load_program_root_keeping(asid::ttbr0(
+                    table,
+                    asid::as_loaded(number),
+                    size,
+                ))
             };
             return;
         }
@@ -285,7 +281,7 @@ impl Hardware for On<'_> {
         if table != self.held.empty {
             keep_core_word(crate::PLANT, 1);
         }
-        let steps = asid::load(table, number, self.held.empty, size);
+        let steps = asid::load(table, asid::as_loaded(number), self.held.empty, size);
         // SAFETY: the table is a top table the kernel's objects hold,
         // made by the core's rules for tables (user pages of memory it
         // gave), or the boot's page of zeros, which is every root the

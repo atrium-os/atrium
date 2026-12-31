@@ -24,6 +24,15 @@ refusable-test = []
 # forgotten while the old root is still in (`aarch64::asid::load`),
 # which the boot's check refuses. Never in a kernel that ships.
 plant-forget-first = []
+# Plants: a core's answer forgets the number after the space's, or a
+# range wider than a page (a table taken away) by its first page alone;
+# the second thread's windows must see either. Never in a kernel that
+# ships.
+plant-wrong-number = []
+plant-table-by-page = []
+# A test image's knob: every space loaded and forgotten as the shared
+# number 0. Never in a kernel that ships.
+all-shared = []
 
 [dependencies]
 columen-abi = { path = "../abi" }
