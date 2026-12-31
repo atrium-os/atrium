@@ -351,7 +351,7 @@ struct rdna2_softc {
 	u_long			gl2_parked_pages;
 	u_int			gpu_resets_ok;
 	/*
-	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
+	 * GFXOFF (rdna2_gfxoff.c; kenv hw.atrium_rdna2.gfxoff=0: off). While
 	 * gfx_holds is 0 the SMU may power GFX down; every path that touches
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
 	 */

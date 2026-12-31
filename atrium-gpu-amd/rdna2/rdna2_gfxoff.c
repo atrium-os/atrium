@@ -33,8 +33,9 @@
  * RLC power gating needs no SMU message and outlives a guest, so with
  * GFXOFF off it is cleared and read back (rdna2_pg_off).
  *
- * Off unless kenv hw.atrium_rdna2.gfxoff=1, and only with doorbells (the
- * write-pointer polling fallback writes GC registers from the tick).
+ * On with the client node unless kenv hw.atrium_rdna2.gfxoff=0, and only with
+ * doorbells (the write-pointer polling fallback writes GC registers from the
+ * tick).
  */
 #include "rdna2.h"
 #include "rdna2_gc.h"

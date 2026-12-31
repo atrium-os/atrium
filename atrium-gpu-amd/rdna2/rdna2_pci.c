@@ -1444,11 +1444,11 @@ rdna2_attach(device_t dev)
 					    "hw.atrium_rdna2.client", &client);
 					if (err == 0 && client) {
 						copy_detect(sc);
-						int gfxoff = 0;
+						int gfxoff = 1;
 
 						err = rdna2_fe_start(sc);
 						gmc = 1;	/* no self-tests */
-						/* kenv hw.atrium_rdna2.gfxoff=1. */
+						/* kenv hw.atrium_rdna2.gfxoff=0: off. */
 						TUNABLE_INT_FETCH(
 						    "hw.atrium_rdna2.gfxoff",
 						    &gfxoff);
