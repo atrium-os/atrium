@@ -229,6 +229,12 @@ impl Making {
         self.count < MOST_BLOBS && self.length.saturating_add(need) <= room.saturating_mul(BLOCK)
     }
 
+    /// How many bytes of it are not written yet, and whether it is ended.
+    #[cfg(test)]
+    pub(crate) const fn at_hand(&self) -> (usize, bool) {
+        (self.length.saturating_sub(self.written), self.ended)
+    }
+
     /// How many blocks it would take if it were ended now.
     #[must_use]
     pub fn blocks(&self) -> u64 {

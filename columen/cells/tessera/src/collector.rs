@@ -138,6 +138,11 @@ impl Collector {
     }
 
     #[cfg(test)]
+    pub(crate) const fn begun(&self) -> u64 {
+        self.begun
+    }
+
+    #[cfg(test)]
     pub(crate) const fn has_least(&mut self, least: u64) {
         self.least = least;
     }

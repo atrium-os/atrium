@@ -185,6 +185,8 @@ fn rounds_that_never_end_are_not_waited_for() {
     let disk = Paper::new(picture);
     let mut table = Table::new();
     let store = &mut table.open(&disk);
+    let begun = |store: &Writer<'_>| store.desk.as_ref().unwrap().collector.begun();
+    let first = begun(store);
     let mut since = None;
     let mut asked = 0;
     loop {
@@ -199,6 +201,8 @@ fn rounds_that_never_end_are_not_waited_for() {
         }
         assert!(asked < 100, "for ever");
     }
+    // But not at once either.
+    assert_eq!(begun(store), first + 5);
 }
 
 /// A change that finds no room leaves nothing of itself, however often it is
@@ -213,11 +217,6 @@ fn a_change_without_room_leaves_nothing() {
     let act = Act::Directory(b"before".to_vec());
     assert_eq!(does(store, &disk, &act, 1), Ok(()));
     tree = model(&tree, &act, 1).unwrap();
-    // Somebody's pieces are in the pack already, more than its tail holds.
-    let mut draft = asks(store, &disk, |store| store.drafts(None)).unwrap();
-    let bytes = random.bytes(150_000);
-    let edits = [Edit::Write(0, bytes.clone()), Edit::Rest];
-    writes(store, &disk, &mut draft, &edits).unwrap();
     let state = |store: &Writer<'_>| {
         let desk = store.desk.as_ref().unwrap();
         let runs: Vec<_> = desk
@@ -227,39 +226,69 @@ fn a_change_without_room_leaves_nothing() {
             .map(|r| (r.start, r.length))
             .collect();
         let names: BTreeSet<_> = desk.making.names().copied().collect();
-        (runs, names, desk.making.blocks(), desk.nodes.free())
+        let making = (desk.making.blocks(), desk.making.at_hand());
+        (runs, names, making, desk.nodes.free())
     };
-    let names = ["tree", "two", "flat"];
-    for (n, place) in names.iter().cycle().take(30).enumerate() {
+    let root = at_path(store, &disk, b"").unwrap();
+    let (mut refused, mut made, mut others) = (0, 0, 0);
+    for n in 0..60 {
+        let place = ["tree", "two", "flat"][n % 3 * usize::from(n % 7 != 3)];
+        // Somebody's pieces are in the pack already. Its tail has room for
+        // all that the change adds, or not.
+        let few = [600, 2000, 40_000][n / 3 % 3];
+        // Now and then it is so full that the change begins another one: all
+        // of 1024 blocks but 5, with 64 bytes before each piece, and the
+        // list of them.
+        let pieces = if n % 7 == 3 { 63 } else { 1 };
+        let few = if pieces == 1 {
+            few
+        } else {
+            5 * 4096 + 70 * 64 + 4000
+        };
+        let bytes = random.bytes((pieces + 1) * 65_536 - few);
+        let mut draft = asks(store, &disk, |store| store.drafts(None)).unwrap();
+        let edits = [Edit::Write(0, bytes.clone()), Edit::Rest];
+        writes(store, &disk, &mut draft, &edits).unwrap();
+        // The nodes end sooner or later on the way: in the change itself, or
+        // when the pack has been ended for it.
         let desk = store.desk.as_mut().unwrap();
-        let free = desk.nodes.has_free(crate::nodes::KEPT + n as u64 % 3);
+        let kept = crate::nodes::KEPT + n as u64 % 17;
+        let free = desk.nodes.has_free(kept);
         let before = state(store);
         assert!(!before.1.is_empty());
-        let act = Act::Directory(format!("{place}/new").into_bytes());
-        assert_eq!(does(store, &disk, &act, 2), Err(Wrong::NoBlocks));
-        assert_eq!(state(store), before, "{n}");
-        store.desk.as_mut().unwrap().nodes.has_free(free);
+        let act = Act::Directory(format!("{place}/new {n}").into_bytes());
+        let done = does(store, &disk, &act, 2);
+        if done == Ok(()) {
+            made += 1;
+            tree = model(&tree, &act, 2).unwrap();
+        } else {
+            refused += 1;
+            assert_eq!(done, Err(Wrong::NoBlocks));
+            if pieces != 1 && !store.desk.as_ref().unwrap().making.begun() {
+                // The full pack was ended, by a commit of its own.
+                others += 1;
+            } else {
+                assert_eq!(state(store), before, "{n}");
+            }
+        }
+        let desk = store.desk.as_mut().unwrap();
+        let now = desk.nodes.free();
+        desk.nodes.has_free(free + now - kept);
+        // And all goes on from there: what they had is as they wrote it.
+        let name = format!("kept {n}").into_bytes();
+        asks(store, &disk, |store| {
+            store.keeps(0, &mut draft, (&root, &name), How::New, false, 3)
+        })
+        .unwrap();
+        store.drops(0);
+        disk.takes();
+        let act = Act::Keep(name, false, vec![Edit::Write(0, bytes)], How::New, false);
+        tree = model(&tree, &act, 3).unwrap();
     }
-    // And all goes on from there.
-    let root = at_path(store, &disk, b"").unwrap();
-    asks(store, &disk, |store| {
-        store.keeps(0, &mut draft, (&root, b"kept"), How::New, false, 3)
-    })
-    .unwrap();
-    store.drops(0);
-    let act = Act::Keep(
-        b"kept".to_vec(),
-        false,
-        vec![Edit::Write(0, bytes)],
-        How::New,
-        false,
+    assert!(
+        refused >= 10 && made >= 5 && others >= 2,
+        "{refused} {made} {others}"
     );
-    tree = model(&tree, &act, 3).unwrap();
-    for place in names {
-        let act = Act::Directory(format!("{place}/new").into_bytes());
-        assert_eq!(does(store, &disk, &act, 4), Ok(()));
-        tree = model(&tree, &act, 4).unwrap();
-    }
     disk.takes();
     let (all, wrong) = look(store, &disk, 100);
     assert_eq!(wrong, BTreeMap::new());
