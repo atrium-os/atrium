@@ -17,6 +17,9 @@
 #
 #   sh scripts/columen-qemu-aarch64.sh
 #
+# Run by hand, not by the smoke: QEMU is a reference to compare with,
+# never the test machine.
+#
 # Needs qemu-system-aarch64 on the PATH, and the Rust target
 # aarch64-unknown-none-softfloat for the toolchain the tree pins.
 set -eu

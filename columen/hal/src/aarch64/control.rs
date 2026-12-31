@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn tta_reads_back_0_without_a_trace_unit() {
+    fn tta_alone_may_read_back_either_way_without_a_trace_unit() {
         // What Vaahana's HVF guest reports: no trace unit.
         assert!(!has_trace(0x1030_5006));
         assert!(has_trace(0x10));
@@ -366,5 +366,17 @@ mod tests {
         // Without one, every other bit still counts.
         read.cpacr = (CPACR | 0b01 << 16) & !CPACR_TTA;
         assert!(wrong(&read, false, false).is_some());
+        read.cpacr = CPACR | 0b01 << 16;
+        assert!(wrong(&read, false, false).is_some());
+        // With a trace unit (`TraceVer` not 0), `TTA` read back clear
+        // is wrong, as is any other bit, and only `CPACR` passes.
+        let traced = has_trace(0x1030_5016);
+        assert!(traced);
+        read.cpacr = CPACR & !CPACR_TTA;
+        assert_eq!(wrong(&read, traced, false), Some(Wrong::Cpacr(read.cpacr)));
+        read.cpacr = CPACR | 0b01 << 16;
+        assert!(wrong(&read, traced, false).is_some());
+        read.cpacr = CPACR;
+        assert_eq!(wrong(&read, traced, false), None);
     }
 }
