@@ -117,13 +117,23 @@ fn tree(seed: usize) -> Tree {
 }
 
 fn run(seed: usize, random: bool, rate: u64) -> (Result<(u64, u32), Stopped>, String, u32) {
+    with_file(seed, random, rate, None)
+}
+
+fn with_file(
+    seed: usize,
+    random: bool,
+    rate: u64,
+    file: Option<(u64, u64)>,
+) -> (Result<(u64, u32), Stopped>, String, u32) {
     let mut m = Machine {
         memory: Memory::default(),
         next: random.then_some(0x1234_5678_9abc_def1),
         now: 9,
         offs: 0,
     };
-    let tree = tree(seed);
+    let mut tree = tree(seed);
+    tree.file = file;
     // The image's 2 MiB and the tree kept out, as `tables::handed` does.
     let mut free = Ranges::none();
     free.push(0x4020_0000, (64 << 20) - (2 << 20) - 0x1000)
@@ -140,6 +150,7 @@ fn run(seed: usize, random: bool, rate: u64) -> (Result<(u64, u32), Stopped>, St
         generator: random,
         fenced: &fenced,
         times: [3, 4],
+        kept: &[(0x4000_0000, 0x20_0000)],
     };
     let mut log = String::new();
     let made = boot(&mut m, &mut log, &given)
@@ -182,4 +193,28 @@ fn what_cannot_make_a_kernel_stops_the_boot() {
         made.map(|_| ()),
         Err(Stopped::Found("the counter's rate is not set"))
     );
+}
+
+/// A first program's file is read only from memory a program may be
+/// built from: one where the device tree says there is none, or that
+/// the image keeps, stops the boot before anything reads it (C-SD-2).
+#[test]
+fn a_file_the_tree_puts_out_of_memory_stops_the_boot() {
+    let (made, log, _) = with_file(SEED, false, 24_000_000, Some((0x43ff_f000, 0x800)));
+    assert!(made.is_ok(), "{log}");
+    for (file, why) in [
+        (
+            (0x0900_0000, 0x1000),
+            "the first program's file is not in one range of memory",
+        ),
+        (
+            (0x4010_0000, 0x1000),
+            "the first program's file is in the image or the tree",
+        ),
+        ((0x43ff_f000, 0), "the first program's file is empty"),
+    ] {
+        let (made, log, _) = with_file(SEED, false, 24_000_000, Some(file));
+        assert_eq!(made.map(|_| ()), Err(Stopped::Found(why)), "{log}");
+        assert!(log.contains(why), "{log}");
+    }
 }

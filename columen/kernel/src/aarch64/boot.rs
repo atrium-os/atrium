@@ -40,6 +40,44 @@ pub struct Given<'a> {
     pub fenced: &'a [Owned],
     /// When the kernel was entered and when its tables were checked.
     pub times: [u64; 2],
+    /// What of memory the image keeps for itself, as base and length:
+    /// the image and the tree's own bytes. The first program's file may
+    /// lie in none of it.
+    pub kept: &'a [(u64, u64)],
+}
+
+/// What is wrong with where the tree says the first program's file is
+/// (C-SD-2, arm64's part), or nothing: it is to be some bytes that do
+/// not wrap, all in one range of `/memory`, in no reservation and in
+/// nothing the image keeps. Else the kernel would read a root task from
+/// wherever `/chosen` points, a device's registers among it.
+#[must_use]
+pub fn file_wrong(
+    (base, bytes): (u64, u64),
+    tree: &Tree,
+    kept: &[(u64, u64)],
+) -> Option<&'static str> {
+    let Some(end) = base.checked_add(bytes) else {
+        return Some("the first program's file wraps");
+    };
+    if bytes == 0 {
+        return Some("the first program's file is empty");
+    }
+    let inside = tree
+        .memory
+        .iter()
+        .any(|(from, n)| from <= base && from.checked_add(n).is_some_and(|to| end <= to));
+    if !inside {
+        return Some("the first program's file is not in one range of memory");
+    }
+    let meets = |(from, n): (u64, u64)| from < end && base < from.saturating_add(n);
+    if tree.reserved.iter().any(meets) {
+        return Some("the first program's file is in reserved memory");
+    }
+    if kept.iter().copied().any(meets) {
+        return Some("the first program's file is in the image or the tree");
+    }
+    None
 }
 
 /// Why the boot stopped, after a line that says so: the general half's
@@ -126,6 +164,14 @@ pub fn boot<P: Platform>(
     macro_rules! say {
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
     }
+    if let Some(wrong) = given
+        .tree
+        .file
+        .and_then(|file| file_wrong(file, given.tree, given.kept))
+    {
+        say!("columen: STOP {wrong}");
+        return Err(Refused::Found(wrong));
+    }
     if given.rate == 0 {
         say!("columen: STOP the counter's rate is not set");
         return Err(Refused::Found("the counter's rate is not set"));
@@ -197,5 +243,42 @@ mod tests {
         let mut r = Ranges::none();
         r.push(0x4020_0000, 0x3fc0_0000).unwrap();
         assert_eq!(free(&r).unwrap().bytes(), 0x3fc0_0000);
+    }
+
+    #[test]
+    fn a_file_where_no_program_may_be_is_refused() {
+        let mut memory = Ranges::none();
+        memory.push(0x4000_0000, 0x4000_0000).unwrap();
+        memory.push(0x1_0000_0000, 0x1000_0000).unwrap();
+        let mut reserved = Ranges::none();
+        reserved.push(0x4900_0000, 0x2000).unwrap();
+        let tree = Tree {
+            size: 0x1000,
+            memory,
+            reserved,
+            smc: Some(true),
+            seed: ([0; SEED], 0),
+            seed_at: (0, 0),
+            file: None,
+        };
+        let kept = [(0x4008_0000, 0x20_0000), (0x7fe0_0000, 0x1000)];
+        let wrong = |file| file_wrong(file, &tree, &kept);
+        assert_eq!(wrong((0x7f00_0000, 0x1_2345)), None);
+        assert_eq!(wrong((0x1_0000_0000, 0x1000)), None);
+        for (file, why) in [
+            ((0x7f00_0000, 0), "empty"),
+            ((u64::MAX - 0xff, 0x1000), "wraps"),
+            // A device's registers, and memory that is not there.
+            ((0x0900_0000, 0x1000), "not in one range"),
+            ((0x8000_0000, 0x1000), "not in one range"),
+            // Over the end of a range, and over the gap to the next.
+            ((0x7fff_f000, 0x2000), "not in one range"),
+            ((0x48ff_f000, 0x2000), "reserved"),
+            ((0x4010_0000, 0x1000), "the image or the tree"),
+            ((0x7fdf_f800, 0x1000), "the image or the tree"),
+        ] {
+            let said = wrong(file).unwrap_or("nothing");
+            assert!(said.contains(why), "{file:x?}: {said}");
+        }
     }
 }
