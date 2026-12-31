@@ -727,6 +727,12 @@ pub fn begin(core: &mut Core, start: &Start, direct: u64) -> ! {
         core: &mut *core,
         held: &mut *held,
     };
+    // Every processor runs by now: `start_others` stopped the boot
+    // where one did not. The first cell is told so.
+    let count = start.processors.count();
+    for told in booted.told.processors.iter_mut().take(count) {
+        told.left = columen_abi::boot::left::RUNS;
+    }
     match first::build_from(&mut *booted, start.words.clone(), direct, &mut on) {
         Ok(cell) => say!(
             "columen: first cell built: {} capabilities, {} words of boot information, entry {:#x}",
@@ -836,7 +842,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
             trap::Entry::Outside { .. } | trap::Entry::Trap => Entry::Call,
         }
     };
-    let guard = lock(core);
+    let mut guard = lock(core);
     let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(core, conduit, format_args!("an entry with no kernel"));
     };
@@ -844,9 +850,45 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
         core: &mut *core,
         held: &mut *held,
     };
-    let went = call::entered(&mut booted.kernel, &mut on, n, cores, entry, |_, r| {
+    let mut went = call::entered(&mut booted.kernel, &mut on, n, cores, entry, |_, r| {
         other(r)
     });
+    // A call that took something away waits until the cores that had
+    // it loaded have forgotten it, which each does with the lock: it is
+    // let go between looks, for at most a second of the counter, and
+    // this core, with DAIF masked, takes no interrupt meanwhile (as
+    // x86-64's loop after `call::entered`).
+    let mut patience = None;
+    let mut looks = 0u32;
+    while let Ok(Went::Waiting(pending)) = went {
+        looks = looks.saturating_add(1);
+        drop(guard);
+        let now = core.id(Id::Cntvct);
+        let end = *patience.get_or_insert(now.saturating_add(core.id(Id::Cntfrq)));
+        if now >= end {
+            stop(
+                core,
+                conduit,
+                format_args!("other cores did not forget what core {n}'s call took away"),
+            );
+        }
+        core::hint::spin_loop();
+        guard = lock(core);
+        let Ok(booted) = guard.shared.booted.as_mut() else {
+            stop(core, conduit, format_args!("an entry with no kernel"));
+        };
+        let mut on = On {
+            core: &mut *core,
+            held: &mut *held,
+        };
+        went = call::waited(&mut booted.kernel, &mut on, n, cores, pending);
+    }
+    if cfg!(feature = "test") && looks > 0 {
+        say!("columen: core {n}'s call waited for other cores to forget what it took away: the lock let go {looks} times");
+    }
+    let Ok(booted) = guard.shared.booted.as_mut() else {
+        stop(core, conduit, format_args!("an entry with no kernel"));
+    };
     let went = match went {
         Ok(Went::Fault(why)) => {
             let mut on = On {

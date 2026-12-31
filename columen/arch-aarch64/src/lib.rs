@@ -265,8 +265,11 @@ impl Core {
                 asm!("mrs {}, cntfrq_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above; `ISB` first, so the count is not read
-            // ahead of what came before it; nor by the compiler, which
-            // is not told that this leaves memory alone.
+            // ahead of what came before it.
+            // Not `nomem`: the read stays where it is among atomics, the
+            // lock's and the words another core wrote, which the
+            // exchange of counters and the time told under the lock
+            // depend on.
             Id::Cntvct => unsafe {
                 asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack))
             },
