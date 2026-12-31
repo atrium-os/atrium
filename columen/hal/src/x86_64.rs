@@ -392,8 +392,9 @@ pub struct Machine<C> {
 
 /// The last things a core did with its timer: the count of time then,
 /// and the count the timer was set for (0 for none), or
-/// [`Doings::HANDLED`] for an interrupt that was handled, of the timer
-/// or another. Few and small: the machine is built on a kernel stack.
+/// [`Doings::HANDLED`] for an interrupt that was handled, or
+/// [`Doings::FIRED`] if that was the timer's. The time has
+/// [`Doings::WAITS`] in it if another of the timer's waited then. Few and small: the machine is built on a kernel stack.
 #[cfg(feature = "measure")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Doings {
@@ -405,8 +406,12 @@ pub struct Doings {
 
 #[cfg(feature = "measure")]
 impl Doings {
-    /// An interrupt was handled.
+    /// An interrupt was handled, not the timer's.
     pub const HANDLED: u64 = u64::MAX;
+    /// The timer's interrupt was handled.
+    pub const FIRED: u64 = u64::MAX - 1;
+    /// Added to the time: an interrupt of the timer waited.
+    pub const WAITS: u64 = 1 << 63;
 
     fn add(&mut self, now: u64, at: u64) {
         let place = if self.next < self.last.len() {
@@ -650,11 +655,15 @@ impl<C: Cpu> Machine<C> {
             }
             Timer::Off | Timer::Set(..) | Timer::Waits(_) => return,
         };
+        // Before the time is read and the timer written: what comes
+        // after is taken from the program.
+        #[cfg(feature = "measure")]
+        let waits = self.waits();
         let Some(asked) = asked else {
             self.timer = Timer::Off;
             self.write_timer(None);
             #[cfg(feature = "measure")]
-            self.doings.add(self.time(), 0);
+            self.doings.add(self.time() | waits, 0);
             return;
         };
         let soonest = self.time().saturating_add(self.least);
@@ -664,7 +673,7 @@ impl<C: Cpu> Machine<C> {
         // what comes between the two is taken from the program.
         #[cfg(feature = "measure")]
         self.doings
-            .add(soonest.saturating_sub(self.least), asked.max(soonest));
+            .add(soonest.saturating_sub(self.least) | waits, asked.max(soonest));
         // An interrupt of the setting before may wait by now. The one
         // that is set here would come a moment after it, when the
         // kernel has asked for another count, and look early.
@@ -678,6 +687,16 @@ impl<C: Cpu> Machine<C> {
                 self.taken_back = self.taken_back.saturating_add(1);
                 self.write_timer(Some(soonest));
             }
+        }
+    }
+
+    /// [`Doings::WAITS`] if an interrupt of the timer waits.
+    #[cfg(feature = "measure")]
+    fn waits(&self) -> u64 {
+        if self.timer_bit(crate::x86_64::apic::msr::REQUESTED) {
+            Doings::WAITS
+        } else {
+            0
         }
     }
 
@@ -712,8 +731,13 @@ impl<C: Cpu> Machine<C> {
     pub fn handled(&mut self) {
         #[cfg(feature = "measure")]
         {
-            let now = self.time();
-            self.doings.add(now, Doings::HANDLED);
+            let now = self.time() | self.waits();
+            let which = if self.timer_fired() {
+                Doings::FIRED
+            } else {
+                Doings::HANDLED
+            };
+            self.doings.add(now, which);
         }
         self.cpu.write_msr(crate::x86_64::apic::msr::END, 0);
     }

@@ -2838,16 +2838,20 @@ impl Hasty {
             .split_at_checked(self.doings.next)
             .unwrap_or_default();
         for &(now, at) in older.iter().chain(newer).filter(|(now, _)| *now != 0) {
-            let handled = at == columen_hal::x86_64::Doings::HANDLED;
-            serial.text(if handled {
-                "columen: TEST  an interrupt was handled at "
-            } else {
-                "columen: TEST  the timer was set at "
-            });
-            serial.decimal(now);
-            if !handled {
+            use columen_hal::x86_64::Doings;
+            let (said, set) = match at {
+                Doings::HANDLED => ("columen: TEST  another interrupt was handled at ", false),
+                Doings::FIRED => ("columen: TEST  the timer's interrupt was handled at ", false),
+                _ => ("columen: TEST  the timer was set at ", true),
+            };
+            serial.text(said);
+            serial.decimal(now & !Doings::WAITS);
+            if set {
                 serial.text(" for ");
                 serial.decimal(at);
+            }
+            if now & Doings::WAITS != 0 {
+                serial.text(", and one of the timer's waited");
             }
             serial.text("\n");
         }

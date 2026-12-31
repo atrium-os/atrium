@@ -6994,8 +6994,14 @@ Review of 2de36fe (no High). Asked for and built:
   was asked of Vaahana's thread: it does, looking, clearing and raising are one step under one lock, and a stop
   of the host only makes a timer late. So the test image now keeps, for each core, the last 14 settings of
   its timer and interrupts it handled, and says them for the first interrupt that comes much too early, with
-  what the processor's register held then (`Hasty` in the kernel image; tried by forcing one). Next: boot
-  until it happens.
+  what the processor's register held then (`Hasty` in the kernel image; tried by forcing one). **Recorded the same day** in
+  a boot of the cells' (core 2, 3.6 ms early): the timer was set for 171,441,289,233, an interrupt was handled at
+  171,441,680,730, the timer was set for 171,445,365,834, and an interrupt of the timer came at once. The kernel had
+  forgotten the first count by then, which only `expire` does, so that count seems to have interrupted twice; or
+  the interrupt that was handled was another one. The record did not say which, nor whether one waited: now it
+  names the timer's own and says at each setting whether one of the timer's waits in the controller. Next: the same
+  record once more, from the boots that run anyway. Nothing but the count is known to be wrong: the look finds
+  nothing due and ends no wait.
 - **A64-3, A64-4 (Medium, the reviewer's, 2026-12-31, on arm64), built as far as the core goes:** what cores
   share without the kernel's lock is listed in [columen-orders.md](../spec/columen-orders.md), and the core announces
   each store to a translation table (`Mem::order`), which the lockstep suite checks over both architectures' tables.

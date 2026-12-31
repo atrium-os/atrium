@@ -145,7 +145,8 @@ pub const LEAST_AHEAD_WRITES: u64 = 8;
 /// the time counter, which counts `hz` times a second: from the middle
 /// one of a few writes that leave the timer off, since a hypervisor may
 /// take the processor in one, and the first is met cold. `once` makes
-/// one such write and answers how many counts it took.
+/// one such write and answers how many counts it took. Never nought,
+/// which [`Found::check`] refuses.
 pub fn least_ahead(hz: u64, mut once: impl FnMut() -> u64) -> u64 {
     let mut took = [0u64; 5];
     for one in &mut took {
@@ -155,6 +156,7 @@ pub fn least_ahead(hz: u64, mut once: impl FnMut() -> u64) -> u64 {
     let [_, _, middle, ..] = took;
     (LEAST_AHEAD_MICROS.saturating_mul(hz) / 1_000_000)
         .max(LEAST_AHEAD_WRITES.saturating_mul(middle))
+        .max(1)
 }
 
 /// The counts one step of zeroing takes at `base`, which nobody uses
@@ -309,7 +311,8 @@ impl<W: Words> Found<'_, W> {
         // A timer set for no time ahead lets a thread come back
         // without an instruction made (review finding C-B-16).
         let micros = |n: u64| n.saturating_mul(self.time_hz.unwrap_or(0)) / 1_000_000;
-        if self.least < micros(LEAST_AHEAD_MICROS) {
+        // On a machine whose rate nobody knows too.
+        if self.least < micros(LEAST_AHEAD_MICROS).max(1) {
             return Err("a timer's least lead is shorter than any machine's");
         }
         // The free memory is nobody's, all of it.

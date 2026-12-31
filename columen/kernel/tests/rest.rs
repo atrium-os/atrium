@@ -223,6 +223,8 @@ fn what_was_found_is_looked_at_before_anything_is_made_of_it() {
     let least = (5 << 30) / 1_000_000;
     wrong("least lead", |f| f.least = least - 1);
     wrong("least lead", |f| f.least = 0);
+    // Nor where nobody knows the counter's rate.
+    wrong("least lead", |f| (f.time_hz, f.least) = (None, 0));
     let inside = FREE.0;
     wrong("registers of the kernel's", |f| {
         f.fenced = owned(inside, PAGE)
