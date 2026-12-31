@@ -383,7 +383,8 @@ fn once_more<G: Gate>(
     second::start(root, objects)?;
     root.next(None, soon())?;
     root.next(None, soon())?;
-    let words = [45, 2, 3, 4, 5, 6, 7, 8, 9, touched];
+    let late = root.nanos(LATE_NANOS);
+    let words: [u64; ANSWERED] = [45, 2, 3, 4, 5, 6, 7, 8, 9, touched, late];
     let sum = Message {
         label: SUM,
         words: &words,
@@ -1221,6 +1222,10 @@ const NEW: New = New {
     account: false,
 };
 
+/// To the probe, in the number of a service: the rest of the number is how
+/// many counts of the time counter a millisecond has.
+const A_MILLI: u64 = 1 << 62;
+
 /// What the root task starts cells through the loader with: their
 /// time's memory, slots for the time and for their way back.
 struct Bench {
@@ -1292,7 +1297,7 @@ impl Bench {
         asker.give(&k, cell, (what, number), (slot, rights), soon())?;
         if !serves {
             // What a millisecond is there, by a way it has already.
-            let milli = (Given::Patience, root.nanos(1_000_000));
+            let milli = (Given::Service, A_MILLI | root.nanos(1_000_000));
             asker.give(&k, cell, milli, (slot, rights), soon())?;
         }
         if serves {

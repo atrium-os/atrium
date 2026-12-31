@@ -60,8 +60,9 @@ mod program {
 
     fn main(started: Started) -> ! {
         let k = Kernel::new(&started.gate).with(started.buffer);
-        if let Some((_, milli)) = started.record.given(Given::Patience) {
-            MILLI.store(milli, Ordering::Relaxed);
+        let numbers = started.record.all(Given::Service).map(|(_, number)| number);
+        for number in numbers.filter(|number| number & A_MILLI != 0) {
+            MILLI.store(number ^ A_MILLI, Ordering::Relaxed);
         }
         let read = READ.iter().enumerate().fold(0u64, |sum, (n, word)| {
             let turn = u32::try_from(n).unwrap_or(0) & 63;
@@ -105,7 +106,7 @@ mod program {
             started.record.given(Given::Service)
         {
             let mut services = started.record.all(Given::Service);
-            let other = services.find(|(_, number)| *number != how);
+            let other = services.find(|(_, number)| *number != how && number & A_MILLI == 0);
             pester(&k, Cap::at(parent), (Cap::at(loader), how), other);
         }
         if let Some((loader, how @ (ASKS | ASKS_AND_WORKS))) = started.record.given(Given::Service)
@@ -147,6 +148,9 @@ mod program {
     /// started this says it: it has no clock. As many as the software
     /// machine's where nobody does.
     static MILLI: AtomicU64 = AtomicU64::new(1_000_000);
+    /// A service with this in its number is there for that: the rest of the
+    /// number says it.
+    const A_MILLI: u64 = 1 << 62;
 
     /// So many nanoseconds in counts.
     fn nanos(nanoseconds: u64) -> u64 {
