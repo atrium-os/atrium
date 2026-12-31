@@ -1,0 +1,10 @@
+next70: run 1 of the plan for gfxoff=1 as the default. Module mod-vgq.ko = rdna2-gfxoff-default 753bb8e52 (driver identical at def9966d7), kernel ATRIUM; si-leftover = def9966d7.
+Four guests, about 90 min: quick (gfxoff 0), silent (a KIQ silent for one unmap; and, new, silent while idle), hold (first jobs, pg_hold on and off), power.
+Before: sudo bash powerlog.sh > power.log   in this folder, left running (it ends by itself after 3 h; it only reads the RAPL counters). run.sh refuses to start without it.
+Start: /data/booking/box run --who atrium-igpu --mem 14 -q alone --gpu --time 2h -- bash run.sh
+Power, decided before the run:
+ - Which figure counts: the first of package less cores, the SMU's SOC rail, the SMU's VDD rail that a 60 s vector load raises by 2 W or more in each of 3 tries, and by twice what the cores moved. None: no verdict but NO.
+ - Then gfxoff 0 and 1 by turns, 3 times each, 330 s an arm, the first 30 s dropped, once idle and once with a job each 16 ms.
+ - PASS: at idle the median saving is 0.5 W or more and every arm with it on is below every arm with it off; at 16 ms on costs at most 0.5 W more.
+ - At 16 ms GFX is never let off (an allow goes out 100 ms after the last job), so that arm shows a cost, not a saving.
+ - The guest's clock is measured against the host's before and after; a drift over 2 s voids the verdict.
