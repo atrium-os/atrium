@@ -216,8 +216,19 @@ the save and load of a thread's registers will open `FPEN` around themselves
 alone. The kernel is built for `aarch64-unknown-none-softfloat`: the
 hard-float target lets the compiler use NEON for copies, which the first
 upper-half boot found (2026-12-31). `scripts/columen-vectors-aarch64.py`
-reads the image's whole disassembly and refuses any instruction that names
-such a register; `scripts/columen-smoke-aarch64.sh` runs it on every image it
-boots, with a planted line it must refuse. It is a list of what is refused,
-not of what is allowed as the x86-64 check is; the allow-list comes with the
-thread switch, which is the first code that may use them.
+reads the disassembly of every executable section but the program EL0 runs
+and refuses: a section not covered word by word; a word shown as data
+anywhere but the Image header's 64 bytes (the entry makes its constants with
+`MOVZ`/`MOVK`, so the code holds no literal pool, and a vector instruction
+hidden as data cannot pass); a word whose encoding class is not data
+processing on immediates or general registers, a branch or system
+instruction, or a load or store of general registers (an allow-list of
+classes, so floating point, Advanced SIMD, SVE, SME and the unallocated ones
+are refused whatever they are called); an `MRS` or `MSR` of `SVCR`,
+`SMCR_ELx`, `ZCR_ELx`, `TPIDR2_EL0`, `FPCR` or `FPSR` by number, and
+`SMSTART`/`SMSTOP`; and an operand naming such a register.
+`scripts/columen-smoke-aarch64.sh` runs it on every image it boots, and once
+with each of five planted faults (a name, a data word, a class, a system
+register, a gap), each of which it must refuse. The old hard-float build is
+refused 647 times. The allow-list of instructions, as on x86-64, comes with
+the thread switch, the first code that may name these registers.

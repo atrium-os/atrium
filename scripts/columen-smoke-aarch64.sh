@@ -35,10 +35,12 @@ OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-obj
 # No vector or floating-point register in the kernel (A64-11): the image
 # is read whole, and a line planted in what was read must be refused.
 python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" || { echo "  FAIL the kernel names a vector register"; exit 1; }
-if python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" --planted >/dev/null; then
-    echo "  FAIL the vector check passed a planted one"
-    exit 1
-fi
+for kind in name data class sysreg gap; do
+    if python3 "$ROOT/scripts/columen-vectors-aarch64.py" "$ELF" --planted $kind >/dev/null; then
+        echo "  FAIL the vector check passed a planted $kind"
+        exit 1
+    fi
+done
 
 failed=0
 run() {
