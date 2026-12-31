@@ -68,6 +68,45 @@ pub const fn plan(what: Order) -> Plan {
     }
 }
 
+/// What a [`Plan::Code`] does on a core whose cache type is `ctr`
+/// (`CTR_EL0`), through a mapping that puts physical `at` at `at +
+/// offset` below physical `end` (review of 0538375d5, A64-8): the
+/// virtual range whose lines are cleaned, none where `CTR_EL0.IDC` says
+/// the data cache need not be cleaned for instructions to see it, for
+/// no bytes, or where the bytes are not all under the mapping; and whether the
+/// instruction caches must forget, which `CTR_EL0.DIC` says they need
+/// not.
+#[must_use]
+pub const fn code(ctr: u64, at: u64, bytes: u64, offset: u64, end: u64) -> Code {
+    let idc = ctr & (1 << 28) != 0;
+    let dic = ctr & (1 << 29) != 0;
+    let clean = if idc || bytes == 0 {
+        None
+    } else {
+        match (at.checked_add(bytes), at.checked_add(offset)) {
+            (Some(last), Some(from)) if last <= end => match from.checked_add(bytes) {
+                Some(to) => Some((from, to)),
+                None => None,
+            },
+            _ => None,
+        }
+    };
+    Code {
+        clean,
+        forget: !dic,
+    }
+}
+
+/// How code is made what is run: see [`code`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Code {
+    /// The virtual addresses whose data cache lines are cleaned to the
+    /// point of unification, from and to.
+    pub clean: Option<(u64, u64)>,
+    /// Whether every core's instruction caches forget (`IC IALLUIS`).
+    pub forget: bool,
+}
+
 /// The bits of a `TLBI` operand that carry the address: 43 to 0, the
 /// address's 55 to 12. The ASID field (63 to 48 of the operand) is 0;
 /// `VAAE1IS` ignores it.
@@ -90,6 +129,36 @@ mod tests {
             Plan::Code {
                 at: 0x4010_0000,
                 bytes: 4096
+            }
+        );
+    }
+
+    #[test]
+    fn code_is_cleaned_at_its_virtual_address() {
+        // A direct map high in the space: the lines cleaned are the
+        // map's, never the physical address taken as virtual.
+        let offset = 0xffff_8000_0000_0000;
+        let c = code(0, 0x4010_0000, 0x1000, offset, 0x8000_0000);
+        assert_eq!(
+            c,
+            Code {
+                clean: Some((0xffff_8000_4010_0000, 0xffff_8000_4010_1000)),
+                forget: true
+            }
+        );
+        // Not all under the map: nothing cleaned, still forgotten.
+        assert_eq!(
+            code(0, 0x7fff_f000, 0x2000, offset, 0x8000_0000).clean,
+            None
+        );
+        // No bytes: no line, not even the one at the map's end.
+        assert_eq!(code(0, 0x8000_0000, 0, offset, 0x8000_0000).clean, None);
+        // IDC: no cleaning needed; DIC: no forgetting.
+        assert_eq!(
+            code(1 << 28 | 1 << 29, 0x4010_0000, 0x1000, offset, 0x8000_0000),
+            Code {
+                clean: None,
+                forget: false
             }
         );
     }

@@ -373,7 +373,7 @@ fn words(core: &mut Core, conduit: Conduit) {
     ] {
         direct.order(what);
     }
-    if read != 0x00c0_1a3e_4a7c_a64e || beyond != u64::MAX {
+    if read != 0x00c0_1a3e_4a7c_a64e || beyond != u64::MAX || direct.refused() != 1 {
         stop(
             core,
             conduit,

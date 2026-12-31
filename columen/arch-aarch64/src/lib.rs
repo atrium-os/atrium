@@ -573,6 +573,7 @@ impl Memory for Frames {
 pub struct Direct {
     offset: u64,
     end: u64,
+    refused: core::cell::Cell<u64>,
 }
 
 impl Direct {
@@ -585,10 +586,30 @@ impl Direct {
     /// no Rust object (as for x86-64's `Direct`).
     #[must_use]
     pub const unsafe fn mapped(offset: u64, end: u64) -> Direct {
-        Direct { offset, end }
+        Direct {
+            offset,
+            end,
+            refused: core::cell::Cell::new(0),
+        }
+    }
+
+    /// How many loads and stores were refused so far, each an address
+    /// not under the mapping: a wrong link the kernel's data holds. Said
+    /// by whoever holds this (review of 0538375d5, Low).
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        self.refused.get()
     }
 
     fn place(&self, at: u64) -> Option<*mut u64> {
+        let place = self.inside(at);
+        if place.is_none() {
+            self.refused.set(self.refused.get().saturating_add(1));
+        }
+        place
+    }
+
+    fn inside(&self, at: u64) -> Option<*mut u64> {
         let last = at.checked_add(8)?;
         if !at.is_multiple_of(8) || last > self.end {
             return None;
@@ -633,21 +654,17 @@ impl Words for Direct {
             // SAFETY: a barrier; nothing in memory changes.
             Plan::InTurn => unsafe { asm!("dmb ish", options(nostack, preserves_flags)) },
             Plan::Code { at, bytes } => {
-                // Where the bytes are through the mapping, if all of
-                // them are; otherwise only the instruction caches forget.
-                let from = at
-                    .checked_add(bytes)
-                    .filter(|&end| end <= self.end)
-                    .and(at.checked_add(self.offset));
-                let to = from.and_then(|f| f.checked_add(bytes));
-                if let (Some(from), Some(to)) = (from, to) {
+                let ctr: u64;
+                // SAFETY: reading the cache type changes nothing.
+                unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+                let plan = order::code(ctr, at, bytes, self.offset, self.end);
+                if let Some((from, to)) = plan.clean {
                     // SAFETY: cleaning lines to the point of unification
                     // writes back what is already there and changes no
                     // value; the addresses are mapped (`mapped`).
                     unsafe {
                         asm!(
-                            "mrs {step}, ctr_el0",
-                            "ubfx {step}, {step}, #16, #4",
+                            "ubfx {step}, {ctr}, #16, #4",
                             "mov {mask}, #4",
                             "lsl {step}, {mask}, {step}",
                             "sub {mask}, {step}, #1",
@@ -657,25 +674,30 @@ impl Words for Direct {
                             "add {at}, {at}, {step}",
                             "cmp {at}, {to}",
                             "b.lo 2b",
+                            "dsb ish",
                             at = inout(reg) from => _,
                             to = in(reg) to,
+                            ctr = in(reg) ctr,
                             step = out(reg) _,
                             mask = out(reg) _,
                             options(nostack)
                         )
                     }
                 }
-                // SAFETY: every core's instruction caches forget all they
-                // hold, which only makes them read again.
-                unsafe {
-                    asm!(
-                        "dsb ish",
-                        "ic ialluis",
-                        "dsb ish",
-                        "isb",
-                        options(nostack, preserves_flags)
-                    )
+                if plan.forget {
+                    // SAFETY: every core's instruction caches forget all
+                    // they hold, which only makes them read again.
+                    unsafe {
+                        asm!(
+                            "dsb ish",
+                            "ic ialluis",
+                            "dsb ish",
+                            options(nostack, preserves_flags)
+                        )
+                    }
                 }
+                // SAFETY: a barrier.
+                unsafe { asm!("isb", options(nostack, preserves_flags)) }
             }
         }
     }
