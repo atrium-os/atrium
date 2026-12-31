@@ -62,12 +62,18 @@ device manager gives a driver its handler from the plan, as for messages.
   is. The event is the index, 0 to 63.
 - **With one GICv2m frame for each group, behind an SMMU** (the ARM thread's proposal, 2026-12-31; fit for Columen proper): the frame does what a table per group does, for a device reaches no frame but its
   own. It holds on these terms: (a) a frame has a page of its own, and the description gives it to one group; a frame two groups share, or one in a page with anything else, is refused at boot. (b) The kernel
-  alone maps that page into the domain the group is attached to, and hands out no capability to it. (c) A number outside the frame's own range does nothing. *Not yet checked in Arm's text*; the machine's model
-  gets a test that writes one. (d) The group's table has as many entries as the frame has numbers, fixed at boot, and the limit on unanswered arrivals is held by the distributor's enable bit.
+  alone maps that page into the domain the group is attached to, and hands out no capability to it. (c) A number outside the frame's own range does nothing. *Open (C-LN-4, Medium):* Arm's text for the frame has not been read for this. Until it is cited here, or if it
+  leaves it open, such a frame is accepted only on a board whose manual says that such a write is ignored, and the description names that. Vaahana ignores them, which shows what Vaahana does. (d) The group's table has as many entries as the frame has numbers, fixed at boot, and the limit on unanswered arrivals is held by the distributor's enable bit.
+  (e) It holds only where the write goes through the SMMU: with the separation (ACS) up to the root. Functions without it can reach each other's targets past their domain, and the rule that puts them in one
+  group is what keeps the frame safe as well (C-LN-5, Medium, held by that rule).
+  Such frames are rare on real chips: most have one for all devices, which (a) refuses. So on most boards messages will come by an ITS or not at all.
 - **With one frame for all**, as Vaahana's machine has today, or with no SMMU: whoever reaches the frame can raise any of its numbers, so *one driver can raise another's interrupt*. That is for the variant
   for boards without full protection and for tests, never for Columen proper (C-DV-1).
 - **The ITS reads its own tables from memory** (devices, collections, commands). Those pages are the kernel's, in no DMA domain and never handed out: whoever writes them writes its own identity. Of the ITS
   only the page of `GITS_TRANSLATER` may be mapped into a domain. That gets a check of its own, with a plant, in the step that builds the ITS (C-LN-3, Medium, open until then).
+- **What a driver writes into its device** is not the same everywhere: an address and a first number, one pair for each group. The boot information says them, beside how many entries the group's table has: on
+  x86-64 0xfee00000, 0 and 64 for every group; with an ITS the address the kernel mapped its page at, 0 and 64; with a frame that frame's address, its first number and its count. Then a cell needs no code of an
+  architecture for it, and `message(n)` in the cells' runtime goes.
 - A driver's DMA domain must hold no mapping of the frame or the ITS register that it can also use as memory; how the message's address is reached through stage 1 of the SMMU is for the driver's own note.
 
 ## 7. Steps and tests

@@ -45,7 +45,9 @@ import sys
 # Functions that run only before the boot core leaves the loader's stack,
 # and the most each may take. Together they may take half of that stack,
 # whose size is read from the loader's source: the other half is for
-# everything they call.
+# everything they call. That half is the bound, and it is checked for the
+# deepest path too (`_start` in ROOTS); a number here only makes growth
+# seen, and may be raised while the half holds.
 BOOT_ONLY = {
     r"^_start$": 49152,
     # With what the root task is told of the devices (three lists).
