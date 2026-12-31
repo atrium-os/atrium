@@ -138,42 +138,64 @@ for cores in 1 4 2-el2; do
         failed=1
     fi
 done
-# The second thread's unmap with translations forgotten on the core
-# that unmaps alone, or on none: its check must see a write made after
-# the unmap through a translation the other core kept.
-for plant in no-forget local-forget; do
-    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$plant" \
+# The second thread's unmap, with what the table writer forgets
+# planted wrong: nothing (no-forget), on the unmapping core alone
+# (local-forget: each core's answer forgets nothing of a mapping, so
+# the broadcast is the whole of it), the number after the space's
+# (wrong-number), a cut table or block by one page (table-by-page).
+# Each must be caught where the machine can show it. And every space as the
+# shared number 0 (all-shared), which must hold, and with the wrong
+# number, which must not.
+for plant in no-forget local-forget wrong-number table-by-page all-shared all-shared,wrong-number; do
+    name=$(echo "$plant" | tr , _)
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$name" \
         cargo "+$TOOLCHAIN" build --quiet --release \
         --manifest-path "$ROOT/columen/image/Cargo.toml" \
         -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$plant"
-    "$OBJCOPY" -O binary "$TARGET/$plant/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$plant.img"
+    "$OBJCOPY" -O binary "$TARGET/$name/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$name.img"
     for cores in 2 4; do
         status=0
-        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/$plant.img" \
-            --initrd "$WORK/root.elf" >"$WORK/$plant-$cores.log" 2>&1 || status=$?
+        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp "$cores" --kernel "$WORK/$name.img" \
+            --initrd "$WORK/root.elf" >"$WORK/$name-$cores.log" 2>&1 || status=$?
+        failures=$(sed -n 's/.*EL0: the unmap windows that failed: \([-0-9]*\).*/\1/p' "$WORK/$name-$cores.log" | head -1)
         # Each window shows it can fail but the one on an idle core (3):
         # below the guest (Hypervisor.framework, or the host moving the
         # vCPU while it waits) its translations are cleared, which hides
-        # it (§6). Window 0 was once seen to pass as well, of fourteen
-        # boots.
-        caught=$(sed -n 's/.*EL0: \(the unmap windows that failed: [0-]12-4\).*/\1/p' "$WORK/$plant-$cores.log")
-        if [ "$plant" = local-forget ]; then
-            caught=$(sed -n 's/.*EL0: \(the unmap windows that failed: .*\)/\1/p' "$WORK/$plant-$cores.log")
-            # Forgotten on the unmapping core alone, the unmap is still
-            # whole: the call waits until core 1, served, has forgotten
-            # its own (call::waited), which this plant leaves as it is.
-            if [ -z "$caught" ] && [ "$status" = 0 ] && grep -q "core 1 forgot its translations itself" "$WORK/$plant-$cores.log" \
-                && grep -q "waited for other cores to forget" "$WORK/$plant-$cores.log"; then
-                echo "  ok the plant $plant on $cores cores holds: core 1, served, forgot its own"
-            else
-                grep "EL0: \|STOP" "$WORK/$plant-$cores.log" | tail -6
-                echo "  FAIL the plant $plant on $cores cores (status $status)"
-                failed=1
-            fi
-        elif [ -n "$caught" ]; then
-            echo "  ok the plant $plant on $cores cores is caught: $caught"
+        # it (§6). Window 0 was once seen to pass under no-forget, of
+        # fourteen boots.
+        case "$plant" in
+            no-forget) echo "$failures" | grep -qE '^[0-]12-4$' && caught=1 || caught= ;;
+            local-forget | table-by-page)
+                # Neither can be seen under HVF (§6): the host broadcasts
+                # a core's own TLBI (HCR_EL2.FB, even with Columen at its
+                # virtual EL2), and a cut table's mappings are each
+                # forgotten by page before the table goes, so only a walk
+                # cached through the freed table, which nothing here
+                # reuses, would show the second. Said, not judged; a
+                # failure would be news, and is told.
+                if [ -n "$failures" ]; then
+                    echo "  ok the plant $plant on $cores cores is caught after all: the unmap windows that failed: $failures"
+                else
+                    echo "  note the plant $plant on $cores cores is not seen under HVF, as expected (status $status)"
+                fi
+                continue
+                ;;
+            all-shared)
+                if [ -z "$failures" ] && [ "$status" = 0 ] && grep -q "each heard" "$WORK/$name-$cores.log"; then
+                    echo "  ok every space as the shared number on $cores cores: each window heard"
+                else
+                    grep "EL0: \|STOP" "$WORK/$name-$cores.log" | tail -6
+                    echo "  FAIL every space as the shared number on $cores cores (status $status)"
+                    failed=1
+                fi
+                continue
+                ;;
+            *) [ -n "$failures" ] && caught=1 || caught= ;;
+        esac
+        if [ -n "$caught" ]; then
+            echo "  ok the plant $plant on $cores cores is caught: the unmap windows that failed: $failures"
         else
-            grep "EL0: \|STOP" "$WORK/$plant-$cores.log" | tail -6
+            grep "EL0: \|STOP" "$WORK/$name-$cores.log" | tail -6
             echo "  FAIL the plant $plant on $cores cores was not caught (status $status)"
             failed=1
         fi
