@@ -247,6 +247,7 @@ pub extern "C" fn _start(at: u64) -> ! {
                 let next = others.next();
                 let step = second::run(kernel, &info, (block, bell, thread), (core, next), hz);
                 second::said(kernel, step);
+                kernel.say(moved_self(kernel, &info, bell, core, hz));
             }
             None => kernel.say("no other core to run a second thread on"),
         }
@@ -492,6 +493,44 @@ mod wire {
             kernel.say("a line's driver: wrong at step (and saw):");
             super::second::say_words(kernel, [step & 0xffff, step >> 16, 0, 0]);
         }
+    }
+}
+
+/// This thread moves itself to `core` (`SchedControl.Configure` of
+/// its own SchedContext), waits there a hundredth of a second on its
+/// notification, which nothing signals, and comes back: the wait must
+/// time out where it was made (the deadline is that core's, and the
+/// test image's end must not take the run for over meanwhile).
+#[cfg(feature = "test")]
+fn moved_self(kernel: Kernel, info: &Info<'_>, bell: u32, core: u64, hz: u64) -> &'static str {
+    let slot = |what| object(info, what).map(|o| o.slot);
+    let (Some(sched), Some(control)) = (slot(What::Sched), slot(What::SchedControl)) else {
+        return "it could not move itself: no SchedContext";
+    };
+    let boot = info
+        .entries::<boot::Processor>()
+        .zip(0u64..)
+        .find(|(p, _)| p.boot)
+        .map_or(0, |(_, n)| n);
+    let at = SlotAddr::root(sched).raw();
+    let to = |c: u64| {
+        kernel.call(
+            control,
+            Method::SchedControlConfigure,
+            &[at, columen_abi::ENDLESS, 0, c],
+        )
+    };
+    if to(core) != 0 {
+        return "it could not move itself to another core";
+    }
+    let waited = kernel.wait_until(bell, now().saturating_add(hz / 100));
+    if to(boot) != 0 {
+        return "it could not move itself back";
+    }
+    if waited == u64::from(Error::TimedOut.raw()) {
+        "it moved itself to another core, and timed out there"
+    } else {
+        "it moved itself, and its wait there did not time out"
     }
 }
 
