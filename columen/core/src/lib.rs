@@ -76,7 +76,7 @@ pub use layout::{
     HEADER_BYTES, HEADER_WORDS, MAX_CORES, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS,
 };
 pub use lend::MAX_LEND_DEPTH;
-pub use mem::{ArrayMem, Fault, Fenced, Mem, Order, Phys};
+pub use mem::{ArrayMem, Fault, Fenced, Mem, Order, Phys, Whose};
 pub use notify::{Signalled, Waited};
 pub use object::{Irq, IrqState, Place, TrapPage, Waiting};
 pub use rank::MOST_LEVEL;

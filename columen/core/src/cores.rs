@@ -909,34 +909,22 @@ impl<M: Mem> Kernel<M> {
         self.name(Self::bare(What::Space, space, born, dma))
     }
 
-    /// A page table is about to be taken out of where it is installed
-    /// (the caller has not yet changed its record of the place). If a
-    /// walk from an address space still reaches it, name the space and
-    /// the table. If not, a table above it went earlier: name the
-    /// table alone if the record of that removal is unanswered, since
-    /// a core may still remember a pointer to it; otherwise nobody
-    /// can.
-    pub(crate) fn note_table(&mut self, table: Header) -> Result<(), Fault> {
-        if self.cores.is_none() {
-            return Ok(());
-        }
+    /// The address space or DMA domain from which a walk still reaches
+    /// this table, by the kernel's record of what is installed where.
+    pub(crate) fn reached_from(&self, table: Header) -> Result<Option<Header>, Fault> {
         let Some(first) = table.place(&self.mem)? else {
-            return Ok(());
+            return Ok(None);
         };
-        let born = table.born(&self.mem)?;
         let mut at = table;
         let mut place = first;
-        let mut root = None;
         for _ in 0..MAX_TABLE_LEVELS {
             let Some(above) = Header::lookup(&self.mem, self.keys, place.above, place.above_born)?
             else {
                 break;
             };
             if place.level == 1 {
-                if above.top(&self.mem, self.keys)? == Some(at) {
-                    root = Some(above);
-                }
-                break;
+                let top = above.top(&self.mem, self.keys)?;
+                return Ok((top == Some(at)).then_some(above));
             }
             if above.kind(&self.mem)? != ObjectType::PageTable || above.caps(&self.mem)? == 0 {
                 break;
@@ -947,6 +935,22 @@ impl<M: Mem> Kernel<M> {
             at = above;
             place = next;
         }
+        Ok(None)
+    }
+
+    /// A page table is about to be taken out of where it is installed
+    /// (the caller has not yet changed its record of the place). If a
+    /// walk from an address space still reaches it, name the space and
+    /// the table. If not, a table above it went earlier: name the
+    /// table alone if the record of that removal is unanswered, since
+    /// a core may still remember a pointer to it; otherwise nobody
+    /// can.
+    pub(crate) fn note_table(&mut self, table: Header) -> Result<(), Fault> {
+        if self.cores.is_none() || table.place(&self.mem)?.is_none() {
+            return Ok(());
+        }
+        let born = table.born(&self.mem)?;
+        let root = self.reached_from(table)?;
         match (root, self.above_named(table)?) {
             (Some(space), _) => {
                 self.note_space(space)?;

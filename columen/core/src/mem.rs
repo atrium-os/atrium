@@ -143,8 +143,11 @@ pub enum Order {
         count: u64,
         /// The address they translated and how many of its bits lie
         /// beneath all of them, if that is known; else any address
-        /// may have been meant.
+        /// may have been meant: a table was cut loose, with all that
+        /// was reached through it.
         range: Option<(u64, u8)>,
+        /// Whose translations they were.
+        whose: Whose,
     },
     /// Who reads without the lock sees what was stored before this
     /// if it sees what is stored after it: the page the kernel
@@ -159,6 +162,26 @@ pub enum Order {
         /// How many.
         bytes: u64,
     },
+}
+
+/// Whose translations went through entries that were made nought
+/// ([`Order::Cleared`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Whose {
+    /// A program's address space, with this number
+    /// ([`Header::space_number`](crate::Header::space_number); 0 is
+    /// shared).
+    Space(u8),
+    /// A device's: no processor translates by them. The IOMMU is told
+    /// with the record of the call and answers in its own time, so
+    /// here it may still have them.
+    Device,
+    /// Nobody's any more: no table led here when they were cleared,
+    /// so no processor can find the place again. What was read
+    /// through it before is forgotten as told when it was cut loose,
+    /// or with the whole address space by each core's answer; and
+    /// nothing is mapped here before the table is installed anew.
+    Nobody,
 }
 
 /// The memory the kernel manages.

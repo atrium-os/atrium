@@ -19,7 +19,8 @@ use columen_abi::ObjectType;
 
 /// The highest number a space is given. Every processor of arm64 has
 /// eight bits of them at least.
-pub const MOST_NUMBERS: u8 = u8::MAX;
+#[cfg(test)]
+const MOST_NUMBERS: u8 = u8::MAX;
 
 /// A bit for each number that is given out. That of 0 is never set.
 pub(crate) type Numbers = [u64; 4];

@@ -31,8 +31,8 @@ use columen_abi::ObjectType;
 use columen_core::{
     Architecture, ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware,
     Header, Kernel, Keys, Mem, MoreMemory, Order, Phys, Published, Ran, Rule, SlotAt, SlotName,
-    Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES,
-    SLOT_WORDS,
+    Stop, Waiting, Whose, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX,
+    SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{
     Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
@@ -187,6 +187,8 @@ struct Watch {
     live: std::collections::HashSet<u64>,
     /// Those made nought since, and not yet announced as cleared.
     broken: std::collections::HashSet<u64>,
+    /// Which entry leads to the table that lies here, as announced.
+    leads: HashMap<u64, u64>,
     /// The words written since it was said that entries come next and
     /// before anything was zeroed.
     since: Option<Vec<u64>>,
@@ -242,6 +244,54 @@ impl Watch {
         }
     }
 
+    /// The kernel said whose translations went through the entry at
+    /// `at`. Found here as a processor would come to it: up by the
+    /// entries that lead to the table it lies in, as they are in
+    /// memory now, to a table that some space has as its top.
+    fn found(&self, mem: &ArrayMem<WORDS>, at: Phys, whose: Whose) {
+        let mut table = at.raw() & !0xfff;
+        let space = |table: u64| {
+            SPACES.with_borrow(|spaces| {
+                let mut of = spaces.iter().filter(|h| {
+                    let top = h.top(mem, KEYS).ok().flatten();
+                    top.is_some_and(|t| t.body(mem).unwrap().raw() == table)
+                });
+                let space = of.next().copied();
+                assert!(of.next().is_none(), "one table is the top of two spaces");
+                space
+            })
+        };
+        // A top table is led to by nothing, though it once was lower
+        // and the entry in memory that is no table's now still says so.
+        for _ in 0..4 {
+            let Some(place) = self.leads.get(&table).filter(|_| space(table).is_none()) else {
+                break;
+            };
+            let entry = mem.load(Phys::new(*place).unwrap()).unwrap();
+            if entry & 0xffff_ffff_f000 != table {
+                break;
+            }
+            table = place & !0xfff;
+        }
+        let want = space(table).map(|h| match h.kind(mem).unwrap() {
+            ObjectType::DmaDomain => Whose::Device,
+            _ => Whose::Space(h.space_number(mem).unwrap()),
+        });
+        assert_eq!(
+            whose,
+            want.unwrap_or(Whose::Nobody),
+            "the entry at {at:?}, up to {table:#x}"
+        );
+        WHOSE.with_borrow_mut(|seen| {
+            seen[match whose {
+                Whose::Space(0) => 0,
+                Whose::Space(_) => 1,
+                Whose::Device => 2,
+                Whose::Nobody => 3,
+            }] += 1;
+        });
+    }
+
     fn told(&mut self, mem: &ArrayMem<WORDS>, what: Order) {
         let places = |at: Phys, count: u64| (0..count).map(move |i| at.raw() + i * 8);
         match what {
@@ -257,6 +307,7 @@ impl Watch {
                     let entry = mem.load(Phys::new(place).unwrap()).unwrap();
                     assert_ne!(entry, 0, "nothing was stored at {place:#x}");
                     assert!(self.live.insert(place), "stored twice: {place:#x}");
+                    self.leads.insert(entry & 0xffff_ffff_f000, place);
                     let run = if X86 {
                         // A table's entry is writable as well.
                         entry >> 63 == 0 && entry & 2 == 0
@@ -273,7 +324,18 @@ impl Watch {
                     assert_eq!(run && !device, told, "code at {page:#x}: {entry:#x}");
                 }
             }
-            Order::Cleared { at, count, range } => {
+            Order::Cleared {
+                at,
+                count,
+                range,
+                whose,
+            } => {
+                self.found(mem, at, whose);
+                // A table that is cut loose is one entry, and its
+                // range is not said.
+                if range.is_none() {
+                    assert!(whose == Whose::Nobody || count == 1);
+                }
                 for place in places(at, count) {
                     assert!(self.broken.remove(&place), "not cleared: {place:#x}");
                     self.live.remove(&place);
@@ -349,6 +411,11 @@ fn body_name(kind: ObjectType) -> &'static str {
 }
 
 std::thread_local! {
+    /// The address spaces and DMA domains there are, for [`Watch`].
+    static SPACES: std::cell::RefCell<Vec<Header>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whose translations went, how often: of the shared number, of a
+    /// space's own, a device's, nobody's.
+    static WHOSE: std::cell::RefCell<[u64; 4]> = const { std::cell::RefCell::new([0; 4]) };
     /// The most turns a thread owed.
     static MOST_OWED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// How many threads one look at a queue passes over in the worlds
@@ -3453,6 +3520,16 @@ impl World {
     }
 
     fn compare(&mut self, after: &str) {
+        SPACES.set({
+            let mem = self.kernel.mem();
+            let is = |h: &&Header| {
+                matches!(
+                    h.kind(mem),
+                    Ok(ObjectType::AddressSpace | ObjectType::DmaDomain)
+                )
+            };
+            self.headers.values().filter(is).copied().collect()
+        });
         self.compare_hints(after);
         self.sweep(after);
         let mem = self.kernel.mem();
@@ -11842,6 +11919,11 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
             "never refused with {name}"
         );
     }
+    // Entries of a space and of nobody were cleared, and each was
+    // looked for as a processor would.
+    let whose = WHOSE.take();
+    println!("cleared: shared, a space's, a device's, nobody's: {whose:?}");
+    assert!(whose[1] > 0 && whose[3] > 0, "{whose:?}");
 }
 
 /// A world with the control objects, four levels of tables, three

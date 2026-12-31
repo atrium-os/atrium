@@ -123,7 +123,7 @@ const OPERAND: u64 = (1 << 44) - 1;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use columen_core::Phys;
+    use columen_core::{Phys, Whose};
 
     #[test]
     fn each_order_has_its_plan() {
@@ -182,6 +182,7 @@ mod tests {
             at,
             count: 1,
             range,
+            whose: Whose::Space(1),
         };
         assert_eq!(
             plan(cleared(Some((0x8000_3000, 12)))),
