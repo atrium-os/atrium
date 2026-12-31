@@ -11,7 +11,7 @@
 #![no_main]
 
 use columen_abi::{aarch64, test_image};
-use columen_arch_aarch64::{Core, Frame, Frames, Id, Pl011, Sys};
+use columen_arch_aarch64::{Core, Direct, Frame, Frames, Id, Pl011, Sys};
 use columen_hal::aarch64::control::{self, Control};
 use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
@@ -306,6 +306,10 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         root.address()
     );
 
+    // The kernel's memory as `columen_hal::ram` reaches it, and each
+    // `Order` kept once, under the boot's tables.
+    words(&mut core, conduit);
+
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let program = Registers {
@@ -328,6 +332,55 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         program.registers().state
     );
     core.to_el0(&program)
+}
+
+/// `Direct` over the boot's identity map: a word written and read back
+/// in the last frame set aside (the tables take the others), and every
+/// `Order` done once, the instructions each takes run under Vaahana.
+fn words(core: &mut Core, conduit: Conduit) {
+    use columen_core::{Order, Phys};
+    use columen_hal::ram::Words;
+    let (base, end) = tables::frames();
+    // SAFETY: the boot's tables map every address of the image, the
+    // frames' among them, to itself as normal memory, readable and
+    // writable; the last frame holds no table and no Rust object.
+    let mut direct = unsafe { Direct::mapped(0, end) };
+    let spare = end.saturating_sub(8);
+    direct.store(spare, 0x00c0_1a3e_4a7c_a64e);
+    let read = direct.load(spare);
+    let beyond = direct.load(end);
+    let (Some(at), Some(user)) = (Phys::new(base), Phys::new(tables::layout().user)) else {
+        stop(core, conduit, format_args!("the frames are at no address"));
+    };
+    for what in [
+        Order::BeforeEntries,
+        Order::Stored { at, count: 1 },
+        Order::InTurn,
+        Order::Cleared {
+            at,
+            count: 1,
+            range: Some((0x7000_0000, 12)),
+        },
+        Order::Cleared {
+            at,
+            count: 1,
+            range: None,
+        },
+        Order::Code {
+            at: user,
+            bytes: 4096,
+        },
+    ] {
+        direct.order(what);
+    }
+    if read != 0x00c0_1a3e_4a7c_a64e || beyond != u64::MAX {
+        stop(
+            core,
+            conduit,
+            format_args!("Direct read {read:#x} back, and {beyond:#x} beyond it"),
+        );
+    }
+    say!("columen: Words: a word through Direct, and each Order kept");
 }
 
 /// Stop loudly: say why, and end the run with a failure.
