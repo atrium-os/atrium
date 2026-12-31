@@ -95,18 +95,18 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// The platform description says that group `n` has `count` lines
-    /// of its own. For the boot, once a group, before the first thread
-    /// runs.
+    /// of its own. For the boot, once for a group that has any, before
+    /// the first thread runs.
     ///
     /// # Errors
-    /// A fault for a group the machine does not have, for more than
-    /// [`MOST_LINES`], and if the group has lines already.
+    /// A fault for a group the machine does not have, for none or more
+    /// than [`MOST_LINES`], and if the group has lines already.
     pub fn give_lines(&mut self, n: u16, count: u8) -> Result<(), Fault> {
         let at = self
             .groups
             .and_then(|g| g.lines_of(n))
             .ok_or(Fault::BadAddress(0))?;
-        if count > MOST_LINES || self.mem.load(at)? != 0 {
+        if count == 0 || count > MOST_LINES || self.mem.load(at)? != 0 {
             return Err(Fault::Corrupt(at));
         }
         self.mem.store(at, u64::from(count))

@@ -1508,6 +1508,9 @@ impl World {
             // The lines each group has: wires of its own.
             for (group, count) in LINES.into_iter().enumerate() {
                 let group = group as u16;
+                for wrong in [0, columen_core::MOST_LINES + 1] {
+                    assert!(w.kernel.give_lines(group, wrong).is_err());
+                }
                 w.kernel.give_lines(group, count).unwrap();
                 assert!(w.kernel.give_lines(group, count).is_err());
                 w.model = w.model.with_lines(group, count).unwrap();
@@ -3463,6 +3466,10 @@ impl World {
                 let entries: Vec<u64> = (0..512).filter(used).collect();
                 n = rng.pick(&entries).map_or(n, |i| 8 + i);
             }
+            // Nor is a handler's word of what arrived often drawn.
+            if kind == ObjectType::IrqHandler && rng.chance(20) {
+                n = 5;
+            }
             if n < 8 {
                 (header_name(kind), h.at().raw(), n)
             } else if slots && (n - 8) / SLOT_WORDS < u64::from(h.slots(mem).unwrap()) {
@@ -3502,6 +3509,7 @@ impl World {
             1 if was != 0 => was.trailing_zeros(),
             2 => rng.below(8) as u32,
             3 if what == "table" && was != 0 => 5 + rng.below(2) as u32,
+            3 if what == "handler header" => rng.below(2) as u32,
             _ => rng.below(64) as u32,
         };
         let changed = was ^ (1 << bit);
@@ -20576,7 +20584,7 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
         if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
             eprintln!("world {seed}");
         }
-        let mut w = driver_world().0;
+        let (mut w, _, third) = driver_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
         if (seed / 2) % 2 == 0 {
@@ -20585,6 +20593,17 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
+            }
+            // Now and then a thread that runs waits for the device, or
+            // an arrival would seldom find one to wake.
+            let core = rng.below(CORES);
+            let joined = &w.cored().joined;
+            let runs = joined.running(core).filter(|_| !joined.is_waiting(core));
+            if let (Some(thread), true) = (runs, rng.chance(8)) {
+                let root = w.model.thread_root(thread).unwrap_or(S::ROOT_CNODE);
+                let bell = address(&w, &mut rng, root, slot(third, 5));
+                w.call_on(core, &Op::Wait(thread, bell, true));
+                continue;
             }
             irq_step(&mut w, &mut rng);
         }
