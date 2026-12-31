@@ -817,12 +817,19 @@ mod tests {
         gic.apply_all(lines.on(LEVEL, (c, 9), CORE + 1).unwrap());
         // A's IAR, late: active at A.
         set(&mut gic.active, LEVEL, true);
-        assert!(!gic.signalled(LEVEL), "C cannot have it while it is active at A");
+        assert!(
+            !gic.signalled(LEVEL),
+            "C cannot have it while it is active at A"
+        );
         assert_eq!(lines.took(LEVEL, a), Take::Late(Some((c, 9))));
         assert_eq!(lines.took(LEVEL, c), Take::Vector(9));
         assert_eq!(lines.end(LEVEL), crate::aarch64::gic::WHOLE);
         gic.end(LEVEL, crate::aarch64::gic::WHOLE);
-        assert_eq!(lines.state(LEVEL), Some(State::On), "nothing of C's handler changed");
+        assert_eq!(
+            lines.state(LEVEL),
+            Some(State::On),
+            "nothing of C's handler changed"
+        );
         assert!(gic.take(LEVEL), "the level, still up, comes to C");
         // A drop alone would leave it active at A, and C would never
         // hear it.
@@ -840,5 +847,4 @@ mod tests {
         let (_, lines) = machine();
         assert_eq!(lines.took(EDGE, a), Take::Late(None));
     }
-
 }
