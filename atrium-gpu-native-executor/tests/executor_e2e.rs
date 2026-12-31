@@ -4416,6 +4416,90 @@ fn source_hash_warm_disk_cache_hits_with_zero_compiles_and_heals_on_tamper() {
         );
     }
 
+    // 2b. Warm session from an app built against a different tree/SDK (different non-zero
+    //     compiler_version on the wire) still hits the executor's own disk cache with 0 compiles.
+    {
+        let mut child = spawn_exec();
+        let mut sin = child.stdin.take().unwrap();
+        let mut sout = child.stdout.take().unwrap();
+
+        let other_sdk_version = (SHADER_CACHE_COMPILER_VERSION ^ 0x1234_5678).max(1);
+        assert_ne!(other_sdk_version, SHADER_CACHE_COMPILER_VERSION);
+
+        write_request(
+            &mut sin,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 8,
+                height: 8,
+                flags: 0,
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert!(matches!(read_response(&mut sout).unwrap(), Response::Handshake { .. }));
+
+        for (stage, sha, vhash) in [
+            (ShaderStage::Vertex, vs_sha, vs_vhash),
+            (ShaderStage::Fragment, fs_sha, fs_vhash),
+        ] {
+            write_request(
+                &mut sin,
+                &Request::LookupShader {
+                    stage,
+                    source_spirv_sha256: sha,
+                    vertex_layout_hash: vhash,
+                    mrt_remap: DEFAULT_MRT_REMAP,
+                    compiler_version: other_sdk_version,
+                },
+            )
+            .unwrap();
+            sin.flush().unwrap();
+            assert_eq!(
+                read_response(&mut sout).unwrap(),
+                Response::LookupShader { hit: true },
+                "app from another SDK/tree must still hit executor disk cache"
+            );
+        }
+
+        let mut other_sdk_desc = cached_desc.clone();
+        other_sdk_desc.vertex = ShaderRef::CachedSource {
+            source_spirv_sha256: vs_sha,
+            vertex_layout_hash: vs_vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: other_sdk_version,
+        };
+        other_sdk_desc.fragment = Some(ShaderRef::CachedSource {
+            source_spirv_sha256: fs_sha,
+            vertex_layout_hash: fs_vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: other_sdk_version,
+        });
+        write_request(
+            &mut sin,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(other_sdk_desc),
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+
+        write_request(&mut sin, &Request::Shutdown).unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+        drop(sin);
+        drop(sout);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "cross-tree warm stderr={stderr}");
+        assert!(
+            stderr.contains("hits_disk=2 misses=0 compiles=0 rejects=0 stores=0"),
+            "cross-tree app must get warm disk hits with zero compiles: {stderr}"
+        );
+    }
+
     // 3. Tamper one cached `.bin` on disk -> LookupShader rejects (hit=false, rejects=1)
     //    so a client falls back to compiling fresh rather than trusting corrupted disk state.
     let mut tampered = false;
