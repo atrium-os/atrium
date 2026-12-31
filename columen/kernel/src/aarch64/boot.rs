@@ -148,6 +148,12 @@ impl Processors {
         } else if !p.iter().any(|m| affinity(m) == own) {
             return Err("the core that boots is not among /cpus");
         }
+        // Every core is woken by a software interrupt that names it by
+        // its Aff0 in a list of sixteen (`gic::sgi`): one past that
+        // would be left asleep for good.
+        if p.iter().any(|m| m & 0xff >= 16) {
+            return Err("a processor's Aff0 is 16 or more, which no software interrupt names");
+        }
         Ok(p)
     }
 
@@ -361,6 +367,9 @@ mod tests {
         assert_eq!((p.count(), p.boot()), (3, 1));
         // Not listed at all.
         assert!(Processors::of(&t, 0x8000_0002).is_err());
+        // One that no software interrupt can name, listed or alone.
+        assert!(Processors::of(&tree(&[psci(0), psci(0x10)]), 0x8000_0000).is_err());
+        assert!(Processors::of(&tree(&[]), 0x8000_0011).is_err());
     }
 
     fn empty_tree() -> Tree {

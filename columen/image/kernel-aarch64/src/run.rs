@@ -8,8 +8,8 @@
 //! once it runs.
 
 use crate::{
-    end, keep_core_word, keep_word_of, stop, tables, ARRIVED, CORE, DELTA, MODE, MODE_KERNEL,
-    RETRY, WORD,
+    end, keep_core_word, keep_word_of, shared_word, stop, tables, ANSWERS, ARRIVED, ASKS, CORE,
+    DELTA, IN_STEP, MODE, MODE_KERNEL, OUT_OF_STEP, RETRY, STEP, THEIRS, WORD,
 };
 use columen_abi::test_image;
 use columen_arch_aarch64::{
@@ -27,6 +27,7 @@ use columen_hal::ram::Words;
 use columen_kernel::aarch64::boot::{Booted, Processors, Stopped};
 use columen_kernel::call::{self, Enters, Entry, Interrupt, Went};
 use columen_kernel::first;
+use columen_kernel::others;
 use columen_kernel::user::{Place, Registers as _};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -55,6 +56,9 @@ struct Shared {
 struct Lock {
     next: AtomicU32,
     serving: AtomicU32,
+    /// The core that holds it, or held it last, written once it has it:
+    /// for the line of a core that waited too long.
+    holder: AtomicU32,
 }
 
 /// The lock, held: the shared state, until dropped.
@@ -69,8 +73,11 @@ impl Drop for Guard {
     }
 }
 
-/// Take the lock.
-fn lock() -> Guard {
+/// Take the lock, waiting at most a second of the counter for it: a
+/// core that waits longer stops the run, saying which core held it
+/// (as x86-64's `take_lock`). Only with the MMU and caches on:
+/// exclusives on memory that is not cacheable need not work.
+fn lock(core: &Core) -> Guard {
     let place = place();
     // SAFETY: the linker's memory for `Kept`; only the field's place
     // is taken.
@@ -81,9 +88,21 @@ fn lock() -> Guard {
     // Relaxed: the number orders nothing; what the holder before
     // wrote is seen through `serving`, read with Acquire.
     let mine = lock.next.fetch_add(1, Ordering::Relaxed);
-    while lock.serving.load(Ordering::Acquire) != mine {
-        core::hint::spin_loop();
+    let bound = core.id(Id::Cntfrq);
+    if !crate::until(core, bound, || lock.serving.load(Ordering::Acquire) == mine) {
+        // Relaxed: only for the line; nothing is read by it.
+        let holder = lock.holder.load(Ordering::Relaxed);
+        say!(
+            "columen: core {} waited a second for the kernel's lock, which core {holder} holds",
+            crate::core_word(CORE)
+        );
+        crate::halt("the kernel's lock was not let go");
     }
+    // Relaxed: read only by a core's line above.
+    lock.holder.store(
+        u32::try_from(crate::core_word(CORE)).unwrap_or(u32::MAX),
+        Ordering::Relaxed,
+    );
     // SAFETY: as above.
     let shared = unsafe { &raw mut (*place).shared };
     // SAFETY: the lock is held: no other core has this reference until
@@ -162,8 +181,16 @@ impl On<'_> {
                 continue;
             }
             let to = self.held.processors.mpidr(n);
-            if let Some(value) = to.and_then(|mpidr| gic::sgi(mpidr, gic::SERVE)) {
-                self.core.sgi(value);
+            // `Processors::of` refuses a processor the software
+            // interrupts cannot name, so none is dropped here; one that
+            // were would leave a core asleep for good.
+            match to.and_then(|mpidr| gic::sgi(mpidr, gic::SERVE)) {
+                Some(value) => self.core.sgi(value),
+                None => stop(
+                    self.core,
+                    self.held.conduit,
+                    format_args!("the serve interrupt cannot name core {n} ({to:x?})"),
+                ),
             }
         }
     }
@@ -406,6 +433,7 @@ pub fn keep(
         lock.write(Lock {
             next: AtomicU32::new(0),
             serving: AtomicU32::new(0),
+            holder: AtomicU32::new(0),
         })
     };
     // SAFETY: as above, and written just now.
@@ -495,6 +523,10 @@ pub fn start_others(core: &mut Core, start: &Start, delta: u64, rate: u64) -> us
             (WORD, crate::kept(conduit, 0)),
             (CORE, u64::from(n)),
             (ARRIVED, 0),
+            (ASKS, 0),
+            (ANSWERS, 0),
+            (THEIRS, 0),
+            (STEP, 0),
         ] {
             keep_word_of(state, word, value);
         }
@@ -515,18 +547,50 @@ pub fn start_others(core: &mut Core, start: &Start, delta: u64, rate: u64) -> us
             stop(
                 core,
                 conduit,
-                format_args!("CPU_ON for core {n} ({mpidr:#x}) answered {answer:#x}"),
+                format_args!(
+                    "CPU_ON for core {n} ({mpidr:#x}) answered {}",
+                    firmware::psci_answer(answer)
+                ),
             );
         }
-        let arrived = crate::until(core, firmware::timer_bound(rate).saturating_mul(16), || {
-            crate::word_of(state, ARRIVED) != 0
+        // Waited for by the counter, answering the core's exchange of
+        // counters meanwhile.
+        let (asks, answers, theirs) = (
+            shared_word(state, ASKS),
+            shared_word(state, ANSWERS),
+            shared_word(state, THEIRS),
+        );
+        let mine = &*core;
+        let arrived = crate::until(mine, firmware::timer_bound(rate).saturating_mul(16), || {
+            let asked = asks.load(Ordering::Acquire);
+            // Relaxed: only this core writes `ANSWERS`.
+            if asked != answers.load(Ordering::Relaxed) {
+                theirs.store(mine.id(Id::Cntvct), Ordering::Release);
+                answers.store(asked, Ordering::Release);
+            }
+            shared_word(state, ARRIVED).load(Ordering::Acquire) != 0
         });
-        if !arrived {
-            stop(
+        match shared_word(state, ARRIVED).load(Ordering::Acquire) {
+            IN_STEP => {}
+            OUT_OF_STEP => {
+                let step = shared_word(state, STEP).load(Ordering::Acquire);
+                stop(
+                    core,
+                    conduit,
+                    format_args!(
+                        "core {n} ({mpidr:#x}): its counter is not in step with the boot core's: {}",
+                        Left(step)
+                    ),
+                )
+            }
+            _ => stop(
                 core,
                 conduit,
-                format_args!("core {n} ({mpidr:#x}) did not arrive"),
-            );
+                format_args!(
+                    "core {n} ({mpidr:#x}) did not arrive{}",
+                    if arrived { "" } else { " within its time" }
+                ),
+            ),
         }
         started += 1;
     }
@@ -540,9 +604,27 @@ pub fn start_others(core: &mut Core, start: &Start, delta: u64, rate: u64) -> us
 pub fn arrives(core: &mut Core) -> ! {
     let held = held();
     let (n, conduit) = (held.core, held.conduit);
+    // Its counter beside the boot core's, before the kernel has it: out
+    // of step by more than a 65536th of a second (the part programs are
+    // told), the boot stops (C-T-14, as x86-64's `others::Apart`). Only
+    // now, with the MMU and caches on: the words are atomics.
+    let apart = exchange(core, n);
+    let rate = core.id(Id::Cntfrq);
+    let bound = rate / others::STEP_PART;
+    if let Err(left) = apart.in_step(bound) {
+        let step = match left {
+            others::Left::Counter(step) => step.unsigned_abs(),
+            _ => u64::MAX,
+        };
+        shared_word(own(), STEP).store(step, Ordering::Release);
+        shared_word(own(), ARRIVED).store(OUT_OF_STEP, Ordering::Release);
+        loop {
+            core.wait();
+        }
+    }
     // SAFETY: the boot's page of zeros, which maps nothing.
     unsafe { core.load_program_root(held.empty) };
-    let guard = lock();
+    let guard = lock(core);
     let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(core, conduit, format_args!("a core arrived with no kernel"));
     };
@@ -556,12 +638,67 @@ pub fn arrives(core: &mut Core) -> ! {
         .and_then(|()| k.look_again(n, &mut on))
         .and_then(|_| k.is_idle(n));
     match idle {
-        Ok(true) => say!("columen: core {n} started by PSCI: the kernel has it, and it is idle"),
+        Ok(true) => say!(
+            "columen: core {n} started by PSCI: its counter in step with the boot core's within {} counts after {} exchanges; the kernel has it, and it is idle",
+            apart.may_be(),
+            apart.made()
+        ),
         other => stop(core, conduit, format_args!("core {n}'s start: {other:?}")),
     }
     drop(guard);
-    keep_core_word(ARRIVED, 1);
+    shared_word(own(), ARRIVED).store(IN_STEP, Ordering::Release);
     waits(core, held)
+}
+
+/// The exchanges of counters with the boot core, as many as tell, at
+/// most `others::STEP_EXCHANGES`, each waited for by the counter. A
+/// `skew` test image's third core reads its counter a hundredth of a
+/// second ahead.
+fn exchange(core: &Core, n: u32) -> others::Apart {
+    let rate = core.id(Id::Cntfrq);
+    let bound = rate / others::STEP_PART;
+    let shift = if cfg!(feature = "skew") && n == 2 {
+        rate / 100
+    } else {
+        0
+    };
+    let state = own();
+    let (asks, answers, theirs) = (
+        shared_word(state, ASKS),
+        shared_word(state, ANSWERS),
+        shared_word(state, THEIRS),
+    );
+    let mut apart = others::Apart::new();
+    for ask in 1..=u64::from(others::STEP_EXCHANGES) {
+        let before = core.id(Id::Cntvct).wrapping_add(shift);
+        asks.store(ask, Ordering::Release);
+        let answered = crate::until(core, firmware::timer_bound(rate), || {
+            answers.load(Ordering::Acquire) == ask
+        });
+        if !answered {
+            break;
+        }
+        let count = theirs.load(Ordering::Acquire);
+        apart.exchange(before, count, core.id(Id::Cntvct).wrapping_add(shift));
+        if apart.enough(bound) {
+            break;
+        }
+    }
+    apart
+}
+
+/// How a core out of step is said: by how much, or that the exchanges
+/// could not tell.
+struct Left(u64);
+
+impl core::fmt::Display for Left {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == u64::MAX {
+            f.write_str("the exchanges could not tell")
+        } else {
+            write!(f, "{} counts apart at least", self.0)
+        }
+    }
 }
 
 /// The first cell built from the loader's file, and its thread run at
@@ -578,7 +715,7 @@ pub fn begin(core: &mut Core, start: &Start, direct: u64) -> ! {
     keep_core_word(CORE, u64::from(n));
     keep_core_word(MODE, MODE_KERNEL);
     let held = held();
-    let guard = lock();
+    let guard = lock(core);
     let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(
             core,
@@ -699,7 +836,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
             trap::Entry::Outside { .. } | trap::Entry::Trap => Entry::Call,
         }
     };
-    let guard = lock();
+    let guard = lock(core);
     let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(core, conduit, format_args!("an entry with no kernel"));
     };
@@ -800,9 +937,21 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             core.write(Sys::CntvCtl, 0);
             held.timer.fired();
         }
+        if let Some(other) = taken.filter(|t| *t != gic::VIRTUAL_TIMER && *t != gic::SERVE) {
+            stop(
+                core,
+                conduit,
+                format_args!(
+                    "interrupt {other}, which the kernel did not ask for, where core {n} waits"
+                ),
+            );
+        }
         held.taken = taken;
+        let guard = lock(core);
+        // Read with the lock held, as every count the kernel is told
+        // (`Kernel::advance`): one read before it could be older than
+        // what the holder before told.
         let now = core.id(Id::Cntvct);
-        let guard = lock();
         let shared = &mut *guard.shared;
         let Ok(booted) = shared.booted.as_mut() else {
             stop(core, conduit, format_args!("a wait with no kernel"));

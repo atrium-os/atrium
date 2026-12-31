@@ -1237,8 +1237,19 @@ const MODE_KERNEL: u64 = 1;
 const WORD: u64 = 6;
 /// This core's number in the kernel's numbering.
 const CORE: u64 = 7;
-/// Set by a core started by PSCI once the kernel has it.
+/// Set by a core started by PSCI: [`IN_STEP`] once the kernel has it,
+/// [`OUT_OF_STEP`] if its counter is not in step with the boot core's.
 const ARRIVED: u64 = 8;
+const IN_STEP: u64 = 1;
+const OUT_OF_STEP: u64 = 2;
+/// The exchange of counters (`columen_kernel::others::Apart`): the
+/// started core counts `ASKS` up, the boot core writes its own count
+/// into `THEIRS` and then the same number into `ANSWERS`. What the
+/// started core found, where it is out of step, in `STEP`.
+const ASKS: u64 = 9;
+const ANSWERS: u64 = 10;
+const THEIRS: u64 = 11;
+const STEP: u64 = 12;
 
 /// Word `n` of this core's state page.
 fn core_word(n: u64) -> u64 {
@@ -1251,14 +1262,18 @@ fn core_word(n: u64) -> u64 {
     unsafe { place.read_volatile() }
 }
 
-/// Word `n` of the state page at `state`, another core's.
-fn word_of(state: u64, n: u64) -> u64 {
-    let place: *const u64 = core::ptr::with_exposed_provenance(
+/// Word `n` of the state page at `state`, as two cores share it: the
+/// exchange of counters and `ARRIVED`. Only with the MMU and caches on,
+/// on both cores: exclusives on memory that is not cacheable need not
+/// work.
+fn shared_word(state: u64, n: u64) -> &'static core::sync::atomic::AtomicU64 {
+    let place: *mut u64 = core::ptr::with_exposed_provenance_mut(
         usize::try_from(state.wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
     );
-    // SAFETY: a core's state page, mapped by the kernel's tables; a word
-    // the other core writes once (`ARRIVED`), read whole.
-    unsafe { place.read_volatile() }
+    // SAFETY: a core's state page, mapped writable by the kernel's
+    // tables, 8-aligned; these words are used only through atomics once
+    // both cores run, never through `core_word` or `keep_word_of`.
+    unsafe { core::sync::atomic::AtomicU64::from_ptr(place) }
 }
 
 /// Write word `n` of another core's state page, before it starts.

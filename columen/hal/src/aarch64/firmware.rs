@@ -14,6 +14,24 @@ pub const SYSTEM_OFF: u64 = 0x8400_0008;
 pub const CPU_ON: u64 = 0xc400_0003;
 /// `CPU_ON`'s answer for a core that runs already.
 pub const ALREADY_ON: u64 = 0xffff_ffff_ffff_fffc;
+
+/// What a PSCI call answered, by name (DEN 0022, the return codes).
+#[must_use]
+pub const fn psci_answer(answer: u64) -> &'static str {
+    match answer {
+        0 => "SUCCESS",
+        0xffff_ffff_ffff_ffff => "NOT_SUPPORTED",
+        0xffff_ffff_ffff_fffe => "INVALID_PARAMETERS",
+        0xffff_ffff_ffff_fffd => "DENIED",
+        0xffff_ffff_ffff_fffc => "ALREADY_ON",
+        0xffff_ffff_ffff_fffb => "ON_PENDING",
+        0xffff_ffff_ffff_fffa => "INTERNAL_FAILURE",
+        0xffff_ffff_ffff_fff9 => "NOT_PRESENT",
+        0xffff_ffff_ffff_fff8 => "DISABLED",
+        0xffff_ffff_ffff_fff7 => "INVALID_ADDRESS",
+        _ => "something PSCI does not answer",
+    }
+}
 /// Vaahana's test exit (`vaahana run --test-exit`): a fast call in the
 /// vendor hypervisor range, `x1` the run's status. Only test images
 /// make it.
@@ -82,6 +100,16 @@ pub const fn has_el3(pfr0: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_answer_of_cpu_on_is_named() {
+        assert_eq!(psci_answer(0), "SUCCESS");
+        assert_eq!(psci_answer(ALREADY_ON), "ALREADY_ON");
+        assert_eq!(psci_answer((-2i64).cast_unsigned()), "INVALID_PARAMETERS");
+        assert_eq!(psci_answer((-3i64).cast_unsigned()), "DENIED");
+        assert_eq!(psci_answer((-5i64).cast_unsigned()), "ON_PENDING");
+        assert_eq!(psci_answer(7), "something PSCI does not answer");
+    }
 
     #[test]
     fn versions_from_one_on_are_usable_and_errors_are_not() {

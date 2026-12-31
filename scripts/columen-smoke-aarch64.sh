@@ -110,7 +110,7 @@ fi
 for cores in 1 4 2-el2; do
     case "$cores" in
     1) flags="--smp 1"; others="" ;;
-    4) flags="--smp 4"; others="core 1 started by PSCI|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt" ;;
     2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt" ;;
     esac
     status=0
@@ -138,6 +138,26 @@ for cores in 1 4 2-el2; do
         failed=1
     fi
 done
+# A core whose counter is out of step with the boot core's stops the
+# boot, named, before the kernel has it (C-T-14): the `skew` image's
+# third core reads its counter a hundredth of a second ahead.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/skew" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,skew
+"$OBJCOPY" -O binary "$TARGET/skew/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/skew.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 4 --kernel "$WORK/skew.img" \
+    --initrd "$WORK/root.elf" >"$WORK/skew.log" 2>&1 || status=$?
+if grep -q "core 1 started by PSCI: its counter in step" "$WORK/skew.log" \
+    && grep -q "STOP: core 2 (0x2): its counter is not in step with the boot core's" "$WORK/skew.log" \
+    && ! grep -q "core 3 started" "$WORK/skew.log" && grep -q "guest stopped: TestExit(1)" "$WORK/skew.log"; then
+    echo "  ok a core out of step stops the boot: $(sed -n 's/.*\(core 2 (0x2): .*\)/\1/p' "$WORK/skew.log")"
+else
+    tail -20 "$WORK/skew.log"
+    echo "  FAIL a core out of step (status $status)"
+    failed=1
+fi
 # A stack run over on purpose stops loudly, on the fault stack, and
 # not in silence (A64-12).
 RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/overflow" \

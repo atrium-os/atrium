@@ -294,6 +294,23 @@ mod tests {
             Some(0x42 << 48 | 3 << 32 | 7 << 24 | 2 << 16 | 1 << 5)
         );
         assert_eq!(sgi(0x10, SERVE), None, "Aff0 of 16 takes a range");
+        // Each target by its own MPIDR, IRM (bit 40) clear: never "every
+        // core but this one"; MPIDR's bit 31 and MT bit 24 are not taken.
+        for mpidr in [
+            0x8000_0000u64,
+            0x8000_000f,
+            0x8100_0100,
+            0x0000_0001_0000_0203,
+        ] {
+            let v = sgi(mpidr, SERVE).unwrap();
+            assert_eq!(v >> 40 & 1, 0, "{mpidr:#x}");
+            assert_eq!(v & 0xffff, 1 << (mpidr & 0xf), "{mpidr:#x}");
+            assert_eq!(v >> 16 & 0xff, mpidr >> 8 & 0xff, "{mpidr:#x}");
+            assert_eq!(v >> 32 & 0xff, mpidr >> 16 & 0xff, "{mpidr:#x}");
+            assert_eq!(v >> 48 & 0xff, mpidr >> 32 & 0xff, "{mpidr:#x}");
+            assert_eq!(v >> 24 & 0xf, u64::from(SERVE));
+        }
+        assert_eq!(sgi(0x8000_00ff, SERVE), None);
         assert_eq!(sgi(0, FIRST_PER_CORE), None);
     }
 
