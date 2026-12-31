@@ -10,6 +10,10 @@ columen/cells/tessera/volume/build.sh builds), and is what
 `columen_supervisor::trial::volume` says. Then one byte of one file is
 spoiled.
 
+If there is a directory `programs` beside TOOL, its files are put into one of
+that name at the top, under the names they have: programs, each by the SHA-256
+that the boot image names (docs/spec/columen-store-programs.md section 4).
+
 `look` reads it afterwards, with Atrium's own C code again: everything is as
 it was made, but for one directory, and there is what
 `columen_supervisor::trial::changes` says after so many rounds. The spoiled
@@ -171,7 +175,14 @@ def make(tool, image, spoiled):
         # Where the boot changes files.
         changes = plan.directory("flat", {})
         trial = {"own": plan.directory("flat", own), "other": secret, "changes": changes}
-        top = {"trial": plan.directory("flat", trial), "secret": secret}
+        # What an image names and does not have.
+        beside = os.path.join(os.path.dirname(os.path.abspath(tool)), "programs")
+        programs = {}
+        for name in sorted(os.listdir(beside)) if os.path.isdir(beside) else []:
+            with open(os.path.join(beside, name), "rb") as it:
+                programs[name] = plan.file(0o755, "list 16384 0", it.read())
+        programs = plan.directory("flat", programs)
+        top = {"trial": plan.directory("flat", trial), "secret": secret, "programs": programs}
         plan.directory("flat", top, 2)
         plan.lines.append("index good")
         text = "\n".join(plan.lines) + "\n"

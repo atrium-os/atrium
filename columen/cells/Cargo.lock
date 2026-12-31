@@ -115,6 +115,7 @@ dependencies = [
  "columen-memory",
  "columen-rt",
  "columen-scheduler",
+ "columen-sha256",
  "columen-supervisor",
 ]
 

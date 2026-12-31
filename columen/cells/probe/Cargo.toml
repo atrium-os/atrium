@@ -25,6 +25,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "columen-stored"
+path = "src/stored.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "columen-free"
 path = "src/free.rs"
 test = false
@@ -60,3 +66,6 @@ columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }
 columen-supervisor = { path = "../supervisor" }
+
+[build-dependencies]
+columen-sha256 = { path = "../sha256" }

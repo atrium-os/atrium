@@ -19,14 +19,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         files += &file("STORE", "COLUMEN_CELL_STORE", machine)?;
         files += &file("DISK", "COLUMEN_CELL_DISK", machine)?;
         files += &file("DEVICES", "COLUMEN_CELL_DEVICES", machine)?;
+        files += &file("FETCH", "COLUMEN_CELL_FETCH", machine)?;
+        files += &stored("STORED", "COLUMEN_CELL_STORED", machine)?;
+        files += &stored("SPOILED", "COLUMEN_CELL_SPOILED", machine)?;
+        files += &stored("ABSENT", "COLUMEN_CELL_ABSENT", machine)?;
     }
     let to = Path::new(&env::var("OUT_DIR")?).join("FILES.rs");
     Ok(fs::write(to, files)?)
 }
 
-/// A `Program` of this name with the bytes of the file that the variable
-/// names. One byte for a build that is only to be linted on a host.
+/// A `Program` with the bytes of its file.
 fn file(name: &str, variable: &str, machine: bool) -> Result<String, Box<dyn Error>> {
+    program(name, variable, machine, true)
+}
+
+/// Likewise without them: the file is in the store.
+fn stored(name: &str, variable: &str, machine: bool) -> Result<String, Box<dyn Error>> {
+    program(name, variable, machine, false)
+}
+
+/// A `Program` of this name, for the file that the variable names, and
+/// whether its bytes are to be inside. One byte for a build that is only to be linted on a host.
+fn program(
+    name: &str,
+    variable: &str,
+    machine: bool,
+    inside: bool,
+) -> Result<String, Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed={variable}");
     let (bytes, file) = match env::var(variable) {
         Ok(path) => {
@@ -42,11 +61,16 @@ fn file(name: &str, variable: &str, machine: bool) -> Result<String, Box<dyn Err
             Vec::new(),
         ),
     };
+    let bytes = if inside {
+        format!("Some({bytes})")
+    } else {
+        "None".to_owned()
+    };
     Ok(format!(
         "/// The file of `{variable}`.\n\
          pub const {name}: columen_supervisor::plan::Program = columen_supervisor::plan::Program {{\n\
              named: columen_loader::client::Named {{ length: {}, hash: {:?} }},\n\
-             bytes: Some({bytes}),\n\
+             bytes: {bytes},\n\
          }};\n",
         file.len(),
         Sha256::of(&file),

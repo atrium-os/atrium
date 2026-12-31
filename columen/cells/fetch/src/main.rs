@@ -153,7 +153,7 @@ mod program {
                 return None;
             }
             let wanted = Wanted::read(answer.first)?;
-            let mut why_not = [0];
+            let why_not;
             let (label, words) = match fetches.bring(&wanted, &mut part) {
                 Ok(count) => (PART, part.get(..count)?),
                 Err(not) => {

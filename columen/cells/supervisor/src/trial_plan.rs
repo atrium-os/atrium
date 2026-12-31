@@ -11,7 +11,7 @@ use columen_supervisor::devices::{self, MAY_CLAIM};
 use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
 use columen_supervisor::trial as cell;
 
-use crate::files::{DEVICES, DISK, LOG, STORE, TRIAL};
+use crate::files::{ABSENT, DEVICES, DISK, FETCH, LOG, SPOILED, STORE, STORED, TRIAL};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -136,6 +136,16 @@ const THE_DISK: Entry = Entry {
     devices: Devices::Drives(cell::DISK),
     interrupts: 1,
     transfers: true,
+    ..APP
+};
+
+/// A cell whose program is brought from the store.
+const FROM_STORE: Entry = Entry {
+    name: "stored",
+    file: STORED,
+    memory: true,
+    limit: 3,
+    uses: &[witness(cell::STORED)],
     ..APP
 };
 
@@ -306,6 +316,39 @@ const ENTRIES: &[Entry] = &[
                 shares: 0,
             },
             witness(cell::TIDIES),
+        ],
+        ..APP
+    },
+    FROM_STORE,
+    Entry {
+        name: "spoiled",
+        file: SPOILED,
+        uses: &[witness(cell::SPOILED)],
+        ..FROM_STORE
+    },
+    Entry {
+        name: "absent",
+        file: ABSENT,
+        uses: &[witness(cell::SPOILED)],
+        ..FROM_STORE
+    },
+    Entry {
+        name: "fetch",
+        file: FETCH,
+        fetches: true,
+        memory: true,
+        limit: 3,
+        uses: &[
+            Uses {
+                name: "files",
+                number: cell::FETCH_TO_STORE,
+                rights: cell::FILES_PROGRAMS,
+                shares: cell::FILES_SHARE,
+            },
+            Uses {
+                number: cell::FETCH_LOG,
+                ..TO_LOG
+            },
         ],
         ..APP
     },

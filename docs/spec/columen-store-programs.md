@@ -1,6 +1,6 @@
 # Columen: programs from the store
 
-Status: design, 2026-12-31, reviewed the same day; being built. It builds on [columen-loader.md](columen-loader.md),
+Status: design, 2026-12-31, reviewed the same day; built, as §12 says. It builds on [columen-loader.md](columen-loader.md),
 [columen-supervisor.md](columen-supervisor.md) and [columen-store.md](columen-store.md).
 
 ## 1. What it is for
@@ -173,3 +173,20 @@ program's bytes are in the volume and not in the image, and that its hash is.
 `fetch` alone and not at whom it calls; the caller that is held isn't let go when something is wanted; a silent `fetch` is waited for for ever.
 
 To be measured under KVM when there is a slot: a start from the image against one from the store, and a restart.
+
+## 12. As built (2026-12-31)
+
+- **The loader** compares with the list at `Begin` and with `Begin`'s hash at the end; `client::Named` is a length and a hash, and `client::begin` takes it.
+- **The supervisor's** part is `supervisor/src/fetch.rs`. A `Program` of the plan has `named` and `bytes`, which are `None` for one in the store. The bytes of a
+  part are copied out of the message buffer before the loader is called, since that call uses the same buffer.
+- **A part is 238 words, or all that is left**, and the bytes behind the file's end in its last word are nought. So the byte on which the next one
+  begins is always a whole word's, and there is one right answer for each question. `fetch` waits until it has that many, however few the store gave at once.
+- **What the supervisor can't tell from rest:** a `fetch` that said `READY` and never asks. It was asked nothing, so it is not silent. The entries
+  that wait for it say so (§6).
+- **The state's fifth word** is the time since which an entry waits; the event is `Waits`. A failure is `Wrong::File` with one of six reasons:
+  absent, damaged, length, gone, later (never seen in an event), changed.
+- **On the boot** there are four entries more: `stored`, whose program is nowhere in the image; `spoiled`, the same program and one byte behind its end,
+  which on the volume is another one; `absent`, likewise, and not on the volume; and `fetch`. The changed byte is one that nobody reads, so
+  if the hash weren't compared this cell would run and say so.
+- **The boot's rule for those that fail each time** is six starts or a few more, and that they are down: with four entries more the software machine sometimes
+  takes over a minute for six, and only the failures of the last minute count (supervisor §5). The host's tests hold the number exactly.
