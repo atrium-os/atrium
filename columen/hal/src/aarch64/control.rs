@@ -128,12 +128,22 @@ pub const fn has_pmu(dfr0: u64) -> bool {
 /// `MDSCR_EL1`: `TDCC` on (EL0's debug channel traps); `SS`, `KDE`
 /// and `MDE` off.
 pub const MDSCR: u64 = 1 << 12;
+/// Whether the kernel saves and loads a thread's vector registers on
+/// every switch (vectors §8). Until it does, no thread may have them:
+/// one thread's would be the next one's on that core, a leak between
+/// cells (review A64-14).
+pub const SAVES_VECTORS: bool = false;
+
 /// `CPACR_EL1` at rest: `FPEN = 01` (EL0 uses NEON, EL1 traps on it:
-/// the kernel is built without it), `ZEN = 00`, `SMEN = 00`,
-/// `TTA = 1`. The save and load of a thread's vector registers open
-/// `FPEN` to `11` around themselves and close it again, with an `ISB`
-/// each way.
-pub const CPACR: u64 = 0b01 << 20 | 1 << 28;
+/// the kernel is built without it) once the kernel saves a thread's
+/// vector registers ([`SAVES_VECTORS`]), and `FPEN = 00` until then,
+/// so that NEON at EL0 is a fault the thread's handler hears of;
+/// `ZEN = 00`, `SMEN = 00`, `TTA = 1`. The save and load of a thread's
+/// vector registers open `FPEN` to `11` around themselves and close it
+/// again, with an `ISB` each way.
+pub const CPACR: u64 = if SAVES_VECTORS { 0b01 << 20 } else { 0 } | 1 << 28;
+// No thread has the vector registers unless the kernel keeps them.
+const _: () = assert!(SAVES_VECTORS || CPACR >> 20 & 0b11 == 0);
 /// `CPACR_EL1.TTA`, which is RES0 where the processor has no trace
 /// unit reached by system registers (`ID_AA64DFR0_EL1.TraceVer`, bits
 /// 7:4, is 0; so on Vaahana's HVF guest): there it reads back 0, and
@@ -306,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_kernel_has_no_neon_at_rest_and_nobody_has_sve_or_sme() {
-        assert_eq!(CPACR >> 20 & 0b11, 0b01);
+        assert_eq!(CPACR >> 20 & 0b11, if SAVES_VECTORS { 0b01 } else { 0 });
         assert_eq!(CPACR >> 16 & 0b11, 0);
         assert_eq!(CPACR >> 24 & 0b11, 0);
         assert_eq!(CPACR_SAVING >> 16 & 0b11, 0);
