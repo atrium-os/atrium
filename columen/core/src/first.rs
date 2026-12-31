@@ -536,7 +536,38 @@ mod tests {
         }
         assert_eq!(can(&w, AT), [false; 3]);
         // Nobody asks: no core runs anything.
-        assert!(w.k.reaches_now(AT, Access::Read).is_err());
+        assert!(w.k.reaches_now(0, AT, Access::Read).is_err());
+    }
+
+    /// An entry in use is never made another, not even one with more
+    /// rights to the same page (review of be9afe21c): that a fault for
+    /// want of a right says so of the entry that is there now rests on
+    /// it. It is taken out, or it stays.
+    #[test]
+    fn an_entry_in_use_never_becomes_another() {
+        use crate::pte::{index, Format};
+        use crate::Fault;
+        type Arch = <M as Mem>::Arch;
+        let mut w = world();
+        let (frame, space) = (w.name(FRAME), w.name(SPACE));
+        w.k.map(frame, space, AT, Access::Read, None).unwrap();
+        let mut table = w.object(SPACE).top(w.k.mem(), w.k.keys).unwrap().unwrap();
+        let mut last = index(AT, 1).unwrap();
+        for level in 2..=4 {
+            let raw = table.below(w.k.mem(), last).unwrap();
+            table = Header::from_link(w.k.mem(), w.k.keys, raw).unwrap();
+            last = index(AT, level).unwrap();
+        }
+        let reads = table.entry(w.k.mem(), last).unwrap();
+        let page = w.object(FRAME).body(w.k.mem()).unwrap().raw();
+        let writes = Format::Cpu.leaf_entry::<Arch>(page, 4, true, false, false);
+        let corrupt = Err(Fault::Corrupt(table.at()));
+        for entry in [writes, reads] {
+            assert_eq!(table.set_entry(&mut w.k.mem, last, entry, 0), corrupt);
+            assert_eq!(table.entry(w.k.mem(), last), Ok(reads));
+        }
+        assert_eq!(table.set_entry(&mut w.k.mem, last, 0, 0), Ok(()));
+        assert_eq!(table.set_entry(&mut w.k.mem, last, writes, 0), Ok(()));
     }
 
     #[test]

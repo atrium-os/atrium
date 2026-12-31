@@ -18,6 +18,7 @@
 use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
+use columen_hal::aarch64::gic;
 use columen_hal::aarch64::order::{self, Forget, Plan};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
 use columen_hal::aarch64::tables::{KernelRoot, Mair, Memory, Root, Tcr};
@@ -79,6 +80,13 @@ pub enum Id {
     Cntfrq,
     /// `CNTVCT_EL0`: the virtual count.
     Cntvct,
+    /// `ID_AA64ISAR0_EL1`, for `RNDR` (`columen_hal::aarch64::features`).
+    Isar0,
+    /// `DAIF`: which exceptions are masked now.
+    Daif,
+    /// `TTBR0_EL1`: the program's tables, as `Core::load_root` loaded
+    /// them.
+    Ttbr0,
 }
 
 impl Core {
@@ -223,6 +231,16 @@ impl Core {
             // ahead of what came before it.
             Id::Cntvct => unsafe {
                 asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Isar0 => unsafe {
+                asm!("mrs {}, id_aa64isar0_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Id::Daif => unsafe { asm!("mrs {}, daif", out(reg) value, options(nomem, nostack)) },
+            // SAFETY: as above.
+            Id::Ttbr0 => unsafe {
+                asm!("mrs {}, ttbr0_el1", out(reg) value, options(nomem, nostack))
             },
         }
         value
@@ -395,6 +413,106 @@ impl Core {
         }
     }
 
+    /// Turn this core's GIC CPU interface on, with the values
+    /// `columen_hal::aarch64::gic` decides: system registers, the
+    /// priority mask, one group of priorities, one write to end an
+    /// interrupt, Group 1 on. Interrupts still come only where `DAIF`
+    /// lets them.
+    pub fn interrupt_interface_on(&mut self) {
+        // SAFETY: the CPU interface's own registers; with DAIF masked
+        // no interrupt is taken, and the values are the hardware layer's.
+        unsafe {
+            asm!(
+                "msr icc_sre_el1, {sre}",
+                "isb",
+                "msr icc_pmr_el1, {pmr}",
+                "msr icc_bpr1_el1, {bpr}",
+                "msr icc_ctlr_el1, {ctlr}",
+                "msr icc_igrpen1_el1, {grp}",
+                "isb",
+                sre = in(reg) gic::SRE,
+                pmr = in(reg) gic::PMR,
+                bpr = in(reg) gic::BPR1,
+                ctlr = in(reg) gic::CTLR,
+                grp = in(reg) gic::IGRPEN1,
+                options(nostack)
+            )
+        }
+    }
+
+    /// Whether an interrupt is pending at this core (`ISR_EL1.I`),
+    /// masked or not.
+    #[must_use]
+    pub fn interrupt_pending(&self) -> bool {
+        let isr: u64;
+        // SAFETY: reading a status register changes nothing.
+        unsafe { asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack)) };
+        isr & 1 << 7 != 0
+    }
+
+    /// Take the interrupt pending at this core, if one is
+    /// (`ICC_IAR1_EL1`, `gic::taken`): it is active until [`Core::ended`].
+    pub fn take_interrupt(&mut self) -> Option<u32> {
+        let iar: u64;
+        // SAFETY: acknowledging an interrupt makes it active at this
+        // core; nothing in memory changes.
+        unsafe { asm!("mrs {}, icc_iar1_el1", out(reg) iar, options(nostack)) };
+        gic::taken(iar)
+    }
+
+    /// A random number from the processor's generator (`RNDR`), if it
+    /// gave one. Asked only where `ID_AA64ISAR0_EL1.RNDR` says the
+    /// processor has it: elsewhere it is an undefined instruction.
+    #[must_use]
+    pub fn random(&mut self) -> Option<u64> {
+        let (value, failed): (u64, u64);
+        // SAFETY: reads the generator; `NZCV.Z` says whether it gave a
+        // number. Nothing in memory changes.
+        unsafe {
+            asm!(
+                "mrs {v}, s3_3_c2_c4_0",
+                "cset {f}, eq",
+                v = out(reg) value,
+                f = out(reg) failed,
+                options(nomem, nostack)
+            )
+        };
+        (failed == 0).then_some(value)
+    }
+
+    /// `ICC_CTLR_EL1`, for its `PRIbits` (`gic::priorities_fit`).
+    #[must_use]
+    pub fn interrupt_control(&self) -> u64 {
+        let ctlr: u64;
+        // SAFETY: reading a control register changes nothing.
+        unsafe { asm!("mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nomem, nostack)) };
+        ctlr
+    }
+
+    /// Let interrupts in (`DAIF.I` clear): the vector at EL1 takes them
+    /// as the image says (`columen_aarch64_irq`).
+    pub fn open_interrupts(&mut self) {
+        // SAFETY: the vectors are loaded and the image's handler saves
+        // what it may change; nothing in memory changes here.
+        unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) }
+    }
+
+    /// Keep interrupts out again (`DAIF.I` set).
+    pub fn close_interrupts(&mut self) {
+        // SAFETY: masking interrupts changes nothing else.
+        unsafe { asm!("msr daifset, #2", options(nomem, nostack)) }
+    }
+
+    /// End an interrupt this core took (`ICC_EOIR1_EL1`). With
+    /// `EOImode = 0` this also deactivates it: a level interrupt whose
+    /// condition still holds is pending again at once, so its source is
+    /// quieted first (`gic::TIMER_END` for the timer).
+    pub fn ended(&mut self, number: u32) {
+        // SAFETY: ends the interrupt this core took; nothing in memory
+        // changes.
+        unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) u64::from(number), options(nostack)) }
+    }
+
     /// Wait for an interrupt or an event.
     pub fn wait(&mut self) {
         // SAFETY: `WFI` waits and changes nothing; with DAIF masked a
@@ -507,6 +625,70 @@ impl core::fmt::Write for Pl011 {
     }
 }
 
+/// A frame of device registers reached at a virtual address as device
+/// memory: the GIC's distributor or a redistributor, 32-bit and 64-bit
+/// words at offsets inside it.
+#[derive(Debug)]
+pub struct DeviceFrame {
+    base: usize,
+    bytes: u64,
+}
+
+impl DeviceFrame {
+    /// The `bytes` of registers at `base`.
+    ///
+    /// # Safety
+    /// They are mapped there as device memory for as long as this value
+    /// is used, and the one who holds it alone writes them.
+    #[must_use]
+    pub const unsafe fn at(base: usize, bytes: u64) -> DeviceFrame {
+        DeviceFrame { base, bytes }
+    }
+
+    fn place(&self, offset: u64, size: u64) -> Option<usize> {
+        let end = offset.checked_add(size)?;
+        if end > self.bytes || !offset.is_multiple_of(size) {
+            return None;
+        }
+        self.base.checked_add(usize::try_from(offset).ok()?)
+    }
+
+    /// The 32-bit register at `offset`; all ones for one outside.
+    #[must_use]
+    pub fn read(&self, offset: u64) -> u32 {
+        let Some(place) = self.place(offset, 4) else {
+            return u32::MAX;
+        };
+        let place: *const u32 = core::ptr::with_exposed_provenance(place);
+        // SAFETY: inside the frame and aligned (`place`), mapped as
+        // device memory (`at`).
+        unsafe { place.read_volatile() }
+    }
+
+    /// The 64-bit register at `offset`; all ones for one outside.
+    #[must_use]
+    pub fn read64(&self, offset: u64) -> u64 {
+        let Some(place) = self.place(offset, 8) else {
+            return u64::MAX;
+        };
+        let place: *const u64 = core::ptr::with_exposed_provenance(place);
+        // SAFETY: as for `read`.
+        unsafe { place.read_volatile() }
+    }
+
+    /// Write the 32-bit register at `offset`; false, and nothing
+    /// written, for one outside.
+    pub fn write(&mut self, offset: u64, value: u32) -> bool {
+        let Some(place) = self.place(offset, 4) else {
+            return false;
+        };
+        let place: *mut u32 = core::ptr::with_exposed_provenance_mut(place);
+        // SAFETY: as for `read`; this value's holder alone writes them.
+        unsafe { place.write_volatile(value) };
+        true
+    }
+}
+
 /// Memory the image's linker set aside for the tables, by physical
 /// address, reached at its link address: it holds nothing of the
 /// running program's.
@@ -576,7 +758,7 @@ impl Memory for Frames {
 /// physical address `at` of the memory's ranges at `at + offset`: the
 /// kernel's direct map (`tables::DIRECT`). What `columen_hal::ram::Ram`
 /// reaches memory with.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Direct {
     offset: u64,
     ranges: Ranges,

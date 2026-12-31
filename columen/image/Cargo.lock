@@ -65,6 +65,7 @@ dependencies = [
  "columen-arch-aarch64",
  "columen-core",
  "columen-hal",
+ "columen-kernel",
 ]
 
 [[package]]

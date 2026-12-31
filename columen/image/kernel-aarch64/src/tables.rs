@@ -11,6 +11,8 @@ pub const USER_CODE: u64 = 0x8000_0000;
 pub const USER_STACK: u64 = 0x8000_2000;
 /// Where EL0 has the trap page.
 pub const USER_TRAP: u64 = 0x8000_3000;
+/// Where the test image plants a page without `AF` (C-SF-1).
+pub const USER_PLANT: u64 = 0x8000_4000;
 
 unsafe extern "C" {
     safe static __columen_code: u8;
@@ -19,12 +21,30 @@ unsafe extern "C" {
     safe static __columen_trap: u8;
     safe static __columen_writable: u8;
     safe static __columen_stack_top: u8;
+    safe static __columen_fault_stack_top: u8;
+    safe static __columen_core_state: u8;
     safe static __columen_frames: u8;
     safe static __columen_frames_end: u8;
     safe static __columen_image_end: u8;
 }
 
-/// The top of the kernel's stack.
+/// The boot's stack: from the page above its guard to its top.
+pub fn stack() -> (u64, u64) {
+    (at(&__columen_writable).wrapping_add(0x1000), stack_top())
+}
+
+/// This core's state page: words the kernel keeps for it between
+/// entries (one core so far; one page each with the second).
+pub fn core_state() -> u64 {
+    at(&__columen_core_state)
+}
+
+/// The top of the fault stack.
+pub fn fault_stack_top() -> u64 {
+    at(&__columen_fault_stack_top)
+}
+
+/// The top of the boot's stack.
 pub fn stack_top() -> u64 {
     at(&__columen_stack_top)
 }
@@ -53,6 +73,7 @@ pub fn image(delta: u64) -> Image {
         user: at(&__columen_user),
         trap: at(&__columen_trap),
         writable: at(&__columen_writable),
+        guards: [at(&__columen_writable), at(&__columen_stack_top)],
         end: at(&__columen_image_end),
         delta,
     }

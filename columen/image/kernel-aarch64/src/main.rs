@@ -14,13 +14,13 @@
 #![no_main]
 
 use columen_abi::{aarch64, test_image};
-use columen_arch_aarch64::{Core, Direct, Frame, Frames, Id, Pl011, Sys};
+use columen_arch_aarch64::{Core, DeviceFrame, Direct, Frame, Frames, Id, Pl011, Sys};
 use columen_hal::aarch64::control::{self, Control};
 use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
 use columen_hal::aarch64::tables as rules;
 use columen_hal::aarch64::trap::{self, Entry};
-use columen_hal::aarch64::{board, fdt, firmware};
+use columen_hal::aarch64::{board, fdt, firmware, gic};
 use core::arch::global_asm;
 use core::fmt::Write;
 
@@ -48,6 +48,22 @@ global_asm!(
     "cmp x7, #{outside}",
     "b.ne 9f",
     "adr x9, 11f",
+    "bl 20f",
+    // A read of the page the tables hold without `AF` (C-SF-1): run
+    // again twice, then told as a fault, as EXPECT has it.
+    "adr x0, 3f",
+    "movz x7, #{expect_low}",
+    "movk x7, #{expect_high}, lsl #16",
+    "blr x19",
+    "cbnz x7, 9f",
+    "movz x10, #{plant_low}",
+    "movk x10, #{plant_high}, lsl #16",
+    "ldr x11, [x10]",
+    "b 9f",
+    "3:",
+    "cmp x4, x10",
+    "b.ne 9f",
+    "adr x9, 12f",
     "bl 20f",
     // Sixteen traps more, each answered: the kernel's stack must be
     // where it began after every one.
@@ -85,6 +101,11 @@ global_asm!(
     ".ascii \"an SVC outside the trap page came back...\"",
     ".balign 8",
     ".space 48",
+    "12:",
+    ".byte 40",
+    ".ascii \"the page without AF came back as a fault\"",
+    ".balign 8",
+    ".space 48",
     ".balign 4096",
     ".popsection",
     // The trap page: the one `SVC` and a `RET`, then `BRK #0`.
@@ -97,6 +118,8 @@ global_asm!(
     ".popsection",
     trap_low = const tables::USER_TRAP & 0xffff,
     trap_high = const tables::USER_TRAP >> 16,
+    plant_low = const tables::USER_PLANT & 0xffff,
+    plant_high = const tables::USER_PLANT >> 16,
     expect_low = const test_image::EXPECT & 0xffff,
     expect_high = const test_image::EXPECT >> 16,
     say_low = const test_image::SAY & 0xffff,
@@ -135,11 +158,211 @@ const fn word(which: u32) -> u32 {
     }
 }
 
+macro_rules! say {
+    ($($t:tt)*) => {{
+        let _ = writeln!(serial(), $($t)*);
+    }};
+}
+
 /// The devices this image uses, by the board's constants (no device is
 /// taken from a device tree; the board's own description comes later):
-/// Vaahana's PL011.
-const DEVICES: [(u64, u64); 1] = [(board::VAAHANA_PL011, rules::PAGE)];
-const _: () = assert!(board::VAAHANA_PL011 + rules::PAGE <= rules::DEVICES_BYTES);
+/// Vaahana's PL011 and GIC distributor; this core's redistributor is
+/// found among the board's and added.
+const PL011: (u64, u64) = (board::VAAHANA_PL011, rules::PAGE);
+const DISTRIBUTOR: (u64, u64) = (gic::VAAHANA_DISTRIBUTOR, gic::DISTRIBUTOR_BYTES);
+const _: () = assert!(
+    board::VAAHANA_PL011 + rules::PAGE <= rules::DEVICES_BYTES
+        && gic::VAAHANA_REDISTRIBUTORS_END <= rules::DEVICES_BYTES
+);
+
+/// Device registers at physical `at`, `bytes` of them, through
+/// `DEVICES`.
+fn frame(at: u64, bytes: u64) -> DeviceFrame {
+    let base = usize::try_from(rules::DEVICES.wrapping_add(at)).unwrap_or(0);
+    // SAFETY: the board's GIC frames lie in the first GiB, which the
+    // entry's tables map at `DEVICES` as device memory, and the kernel's
+    // map the distributor and this core's redistributor there too
+    // (`tables::kernel` with them); one core runs, and the kernel alone
+    // writes them.
+    unsafe { DeviceFrame::at(base, bytes) }
+}
+
+/// This core's redistributor among the board's, by `GICR_TYPER`'s
+/// affinity, and its size; none if the walk ends without it.
+fn redistributor(mpidr: u64) -> Option<(u64, u64)> {
+    let mut at = gic::VAAHANA_REDISTRIBUTORS;
+    while at < gic::VAAHANA_REDISTRIBUTORS_END {
+        let typer = frame(at, gic::REDISTRIBUTOR_BYTES).read64(gic::GICR_TYPER);
+        let stride = gic::stride(typer);
+        if gic::is_core(typer, mpidr) {
+            return Some((at, stride));
+        }
+        if gic::is_last(typer) || typer == u64::MAX {
+            return None;
+        }
+        at = at.saturating_add(stride);
+    }
+    None
+}
+
+/// Wait, at most `bound` counts of the counter, for `done`.
+fn until(core: &Core, bound: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = core.id(Id::Cntvct).saturating_add(bound);
+    while core.id(Id::Cntvct) < end {
+        if done() {
+            return true;
+        }
+    }
+    done()
+}
+
+/// The GIC as `columen_hal::aarch64::gic` decides, then the virtual
+/// timer's interrupt taken through it once: pending at the core with
+/// `DAIF` masked, acknowledged as 27, ended.
+fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate: u64) {
+    let bound = firmware::timer_bound(rate);
+    let mut distributor = frame(DISTRIBUTOR.0, DISTRIBUTOR.1);
+    let _ = distributor.write(gic::GICD_CTLR, 0);
+    let quiet = |d: &DeviceFrame| d.read(gic::GICD_CTLR) & gic::RWP == 0;
+    if !until(core, bound, || quiet(&distributor)) {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC distributor did not settle"),
+        );
+    }
+    let lines = gic::shared_lines(distributor.read(gic::GICD_TYPER));
+    let shared = gic::FIRST_SHARED.saturating_add(lines);
+    let mut written = true;
+    for w in gic::distributor(gic::FIRST_SHARED, shared) {
+        written &= distributor.write(w.offset, w.value);
+    }
+    let _ = distributor.write(gic::GICD_CTLR, gic::DISTRIBUTOR_ON);
+    if !written || !until(core, bound, || quiet(&distributor)) {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC distributor was not set"),
+        );
+    }
+    let mut control = frame(redistributor.0, redistributor.1);
+    let waker = control.read(gic::GICR_WAKER) & !gic::PROCESSOR_SLEEP;
+    let _ = control.write(gic::GICR_WAKER, waker);
+    if !until(core, bound, || {
+        control.read(gic::GICR_WAKER) & gic::CHILDREN_ASLEEP == 0
+    }) {
+        stop(
+            core,
+            conduit,
+            format_args!("this core's redistributor did not wake"),
+        );
+    }
+    let mut sgi = frame(
+        redistributor.0.saturating_add(gic::SGI_FRAME),
+        gic::SGI_FRAME,
+    );
+    for w in gic::redistributor() {
+        written &= sgi.write(w.offset, w.value);
+    }
+    let settled = until(core, bound, || {
+        control.read(gic::GICR_CTLR) & gic::GICR_RWP == 0
+    });
+    written &= sgi.write(gic::TIMER_ON.offset, gic::TIMER_ON.value);
+    core.interrupt_interface_on();
+    if !written || !settled {
+        stop(
+            core,
+            conduit,
+            format_args!("this core's redistributor was not set"),
+        );
+    }
+    let ctlr = core.interrupt_control();
+    if !gic::priorities_fit(ctlr) {
+        stop(
+            core,
+            conduit,
+            format_args!(
+                "the GIC has {} priority bits, fewer than the four used",
+                gic::priority_bits(ctlr)
+            ),
+        );
+    }
+    // The timer, unmasked: its interrupt pends with DAIF masked.
+    core.write(Sys::CntvTval, firmware::timer_ahead(rate));
+    core.write(Sys::CntvCtl, 1);
+    let pending = until(core, bound, || core.interrupt_pending());
+    let taken = core.take_interrupt();
+    core.write(Sys::CntvCtl, 0);
+    if let Some(number) = taken {
+        core.ended(number);
+    }
+    // Then with DAIF open: one interrupt, taken once by the vector
+    // (`columen_aarch64_irq` counts in TPIDRRO_EL0, written 0 again
+    // before EL0 runs), and none again for as long once it ended.
+    core.write(Sys::Tpidrro, 0);
+    core.write(Sys::CntvTval, firmware::timer_ahead(rate));
+    core.write(Sys::CntvCtl, 1);
+    core.open_interrupts();
+    let came = until(core, bound, || core.read(Sys::Tpidrro) != 0);
+    let _ = until(core, bound, || core.read(Sys::Tpidrro) > 1);
+    core.close_interrupts();
+    let times = core.read(Sys::Tpidrro);
+    core.write(Sys::Tpidrro, 0);
+    core.write(Sys::CntvCtl, 0);
+    if !came || times != 1 {
+        stop(
+            core,
+            conduit,
+            format_args!("the timer's interrupt with DAIF open came {times} times"),
+        );
+    }
+    if !pending || taken != Some(gic::VIRTUAL_TIMER) {
+        stop(
+            core,
+            conduit,
+            format_args!("the timer's interrupt: pending {pending}, taken {taken:?}"),
+        );
+    }
+    say!(
+        "columen: GICv3 on, {lines} shared lines, {} priority bits; the virtual timer's interrupt {} came through it, and once by the vector",
+        gic::priority_bits(ctlr),
+        gic::VIRTUAL_TIMER
+    );
+}
+
+/// Where the vector for an interrupt at EL1 goes: the timer's is taken
+/// as `gic::TIMER_END` orders (its condition cleared, then ended) and
+/// counted; any other stops the boot, as none other is enabled.
+#[unsafe(no_mangle)]
+extern "C" fn columen_aarch64_irq() {
+    // SAFETY: the vector calls this with interrupts masked (the
+    // exception masks them) on the one core that runs; the code it
+    // interrupted holds a `Core` but makes no call to it until this
+    // returns, and nothing here changes what it relies on.
+    let mut core = unsafe { Core::take() };
+    match core.take_interrupt() {
+        Some(gic::VIRTUAL_TIMER) => {
+            for step in gic::TIMER_END {
+                match step {
+                    gic::TimerEnd::Clear => core.write(Sys::CntvCtl, 0),
+                    gic::TimerEnd::End => core.ended(gic::VIRTUAL_TIMER),
+                }
+            }
+            let count = core.read(Sys::Tpidrro).saturating_add(1);
+            core.write(Sys::Tpidrro, count);
+        }
+        Some(other) => {
+            core.ended(other);
+            let conduit = conduit_of(core.read(Sys::Tpidr));
+            stop(
+                &mut core,
+                conduit,
+                format_args!("interrupt {other}, which nobody enabled"),
+            );
+        }
+        None => {}
+    }
+}
 
 /// The serial line of the one machine this image knows.
 fn serial() -> Pl011 {
@@ -149,12 +372,6 @@ fn serial() -> Pl011 {
     // memory. One core runs and each line is written whole by one call,
     // so no two writers are ever at it together.
     unsafe { Pl011::at(base) }
-}
-
-macro_rules! say {
-    ($($t:tt)*) => {{
-        let _ = writeln!(serial(), $($t)*);
-    }};
 }
 
 /// The physical address size `ID_AA64MMFR0_EL1.PARange` says, in bits.
@@ -178,6 +395,10 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     // SAFETY: the entry calls this once, at EL1 with DAIF masked, on
     // the one core that runs; nothing else made a `Core`.
     let mut core = unsafe { Core::take() };
+    let started = core.id(Id::Cntvct);
+    if cfg!(feature = "test") {
+        fault_stack_marked();
+    }
     let level = el2::level(entered);
     let delta = tables::code().wrapping_sub(image);
     say!(
@@ -319,6 +540,17 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         after.saturating_sub(before)
     );
 
+    // This core's redistributor, found through the entry's window on
+    // the first GiB, before the kernel's tables map only what is used.
+    let Some(redistributor) = redistributor(core.id(Id::Mpidr)) else {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("no GIC redistributor names this core"),
+        );
+    };
+    let devices = [PL011, DISTRIBUTOR, redistributor];
+
     // The kernel's tables and the program's, in the frames set aside.
     let bits = physical_bits(core.id(Id::Mmfr0) & 0xf);
     let ram = match rules::direct(&read.memory, &read.reserved) {
@@ -340,6 +572,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         );
     }
     let image = tables::image(delta);
+    keep_core_word(DELTA, delta);
+    keep_retry_record(&trap::Retry::default());
     // What the root task will be given: never the image (its stack,
     // frames and boot pages among it) or the tree, checked again here.
     let handed = match rules::handed(&ram, &image, (tree, tree_bytes)) {
@@ -380,8 +614,9 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     // `delta` above it; no Rust value lives in it.
     let mut memory = unsafe { Frames::reserved(start, end, delta) };
     let mut frames = rules::Frames::new(&mut memory, start, end);
-    let kernel = rules::kernel(&mut frames, &image, ram.iter(), &DEVICES);
-    let program = rules::user(&mut frames, &image, &tables::PROGRAM);
+    let kernel = rules::kernel(&mut frames, &image, ram.iter(), &devices);
+    let program = rules::user(&mut frames, &image, &tables::PROGRAM)
+        .and_then(|root| rules::unaccessed(&mut frames, &root, tables::USER_PLANT).map(|()| root));
     let (kernel, program) = match (kernel, program) {
         (Ok(kernel), Ok(program)) => (kernel, program),
         (Err(wrong), _) | (_, Err(wrong)) => stop(
@@ -439,10 +674,45 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         program.address()
     );
 
+    interrupts(&mut core, conduit, redistributor, rate);
+
     // The direct map walked over every range it has, and the kernel's
     // memory as `columen_hal::ram` reaches it, each `Order` kept once.
     walk(&mut core, conduit, ram);
     words(&mut core, conduit, ram, &image);
+
+    // The firmware's random bytes, kept in `read`, are written over in
+    // the tree before anything else runs (the kernel's thread's review
+    // of the cut): through the direct map, as the boot's own window on
+    // the tree is read-only.
+    wipe_seed(&mut core, conduit, ram, tree, &read);
+
+    // The kernel proper, over the general half of the boot.
+    let mapped = core.id(Id::Cntvct);
+    kernel_boot(
+        &mut core,
+        conduit,
+        &read,
+        ram,
+        &handed,
+        rate,
+        [started, mapped],
+    );
+    #[cfg(feature = "fault")]
+    {
+        say!("columen: TEST IMAGE: an unmapped address of the kernel's is read on purpose");
+        let place: *const u64 = core::ptr::with_exposed_provenance(
+            usize::try_from(rules::DEVICES.wrapping_add(0x3000_0000)).unwrap_or(0),
+        );
+        // SAFETY: none; the read faults on purpose (no table maps that
+        // page of the device window), and the fault stops the boot.
+        let _ = unsafe { place.read_volatile() };
+    }
+    #[cfg(feature = "overflow")]
+    {
+        say!("columen: TEST IMAGE: the stack is run over on purpose");
+        let _ = deeper(0);
+    }
 
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
@@ -466,6 +736,189 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         program.registers().state
     );
     core.to_el0(&program)
+}
+
+/// `rng-seed`'s value in the tree at physical `tree` written over with
+/// zeros, read back as zeros. A test image also says a fold of what
+/// was there, so that two boots are seen to be given two seeds.
+fn wipe_seed(core: &mut Core, conduit: Conduit, ram: fdt::Ranges, tree: u64, read: &fdt::Tree) {
+    use columen_hal::ram::Words;
+    // SAFETY: the kernel's tables map every page of `ram`, the tree's
+    // among them (checked against `/memory` above), at `DIRECT` plus it
+    // as writable normal memory; nothing else reads the tree from here.
+    let mut direct = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let (offset, bytes) = read.seed_at;
+    for (at, keep) in fdt::wipe(offset, bytes) {
+        let place = tree.saturating_add(at);
+        let word = direct.load(place);
+        direct.store(place, word & keep);
+    }
+    let left = fdt::wipe(offset, bytes)
+        .any(|(at, keep)| direct.load(tree.saturating_add(at)) & !keep != 0);
+    if left || direct.refused() != 0 {
+        stop(
+            core,
+            conduit,
+            format_args!("the firmware's seed could not be wiped"),
+        );
+    }
+    if cfg!(feature = "test") {
+        let (seed, count) = &read.seed;
+        let fold = seed
+            .iter()
+            .take(*count)
+            .fold(0u16, |f, b| f.rotate_left(5) ^ u16::from(*b));
+        say!("columen: TEST IMAGE: the firmware's seed folds to {fold:#06x}, and is wiped");
+    } else {
+        say!("columen: the firmware's seed wiped from the tree");
+    }
+}
+
+/// Calls itself until the stack runs over (the `overflow` test image).
+#[cfg(feature = "overflow")]
+#[allow(unconditional_recursion)]
+fn deeper(depth: u64) -> u64 {
+    let mut room = [0u8; 512];
+    core::hint::black_box(&mut room);
+    deeper(depth.wrapping_add(1)).wrapping_add(u64::from(room[0]))
+}
+
+/// The machine as the kernel's boot sees it: physical memory through
+/// the direct map, the counter, the generator where there is one.
+struct Machine<'a> {
+    core: &'a mut Core,
+    words: Direct,
+    end: u64,
+    generator: bool,
+}
+
+/// The kernel's way to devices' registers: none are given yet, so every
+/// read is all ones and every write is dropped.
+#[derive(Debug)]
+struct NoDevices;
+
+impl columen_hal::devices::Raw for NoDevices {
+    fn read16(&self, _: u64) -> u16 {
+        u16::MAX
+    }
+    fn read32(&self, _: u64) -> u32 {
+        u32::MAX
+    }
+    fn read64(&self, _: u64) -> u64 {
+        u64::MAX
+    }
+    fn write16(&mut self, _: u64, _: u16) {}
+    fn write32(&mut self, _: u64, _: u32) {}
+    fn write64(&mut self, _: u64, _: u64) {}
+}
+
+impl columen_kernel::Platform for Machine<'_> {
+    type Words = Direct;
+    type Raw = NoDevices;
+    fn devices(&mut self) -> NoDevices {
+        NoDevices
+    }
+    fn without_iommu(&self) -> bool {
+        true
+    }
+    fn interrupts_on(&self) -> bool {
+        self.core.id(Id::Daif) & 1 << 7 == 0
+    }
+    fn words(&self) -> Direct {
+        self.words.clone()
+    }
+    fn direct(&self) -> u64 {
+        self.end
+    }
+    fn random(&mut self) -> Option<u64> {
+        if self.generator {
+            self.core.random()
+        } else {
+            None
+        }
+    }
+    fn time(&self) -> u64 {
+        self.core.id(Id::Cntvct)
+    }
+    fn counter(&mut self) -> u64 {
+        self.core.id(Id::Cntvct)
+    }
+    fn reload_root(&mut self) {}
+}
+
+impl columen_kernel::aarch64::Platform for Machine<'_> {
+    fn timer_off(&mut self) {
+        self.core.write(Sys::CntvCtl, 0);
+    }
+}
+
+/// `columen_kernel::aarch64::boot` on this machine: the kernel proper
+/// and the root task's first objects in the memory handed out, the
+/// GIC's frames fenced.
+fn kernel_boot(
+    core: &mut Core,
+    conduit: Conduit,
+    tree: &fdt::Tree,
+    ram: fdt::Ranges,
+    handed: &fdt::Ranges,
+    rate: u64,
+    times: [u64; 2],
+) {
+    use columen_core::{Owned, Phys};
+    use columen_kernel::aarch64::boot::{self, Given};
+    let owned = |base: u64, bytes: u64| Phys::new(base).map(|base| Owned { base, bytes });
+    let (Some(distributor), Some(redistributors)) = (
+        owned(gic::VAAHANA_DISTRIBUTOR, gic::DISTRIBUTOR_BYTES),
+        owned(
+            gic::VAAHANA_REDISTRIBUTORS,
+            gic::VAAHANA_REDISTRIBUTORS_END.saturating_sub(gic::VAAHANA_REDISTRIBUTORS),
+        ),
+    ) else {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC's frames cannot be named"),
+        );
+    };
+    let fenced = [distributor, redistributors];
+    let generator = control::has_random(core.id(Id::Isar0));
+    let mpidr = core.id(Id::Mpidr);
+    let end = ram
+        .iter()
+        .map(|(b, n)| b.saturating_add(n))
+        .max()
+        .unwrap_or(0);
+    // SAFETY: the kernel's tables map every page of `ram` at `DIRECT`
+    // plus it as normal memory, writable but for the image's pages,
+    // which the kernel is never handed (`rules::handed`).
+    let words = unsafe { Direct::mapped(rules::DIRECT, ram, halt) };
+    let given = Given {
+        tree,
+        free: handed,
+        mpidr,
+        rate,
+        generator,
+        fenced: &fenced,
+        times,
+    };
+    let mut machine = Machine {
+        core: &mut *core,
+        words,
+        end,
+        generator,
+    };
+    let booted = boot::boot(&mut machine, &mut serial(), &given);
+    match &booted {
+        Ok(b) => say!(
+            "columen: the kernel proper booted on arm64: {} KiB taken for its objects, {} blocks of {} MiB to the root task, {} KiB in none, {} processor",
+            b.taken >> 10,
+            b.blocks,
+            b.handed >> 20,
+            b.lost >> 10,
+            b.told.processor_count
+        ),
+        Err(why) => stop(core, conduit, format_args!("the kernel's boot: {why:?}")),
+    }
 }
 
 /// Every 2 MiB of every range of the direct map read through it, and
@@ -598,17 +1051,136 @@ extern "C" fn columen_aarch64_fault(
     address: u64,
     kind: u64,
     number: u64,
+    stack: u64,
 ) -> ! {
     // SAFETY: the vectors call this with DAIF masked; the code that was
     // interrupted never runs again, so no other `Core` is in use.
     let mut core = unsafe { Core::take() };
-    say!(
-        "columen: STOP: exception {kind} (ESR {syndrome:#x}, class {:#x}, at {at:#x}, address {address:#x}, x7 {number:#x})",
-        syndrome >> 26
-    );
-    loop {
-        core.wait();
+    let conduit = conduit_of(core.read(Sys::Tpidr));
+    let (bottom, _) = tables::stack();
+    if trap::overflowed(stack, address, bottom) {
+        say!("columen: STOP: stack overflow: the stack pointer {stack:#x} ran below the stack's bottom {bottom:#x} (exception {kind} at {at:#x}, address {address:#x})");
+    } else {
+        say!(
+            "columen: STOP: exception {kind} (ESR {syndrome:#x}, class {:#x}, at {at:#x}, address {address:#x}, x7 {number:#x}, sp {stack:#x})",
+            syndrome >> 26
+        );
     }
+    // A test image says how deep the line took the fault stack, for the
+    // smoke to hold against what columen-frames-aarch64.py measured.
+    if cfg!(feature = "test") {
+        say!(
+            "columen: TEST IMAGE: the fault stack was used to {} bytes",
+            fault_stack_used()
+        );
+    }
+    end(&mut core, conduit, 1)
+}
+
+/// A word no stack holds by chance, written over the fault stack at
+/// boot in a test image.
+const MARK: u64 = 0x5afe_57ac_c0de_fa17;
+
+/// The fault stack, by its link addresses: from above its guard page
+/// to its top.
+fn fault_stack() -> (u64, u64) {
+    (
+        tables::stack_top().wrapping_add(0x1000),
+        tables::fault_stack_top(),
+    )
+}
+
+/// Every word of the fault stack written with [`MARK`].
+fn fault_stack_marked() {
+    let (from, to) = fault_stack();
+    let mut at = from;
+    while at < to {
+        let place: *mut u64 =
+            core::ptr::with_exposed_provenance_mut(usize::try_from(at).unwrap_or(0));
+        // SAFETY: the fault stack, mapped writable by the entry's tables
+        // and the kernel's; no fault is being told of while the boot
+        // runs, so nothing else is on it.
+        unsafe { place.write_volatile(MARK) };
+        at = at.saturating_add(8);
+    }
+}
+
+/// How many bytes of the fault stack, from its top, are no longer all
+/// [`MARK`].
+fn fault_stack_used() -> u64 {
+    let (from, to) = fault_stack();
+    let mut at = from;
+    while at < to {
+        let place: *const u64 =
+            core::ptr::with_exposed_provenance(usize::try_from(at).unwrap_or(0));
+        // SAFETY: the fault stack, below this function's own frame where
+        // it is not yet used; reading it changes nothing.
+        if unsafe { place.read_volatile() } != MARK {
+            break;
+        }
+        at = at.saturating_add(8);
+    }
+    to.saturating_sub(at)
+}
+
+/// Whether the program's tables, loaded in `TTBR0_EL1`, let it do
+/// `access` at `address` now, by the rule the kernel's objects are held
+/// to (`Architecture::allows`), which does not ask for `AF`.
+fn program_reaches(core: &Core, address: u64, access: columen_abi::Access) -> bool {
+    use columen_core::Architecture;
+    let (start, end) = tables::frames();
+    let image = tables::image(core_word(DELTA));
+    let (start, end) = (image.physical(start), image.physical(end));
+    // SAFETY: the tables' memory the linker set aside, mapped writable
+    // at its link address `image.delta` above it; only read here, with
+    // DAIF masked on the one core.
+    let memory = unsafe { Frames::reserved(start, end, image.delta) };
+    let root = core.id(Id::Ttbr0) & 0x0000_ffff_ffff_f000;
+    rules::entry_at(&memory, root, address)
+        .is_some_and(|entry| columen_core::Aarch64::allows(entry, access))
+}
+
+/// The words of this core's state page (`tables::core_state`): the
+/// record of the fault it last ran again, then the image's delta.
+const RETRY: u64 = 0;
+const DELTA: u64 = 4;
+
+/// Word `n` of this core's state page.
+fn core_word(n: u64) -> u64 {
+    let place: *const u64 = core::ptr::with_exposed_provenance(
+        usize::try_from(tables::core_state().wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
+    );
+    // SAFETY: this core's state page, mapped writable by the entry's
+    // tables and the kernel's; read and written only by this core with
+    // DAIF masked, through these two functions.
+    unsafe { place.read_volatile() }
+}
+
+/// Write word `n` of it.
+fn keep_core_word(n: u64, word: u64) {
+    let place: *mut u64 = core::ptr::with_exposed_provenance_mut(
+        usize::try_from(tables::core_state().wrapping_add(n.wrapping_mul(8))).unwrap_or(0),
+    );
+    // SAFETY: as for `core_word`.
+    unsafe { place.write_volatile(word) };
+}
+
+/// This core's record of the fault it last ran again.
+fn retry_record() -> trap::Retry {
+    trap::Retry {
+        thread: core_word(RETRY),
+        at: core_word(RETRY + 1),
+        address: core_word(RETRY + 2),
+        count: core_word(RETRY + 3),
+    }
+}
+
+/// Keep it.
+fn keep_retry_record(record: &trap::Retry) {
+    keep_core_word(RETRY, record.thread);
+    keep_core_word(RETRY + 1, record.at);
+    keep_core_word(RETRY + 2, record.address);
+    keep_core_word(RETRY + 3, record.count);
 }
 
 /// What the kernel keeps in `TPIDR_EL1`, its own word that EL0 cannot
@@ -656,6 +1228,7 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     let reg = |general: &[u64; 31], n: usize| general.get(n).copied().unwrap_or(0);
     match trap::entry(syndrome, saved.instruction, address, tables::USER_TRAP) {
         Entry::Trap => {
+            keep_retry_record(&trap::Retry::default());
             let number = reg(&saved.general, 7);
             let status = match number {
                 test_image::SAY => {
@@ -695,6 +1268,28 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
             frame.set(&registers::resume(&saved, features));
         }
         fault => {
+            // A fault the tables may already answer (A64-9), run again
+            // at most twice in a row (C-SF-1).
+            if trap::may_be_stale(syndrome) {
+                let reaches = program_reaches(&core, address, trap::access(syndrome));
+                let mut record = retry_record();
+                let verdict = record.judge(0, saved.instruction, address, reaches);
+                keep_retry_record(&record);
+                match verdict {
+                    trap::Again::Run => {
+                        frame.set(&registers::resume(&saved, features));
+                        return;
+                    }
+                    trap::Again::Disagree => say!(
+                        "columen: the tables say yes and the processor no, {} times in a row at {:#x}, address {address:#x}",
+                        trap::MOST_IN_A_ROW,
+                        saved.instruction
+                    ),
+                    trap::Again::Report => {}
+                }
+            } else {
+                keep_retry_record(&trap::Retry::default());
+            }
             let (code, error, at) = match fault {
                 Entry::Outside { address } => (test_image::OUTSIDE, saved.state, address),
                 Entry::Fault {

@@ -42,6 +42,19 @@ for kind in name data class sysreg gap; do
     fi
 done
 
+# The stack (C48-3, A64-12): no function's frame too large, no
+# recursion, and the deepest path from each entry within three quarters
+# of the stack it runs on; each planted fault refused.
+python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 >"$WORK/frames.txt" || { echo "  FAIL the kernel's stack"; exit 1; }
+cat "$WORK/frames.txt"
+FAULT_DEPTH=$(sed -n 's/.*columen_aarch64_fault \([0-9]*\) of.*/\1/p' "$WORK/frames.txt")
+for kind in frame cycle move probe gap; do
+    if python3 "$ROOT/scripts/columen-frames-aarch64.py" "$ELF" 0x20000 --planted $kind >/dev/null 2>&1; then
+        echo "  FAIL the stack check passed a planted $kind"
+        exit 1
+    fi
+done
+
 failed=0
 run() {
     name=$1
@@ -50,13 +63,14 @@ run() {
     "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G "$@" \
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
-    for line in "entered at $name" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+    for line in "entered at ${name%-again}" "the entry's MMU on" "device tree: 1 ranges of memory" "control registers as decided" "PSCI 1." \
+        "the virtual timer fired" "the program's alone in the lower" "to hand out, the image and the tree kept out" "interrupt 27 came through it, and once by the vector" "the direct map walked: 1 ranges, 1024 MiB" "each Order kept" "seed folds to" "core 0x0 boots alone" "the kernel proper booted on arm64" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." "the tables say yes and the processor no, 3 times in a row" "EL0: the page without AF came back as a fault" \
         "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done
     if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/$name.log"; then
         echo "  ok entered at $name"
+        if [ -n "${COLUMEN_SMOKE_SHOW:-}" ]; then grep "columen:" "$WORK/$name.log"; fi
     else
         cat "$WORK/$name.log"
         echo "  FAIL entered at $name (status $status, missing$missing)"
@@ -69,5 +83,58 @@ if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--el2'; then
     run EL2 --el2
 else
     echo "  skipped entered at EL2: this vaahana has no --el2"
+fi
+# Every start of the machine gives its tree a new rng-seed: two boots,
+# two folds of it.
+run EL1-again
+fold() { sed -n 's/.*seed folds to \(0x[0-9a-f]*\).*/\1/p' "$WORK/$1.log"; }
+if [ -n "$(fold EL1)" ] && [ "$(fold EL1)" != "$(fold EL1-again)" ]; then
+    echo "  ok two boots, two seeds ($(fold EL1), $(fold EL1-again))"
+else
+    echo "  FAIL two boots gave one seed: '$(fold EL1)' and '$(fold EL1-again)'"
+    failed=1
+fi
+# A stack run over on purpose stops loudly, on the fault stack, and
+# not in silence (A64-12).
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/overflow" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,overflow
+"$OBJCOPY" -O binary "$TARGET/overflow/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/overflow.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/overflow.img" >"$WORK/overflow.log" 2>&1 || status=$?
+if grep -q "STOP: stack overflow: the stack pointer" "$WORK/overflow.log" && grep -q "guest stopped: TestExit(1)" "$WORK/overflow.log"; then
+    echo "  ok a stack run over stops: $(grep -o 'the stack pointer 0x[0-9a-f]* ran below the stack.s bottom 0x[0-9a-f]*' "$WORK/overflow.log")"
+    # What the fault's line took of the fault stack, by the marks left
+    # on it, within what the frame check measured of the fault path.
+    used=$(sed -n 's/.*the fault stack was used to \([0-9]*\) bytes.*/\1/p' "$WORK/overflow.log")
+    if [ -n "$used" ] && [ -n "$FAULT_DEPTH" ] && [ "$used" -le "$FAULT_DEPTH" ]; then
+        echo "  ok the fault's line used $used bytes of the fault stack, within the $FAULT_DEPTH measured"
+    else
+        echo "  FAIL the fault's line used [$used] bytes of the fault stack, measured [$FAULT_DEPTH]"
+        failed=1
+    fi
+else
+    tail -20 "$WORK/overflow.log"
+    echo "  FAIL a stack run over did not stop loudly (status $status)"
+    failed=1
+fi
+# A plain fault at EL1, the longest line: an unmapped address of the
+# kernel's read. It must stop with the whole line, within the measure.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/fault" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,fault
+"$OBJCOPY" -O binary "$TARGET/fault/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/fault.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --kernel "$WORK/fault.img" >"$WORK/fault.log" 2>&1 || status=$?
+used=$(sed -n 's/.*the fault stack was used to \([0-9]*\) bytes.*/\1/p' "$WORK/fault.log")
+if grep -q "STOP: exception 4 (ESR 0x96.*address 0xffffffffb0000000" "$WORK/fault.log" && grep -q "guest stopped: TestExit(1)" "$WORK/fault.log" \
+    && [ -n "$used" ] && [ -n "$FAULT_DEPTH" ] && [ "$used" -le "$FAULT_DEPTH" ]; then
+    echo "  ok a fault at EL1 stops with its whole line, using $used bytes of the fault stack, within the $FAULT_DEPTH measured"
+else
+    tail -20 "$WORK/fault.log"
+    echo "  FAIL a fault at EL1 (status $status, used [$used], measured [$FAULT_DEPTH])"
+    failed=1
 fi
 exit $failed

@@ -308,9 +308,13 @@ fn comes_to<G: Gate>(
     None
 }
 
-/// So many failures of an entry can be told of: the last of the
-/// [`EVENTS`] is that it was given up.
-const MOST_TOLD: u64 = EVENTS as u64 - 1;
+/// Whether so many failures are told of an entry that was started so many
+/// times: all, or as many as are left when others of its [`EVENTS`] have
+/// pushed them out.
+fn all_told(starts: u64, told: u64) -> bool {
+    let full = u64::try_from(EVENTS).is_ok_and(|most| starts >= most);
+    told == starts || full && told < starts
+}
 
 /// Of so many starts of one that says each time what it had not to say
 /// and is given up, how many of those words the supervisor still tells.
@@ -677,7 +681,7 @@ fn programs<G: Gate>(
         line.hex(count).hex(all.into()).say(k.gate);
         said.check(
             check,
-            failed.is_some_and(|s| s.epoch.min(MOST_TOLD) == count) && tried(count) && all,
+            failed.is_some_and(|s| all_told(s.epoch, count)) && tried(count) && all,
         );
     }
     // Whoever runs needs neither the store nor who brought it any more. When

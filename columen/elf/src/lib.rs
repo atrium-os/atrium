@@ -31,10 +31,28 @@ pub enum Use {
     Run,
 }
 
+/// The machine an image is for, as the file's header numbers it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Machine {
+    /// x86-64.
+    X86_64,
+    /// arm64.
+    Aarch64,
+}
+
+impl Machine {
+    const fn number(self) -> u16 {
+        match self {
+            Machine::X86_64 => 62,
+            Machine::Aarch64 => 183,
+        }
+    }
+}
+
 /// Why an image is refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// Not an ELF file for a 64-bit little-endian x86-64 machine
+    /// Not an ELF file for the 64-bit little-endian machine asked for
     /// that is linked to run at fixed addresses.
     NotOurs,
     /// A header or a table runs beyond the file.
@@ -131,18 +149,32 @@ const WRITE: u32 = 2;
 const READ: u32 = 4;
 
 impl Image {
-    /// Read an image whose every segment must lie from `low` up to
-    /// `high`.
+    /// Read an image for x86-64 whose every segment must lie from
+    /// `low` up to `high` ([`Image::read_for`]).
     ///
     /// # Errors
     /// Every [`Error`]; nothing of the image is then to be used.
     pub fn read_within<F: File + ?Sized>(file: &F, low: u64, high: u64) -> Result<Image, Error> {
+        Image::read_for(Machine::X86_64, file, low, high)
+    }
+
+    /// Read an image for `machine` whose every segment must lie from
+    /// `low` up to `high`.
+    ///
+    /// # Errors
+    /// Every [`Error`]; nothing of the image is then to be used.
+    pub fn read_for<F: File + ?Sized>(
+        machine: Machine,
+        file: &F,
+        low: u64,
+        high: u64,
+    ) -> Result<Image, Error> {
         // The magic number, 64-bit, little-endian, version 1.
         if bytes::<7, F>(file, 0)? != [0x7f, b'E', b'L', b'F', 2, 1, 1] {
             return Err(Error::NotOurs);
         }
-        // An executable at fixed addresses, for x86-64.
-        if u16_at(file, 16)? != 2 || u16_at(file, 18)? != 62 {
+        // An executable at fixed addresses, for that machine.
+        if u16_at(file, 16)? != 2 || u16_at(file, 18)? != machine.number() {
             return Err(Error::NotOurs);
         }
         let entry = u64_at(file, 24)?;

@@ -146,6 +146,15 @@ pub const fn has_trace(dfr0: u64) -> bool {
     (dfr0 >> 4) & 0xf != 0
 }
 
+/// Whether the processor has a random number generator, `RNDR` and
+/// `RNDRRS` (`ID_AA64ISAR0_EL1.RNDR`, bits 63:60, not 0). Without it
+/// they are undefined instructions, and the key is made of the
+/// firmware's bytes alone (`columen_kernel::rest::Seeds::enough`).
+#[must_use]
+pub const fn has_random(isar0: u64) -> bool {
+    isar0 >> 60 != 0
+}
+
 /// `CPACR_EL1` while the kernel saves or loads a thread's vector
 /// registers.
 pub const CPACR_SAVING: u64 = 0b11 << 20 | 1 << 28;
@@ -324,6 +333,8 @@ mod tests {
         // What Vaahana's HVF guest reports: no trace unit.
         assert!(!has_trace(0x1030_5006));
         assert!(has_trace(0x10));
+        assert!(has_random(1 << 60));
+        assert!(!has_random(!(0xf << 60)));
         let mut read = written();
         read.cpacr = CPACR & !CPACR_TTA;
         assert_eq!(wrong(&read, false, false), None);

@@ -5,7 +5,7 @@
 use super::Platform;
 #[cfg(feature = "checking")]
 use crate::rest::SweepsFrom;
-use crate::rest::{rest, Found, Notes, Refused, Seeds, Told, LEAST_AHEAD_MICROS};
+use crate::rest::{self, rest, Found, Notes, Refused, Seeds, Told};
 use crate::{handed, iommu, own, window};
 use columen_abi::boot::Why;
 use columen_core::{Fault, Header, Kernel, Owned, Phys};
@@ -142,7 +142,7 @@ pub fn fence(
 }
 
 /// [`fence`] on a platform, which is told where the counter must be
-/// read another way ([`x86_64::Platform::order_otherwise`]).
+/// read another way ([`Platform::order_otherwise`]).
 pub fn fenced<P: Platform>(p: &mut P) -> Fence {
     let cell = core::cell::RefCell::new(&mut *p);
     let how = fence(
@@ -606,7 +606,7 @@ pub struct Facts {
     /// the processor this code runs on.
     pub core: u32,
     /// The pages for what all cores share, as many as the image
-    /// asked for ([`Platform::state`]); 0 if it asked for none.
+    /// asked for ([`crate::Platform::state`]); 0 if it asked for none.
     pub shared: u64,
     /// The pages for each core's own state, core after core; 0 if
     /// the image asked for none.
@@ -664,31 +664,18 @@ impl<W: Words> paging::Pages for Loaded<'_, W> {
     }
 }
 
-/// The same in times as long as this machine takes to read the time
-/// and write the timer, which is most of what that way is on a
-/// machine where it is slow. The larger of the two holds.
-pub const LEAST_AHEAD_WRITES: u64 = 8;
-
-/// The least time ahead for which a core's timer is set here, in
-/// counts of the time counter: from the middle one of a few writes
-/// that leave the timer off, since a hypervisor may take the processor
-/// in one, and the first is met cold.
+/// The least lead of a timer here ([`rest::least_ahead`]).
 fn least_ahead<P: Platform>(p: &mut P, once: bool, hz: u64) -> u64 {
     let register = if once {
         apic::msr::INITIAL
     } else {
         apic::msr::DEADLINE
     };
-    let mut took = [0u64; 5];
-    for one in &mut took {
+    rest::least_ahead(hz, || {
         let from = p.time();
         p.set_msr(register, 0);
-        *one = p.time().wrapping_sub(from);
-    }
-    took.sort_unstable();
-    let [_, _, middle, ..] = took;
-    (LEAST_AHEAD_MICROS.saturating_mul(hz) / 1_000_000)
-        .max(LEAST_AHEAD_WRITES.saturating_mul(middle))
+        p.time().wrapping_sub(from)
+    })
 }
 
 /// Boot: from the loader's hand-over at physical address `at` to a

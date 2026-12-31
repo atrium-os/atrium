@@ -129,6 +129,10 @@ pub enum Kind {
     UserCode,
     /// A program's data: read and write for EL0, run by nobody.
     UserData,
+    /// The same, made without `AF`: the kernel never makes one. For a
+    /// test image's plant alone (C-SF-1): the tables let the program in
+    /// and the processor does not, for ever.
+    UserDataUnaccessed,
 }
 
 /// The bits of a leaf entry of `kind`, without its address or type.
@@ -144,6 +148,7 @@ pub const fn leaf(kind: Kind) -> u64 {
         Kind::Device => AF | DEVICE << 2 | UXN | PXN,
         Kind::UserCode => AF | ISH | NORMAL << 2 | AP_EL0 | AP_RO | NG | PXN,
         Kind::UserData => AF | ISH | NORMAL << 2 | AP_EL0 | NG | UXN | PXN,
+        Kind::UserDataUnaccessed => ISH | NORMAL << 2 | AP_EL0 | NG | UXN | PXN,
     }
 }
 
@@ -286,8 +291,11 @@ pub struct Image {
     /// The trap page (`columen_abi::aarch64::TRAP_PAGE_CODE`, the rest
     /// `BRK`).
     pub trap: u64,
-    /// What the kernel writes: its stack and the tables' frames.
+    /// What the kernel writes: its stacks and the tables' frames.
     pub writable: u64,
+    /// The pages of it no table maps, one below each stack (A64-12): a
+    /// stack that runs over faults there, and is stopped as such.
+    pub guards: [u64; 2],
     /// The image's end.
     pub end: u64,
     /// Link address less physical address.
@@ -534,6 +542,11 @@ pub fn kernel<M: Memory>(
             }
         }
     }
+    for guard in image.guards {
+        if !guard.is_multiple_of(PAGE) || guard < image.writable || guard >= image.end {
+            return Err(Wrong::Entry(guard));
+        }
+    }
     let parts = [
         (image.code, image.constants, Kind::KernelCode),
         (image.constants, image.user, Kind::KernelConstant),
@@ -543,6 +556,10 @@ pub fn kernel<M: Memory>(
     for (start, end, kind) in parts {
         let mut at = start;
         while at < end {
+            if image.guards.contains(&at) {
+                at = at.checked_add(PAGE).ok_or(Wrong::Room)?;
+                continue;
+            }
             frames.page(root, at, image.physical(at), kind)?;
             at = at.checked_add(PAGE).ok_or(Wrong::Room)?;
         }
@@ -596,6 +613,42 @@ pub fn user<M: Memory>(
     Ok(Root(root))
 }
 
+/// The plant of C-SF-1 in a program's tables: the page at `at` mapped
+/// to a fresh frame, without `AF`.
+///
+/// # Errors
+/// [`Wrong`], as for [`user`].
+pub fn unaccessed<M: Memory>(
+    frames: &mut Frames<'_, M>,
+    root: &Root,
+    at: u64,
+) -> Result<(), Wrong> {
+    if !(columen_core::MIN_USER_ADDRESS..super::registers::USER_END).contains(&at) {
+        return Err(Wrong::Entry(at));
+    }
+    let frame = frames.take()?;
+    frames.page(root.0, at, frame, Kind::UserDataUnaccessed)
+}
+
+/// The last-level entry the tables at `root` hold for `address`: a
+/// page's, or a block's, with its address; none where nothing is
+/// mapped or the tables cannot be read.
+pub fn entry_at<M: Memory>(memory: &M, root: u64, address: u64) -> Option<u64> {
+    let mut table = root;
+    for level in 0..4 {
+        let i = u64::try_from(index(address, level)?).ok()?;
+        let entry = memory.read(table.checked_add(i.checked_mul(8)?)?)?;
+        if entry & 1 == 0 {
+            return None;
+        }
+        if level == 3 || entry & 0b10 == 0 {
+            return Some(entry);
+        }
+        table = entry & ADDRESS;
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -645,6 +698,7 @@ mod tests {
             user: code + 0x6000,
             trap: code + 0x7000,
             writable: code + 0x8000,
+            guards: [code + 0x8000, code + 0xa000],
             end: code + 0x2f000,
             delta: code - 0x4008_0000,
         }
@@ -732,7 +786,11 @@ mod tests {
         assert_eq!(at(i.constants), Some(leaf(Kind::KernelConstant)));
         assert_eq!(at(i.user), Some(leaf(Kind::KernelConstant)));
         assert_eq!(at(i.trap), Some(leaf(Kind::KernelConstant)));
-        assert_eq!(at(i.writable), Some(leaf(Kind::KernelData)));
+        for guard in i.guards {
+            assert_eq!(at(guard), None, "the page below a stack is never mapped");
+            assert_eq!(at(guard + PAGE), Some(leaf(Kind::KernelData)));
+        }
+        assert_eq!(at(i.writable + PAGE), Some(leaf(Kind::KernelData)));
         assert_eq!(at(i.end - PAGE), Some(leaf(Kind::KernelData)));
         assert_eq!(at(i.end), None);
         assert_eq!(at(i.code - PAGE), None);
@@ -745,6 +803,22 @@ mod tests {
         assert_eq!(walk(&m, k, DEVICES + 0x0800_0000), None);
         // No program's address in the kernel's tables.
         assert_eq!(at(PROGRAM.code), None);
+    }
+
+    #[test]
+    fn a_page_without_its_access_flag_is_planted_alone() {
+        let mut m = Fake { words: [0; WORDS] };
+        let end = BASE + u64::try_from(WORDS * 8).unwrap();
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let root = user(&mut frames, &image(), &PROGRAM).unwrap();
+        unaccessed(&mut frames, &root, 0x8000_4000).unwrap();
+        assert!(unaccessed(&mut frames, &root, KERNEL).is_err());
+        let r = root.address();
+        let plant = entry_at(&m, r, 0x8000_4000).unwrap();
+        assert_eq!(plant & AF, 0);
+        assert_eq!(plant & !ADDRESS & !0b11, leaf(Kind::UserData) & !AF);
+        assert_eq!(entry_at(&m, r, PROGRAM.code).unwrap() & AF, AF);
+        assert_eq!(entry_at(&m, r, 0x8000_5000), None);
     }
 
     #[test]
@@ -805,6 +879,13 @@ mod tests {
         let mut frames = Frames::new(&mut m, BASE, end);
         let far = [(0x4000_0000, 0x1000)];
         assert!(kernel(&mut frames, &image(), core::iter::empty(), &far).is_err());
+        // A guard page outside what is written.
+        let mut frames = Frames::new(&mut m, BASE, end);
+        let unguarded = Image {
+            guards: [image().writable - PAGE, image().writable],
+            ..image()
+        };
+        assert!(kernel(&mut frames, &unguarded, RAM.into_iter(), &[]).is_err());
         // A program in the upper half, or at 0.
         let mut frames = Frames::new(&mut m, BASE, end);
         let high = Program {
