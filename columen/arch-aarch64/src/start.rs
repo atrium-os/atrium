@@ -144,6 +144,8 @@ global_asm!(
     "msr spsr_el2, x1",
     "isb",
     "eret",
+    // Never run: a barrier only to a core that speculates past the
+    // ERET.
     "dsb nsh",
     "isb",
     // At EL1, from the firmware or from the step.

@@ -358,6 +358,8 @@ impl Core {
                 "msr spsr_el1, {state}",
                 "isb",
                 "eret",
+                // Never run: a barrier only to a core that speculates
+                // past the ERET.
                 "dsb nsh",
                 "isb",
                 stack = in(reg) stack,
