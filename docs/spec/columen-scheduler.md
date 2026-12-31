@@ -1170,7 +1170,16 @@ others of the level waited (kernel spec §8.2 point 4 and §8.3 point 7). The pr
 Caller through two servers, the app's two times added up, in thousandths: 283 to 292 by the first way and 288 to 297 by the second, where the same helper that only yields left 259 to 267. A reset that the caller itself asks for costs it (87 to 150), because by the time it runs
 again the turns are given up. Fixed in the kernel with `261c3851f`: the count is the time's, and a turn is given up only at the front of the queue. The boot check `who-starts-again-has-its-share` does both ways in turn: 256, 266 and 269, and 301 to 304 on the kernel before the fix, where it fails.
 It also fails if the helper did not run.
-*2026-12-31:* it asked for 220 at least there too, and once got 214 where 23 other runs had 231 to 272. I didn't trace that one; the likely reason is what is said above, that a reset which comes when the caller is about to run costs it. Nobody is promised a whole share while they do this. The check asks for 150 to 280 now: that it doesn't gain is what it is for.
+*2026-12-31:* in one boot of the software machine it was 214, below the 220 it asked for in a look of 800 ms. In forty seconds of the same, looked at every 100 ms with nothing else on the machine, the looks of 800 ms lay between 214 and 271: too short a look, about 50 turns for each app.
+A longer look alone was no better: with *half* of the fault put back (a stop, or a time taken away, wipes what is owed; the turn is still given up only at the front) it caught one of three, since that gives much less than the 301 to 304 of the whole fault. Sound and half broken in turn, a boot each, after 3.2 s to settle and with a look of 6.4 s, in thousandths:
+
+| kernel | six boots |
+|---|---|
+| sound | 258, 262, 260, 259, 244, 258 |
+| half of the fault | 279, 272, 288, 265, 283, 279 |
+
+So the check looks that long now at this one way and asks for 220 to 264; the limit was set after these twelve boots. The gap is narrow (262 against 265): it is a look at the whole on a boot, and the search for the worst moment is the kernel's own test in the lockstep suite.
+In the forty seconds, with this task awake every 100 ms, the resets cost their app 23 of 1000 against a helper that only yields (238 against 261). Why is read from the kernel and not measured: who is stopped or has no time leaves the queue and joins it again at the tail. Only who holds the thread or its time with the write right can do that to it.
 Not in the boot check: a helper that waits a fixed time after a signal before each call, to meet the caller while it waits with a debt. The kernel's model covers when the reset comes instead (at 2, 20 and 100 % of the steps at which the caller is queued, calls of one to four slices: it never gains).
 
 **Owed:** the same under KVM.

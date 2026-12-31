@@ -1751,10 +1751,10 @@ fn giving<G: Gate>(
         if let Err(e) = &part {
             said.why(e);
         }
-        // Who is stopped and started again all the time may lose by it, but it
-        // never gains.
-        let least = if how == CHEATS { 150 } else { 220 };
-        said.check(name, part.is_ok_and(|part| (least..=280).contains(&part)));
+        // Half of the old fault gave the last one 265 to 288, and the
+        // kernel without it 244 to 262 (scheduler's note §26).
+        let most = if how == CHEATS { 264 } else { 280 };
+        said.check(name, part.is_ok_and(|part| (220..=most).contains(&part)));
     }
     // One that breaks its calls off has the loader go on on its reserve
     // for it, and that is charged to its time (scheduler's note §27): so
@@ -2368,10 +2368,13 @@ fn by_app<G: Gate>(
         all.iter().fold(0u64, |sum, n| sum.saturating_add(*n))
     };
     // Three looks, and then what they are worth.
-    rest(400);
+    // Whether one gains by starting again all the time shows only in a
+    // long look (scheduler's note §26).
+    let (settle, look) = if cheats { (3200, 6400) } else { (400, 800) };
+    rest(settle);
     let (spent_before, from) = (spent(root), counter());
     let (before, helped) = ran()?;
-    rest(800);
+    rest(look);
     let (after, still) = ran()?;
     let long = counter().saturating_sub(from);
     let reserves = spent(root).saturating_sub(spent_before);
@@ -2399,6 +2402,7 @@ fn by_app<G: Gate>(
     let line = Line::new().text("root by reserve").hex(reserves);
     line.text(" all").hex(all).say(k.gate);
     let line = Line::new().text("root by reserve in").hex(long);
+    let line = line.text(" its helper").hex(still.saturating_sub(helped));
     line.say(k.gate);
     for (cell, way) in CELLS.into_iter().zip(ways) {
         if cheats && cell == CELLS[0] {
