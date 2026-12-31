@@ -22,7 +22,7 @@ use columen_supervisor::calls::{MOST_NAMES, NAMES_FROM, SERVES, TO_LOADER, TO_SC
 use columen_supervisor::plan::REGIONS_BITS;
 #[cfg(feature = "test-kernel")]
 use columen_supervisor::FIRST_NUMBER;
-use columen_supervisor::{Failures, STARTS_BITS};
+use columen_supervisor::{Failures, Ran, STARTS_BITS};
 
 include!(concat!(env!("OUT_DIR"), "/SUPERVISOR_IMAGE.rs"));
 
@@ -81,6 +81,7 @@ pub struct Supervisor {
     pub started: u64,
     /// How many entries its plan has.
     pub entries: u64,
+    ran: Ran,
     failures: Failures,
 }
 
@@ -130,6 +131,7 @@ impl<G: Gate> Root<'_, G> {
             time: Cap::at(time),
             started: 0,
             entries: 0,
+            ran: Ran::NEVER,
             failures: Failures::NONE,
         };
         self.run_supervisor(&mut it)?;
@@ -225,6 +227,7 @@ impl<G: Gate> Root<'_, G> {
             words: &[before << STARTS_BITS, self.hz()],
             caps: &[],
         };
+        it.ran.starts(counter());
         // It may call at once: that is for whoever serves.
         match ipc::hand_over(&k, self.reply, &self.nobody, &answer)? {
             HandedOver::Whole => Ok(()),
@@ -238,7 +241,8 @@ impl Supervisor {
     /// did so too often.
     pub fn stopped(&mut self, hz: u64) -> Option<u64> {
         let now = counter();
-        let wait = self.failures.one_more(now, hz)?;
+        self.ran.ends(now);
+        let wait = self.failures.one_more(self.ran.until(now), hz)?;
         Some(now.saturating_add(wait))
     }
 

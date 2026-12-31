@@ -201,7 +201,10 @@ impl<G: Gate> Supervisor<'_, G> {
 
     fn state(&self, n: usize, now: u64) -> Option<[u64; 6]> {
         let row = self.rows.get(n)?;
-        let failures = row.failures.0.since(now, self.millis(MINUTE));
+        let failures = row
+            .failures
+            .0
+            .since(row.ran.until(now), self.millis(MINUTE));
         Some([
             How::of(row.stage).raw(),
             row.epoch,

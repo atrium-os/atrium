@@ -1392,11 +1392,31 @@ fn an_old_failure_is_forgotten() {
         let at = b.now();
         b.fault(STORE, None);
         b.all_up();
-        // Five within any minute.
+        // Five within any minute that it runs.
         assert!(b.now() - at < LEFT + 900 * MILLI);
-        b.world.now.set(at + 12_001 * MILLI);
+        b.world.now.set(b.now() + 12_001 * MILLI);
     }
     assert_eq!(b.supervisor.rows[STORE].epoch, 21);
+    b.down();
+}
+
+/// However long a start takes: that is not the time in which one that
+/// fails each time fails.
+#[test]
+fn who_fails_each_time_is_given_up_on_a_slow_machine() {
+    let mut b = Bench::new(70);
+    b.all_up();
+    for _ in 0..5 {
+        b.fault(STORE, None);
+        b.world.now.set(b.now() + 30 * HZ);
+        b.all_up();
+        assert_eq!(b.supervisor.rows[STORE].stage, Stage::Ready);
+    }
+    let [.., failures, _, _] = b.managed(STATE, STORE).unwrap();
+    assert_eq!(failures, 5);
+    b.fault(STORE, None);
+    b.all_up();
+    assert_eq!(b.supervisor.rows[STORE].stage, Stage::Down(Why::Failed));
     b.down();
 }
 
@@ -1419,7 +1439,8 @@ fn who_is_never_ready_has_failed() {
     b.world.now.set(until);
     b.settle();
     assert_ne!(b.cell(0), Some(first));
-    assert_eq!(b.supervisor.rows[0].failures.0.since(b.now(), HZ), 1);
+    let row = &b.supervisor.rows[0];
+    assert_eq!(row.failures.0.since(row.ran.until(b.now()), HZ), 1);
     b.all_up();
     b.down();
 }

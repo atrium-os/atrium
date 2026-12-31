@@ -30,7 +30,7 @@ use columen_supervisor::trial::{
     STRAYS_TO, TIDIES, WIDE, WRITES,
 };
 use columen_supervisor::FIRST_NUMBER;
-use columen_supervisor::{Failures, Why};
+use columen_supervisor::{Failures, Ran, Why};
 
 /// The log is the first of the trial's entries that serve.
 const LOG: usize = 0;
@@ -356,6 +356,7 @@ struct Happens {
 /// which it is started again ([`Failures`]).
 #[derive(Clone, Copy)]
 struct Rules {
+    ran: Ran,
     failures: Failures,
     /// By the rule it is not to be started any more.
     given_up: bool,
@@ -365,6 +366,7 @@ struct Rules {
 
 impl Rules {
     const NEW: Rules = Rules {
+        ran: Ran::NEVER,
         failures: Failures::NONE,
         given_up: false,
         odd: false,
@@ -374,9 +376,14 @@ impl Rules {
         match event.what {
             What::Fault(..) | What::Wrong(_) => {
                 self.odd |= self.given_up;
-                self.given_up = self.failures.one_more(event.at, hz).is_none();
+                self.ran.ends(event.at);
+                let ran = self.ran.until(event.at);
+                self.given_up = self.failures.one_more(ran, hz).is_none();
             }
-            What::Runs(_) => self.odd |= self.given_up,
+            What::Runs(_) => {
+                self.odd |= self.given_up;
+                self.ran.starts(event.at);
+            }
             What::Down(_) => self.odd |= !self.given_up,
             _ => {}
         }

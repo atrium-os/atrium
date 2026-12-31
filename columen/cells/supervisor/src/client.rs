@@ -49,7 +49,7 @@ pub struct State {
     pub epoch: u64,
     /// The number of that one.
     pub number: u64,
-    /// How often it failed within the last minute.
+    /// How often it failed within the last minute that it ran.
     pub failures: u64,
     /// Since when it waits for its program from the store, by the time
     /// counter, or nought.

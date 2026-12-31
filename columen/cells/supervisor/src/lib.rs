@@ -60,8 +60,8 @@ use events::{Events, What, Wrong};
 use fetch::{Fetch, NoFile, Waits};
 use plan::{bit, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
-/// How many failures there can be within a minute, of which each is
-/// followed by another start.
+/// How many failures there can be within a minute that the cell ran, of
+/// which each is followed by another start.
 const FREE: usize = 5;
 /// How often a service can stop for one entry's calls within a minute
 /// before that is cut off from it.
@@ -307,17 +307,56 @@ impl Failures {
     /// None yet.
     pub const NONE: Failures = Failures(Times::NONE);
 
-    /// One more, now: how long to wait, or nothing if it is to stay
-    /// down. All in counts of the time counter, of which there are
-    /// `hz` in a second.
-    pub fn one_more(&mut self, now: u64, hz: u64) -> Option<u64> {
+    /// One more, after it `ran` so long since the first start ([`Ran`]):
+    /// how long to wait, or nothing if it is to stay down. All in counts
+    /// of the time counter, of which there are `hz` in a second.
+    pub fn one_more(&mut self, ran: u64, hz: u64) -> Option<u64> {
         let millis = |n: u64| hz.checked_div(1000).unwrap_or(0).saturating_mul(n);
         let step = millis(BACK_OFF);
-        let before = self.0.since(now, millis(MINUTE));
-        self.0.add(now);
+        let before = self.0.since(ran, millis(MINUTE));
+        self.0.add(ran);
         let twice = |n: u32| step.saturating_mul(1u64.checked_shl(n).unwrap_or(u64::MAX));
         let wait = u32::try_from(before).ok()?.checked_sub(1).map_or(0, twice);
         (before < FREE).then_some(wait)
+    }
+}
+
+/// How long something ran, all its instances together, each from where it
+/// said that it is ready. Failures are counted by that clock and not by
+/// the time of day: what a start takes is the supervisor's and the
+/// loader's, and where it takes ten seconds or more there are never six
+/// failures within a minute, and one that fails each time would be
+/// started for ever.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ran {
+    before: u64,
+    since: Option<u64>,
+}
+
+impl Ran {
+    /// Not at all yet.
+    pub const NEVER: Ran = Ran {
+        before: 0,
+        since: None,
+    };
+
+    /// It is ready now.
+    pub fn starts(&mut self, now: u64) {
+        self.ends(now);
+        self.since = Some(now);
+    }
+
+    /// It is stopped now, if it ran.
+    pub fn ends(&mut self, now: u64) {
+        self.before = self.until(now);
+        self.since = None;
+    }
+
+    /// How long until now.
+    #[must_use]
+    pub fn until(&self, now: u64) -> u64 {
+        let this = self.since.map_or(0, |since| now.saturating_sub(since));
+        self.before.saturating_add(this)
     }
 }
 
@@ -375,6 +414,8 @@ pub struct Row {
     early: bool,
     /// How it waits for its file.
     waits: Waits,
+    ran: Ran,
+    /// By how long it ran.
     failures: Failures,
     /// When one stopped at a call of this one's.
     harms: [Times<HARMS>; MOST_ENTRIES],
@@ -399,6 +440,7 @@ impl Row {
         lost: 0,
         early: false,
         waits: Waits::NOT,
+        ran: Ran::NEVER,
         failures: Failures::NONE,
         harms: [Times::NONE; MOST_ENTRIES],
         through: [Through::NONE; MOST_ENTRIES],
@@ -1319,6 +1361,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         }
         if let Some(row) = self.rows.get_mut(n) {
             row.waits = Waits::NOT;
+            row.ran.ends(now);
             row.stage = Stage::Ending(Left::Device, then);
             row.due = now;
             row.cut = 0;
@@ -1359,7 +1402,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let Some(row) = self.rows.get_mut(n) else {
             return;
         };
-        let then = match row.failures.one_more(now, hz) {
+        let then = match row.failures.one_more(row.ran.until(now), hz) {
             Some(wait) if again => Then::Again(now.saturating_add(wait)),
             _ => Then::Down(Why::Failed),
         };
@@ -1580,6 +1623,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let left = now.saturating_add(self.millis(EARLY_LEFT));
         if let Some(row) = self.rows.get_mut(n) {
             row.stage = Stage::Ready;
+            row.ran.starts(now);
             if passive {
                 row.early = true;
                 row.due = left;
