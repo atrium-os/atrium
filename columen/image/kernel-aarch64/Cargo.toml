@@ -28,10 +28,12 @@ fault = ["test"]
 # with the boot core finds it out of step, and the boot stops, naming
 # it (C-T-14).
 skew = ["test"]
-# Plants for the second thread's unmap: translations forgotten on the
-# core that unmaps alone, or on none. The smoke must fail on each, or
-# say that the host hides it.
+# Plants for the unmap: translations forgotten on the core that unmaps
+# alone, or with a last barrier that waits for it alone, which the boot
+# check must stop; or on none, which the second thread's windows must
+# see.
 local-forget = ["test", "columen-arch-aarch64/plant-local-forget"]
+nsh = ["test", "columen-hal/plant-nsh"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
 # A plant: TCR_EL1.AS read as clear, which the boot must refuse where
 # the ASIDs have sixteen bits.

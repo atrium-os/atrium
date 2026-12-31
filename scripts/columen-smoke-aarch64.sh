@@ -110,8 +110,8 @@ fi
 for cores in 1 4 2-el2; do
     case "$cores" in
     1) flags="--smp 1"; others="no other core to run a second thread on" ;;
-    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard" ;;
-    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table's memory used again: no walk" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table's memory used again: no walk" ;;
     esac
     status=0
     # shellcheck disable=SC2086
@@ -139,14 +139,15 @@ for cores in 1 4 2-el2; do
     fi
 done
 # The second thread's unmap, with what the table writer forgets
-# planted wrong: nothing (no-forget), on the unmapping core alone
-# (local-forget: each core's answer forgets nothing of a mapping, so
-# the broadcast is the whole of it), the number after the space's
-# (wrong-number), a cut table or block by one page (table-by-page).
-# Each must be caught where the machine can show it. And every space as the
-# shared number 0 (all-shared), which must hold, and with the wrong
-# number, which must not.
-for plant in no-forget local-forget wrong-number table-by-page all-shared all-shared,wrong-number; do
+# planted wrong: nothing (no-forget), the number after the space's
+# (wrong-number), a cut table or block by one page (table-by-page). Each
+# must be caught where the machine can show it. On the unmapping core
+# alone (local-forget), or with a last barrier that waits for it alone
+# (nsh), the boot's check of the instructions must stop: under HVF the
+# host broadcasts every TLBI, so no window can see those (review of
+# 817188c87). And every space as the shared number 0 (all-shared), which
+# must hold, and with the wrong number, which must not.
+for plant in no-forget local-forget nsh wrong-number table-by-page all-shared all-shared,wrong-number; do
     name=$(echo "$plant" | tr , _)
     RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/$name" \
         cargo "+$TOOLCHAIN" build --quiet --release \
@@ -164,19 +165,33 @@ for plant in no-forget local-forget wrong-number table-by-page all-shared all-sh
         # it (§6). Window 0 was once seen to pass under no-forget, of
         # fourteen boots.
         case "$plant" in
-            no-forget) echo "$failures" | grep -qE '^[0-]12-4$' && caught=1 || caught= ;;
-            local-forget | table-by-page)
-                # Neither can be seen under HVF (§6): the host broadcasts
-                # a core's own TLBI (HCR_EL2.FB, even with Columen at its
-                # virtual EL2), and a cut table's mappings are each
-                # forgotten by page before the table goes, so only a walk
-                # cached through the freed table, which nothing here
-                # reuses, would show the second. Said, not judged; a
-                # failure would be news, and is told.
-                if [ -n "$failures" ]; then
+            no-forget) echo "$failures" | grep -qE '^[0-]12-4[-5]$' && caught=1 || caught= ;;
+            local-forget | nsh)
+                if grep -q "STOP: what an unmap forgets: " "$WORK/$name-$cores.log" && grep -q "guest stopped: TestExit(1)" "$WORK/$name-$cores.log"; then
+                    echo "  ok the plant $plant on $cores cores stops the boot: $(sed -n 's/.*STOP: what an unmap forgets: \(.*\)/\1/p' "$WORK/$name-$cores.log" | head -1 | tr -d '\r')"
+                else
+                    grep "STOP\|guest stopped" "$WORK/$name-$cores.log" | tail -3
+                    echo "  FAIL the plant $plant on $cores cores did not stop the boot (status $status)"
+                    failed=1
+                fi
+                continue
+                ;;
+            table-by-page)
+                # The boot's check must say it would stop, and the boot
+                # goes on for the windows. They cannot see it under HVF
+                # (§6): the host broadcasts a core's own TLBI, and a cut
+                # table's mappings are each forgotten by page as they
+                # go, so only a walk cached through the freed table
+                # would show it, which window 5 (the table's memory used
+                # again) is for, on a host that keeps one. Said, not
+                # judged; a failure would be news, and is told.
+                if ! grep -q "the plant table-by-page would stop the boot: [a-z]" "$WORK/$name-$cores.log"; then
+                    echo "  FAIL the boot's check did not see the plant table-by-page on $cores cores"
+                    failed=1
+                elif [ -n "$failures" ]; then
                     echo "  ok the plant $plant on $cores cores is caught after all: the unmap windows that failed: $failures"
                 else
-                    echo "  note the plant $plant on $cores cores is not seen under HVF, as expected (status $status)"
+                    echo "  note the plant $plant on $cores cores: the boot's check sees it; the windows do not under HVF, as expected (status $status)"
                 fi
                 continue
                 ;;

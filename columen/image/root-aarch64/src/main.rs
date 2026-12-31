@@ -292,10 +292,23 @@ mod second {
     /// (80615fed5). A core started after the space ran elsewhere needs
     /// none: it comes with no translations at all (the entry forgets
     /// every one before its MMU is on, `start.rs`).
-    const WINDOWS: u64 = 5;
+    const WINDOWS: u64 = 6;
     const MOVED: u64 = 2;
     const IDLE: u64 = 3;
     const TABLE: u64 = 4;
+    /// Its table taken, and the table's memory then made a page of this
+    /// program's, filled with entries that would map a third frame
+    /// (review of 817188c87): a walk the cores kept through the old
+    /// table would find them. HVF hides such a walk; the window is for
+    /// the first KVM host or board.
+    const REUSED: u64 = 5;
+    /// Where the page is mapped for that window, below a table made of
+    /// memory of its own.
+    const AGAIN: u64 = 0x4040_0000;
+    /// Where the table's memory is mapped again, as a page, and where
+    /// the third frame is, for this thread to read.
+    const FILLED: u64 = 0x401b_0000;
+    const THIRD: u64 = 0x401c_0000;
     /// The badge its faults come with.
     const BADGE: u64 = 0x51;
 
@@ -364,12 +377,13 @@ mod second {
                 kernel.say("its page went at once when it was unmapped");
                 kernel.say("after a wake, a start, a move, on an idle");
                 kernel.say("core, and with its table taken: each heard");
+                kernel.say("and its table's memory used again: no walk");
             }
             n if n >= 100 => {
-                let mut line = *b"the unmap windows that failed: 00000";
+                let mut line = *b"the unmap windows that failed: 000000";
                 let len = line.len();
-                for w in 0..5usize {
-                    if let Some(d) = line.get_mut(len - 5 + w) {
+                for w in 0..6usize {
+                    if let Some(d) = line.get_mut(len - 6 + w) {
                         *d = if (n - 100) >> w & 1 == 1 {
                             b'0' + u8::try_from(w).unwrap_or(0)
                         } else {
@@ -418,6 +432,16 @@ mod second {
             free + 6,
         );
         let (door, reply, told, table) = (free + 7, free + 8, free + 9, free + 10);
+        let (scratch, table2, again, third) = (free + 11, free + 12, free + 13, free + 14);
+        // The third frame, from a block of memory of its own that
+        // nothing else is made from, so that it is the block's first
+        // page and its address is the block's (objects go from the
+        // start, their headers from the end: a block of two pages at
+        // least).
+        let other_block = info
+            .entries::<super::Memory>()
+            .filter(|m| m.slot != block && m.bits >= 13)
+            .min_by_key(|m| m.bits);
         let at = |slot: u32| SlotAddr::root(slot).raw();
         let ok = |status: u64| status == 0;
         let make = |kind: ObjectType, bits: u64, to: u32| loop {
@@ -486,9 +510,38 @@ mod second {
                 ],
             ),
             kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]),
+            make(ObjectType::Untyped, 14, scratch),
         ];
         if let Some(n) = steps.iter().position(|s| !ok(*s)) {
             return u64::try_from(n).unwrap_or(0) + 1;
+        }
+        let Some(other_block) = other_block else {
+            return 17;
+        };
+        let third_at = other_block.base;
+        let made_third = loop {
+            let status = kernel.call(
+                other_block.slot,
+                Method::UntypedRetype,
+                &[u64::from(ObjectType::Frame.raw()), 12, at(third)],
+            );
+            if status != u64::from(Error::Preempted.raw()) {
+                break status;
+            }
+        };
+        if !ok(made_third) {
+            say_words(
+                kernel,
+                [made_third, other_block.base, u64::from(other_block.bits), 0],
+            );
+            return 18;
+        }
+        if !ok(kernel.call(
+            third,
+            Method::FrameMap,
+            &[at(space), THIRD | write, NO_SLOT],
+        )) {
+            return 19;
         }
         // Its registers: the entry and its four words, its stack, and
         // nothing to return to.
@@ -566,7 +619,11 @@ mod second {
         let mut failed = 0u64;
         for window in 0..WINDOWS {
             let base = 30 + window * 10;
-            let there = if window == TABLE { TABLED } else { THEIRS };
+            let there = match window {
+                TABLE => TABLED,
+                REUSED => AGAIN,
+                _ => THEIRS,
+            };
             if window > 0 {
                 // Stopped wherever it was, its mapping again, and its
                 // registers at the loop that only counts.
@@ -581,7 +638,34 @@ mod second {
                         return base + 1;
                     }
                 }
-                if !ok(kernel.call(page, Method::FrameMap, &[at(space), there | write, NO_SLOT])) {
+                if window == REUSED {
+                    let made = loop {
+                        let status = kernel.call(
+                            scratch,
+                            Method::UntypedRetype,
+                            &[u64::from(ObjectType::PageTable.raw()), 0, at(table2)],
+                        );
+                        if status != u64::from(Error::Preempted.raw()) {
+                            break status;
+                        }
+                    };
+                    let mapped =
+                        kernel.call(space, Method::AddressSpaceMapTable, &[at(table2), AGAIN, 4]);
+                    if !ok(made) || !ok(mapped) {
+                        say_words(kernel, [made, mapped, 0, 0]);
+                        return base + 1;
+                    }
+                }
+                // After the last window's table went, the page's mapping
+                // went with it; what its capability still says of it is
+                // ended here, whatever it says.
+                if window == REUSED {
+                    let _ = kernel.method(page, Method::FrameUnmap);
+                }
+                let mapped =
+                    kernel.call(page, Method::FrameMap, &[at(space), there | write, NO_SLOT]);
+                if !ok(mapped) {
+                    say_words(kernel, [mapped, window, 0, 0]);
                     return base + 2;
                 }
                 for n in 0..u64::from(columen_abi::aarch64::REGISTER_IMAGE) {
@@ -661,17 +745,20 @@ mod second {
             let seen_at = now();
             // Made within a thousandth of a second of the count seen moving.
             let call_at = now();
-            let removed = if window == TABLE {
+            let removed = match window {
                 // The table above the page goes, with what walks of
                 // it the cores keep; the page is gone with it.
-                kernel.call(root, Method::CNodeDelete, &[u64::from(table)])
-            } else {
-                kernel.method(page, Method::FrameUnmap)
+                TABLE => kernel.call(root, Method::CNodeDelete, &[u64::from(table)]),
+                REUSED => kernel.call(root, Method::CNodeDelete, &[u64::from(table2)]),
+                _ => kernel.method(page, Method::FrameUnmap),
             };
             let stood = count.load(Ordering::Relaxed);
             let late = !held && call_at.saturating_sub(seen_at) > hz / 1000;
             if !ok(removed) {
                 return base + 9 + u64::from(window == TABLE);
+            }
+            if window == REUSED && !reuse(kernel, hz, (scratch, again, space), third_at) {
+                return base + 8;
             }
             if held && !ok(kernel.method(thread, Method::ThreadResume)) {
                 return base + 9;
@@ -684,6 +771,7 @@ mod second {
             let fine = seen
                 && !late
                 && count.load(Ordering::Relaxed) == stood
+                && word(THIRD, COUNT).load(Ordering::Relaxed) == 0
                 && heard[0] == 0
                 && heard[1] == BADGE
                 && heard.get(3 + columen_abi::fault::ADDRESS).copied() == Some(there);
@@ -705,6 +793,54 @@ mod second {
             return 100 + failed;
         }
         0
+    }
+
+    /// The cut table's memory made a frame of this program's once the
+    /// kernel lets it be (`Busy` while a record holds it), mapped, and
+    /// filled with entries that would map `third` to a program to read
+    /// and write: a last table's page entries, valid, accessed, not
+    /// global, never run.
+    fn reuse(
+        kernel: Kernel,
+        hz: u64,
+        (scratch, again, space): (u32, u32, u32),
+        third: u64,
+    ) -> bool {
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let end = now().saturating_add(hz / 10);
+        let made = loop {
+            let status = kernel.call(
+                scratch,
+                Method::UntypedRetype,
+                &[u64::from(ObjectType::Frame.raw()), 13, at(again)],
+            );
+            let busy = status == u64::from(Error::Busy.raw());
+            if status != u64::from(Error::Preempted.raw()) && !(busy && now() < end) {
+                break status;
+            }
+        };
+        let write = u64::from(Access::Write.raw());
+        if made != 0
+            || kernel.call(
+                again,
+                Method::FrameMap,
+                &[at(space), FILLED | write, NO_SLOT],
+            ) != 0
+        {
+            return false;
+        }
+        // Valid page (0b11), EL0 may read and write (AP 01), inner
+        // shareable, accessed, not global, never run.
+        let entry = third | 0b11 | 1 << 6 | 0b11 << 8 | 1 << 10 | 1 << 11 | 1 << 53 | 1 << 54;
+        // A table object is two pages, its entries and what the kernel
+        // keeps beside them: both filled, whichever the walker read.
+        for n in 0..1024 {
+            // Relaxed: the barrier below orders them for the walker.
+            word(FILLED, n).store(entry, Ordering::Relaxed);
+        }
+        // SAFETY: a barrier; nothing in memory changes.
+        unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+        true
     }
 
     /// The other thread started again: it only counts, through `page`.

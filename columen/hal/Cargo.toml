@@ -30,6 +30,10 @@ plant-forget-first = []
 # ships.
 plant-wrong-number = []
 plant-table-by-page = []
+# Plants the boot check must stop (`aarch64::order::steps`): every
+# forgetting this core's alone, or its last barrier this core's alone.
+plant-local-forget = []
+plant-nsh = []
 # A test image's knob: every space loaded and forgotten as the shared
 # number 0. Never in a kernel that ships.
 all-shared = []
