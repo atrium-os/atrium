@@ -77,6 +77,7 @@ device manager gives a driver its handler from the plan, as for messages.
   *As built (2026-12-31):* the table `Group` of the boot information, one entry for each group a listed function is in. Besides the address and the first number it says how many table entries and how many lines
   the group has. The count is a power of two and the first number a multiple of it, else the entry is not read: plain MSI puts the entry into the low bits of its number. Whether a function can use the pair is
   looked at by whoever sets it up: MSI has 16 bits for the number and MSI-X 32, and a function without 64-bit messages needs an address below 4 GiB. A group that is not in the table has no messages and no lines.
+  On arm64 a group is told of a frame only if that frame meets (a) to (e); one whose device sits on a frame it shares gets no entry and so no messages, never the shared frame's address.
 - A driver's DMA domain must hold no mapping of the frame or the ITS register that it can also use as memory; how the message's address is reached through stage 1 of the SMMU is for the driver's own note.
 
 ## 7. Steps and tests

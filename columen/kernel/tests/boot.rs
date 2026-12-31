@@ -10255,7 +10255,7 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
         [(0x00, Some(0)), (0x08, None), (0x10, Some(1)), (0x02, None)]
     );
     // Each group that is given is said once, with its whole table.
-    let sent = &b.told.groups[..b.told.group_count];
+    let sent = groups_told(&b.told);
     assert_eq!(
         sent,
         [0, 1].map(|number| columen_abi::boot::Group {
@@ -10294,10 +10294,7 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
             told.iter().filter(|f| f.group.is_some()).count(),
             usize::from(given)
         );
-        let mut sent: Vec<u16> = b.told.groups[..b.told.group_count]
-            .iter()
-            .map(|g| g.number)
-            .collect();
+        let mut sent: Vec<u16> = groups_told(&b.told).iter().map(|g| g.number).collect();
         let mut groups: Vec<u16> = told.iter().filter_map(|f| f.group).collect();
         groups.sort_unstable();
         groups.dedup();
@@ -10329,9 +10326,22 @@ fn where_no_interrupt_is_delivered_no_message_is_said() {
             sent == 0,
             "{log}"
         );
-        assert_eq!(b.told.group_count, sent);
+        assert_eq!(groups_told(&b.told).len(), sent);
         assert!(b.told.function_count > 0);
     }
+}
+
+/// What the first program is told of the groups.
+fn groups_told(told: &columen_kernel::Told) -> Vec<columen_abi::boot::Group> {
+    let mut groups = columen_kernel::first::NO_GROUPS;
+    let functions = &told.functions[..told.function_count];
+    let count = columen_kernel::first::groups_of(functions, told.sends, &mut groups).unwrap();
+    // Told of one place too few, it says so and leaves none out.
+    if let Some(less) = count.checked_sub(1) {
+        let none = columen_kernel::first::groups_of(functions, told.sends, &mut groups[..less]);
+        assert_eq!(none, None);
+    }
+    groups[..count].to_vec()
 }
 
 /// What the boot kept of the functions, as it stands in memory.
@@ -10377,7 +10387,7 @@ fn a_function_is_kept_under_every_number_it_speaks_under_for_every_unit() {
     // and so one number to give out.
     assert_eq!((places, kept.len()), (1, 16), "{kept:?}");
     // How it sends its interrupts is said once for the four.
-    assert_eq!(b.told.group_count, 1);
+    assert_eq!(groups_told(&b.told).len(), 1);
     for id in [0x00u16, 0x08, 0x10, 0x18] {
         for unit in [0u8, 1] {
             let own: Vec<_> = kept

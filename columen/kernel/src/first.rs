@@ -33,9 +33,10 @@
 //! started once, and what it starts it places itself.
 
 use crate::call::Enters;
+use crate::handed::{Sends, MOST_LISTED};
 use crate::user::Registers;
 use crate::Told;
-use columen_abi::boot::{Contents, Header as InfoHeader, Object, What};
+use columen_abi::boot::{Contents, Function, Group, Header as InfoHeader, Object, What};
 use columen_abi::{Access, ObjectType};
 use columen_core::{
     First, Header, Kernel, Mem, Progress, SlotName, Stop, MOST_LEVEL, ROOT_CNODE_INDEX,
@@ -191,6 +192,32 @@ struct Building<'a, M: Mem, R> {
 fn entry_bits(level: u8) -> u32 {
     let above = 4u32.saturating_sub(u32::from(level));
     above.saturating_mul(9).saturating_add(12)
+}
+
+/// A place for every group the listed functions can be in: one each.
+pub const NO_GROUPS: [Group; MOST_LISTED] = [Group {
+    number: 0,
+    entries: 0,
+    lines: 0,
+    first: 0,
+    address: 0,
+}; MOST_LISTED];
+
+/// How each group of `functions` sends its interrupts, once for each
+/// group, and how many there are. `None` if `groups` has no place for
+/// one: none is left out without a word.
+pub fn groups_of(functions: &[Function], sends: Sends, groups: &mut [Group]) -> Option<usize> {
+    let mut count = 0usize;
+    for number in functions.iter().filter_map(|f| f.group) {
+        let Some(group) = sends.of(number) else {
+            continue;
+        };
+        if !groups.get(..count)?.contains(&group) {
+            *groups.get_mut(count)? = group;
+            count = count.checked_add(1)?;
+        }
+    }
+    Some(count)
 }
 
 fn call<T, R>(step: Step, r: Result<T, Stop>) -> Result<T, Refused<R>> {
@@ -592,6 +619,12 @@ pub fn build<M: Mem, F: File + ?Sized, H: Enters>(
         lost: told.lost,
     };
     let objects = b.objects;
+    let functions = told
+        .functions
+        .get(..told.function_count)
+        .ok_or(Refused::Info)?;
+    let mut groups = NO_GROUPS;
+    let group_count = groups_of(functions, told.sends, &mut groups).ok_or(Refused::Info)?;
     let contents = Contents {
         header,
         memory: told.memory.get(..told.memory_count).ok_or(Refused::Info)?,
@@ -604,11 +637,8 @@ pub fn build<M: Mem, F: File + ?Sized, H: Enters>(
         taken: told.taken.get(..told.taken_count).ok_or(Refused::Info)?,
         objects: objects.get(..b.object_count).ok_or(Refused::Info)?,
         firmware: &[],
-        functions: told
-            .functions
-            .get(..told.function_count)
-            .ok_or(Refused::Info)?,
-        groups: told.groups.get(..told.group_count).ok_or(Refused::Info)?,
+        functions,
+        groups: groups.get(..group_count).ok_or(Refused::Info)?,
     };
     let info_words = contents.words().ok_or(Refused::Info)?;
     let bits = info_words

@@ -20,6 +20,38 @@ use columen_abi::boot::{Function, Group};
 use columen_hal::acpi::{ConfigSpaces, Iommus};
 use columen_hal::pci;
 
+/// How the devices of a machine send their interrupts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sends {
+    /// No device's interrupt is delivered.
+    Nothing,
+    /// Every group has a table of its own of `entries` entries, looked
+    /// up with the number written to `address`, from nought on.
+    Alike {
+        /// Where a device writes.
+        address: u64,
+        /// How many entries each table has.
+        entries: u8,
+    },
+}
+
+impl Sends {
+    /// What the root task is told of the group with that number.
+    #[must_use]
+    pub fn of(&self, number: u16) -> Option<Group> {
+        match *self {
+            Sends::Nothing => None,
+            Sends::Alike { address, entries } => Some(Group {
+                number,
+                entries,
+                lines: 0,
+                first: 0,
+                address,
+            }),
+        }
+    }
+}
+
 /// The most ranges handed out. More are counted as left out.
 pub const MOST_RANGES: usize = 96;
 /// The most functions listed: every one that is in a group, and every
@@ -68,8 +100,8 @@ pub struct Handed {
     count: usize,
     functions: [Function; MOST_LISTED],
     listed: usize,
-    groups: [Group; pci::MOST_FUNCTIONS],
-    grouped: usize,
+    /// How the devices send their interrupts.
+    pub sends: Sends,
     /// Ranges of registers that are in no object: refused by the
     /// rule, over another range, or more than there is room to hand
     /// out.
@@ -99,14 +131,7 @@ impl Handed {
                 group: None,
             }; MOST_LISTED],
             listed: 0,
-            groups: [Group {
-                number: 0,
-                entries: 0,
-                lines: 0,
-                first: 0,
-                address: 0,
-            }; pci::MOST_FUNCTIONS],
-            grouped: 0,
+            sends: Sends::Nothing,
             left_out: 0,
             unread: 0,
         }
@@ -123,30 +148,6 @@ impl Handed {
     #[must_use]
     pub fn functions(&self) -> &[Function] {
         self.functions.get(..self.listed).unwrap_or(&[])
-    }
-
-    /// How the devices of each group send their interrupts.
-    #[must_use]
-    pub fn groups(&self) -> &[Group] {
-        self.groups.get(..self.grouped).unwrap_or(&[])
-    }
-
-    /// `how` says it for the group with that number, once for each
-    /// group a listed function is in.
-    pub fn send_by(&mut self, how: impl Fn(u16) -> Group) {
-        self.grouped = 0;
-        for n in 0..self.listed {
-            let Some(number) = self.functions.get(n).and_then(|f| f.group) else {
-                continue;
-            };
-            if self.groups().iter().any(|g| g.number == number) {
-                continue;
-            }
-            if let Some(place) = self.groups.get_mut(self.grouped) {
-                *place = how(number);
-                self.grouped = self.grouped.saturating_add(1);
-            }
-        }
     }
 
     fn apart(&self, base: u64, bits: u8) -> bool {

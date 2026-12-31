@@ -1519,13 +1519,10 @@ pub fn boot<P: Platform>(
     // The IOMMU takes any write there for a message and looks its
     // number up in the table of the group that wrote it.
     if vectors != 0 {
-        found.send_by(|number| columen_abi::boot::Group {
-            number,
-            entries: columen_core::IRQ_ENTRIES,
-            lines: 0,
-            first: 0,
+        found.sends = handed::Sends::Alike {
             address: devices::MESSAGES.into(),
-        });
+            entries: columen_core::IRQ_ENTRIES,
+        };
     }
     let least = least_ahead(p, once.is_some(), time_hz.unwrap_or(0));
     say!("columen: a core's timer is set for {least} counts ahead at the least");
