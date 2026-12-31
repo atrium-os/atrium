@@ -34,12 +34,17 @@ Design, 2026-12-31, for the kernel's first machine that has devices with lines o
 
 - Off can mean two things there. **Proposed: the interrupt is left *active*.** The controller is used with the drop of priority and the deactivation apart (`EOImode` 1): the end of the interrupt lets others in,
   and an interrupt that is still active is not given again until it is deactivated. The kernel deactivates everything else at once (timer, other cores', messages), and a line at `Ack`, by the
-  distributor's register, since `Ack` may come from any core. Nothing has to be waited for with the lock held. The cost is one more system register write in every other interrupt.
+  distributor's register, since `Ack` may come from any core: `GICD_ICACTIVER`, with the lock held, and not `ICC_DIR_EL1`, which is
+  written at a core's own interface and is kept for what that core took itself (C-LN-1). Nothing has to be waited for with the lock held. The cost is one more system register write in every other interrupt.
 - The other way is the enable bit (`GICD_ICENABLER`), which holds only when the distributor says so (`RWP`): a wait on a device's register, under the lock, in every interrupt of a line. It is used
   when a handler is unbound, which is rare, and there the wait gets a bound; past it the machine stops, for the next owner's safety rests on it.
-- To switch on a line for a new handler: off, not active, and for an edge not pending; then the route (`GICD_IROUTER`), then on. An edge of the earlier owner's time is so not told to the new one. A
+- To switch on a line for a new handler: off, not active, and for an edge not pending; then the route (`GICD_IROUTER`), then on. An edge of the earlier owner's time is so not told to the new one. One that
+  comes after the pending bit was cleared is told, rightly: the device sent it as it is now, and the line is this group's by the description. A
   level that is still up is, and must be: it is the device's state now.
-- Whether the lines used are really off at boot is not trusted: the boot switches all of them off, waits, and clears what is active.
+- Whether the lines used are really off at boot is not trusted: the boot switches all of them off, waits for `RWP` once, with the bound
+  that unbinding has, and clears what is active and what is pending (C-LN-2).
+- A route never changes under a handler: it stays on the core it was made for. A line comes to another core only by a new handler, which switches it on in the order above, so it is
+  not active then.
 
 ## 4. Unbinding
 
@@ -53,11 +58,13 @@ device manager gives a driver its handler from the plan, as for messages.
 
 ## 6. Messages on arm64
 
-- **With an ITS** (the machine's own table for messages) nothing in the core changes: a device's identity and the number it writes (its *event*) are looked up in a table per device, which is what a group's table
+- **With an ITS and an SMMU** (Columen proper asks for both: the identity an ITS goes by means something only where the SMMU goes by it too; the ITS is the machine's own table for messages) nothing in the core changes: a device's identity and the number it writes (its *event*) are looked up in a table per device, which is what a group's table
   is. The event is the index, 0 to 63.
 - **With a GICv2m frame**, as Vaahana's machine has today, there is no such table: whoever reaches the frame can raise any of its numbers. Then a group gets a fixed run of numbers at boot, by the description,
   and its table has only that many entries. *One driver can raise another's interrupt*, so this is for the variant for boards without full protection and for tests, never for Columen proper (C-DV-1). The limit on
   unanswered arrivals holds there by the distributor's enable bit.
+- **The ITS reads its own tables from memory** (devices, collections, commands). Those pages are the kernel's, in no DMA domain and never handed out: whoever writes them writes its own identity. Of the ITS
+  only the page of `GITS_TRANSLATER` may be mapped into a domain. That gets a check of its own, with a plant, in the step that builds the ITS (C-LN-3, Medium, open until then).
 - A driver's DMA domain must hold no mapping of the frame or the ITS register that it can also use as memory; how the message's address is reached through stage 1 of the SMMU is for the driver's own note.
 
 ## 7. Steps and tests
@@ -66,7 +73,7 @@ device manager gives a driver its handler from the plan, as for messages.
    same line for a new handler. Planted: the line not switched off at the first arrival; switched on at `Ack` after unbinding; the count of four used for a line.
 2. The GIC's part in `columen-hal`, decided with arrays, with the order of §3 written down by a test. Planted: the end before the off; an edge of the earlier owner's told to the new one.
 3. A boot case with a device whose level stays up until its register is written: the driver gets exactly as many signals as it acknowledged, plus one, while another thread on that core keeps its time. Then one that
-   never acknowledges: one signal, and the core goes on.
+   never acknowledges: one signal, and the core goes on. And one whose `Ack` comes from another core than the one that took the interrupt: the next arrival comes.
 
 Step 1 is the kernel thread's, step 2 the ARM thread's. It needs a device with a line on Vaahana's machine: the serial port (PL011) has one.
 
