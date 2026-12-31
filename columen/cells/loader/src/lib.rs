@@ -96,6 +96,14 @@ const _: () = assert!(COPY_CHUNKS == 9 && COPY_CHUNK + 9 <= SLOTS_EACH);
 /// The first slot of a cell's CNode that is not its way to its parent.
 const FIRST: u32 = PARENT + 1;
 
+/// The machine whose programs it loads: the one it is built for. The file
+/// of another has instructions that mean something else here.
+pub const MACHINE: elf::Machine = if cfg!(target_arch = "aarch64") {
+    elf::Machine::Aarch64
+} else {
+    elf::Machine::X86_64
+};
+
 /// How many capabilities a message to the loader has at most.
 const LANDINGS: u32 = 2;
 /// The bytes placed in one call, at most a frame more.
@@ -864,7 +872,8 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
             length,
         };
         let (low, high) = ROOM;
-        let program = elf::Image::read_within(&file, low, high).map_err(|_| Why::NotAllowed)?;
+        let program =
+            elf::Image::read_for(MACHINE, &file, low, high).map_err(|_| Why::NotAllowed)?;
         let slots = 128u64
             .checked_mul(u64::from(row.end))
             .ok_or(Why::NotAllowed)?;

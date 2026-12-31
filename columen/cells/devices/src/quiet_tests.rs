@@ -12,6 +12,25 @@ use std::rc::Rc;
 const DISK: u32 = 0x1042_1af4;
 const NEAR: u32 = 0x9999_1234;
 const HZ: u64 = 1_000_000;
+/// Where the machine's devices write their messages.
+const SENDS_TO: u32 = 0x0802_0040;
+
+/// The groups' numbers lie one after the other, as on a machine with one
+/// frame for all of them.
+fn by(group: u16) -> Group {
+    Group {
+        number: group,
+        entries: 64,
+        lines: 0,
+        first: 64 * u32::from(group),
+        address: SENDS_TO.into(),
+    }
+}
+
+/// Each function with how its group sends.
+fn with(all: impl Iterator<Item = Function>) -> impl Iterator<Item = (Function, Option<Group>)> {
+    all.map(|f| (f, f.group.map(by)))
+}
 const MILLI: u64 = HZ / 1000;
 
 const FIRST: u16 = 0x40;
@@ -172,7 +191,7 @@ impl Fun {
             if kind == Kind::Table && word >> 30 == 2 {
                 // Nobody's leftovers are let out.
                 let mut used = self.table.iter();
-                assert!(used.all(|e| e[3] & 1 == 1 || e[..2] == [0xfee0_0000, 0]));
+                assert!(used.all(|e| e[3] & 1 == 1 || e[..2] == [SENDS_TO, 0]));
             }
         } else {
             let on = self.page.0[usize::from(at / 4)] >> 16 & 1 == 1;
@@ -201,6 +220,8 @@ struct World {
     /// There is nothing to make one from, and they can't be taken back.
     dry: bool,
     loud: bool,
+    /// No group sends interrupts, as on a board without a frame for them.
+    mute: bool,
     /// The groups that are behind a domain, and what each was refused.
     domains: BTreeSet<u16>,
     refused: BTreeMap<u16, Strays>,
@@ -217,8 +238,9 @@ impl World {
         let mut all: Vec<u8> = sends
             .into_iter()
             // Elsewhere is memory, of which its group has none.
-            .filter(|(address, _)| *address == 0xfee0_0000)
-            .filter_map(|(_, word)| word.try_into().ok())
+            .filter(|(address, _)| *address == SENDS_TO.into())
+            .filter_map(|(_, word)| word.checked_sub(by(self.groups[&number]).first))
+            .filter_map(|n| n.try_into().ok())
             .filter(|n| self.bells.contains_key(&(self.groups[&number], *n)))
             .collect();
         all.sort_unstable();
@@ -423,7 +445,7 @@ impl Bells for Model {
         entry[which] = word;
         if which == 3 && word & 1 == 0 {
             let n = at / 16;
-            assert_eq!(entry[..3], [0xfee0_0000, 0, n as u32]);
+            assert_eq!(entry[..3], [SENDS_TO, 0, by(9).first + n as u32]);
             assert!(world.bells.contains_key(&(9, n as u8)));
         }
         Some(())
@@ -561,6 +583,8 @@ impl Bench {
             }
             model.0.borrow_mut().now += MILLI;
         }
+        let mute = model.0.borrow().mute;
+        let all = with(all).map(|(f, by)| (f, by.filter(|_| !mute)));
         let manager = Manager::over(model.clone(), (HZ, first), all, devices, rooms);
         let manager = manager.ok().unwrap();
         let world = model.0.borrow();
@@ -769,7 +793,14 @@ fn a_function_named_twice_is_no_machine() {
             functions: &mut vec![Found::NONE; room],
             pieces: &mut [],
         };
-        Manager::over(model, (HZ, true), functions.into_iter(), devices, rooms).is_ok()
+        Manager::over(
+            model,
+            (HZ, true),
+            with(functions.into_iter()),
+            devices,
+            rooms,
+        )
+        .is_ok()
     };
     let all = || functions().0;
     assert!(over(all(), &[], 9));
@@ -1228,7 +1259,8 @@ fn a_driver_hears_the_interrupts_it_asked_for() {
     // Of what was in the table nothing is left that is not masked, as far
     // as the kernel would know it.
     let sends = b.model.0.borrow().all[&FIRST].sends(FIRST);
-    assert!(sends.iter().all(|(_, word)| *word < 3), "{sends:x?}");
+    let its = |word: u32| (by(9).first..by(9).first + 3).contains(&word);
+    assert!(sends.iter().all(|(_, word)| its(*word)), "{sends:x?}");
     // Nothing of it is there after it, and the next one hears only its
     // own.
     assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
@@ -1241,6 +1273,21 @@ fn a_driver_hears_the_interrupts_it_asked_for() {
     assert_eq!(b.asked(me, INTERRUPT, &[1]).brings, bell(9, 1));
     assert_eq!(rings(&b, FIRST), [1]);
     assert_eq!(b.ask(me, INTERRUPT, &[2]), REFUSES);
+}
+
+/// Where the kernel names no place to write them a driver is refused, and
+/// has its device all the same: nothing is wrong with it.
+#[test]
+fn without_a_place_to_write_them_there_are_no_interrupts() {
+    let mut b = Bench::with(|world| world.mute = true);
+    let one = instance(1, 0);
+    assert_eq!(b.expect_as(one, (PCI, EDU, 1), most(3)), DONE);
+    let was = b.model.0.borrow().all[&FIRST].page.0.clone();
+    let me = badge(one, MAY_CLAIM);
+    assert_eq!(b.ask(me, INTERRUPT, &[0]), REFUSES);
+    assert!(b.model.0.borrow().bells.is_empty());
+    assert_eq!(b.model.0.borrow().all[&FIRST].page.0, was);
+    assert_eq!(b.ask(me, REGISTERS, &[0]).0, DONE);
 }
 
 #[test]

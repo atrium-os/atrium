@@ -1,6 +1,6 @@
 //! Hand the linker the program's layout, and take in the programs of
 //! the cells the root task starts, each cut into its segments.
-use columen_elf::{Image, Use};
+use columen_elf::{Image, Machine, Use};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -113,7 +113,13 @@ fn take_in(name: &str, variable: &str, machine: bool) -> Result<(), Box<dyn Erro
         Ok(path) => {
             println!("cargo:rerun-if-changed={path}");
             let file = fs::read(&path)?;
-            let image = Image::read_within(file.as_slice(), LOW, HIGH)
+            // The machine this is built for, whichever builds it.
+            let of = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
+                "x86_64" => Machine::X86_64,
+                "aarch64" => Machine::Aarch64,
+                other => return Err(format!("no program for {other}").into()),
+            };
+            let image = Image::read_for(of, file.as_slice(), LOW, HIGH)
                 .map_err(|e| format!("{path}: {e:?}"))?;
             entry = image.entry;
             for (n, s) in image.segments().enumerate() {

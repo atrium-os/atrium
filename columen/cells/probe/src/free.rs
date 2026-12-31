@@ -644,7 +644,7 @@ mod program {
     /// What the second thread runs: it answers whoever calls, asks
     /// others itself first now and then, and sometimes drops what it
     /// was asked by listening again.
-    extern "sysv64" fn serves(page: u64, seed: u64) -> ! {
+    extern "C" fn serves(page: u64, seed: u64) -> ! {
         // SAFETY: `main` wrote the address its start record names, at
         // which the trap page is mapped for the life of the cell.
         let gate = unsafe { TrapPage::at(page) };

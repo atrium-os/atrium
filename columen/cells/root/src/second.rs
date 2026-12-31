@@ -52,7 +52,7 @@ const STACK_BITS: u8 = 14;
 pub static ALONE: AtomicU64 = AtomicU64::new(1);
 
 /// What the second thread runs.
-extern "sysv64" fn second(page: u64, buffer: u64) -> ! {
+extern "C" fn second(page: u64, buffer: u64) -> ! {
     // SAFETY: `start` below maps the page and the buffer there and
     // begins the thread with the two addresses.
     let Some((gate, buffer)) = (unsafe { given(page, buffer) }) else {

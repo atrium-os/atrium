@@ -428,7 +428,11 @@ fn file(n: u8, length: usize) -> Program {
     let mut f = vec![0u8; 120];
     f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
     f[16] = 2;
-    f[18] = 62;
+    f[18] = if cfg!(target_arch = "aarch64") {
+        183
+    } else {
+        62
+    };
     let low = columen_place::making::ROOM.0;
     f[24..32].copy_from_slice(&low.to_le_bytes());
     f[32] = 64;

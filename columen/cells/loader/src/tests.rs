@@ -105,7 +105,11 @@ fn file(parts: &[Part]) -> Vec<u8> {
     let mut f = vec![0u8; 64 + 56 * parts.len()];
     f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
     f[16] = 2;
-    f[18] = 62;
+    f[18] = if cfg!(target_arch = "aarch64") {
+        183
+    } else {
+        62
+    };
     let code = parts.iter().find(|p| p.0 == CODE).map_or(0, |p| p.1);
     f[24..32].copy_from_slice(&code.to_le_bytes());
     f[32] = 64;
@@ -522,7 +526,7 @@ impl Bench {
                 assert!(pages.insert(page, (access, bytes)).is_none());
             }
         }
-        let image = elf::Image::read_within(file, ROOM.0, ROOM.1).unwrap();
+        let image = elf::Image::read_for(MACHINE, file, ROOM.0, ROOM.1).unwrap();
         for s in image.segments() {
             let mut there = file[s.offset..][..s.filled].to_vec();
             there.resize(s.pages() as usize * 4096, 0);
@@ -1444,7 +1448,7 @@ fn only_what_is_on_the_list_and_a_program_is_started() {
 
     // What the reader takes all the same is a program: a field that
     // says less than it might, and the like.
-    let read = |f: &Vec<u8>| elf::Image::read_within(f.as_slice(), ROOM.0, ROOM.1).is_ok();
+    let read = |f: &Vec<u8>| elf::Image::read_for(MACHINE, f.as_slice(), ROOM.0, ROOM.1).is_ok();
     let first = bad.len() - 7;
     let kept: Vec<Vec<u8>> = (bad.iter().enumerate())
         .filter(|(n, f)| *n == first || *n == first + 1 || !read(f))
@@ -1541,7 +1545,7 @@ fn what_it_takes_for_a_program_is_enough() {
 fn more_parts_than_slots_are_refused_whatever_the_chunks() {
     let of = |size: u64, most| {
         let file = file(&[(CODE, LOW, 1, 1), (CONSTANT, LOW + 0x1_0000, 1, size)]);
-        let program = elf::Image::read_within(file.as_slice(), ROOM.0, ROOM.1).unwrap();
+        let program = elf::Image::read_for(MACHINE, file.as_slice(), ROOM.0, ROOM.1).unwrap();
         Needs::of(&program, 128 << 4, 16, most).map(|needs| needs.chunks)
     };
     // 640 frames of the largest size, and 1024.

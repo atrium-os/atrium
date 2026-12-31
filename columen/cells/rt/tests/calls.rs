@@ -17,6 +17,7 @@ use columen_abi::{
     Access, Error as Refusal, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer,
     Trap, ANSWER_LOST, CAPS_KEPT, FAULT_REPORT, FOREVER, NOTIFIED, REPLIED,
 };
+use columen_rt::arch::own::IMAGE;
 use columen_rt::buffer::{Buffer, WORDS};
 use columen_rt::cap::{self, Arg, Cap, Handler, Kernel, Ticket, OFFERED};
 use columen_rt::ipc::{self, HandedOver, Heard, Message, Nobody};
@@ -236,7 +237,7 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::ThreadSuspend, &[]);
     t.read_registers(&k).unwrap();
     check(&gate, Method::ThreadReadRegisters, &[]);
-    let image: [u64; 20] = std::array::from_fn(|n| 0x100 + n as u64);
+    let image: [u64; IMAGE] = std::array::from_fn(|n| 0x100 + n as u64);
     t.write_registers(&k, &image).unwrap();
     check(&gate, Method::ThreadWriteRegisters, &[]);
     for (n, word) in image.iter().enumerate() {
@@ -453,7 +454,7 @@ fn words_beyond_the_registers_need_the_buffer() {
     assert_eq!(gate.count(), 1);
     let t: Cap<cap::Thread> = Cap::at(s(1));
     assert_eq!(t.read_registers(&k), Err(Error::NoBuffer));
-    assert_eq!(t.write_registers(&k, &[0; 20]), Err(Error::NoBuffer));
+    assert_eq!(t.write_registers(&k, &[0; IMAGE]), Err(Error::NoBuffer));
     assert_eq!(t.read_faults(&k), Err(Error::NoBuffer));
     let sc: Cap<cap::Sched> = Cap::at(s(1));
     assert_eq!(sc.consumed(&k), Err(Error::NoBuffer));

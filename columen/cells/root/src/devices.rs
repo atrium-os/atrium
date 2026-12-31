@@ -10,7 +10,7 @@
 
 use crate::grants::remove;
 use crate::supervisor::ASKER;
-use columen_abi::boot::{Config, Device, Function, Identity, Info};
+use columen_abi::boot::{Config, Device, Function, Group, Identity, Info};
 use columen_abi::{Error as Status, Rights, SlotAddr};
 use columen_devices::contents;
 use columen_loader::client::{Asker, No};
@@ -90,7 +90,13 @@ impl DeviceBox {
         let is = |d: &Device| matches!(d.of, Identity::Pci { .. });
         let devices = || info.entries::<Device>().filter(is);
 
-        let words = contents::write(hz, functions(), configs(), devices());
+        let words = contents::write(
+            hz,
+            functions(),
+            info.entries::<Group>(),
+            configs(),
+            devices(),
+        );
         let mut bytes = [0u8; contents::WORDS * 8];
         for (to, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *to = word.to_le_bytes();

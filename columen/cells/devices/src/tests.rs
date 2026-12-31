@@ -14,7 +14,7 @@ extern crate std;
 mod quiet_tests;
 
 use super::*;
-use crate::contents::{Contents, MOST_RANGES, RANGES, WORDS};
+use crate::contents::{Contents, MOST_GROUPS, MOST_RANGES, RANGES, WORDS};
 use crate::pci::{Interrupts, Place, Reset, MOST, MOST_EXTENDED};
 use std::collections::BTreeSet;
 use std::vec::Vec;
@@ -297,9 +297,18 @@ fn what_is_in_the_box_is_told() {
     let functions = [function(0, 0x18, 3), function(1, 0x20, 4)];
     let configs = [config(0, 0, 12), config(0, 1, 12)];
     let devices = [range(0x18, 0), range(0x18, 2), range(0x20, 5)];
+    let group = |number, first| Group {
+        number,
+        entries: 64,
+        lines: 3,
+        first,
+        address: 0x1_0802_0040,
+    };
+    let sending = [group(4, 128), group(3, 0)];
     let words = contents::write(
         1234,
         functions.into_iter(),
+        sending.into_iter(),
         configs.into_iter(),
         devices.into_iter(),
     );
@@ -307,6 +316,8 @@ fn what_is_in_the_box_is_told() {
     let it = read(words).unwrap();
     assert_eq!(it.hz(), 1234);
     assert_eq!(it.functions().collect::<Vec<_>>(), functions);
+    assert_eq!(it.groups().collect::<Vec<_>>(), sending);
+    assert_eq!((it.group(3), it.group(5)), (Some(sending[1]), None));
     // The slots are the box's, one after the other.
     let slots: Vec<u32> = it
         .configs()
@@ -320,10 +331,14 @@ fn what_is_in_the_box_is_told() {
 
     // One word that is none, and they are not believed at all.
     let mut wrong = words;
-    wrong[5] = u64::MAX;
+    wrong[6] = u64::MAX;
     assert!(read(wrong).is_none());
     wrong = words;
     wrong[0] += 1;
+    assert!(read(wrong).is_none());
+    // Three entries, which no table has.
+    wrong = words;
+    wrong[WORDS - 2 * MOST_GROUPS] ^= 67 << 16;
     assert!(read(wrong).is_none());
     // Without a clock no reset has an end.
     wrong = words;
@@ -333,22 +348,74 @@ fn what_is_in_the_box_is_told() {
     // As many as there is room for, and one more.
     let many = |n: usize| (0..n).map(|n| function(0, n as u16, n as u16));
     let ranges = |n: usize| (0..n).map(|_| range(0, 0));
+    let groups = |n: usize| (0..n).map(|n| group(n as u16, 0));
     let full = contents::write(
         1,
         many(MOST_FUNCTIONS),
+        groups(MOST_GROUPS),
         [config(0, 0, 12)].into_iter(),
         ranges(MOST_RANGES - 1),
     );
-    assert_eq!(read(full).unwrap().functions().count(), MOST_FUNCTIONS);
+    let full = read(full).unwrap();
+    assert_eq!(full.functions().count(), MOST_FUNCTIONS);
+    assert_eq!(full.groups().count(), MOST_GROUPS);
+    assert_eq!(full.devices().count(), MOST_RANGES - 1);
     let none = || [config(0, 0, 12)].into_iter();
     assert!(read(contents::write(
         1,
         many(MOST_FUNCTIONS + 1),
+        groups(0),
         none(),
         ranges(0)
     ))
     .is_none());
-    assert!(read(contents::write(1, many(1), none(), ranges(MOST_RANGES))).is_none());
+    let more = |groups, ranges| contents::write(1, many(1), groups, none(), ranges);
+    assert!(read(more(groups(1), ranges(MOST_RANGES))).is_none());
+    assert!(read(more(groups(MOST_GROUPS + 1), ranges(0))).is_none());
+    assert!(read(more(groups(1), ranges(1))).is_some());
+}
+
+/// What a driver is told it may ask for is what its device can send.
+#[test]
+fn what_can_not_be_written_is_not_asked_for() {
+    let table = Interrupts::Table {
+        at: 0x40,
+        count: 8,
+        table: Place {
+            range: 0,
+            offset: 0,
+        },
+        waiting: Place {
+            range: 0,
+            offset: 0x800,
+        },
+    };
+    let messages = |wide| Interrupts::Message {
+        at: 0x40,
+        wide,
+        count: 8,
+    };
+    let all = [table, messages(true), messages(false)];
+    let by = |entries, first, address| Group {
+        number: 1,
+        entries,
+        lines: 0,
+        first,
+        address,
+    };
+    let can = |by, most| all.map(|it| it.sendable(by, most));
+    assert_eq!(can(None, 8), [0; 3]);
+    assert_eq!(can(Some(by(0, 0, 0)), 8), [0; 3]);
+    assert_eq!(can(Some(by(64, 64, 0xfee0_0000)), 8), [8; 3]);
+    assert_eq!(can(Some(by(64, 64, 0xfee0_0000)), 7), [7, 4, 4]);
+    // No more than the group has.
+    assert_eq!(can(Some(by(4, 64, 0xfee0_0000)), 8), [4; 3]);
+    // An address of 32 bits is too short.
+    assert_eq!(can(Some(by(64, 64, 1 << 32)), 8), [8, 8, 0]);
+    // So is a word of sixteen.
+    assert_eq!(can(Some(by(8, 0xfff8, 64)), 8), [8; 3]);
+    assert_eq!(can(Some(by(8, 0x1_0000, 64)), 8), [8, 0, 0]);
+    assert_eq!(can(Some(by(8, 0xffff_fff8, 64)), 8), [8, 0, 0]);
 }
 
 #[test]

@@ -98,15 +98,6 @@ pub fn counter() -> u64 {
     count
 }
 
-/// What a device writes, and where, to send the message that is entry
-/// `n` of its group's table: none on arm64 until the board's MSI frames
-/// are decided, so the device manager refuses a driver's interrupts
-/// before it writes anything to the device (the cells thread's choice).
-#[must_use]
-pub const fn message(_: u8) -> Option<(u64, u32)> {
-    None
-}
-
 /// The cell cannot go on: an instruction that is none, which is the
 /// thread's fault for whoever handles its faults.
 pub fn stop() -> ! {

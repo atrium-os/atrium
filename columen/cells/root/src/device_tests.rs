@@ -11,7 +11,7 @@
 use crate::devices::DeviceBox;
 use crate::supervisor::ASKER;
 use columen_abi::boot::{
-    Config, Contents as BootContents, Device, Function, Header, Identity, Info,
+    Config, Contents as BootContents, Device, Function, Group, Header, Identity, Info,
 };
 use columen_abi::{buffer as at, Error as Status, MessageInfo, Method, ObjectType, SlotAddr};
 use columen_devices::contents::{
@@ -51,6 +51,14 @@ const RANGES_AT: [u32; 4] = [30, 31, 32, 33];
 const CELL: u64 = 3;
 const ACCOUNT: u64 = 77;
 const INTO: u32 = 9;
+/// How its group sends its interrupts.
+const SENDS: Group = Group {
+    number: 2,
+    entries: 64,
+    lines: 0,
+    first: 128,
+    address: 0x0802_0040,
+};
 const FILE: [u8; 32] = [7; 32];
 
 fn leak<T>(t: T) -> &'static mut T {
@@ -104,7 +112,7 @@ fn words(functions: usize) -> Vec<u64> {
         objects: &[],
         firmware: &[],
         functions: &functions,
-        groups: &[],
+        groups: &[SENDS],
     };
     let mut words = vec![0u64; contents.words().unwrap() as usize];
     contents
@@ -351,6 +359,7 @@ fn the_box_has_what_its_pages_say() {
     let pages = &g.objects.borrow()[&inside[&CONTENTS].object];
     assert!(pages.sealed);
     assert_eq!((contents.functions().count(), contents.hz()), (1, 4321));
+    assert_eq!(contents.groups().collect::<Vec<_>>(), [SENDS]);
     b.is_whole();
 }
 

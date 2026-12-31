@@ -386,7 +386,8 @@ mod program {
             functions: FOUND.take(Found::NONE)?,
             pieces: PIECES.take(Piece::NONE)?,
         };
-        let all = functions.iter().copied();
+        let by = |number| contents.as_ref().and_then(|c| c.group(number));
+        let all = functions.iter().map(|f| (*f, f.group.and_then(by)));
         let hz = contents.as_ref().map_or(0, Contents::hz);
         if !first && hz != 0 {
             machine.wait(functions, reply, hz)?;
