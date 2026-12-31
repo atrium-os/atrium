@@ -1531,6 +1531,12 @@ mod test {
                     if word & 0xffff_ffff != 0 {
                         break word;
                     }
+                    // A log the storm has filled takes no more, and
+                    // what it lost is told as lost: then it is this
+                    // device's to be refused again.
+                    if word & LOST != 0 {
+                        self.refused_write(other)?;
+                    }
                     looks += 1;
                     if looks == STORM_LOOKS {
                         return Err((104, word));

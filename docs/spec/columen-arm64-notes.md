@@ -154,3 +154,22 @@ to reach every core.
 - **A64-4:** an ASID is free again only when the object's memory is (`let_go`).
 - **A64-5:** the limits of addresses come with the architecture of `Mem`. The frames of the interrupt controller are the kernel's own at boot, as the registers of
   the I/O interrupt controllers are; the arm64 boot names them.
+
+### A page just mapped, and a core that has not seen it (A64-9)
+
+On a processor without `FEAT_ETS2` a core may take a translation fault at an address whose entry another core has already written and told of. So a translation fault from a program is held against the tables before anybody hears of it: inside the call, as the trap is judged, `Kernel::reaches_now(address, access)`. Yes means back to the same instruction, and one more in a count the boot says; no means the fault is reported as always. Only translation faults: one for want of a permission is what it says. A program that faults so for ever spends its own time.
+
+### The boot in two halves
+
+`columen_kernel::rest::rest` is the end of every boot: the kernel proper's memory, the root task's blocks, the key, the first objects and the core that boots. It asks nothing of the machine. An architecture's half comes before it and hands over one `rest::Found`:
+
+- the free memory, how much there was, and what was taken of it with the reason (`Notes`);
+- the processors by the number their interrupt controller knows them by, and which one boots;
+- the time counter's rate and the least time a timer is set ahead;
+- the vectors for devices' interrupts, the groups behind the IOMMUs, the ranges of device memory for the root task and the registers no object may lie over (all nothing at first);
+- where the first program's file is;
+- the firmware's random bytes, the names of the processor's own sources, and two times of the boot.
+
+x86-64's half is `x86_64::boot::boot`; it says the same lines as before in the same order, but for the timer's least lead, which it now says before the key. arm64's goes to `aarch64::boot`, with its own `Booted` and its own reasons to stop (`From<rest::Refused>`). Where address spaces have no half of the kernel's (`Architecture::KERNEL_HALF`), no page is taken for one and the closure that would fill it is never called.
+
+**Random numbers.** x86-64 stops without `RDRAND`. arm64 processors often have no `RNDR`: `Seeds::enough` lets the firmware's bytes alone make the key and the root task's seed, each from its own 32 bytes, and then the boot says "NOTHING of the processor's" on every run. A firmware that gives none stops the boot. Where the firmware offers a generator by call (TRNG, Arm DEN0098), it belongs in `Platform::random`.

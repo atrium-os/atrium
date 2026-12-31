@@ -4,12 +4,20 @@
 //! interrupts, `SYSCALL`'s entries, the old interrupt controllers and
 //! the I/O ports of the power management timer.
 
+pub mod boot;
+
 use columen_hal::x86_64::extended::Extended;
 use columen_hal::x86_64::features;
 use columen_hal::x86_64::syscall;
 
 /// The x86-64 part of a machine (the note on arm64 §2).
 pub trait Platform: crate::Platform + Extended {
+    /// The word at a physical address, a multiple of 8, read through
+    /// the window ([`paging::WINDOW`]). The boot asks only for words
+    /// of pages it has mapped there.
+    fn through_window(&self, at: u64) -> u64;
+    /// Where the entry code of an interrupt table's vector is.
+    fn entry(&self, vector: u8) -> u64;
     /// Set the two old interrupt controllers up and mask every line
     /// of both (`columen_hal::x86_64::legacy::quiet`): what the mask of each
     /// reads afterwards.

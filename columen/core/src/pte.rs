@@ -8,7 +8,9 @@
 //! holds the address of the next table's page, and a table's record
 //! (where it is installed, how much it holds) is in its header, which
 //! lies elsewhere (C-D1). With it the kernel walks by its own words
-//! and never has to read an entry back as anything but "empty or not".
+//! and never has to read an entry back as anything but "empty or not",
+//! but for one question: what a program may do at an address now
+//! ([`crate::Kernel::reaches_now`]).
 //!
 //! The entry's bits are the processor's ([`Architecture`]): x86-64's,
 //! and arm64's with the 4 KiB granule, which has the same shape (512
@@ -24,7 +26,7 @@
 //! while it is empty, so no entry is ever read in the other format.
 
 use crate::mem::Phys;
-use columen_abi::MAX_TABLE_LEVELS;
+use columen_abi::{Access, MAX_TABLE_LEVELS};
 use core::fmt::Debug;
 
 /// Entries in one table.
@@ -72,6 +74,9 @@ pub trait Architecture: Copy + Clone + PartialEq + Eq + Debug + Default {
     /// `exec`. A page is never both; the kernel's rules see to that
     /// before this is called.
     fn leaf_entry(page: u64, level: u8, write: bool, exec: bool, uncached: bool) -> u64;
+    /// Whether an entry [`Architecture::leaf_entry`] made lets a user
+    /// do `access`. Nought lets nobody do anything.
+    fn allows(entry: u64, access: Access) -> bool;
 }
 
 /// x86-64 with four levels.
@@ -264,6 +269,15 @@ impl Architecture for X86_64 {
         }
         entry
     }
+
+    fn allows(entry: u64, access: Access) -> bool {
+        entry & (PRESENT | USER) == PRESENT | USER
+            && match access {
+                Access::Read => true,
+                Access::Write => entry & WRITABLE != 0,
+                Access::Exec => entry & NO_EXECUTE == 0,
+            }
+    }
 }
 
 /// arm64's bits (Arm ARM, VMSAv8-64 descriptors, first stage of
@@ -335,12 +349,43 @@ impl Architecture for Aarch64 {
         }
         entry
     }
+
+    fn allows(entry: u64, access: Access) -> bool {
+        entry & (arm::VALID | arm::USER) == arm::VALID | arm::USER
+            && match access {
+                Access::Read => true,
+                Access::Write => entry & arm::READ_ONLY == 0,
+                Access::Exec => entry & arm::USER_NEVER_RUNS == 0,
+            }
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// What an entry lets a program do is what it was made for, on
+    /// both architectures, and an empty one nothing.
+    #[test]
+    fn an_entry_allows_what_it_was_made_for() {
+        fn all<A: Architecture>() {
+            for flags in 0u8..8 {
+                let [write, exec, uncached] = [1, 2, 4].map(|bit| flags & bit != 0);
+                for level in 2..=4 {
+                    let entry = A::leaf_entry(0x4000_0000, level, write, exec, uncached);
+                    let can = [Access::Read, Access::Write, Access::Exec]
+                        .map(|access| A::allows(entry, access));
+                    assert_eq!(can, [true, write, exec], "{entry:#x}");
+                }
+            }
+            for access in [Access::Read, Access::Write, Access::Exec] {
+                assert!(!A::allows(0, access));
+            }
+        }
+        all::<X86_64>();
+        all::<Aarch64>();
+    }
 
     /// An entry that is not of one address space alone would outlive
     /// the forgetting of that space and be found from another

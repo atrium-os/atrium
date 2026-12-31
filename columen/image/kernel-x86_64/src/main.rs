@@ -114,17 +114,11 @@ impl Platform for Machine {
     fn direct(&self) -> u64 {
         self.core.direct()
     }
-    fn through_window(&self, at: u64) -> u64 {
-        self.core.through_window(at)
-    }
     fn random(&mut self) -> Option<u64> {
         self.core.random()
     }
     fn reload_root(&mut self) {
         self.core.reload_root();
-    }
-    fn entry(&self, vector: u8) -> u64 {
-        self.core.entry(vector)
     }
     fn seed(&mut self) -> Option<u64> {
         self.core.seed()
@@ -143,6 +137,12 @@ impl Platform for Machine {
     }
 }
 impl columen_kernel::x86_64::Platform for Machine {
+    fn through_window(&self, at: u64) -> u64 {
+        self.core.through_window(at)
+    }
+    fn entry(&self, vector: u8) -> u64 {
+        self.core.entry(vector)
+    }
     fn old_controllers(&mut self) -> [u8; 2] {
         columen_hal::x86_64::legacy::quiet(&mut self.core.io())
     }
