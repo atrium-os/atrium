@@ -1,0 +1,86 @@
+07:59:51.395 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+07:59:51.426 guest 0: quick: start
+08:00:18.262 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+08:00:19.153 guest 0: reboot into the atrium kernel
+08:00:45.376 guest 0: the run
+REPORT queues by the KIQ, run 1: 29 maps, slowest 2982 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 4427 us; 29 unmaps, slowest 37 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 1463 us; 29 unmaps, slowest 31 us
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+08:03:04.944 guest 0: quick: rc 0
+08:03:04.956 guest 0: its results are on disk (42 files)
+08:03:12.120 down; iGPU driver: vfio-pci
+08:03:12.136 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+08:03:12.148 host healthy after guest 0
+08:03:12.153 guest 1: silent: start
+08:03:38.804 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+08:03:39.567 guest 1: reboot into the atrium kernel
+08:04:04.970 guest 1: the run
+REPORT silent KIQ, kd run 1: resets 1, dead 0, allow_ping_fails 1, charges 0, wakes 12, allow_pings 12 of 12 allows
+REPORT silent KIQ, kd run 2: resets 1, dead 0, allow_ping_fails 1, charges 0, wakes 12, allow_pings 12 of 12 allows
+REPORT silent KIQ, kd run 3: resets 1, dead 0, allow_ping_fails 1, charges 0, wakes 12, allow_pings 12 of 12 allows
+REPORT silent KIQ, ko run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 3: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 3: RESULT: wakefirst: 0, resets 1, dead 0
+VGQ silent: PASS, 4 of 4 checks ran, 0 failed
+08:06:04.777 guest 1: silent: rc 0
+08:06:04.787 guest 1: its results are on disk (61 files)
+08:06:11.974 down; iGPU driver: vfio-pci
+08:06:11.988 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+08:06:12.156 host healthy after guest 1
+08:06:12.697 guest 2: hold: start
+08:06:38.654 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+08:06:39.390 guest 2: reboot into the atrium kernel
+08:07:07.819 guest 2: the run
+REPORT arm wn run 1: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 6 to 10 us after the queue was made
+REPORT arm wn run 1: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 106 to 111 us after the queue was made
+REPORT arm wn run 1: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 154 to 165 us after the queue was made
+REPORT arm wn run 1: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 1 to 5 us after the queue was made
+REPORT arm wn run 1: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 107 us and returned 101 to 111 us after the queue was made
+REPORT arm wn run 1: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 151 to 154 us after the queue was made
+REPORT arm wn run 2: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 5 to 13 us after the queue was made
+REPORT arm wn run 2: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 133 us and returned 106 to 146 us after the queue was made
+REPORT arm wn run 2: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 156 to 161 us after the queue was made
+REPORT arm wn run 2: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 1 to 4 us after the queue was made
+REPORT arm wn run 2: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 101 to 104 us after the queue was made
+REPORT arm wn run 2: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 151 to 154 us after the queue was made
+REPORT arm wn run 3: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 6 to 19370 us after the queue was made
+REPORT arm wn run 3: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 105 to 111 us after the queue was made
+REPORT arm wn run 3: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 156 us and returned 154 to 168 us after the queue was made
+REPORT arm wn run 3: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 1 to 12 us after the queue was made
+REPORT arm wn run 3: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 101 to 104 us after the queue was made
+REPORT arm wn run 3: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 151 to 160 us after the queue was made
+REPORT arm wt run 1: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 9 to 17 us after the queue was made
+REPORT arm wt run 1: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 113 us and returned 109 to 125 us after the queue was made
+REPORT arm wt run 1: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 155 us and returned 159 to 187 us after the queue was made
+REPORT arm wt run 1: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 2 to 13 us after the queue was made
+REPORT arm wt run 1: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 106 us and returned 102 to 110 us after the queue was made
+REPORT arm wt run 1: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 152 to 159 us after the queue was made
+REPORT arm wt run 2: made by the wake, 0 us: 0 of 30 lost (0), setup 0; submit began 0 to 1 us and returned 10 to 31 us after the queue was made
+REPORT arm wt run 2: made by the wake, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 102 us and returned 109 to 118 us after the queue was made
+REPORT arm wt run 2: made by the wake, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 151 us and returned 159 to 167 us after the queue was made
+REPORT arm wt run 2: back to back, 0 us: 0 of 200 lost (0), setup 0; submit began 0 to 0 us and returned 2 to 12 us after the queue was made
+REPORT arm wt run 2: back to back, 100 us: 0 of 30 lost (0), setup 0; submit began 100 to 100 us and returned 102 to 105 us after the queue was made
+REPORT arm wt run 2: back to back, 150 us: 0 of 30 lost (0), setup 0; submit began 150 to 150 us and returned 152 to 157 us after the queue was made
+REPORT arm wt run 3: made by the wake, 0 us: 1 of 1 lost (5), setup 0; submit began 0 to 0 us and returned 14 to 14 us after the queue was made
+REPORT power u16, GFX mW: 3429 (1477 to 39600, 15)
+REPORT power u16, socket: 24 (14 to 62, 15)
+REPORT power u16, GFX MHz: 600 (600 to 600, 15)
+REPORT power v16, GFX mW: 3552 (1454 to 7035, 15)
+REPORT power v16, socket: 24 (14 to 33, 15)
+REPORT power v16, GFX MHz: 600 (600 to 600, 15)
+REPORT power u500, GFX mW: 3482 (2449 to 5362, 15)
+REPORT power u500, socket: 25 (24 to 31, 15)
+REPORT power u500, GFX MHz: 600 (600 to 600, 15)
+REPORT power v500, GFX mW: 4000 (1949 to 5970, 15)
+REPORT power v500, socket: 26 (24 to 32, 15)
+REPORT power v500, GFX MHz: 600 (600 to 600, 15)
+gate FAIL: a queue made by the call that wakes GFX, and back to back, at once and after 100 and 150 us: no first job lost, turns off and on, 3 of 3 each
+VGQ hold: FAIL, 7 of 7 checks ran, 1 failed
+08:13:14.512 guest 2: hold: rc 1
+08:13:14.521 guest 2: its results are on disk (151 files)
+08:13:21.705 down; iGPU driver: vfio-pci
+08:13:21.713 guest 2: stopped here, to look first
