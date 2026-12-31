@@ -187,3 +187,23 @@ What it found: the changer of the boot took a round that had been cut off for da
 In the eighth of nine boots all three clients got a wrong answer once, just after the store was started again: a flush that had no answer in time was taken for a refusal, so the store wrote nothing any more, and whoever tidies up took `Later` for an error. The volume was good. A boot that ended the store again and again showed both.
 
 Owed: that the supervisor hears of a disk that refused a flush, and shows it to a person, instead of a line in the log alone; what a change costs on a processor; packs that are partly needed are not put together yet (§4).
+
+## 14. A disk that is full, or full of garbage
+
+*Design, 2026-12-31; not built yet.*
+
+Today a change that finds no free blocks is answered `NoRoom` at once, though a deleted file's blocks may only wait for the collector (§4). A program can't tell the two apart, and a user would be told that the disk is full when it isn't.
+
+**The rule.** `NoRoom` for want of blocks is only said to a client after a whole round of the collector that *began after that client was first refused* has ended, and there is still no room. Until then the answer is `Later`, and **the refused call itself does one step of the collector**, on the caller's time and from the caller's reads. The client library asks again already, up to 10,000 times, so the round comes to its end without anybody else, also if no cell tends the store, or if that one gets no time.
+
+- *Whose blocks.* A new `Wrong::NoBlocks` is said in four places: no run for a pack, a run that is too short for the blob, and the two in the table of nodes. The other places of `NoRoom` are limits of a file or of the format (§3, §7); tidying doesn't help there, and they stay as they are. On the way out of the store both have the label `NO_ROOM`, so the calls don't change.
+- *What is remembered.* One word for each client, in the service: the number of the round that was last begun when it was first refused. A call of that client that is done, or answered `NoRoom`, forgets it. Nothing is remembered for the store as a whole. So nobody can keep another from its answer, and no list is needed of all that may make garbage (a commit, a file that is closed, a draft that is dropped, a cell that ended).
+- *The number of a round* goes up when one begins. A round that ends with its last pack looked at notes its number as swept. One that is broken off (damage, too few nodes, a store that lost its disk) does not.
+- *One commit more.* What a round frees can be used one commit later (§3), so when the round has ended the call makes one empty commit, and the client is told `Later` a last time.
+- *What it costs.* On a disk that really is full, each try costs a round before the client hears it. Its own time and reads pay for that; others are served in between, as with `Tend`. If its reads of this second don't suffice for a step it is told `TooMuch`, as today.
+- *What it may not do.* The step is the one that `Tend` does, with all that clients have open, that client's own draft too. It frees nothing that `Tend` would not. A writer that has no right to tend can cause it only by being refused.
+- If a step fails, that is the answer if the disk failed (`Failed`, `Unsure`). If the collector can't work on this volume (damage, or a kernel's pins), nothing will ever be freed: `NoRoom`, and the damage is said in the log by `Tend` as today.
+
+**Seen from outside.** `Tend` answers a second word: how many blocks for packs are free, in runs that can be used now. The boot test's tidying cell tells the root task the least it saw, which prints it with the number of rounds, so that a drift towards full is seen before there is no room.
+
+**How it is checked.** On the host: a volume filled by replacing one file, with nobody that tends: every write goes through in the end, and the same fails on today's code. A disk that is really full: `NoRoom`, after a bounded number of calls, and again after the next try; then a file is deleted and the write goes through. A second client that makes changes all the time doesn't keep the first from its answer for more than the rounds take. The draft that was refused has the right bytes at the end. The random tests with power cuts and failing disks answer `NoBlocks` by such steps too. Planted mistakes: the round that was running counts; the caller's draft is not among what is held; no empty commit; the number isn't forgotten.
