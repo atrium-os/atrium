@@ -12,6 +12,6 @@ line on the host (looked at every 10 s; the guest then ends before its next step
  - power: next74's script and rule, unchanged (power.py's rule in its top). NO SAVING ends the run; NO RESULT does not.
  - soak: 850 wakes with turns off and 850 on, seeds 3 and 4, none lost; then the control, which must lose one.
  - lost: the ping before the allow must be answered, the one after the wake lost: the device given up at once, no GPU reset.
-AFTER IT: A FULL POWER-OFF. Before lost starts, run.sh writes ../POWER-CYCLE-OWED with this boot's id (our kits then refuse until a new boot) and books the GPU for a week
+AFTER IT: A FULL POWER-OFF. Before lost starts, run.sh writes ../POWER-CYCLE-OWED with this boot's id (our kits then refuse until a new boot) and books the GPU for a week, seven bookings,
 with `book` (box then starts nobody else's GPU job). atrium-igpu releases the booking once the owner says the machine was powered off. The kit cannot tell a warm reboot from a
 power-off: that rests on the owner's word.
