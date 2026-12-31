@@ -90,7 +90,7 @@ pub use ready::{MOST_PASSED, MOST_STOOD_DOWN};
 pub const FREE_DISPATCH: bool = cfg!(any(test, feature = "free-dispatch"));
 pub use pte::{Aarch64, Architecture, DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, X86_64};
 /// Whether this build can check all of its own state
-/// ([`Kernel::sweep`]). An image for a machine is built without it
+/// (`Kernel::sweep`). An image for a machine is built without it
 /// and says so by asserting that this is `false`.
 pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
 pub use short::{NotShort, Short};
