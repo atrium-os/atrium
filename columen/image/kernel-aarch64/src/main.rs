@@ -1280,6 +1280,26 @@ fn asids_as_decided(core: &mut Core, conduit: Conduit) -> asid::Size {
             format_args!("the ASIDs: a shared number is forgotten with another root in"),
         );
     }
+    // What an unmap forgets, and how, as the table writer will run it
+    // (review of 817188c87): under HVF the host broadcasts every TLBI,
+    // so no program can see a core's alone; this is the check. The
+    // plant `table-by-page` is told and goes on, for the second
+    // thread's window that would see it on a host that does not; so is
+    // any plant in an image built `tell-check`, for a run of the
+    // windows with `local-forget` or `nsh` on a KVM host or a board.
+    if let Err(wrong) = columen_hal::aarch64::order::wrong() {
+        if cfg!(feature = "tell-check") {
+            say!("columen: the boot's check would stop the boot: {wrong}");
+        } else if cfg!(feature = "table-by-page") {
+            say!("columen: the plant table-by-page would stop the boot: {wrong}");
+        } else {
+            stop(
+                core,
+                conduit,
+                format_args!("what an unmap forgets: {wrong}"),
+            );
+        }
+    }
     asid::Size::of(mmfr0)
 }
 

@@ -20,7 +20,7 @@ use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
 use columen_hal::aarch64::gic;
-use columen_hal::aarch64::order::{self, Forget, Plan};
+use columen_hal::aarch64::order::{self, Domain, Kind, Plan, Tlbi};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
 use columen_hal::aarch64::tables::{KernelRoot, Mair, Memory, Root, Tcr};
 use columen_hal::ram::{Order, Words};
@@ -1003,6 +1003,50 @@ impl Direct {
     }
 }
 
+/// One step of a forgetting (`columen_hal::aarch64::order::Step`), as
+/// one instruction. Not `nomem`: each stays where it is among the
+/// stores of the tables before it and the accesses after.
+fn forget_step(step: order::Step) {
+    match step {
+        // SAFETY: a barrier; nothing in memory changes.
+        order::Step::Dsb(Domain::Inner, Kind::Stores) => unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Dsb(Domain::Inner, Kind::All) => unsafe {
+            asm!("dsb ish", options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Dsb(Domain::Local, Kind::Stores) => unsafe {
+            asm!("dsb nshst", options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Dsb(Domain::Local, Kind::All) => unsafe {
+            asm!("dsb nsh", options(nostack, preserves_flags))
+        },
+        // SAFETY: forgetting translations only makes the cores walk the
+        // tables again; nothing in memory changes.
+        order::Step::Tlbi(Tlbi::Vae1is, operand) => unsafe {
+            asm!("tlbi vae1is, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Tlbi(Tlbi::Aside1is, operand) => unsafe {
+            asm!("tlbi aside1is, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: as above, on this core alone (a plant's).
+        order::Step::Tlbi(Tlbi::Vae1, operand) => unsafe {
+            asm!("tlbi vae1, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: as above.
+        order::Step::Tlbi(Tlbi::Aside1, operand) => unsafe {
+            asm!("tlbi aside1, {}", in(reg) operand, options(nostack, preserves_flags))
+        },
+        // SAFETY: a barrier of this core's instructions; nothing in
+        // memory changes.
+        order::Step::Isb => unsafe { asm!("isb", options(nostack, preserves_flags)) },
+    }
+}
+
 impl Words for Direct {
     type Arch = columen_hal::ram::Aarch64;
 
@@ -1013,53 +1057,15 @@ impl Words for Direct {
             Plan::Stores => unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) },
             // SAFETY: as above.
             Plan::Entries => unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) },
-            // A plant: nothing forgotten, or on this core alone.
+            // A plant: nothing forgotten.
             Plan::Forget(_) if cfg!(feature = "plant-no-forget") => {}
-            // SAFETY: as below, on this core alone.
-            Plan::Forget(Forget::Page(operand)) if cfg!(feature = "plant-local-forget") => unsafe {
-                asm!(
-                    "dsb nshst",
-                    "tlbi vae1, {}",
-                    "dsb nsh",
-                    "isb",
-                    in(reg) operand,
-                    options(nostack, preserves_flags)
-                )
-            },
-            // SAFETY: as below, on this core alone.
-            Plan::Forget(Forget::Number(operand)) if cfg!(feature = "plant-local-forget") => unsafe {
-                asm!(
-                    "dsb nshst",
-                    "tlbi aside1, {}",
-                    "dsb nsh",
-                    "isb",
-                    in(reg) operand,
-                    options(nostack, preserves_flags)
-                )
-            },
-            // SAFETY: forgetting a translation every core keeps only
-            // makes them walk the tables again; nothing in memory changes.
-            Plan::Forget(Forget::Page(operand)) => unsafe {
-                asm!(
-                    "dsb ishst",
-                    "tlbi vae1is, {}",
-                    "dsb ish",
-                    "isb",
-                    in(reg) operand,
-                    options(nostack, preserves_flags)
-                )
-            },
-            // SAFETY: as above.
-            Plan::Forget(Forget::Number(operand)) => unsafe {
-                asm!(
-                    "dsb ishst",
-                    "tlbi aside1is, {}",
-                    "dsb ish",
-                    "isb",
-                    in(reg) operand,
-                    options(nostack, preserves_flags)
-                )
-            },
+            // Each step one instruction, as `order::steps` says and the
+            // boot checked (`order::wrong`).
+            Plan::Forget(f) => {
+                for step in order::steps(f) {
+                    forget_step(step);
+                }
+            }
             // SAFETY: a barrier; nothing in memory changes.
             Plan::InTurn => unsafe { asm!("dmb ish", options(nostack, preserves_flags)) },
             Plan::Code { at, bytes } => {
