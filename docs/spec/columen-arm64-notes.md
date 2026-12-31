@@ -154,3 +154,7 @@ to reach every core.
 - **A64-4:** an ASID is free again only when the object's memory is (`let_go`).
 - **A64-5:** the limits of addresses come with the architecture of `Mem`. The frames of the interrupt controller are the kernel's own at boot, as the registers of
   the I/O interrupt controllers are; the arm64 boot names them.
+
+### A page just mapped, and a core that has not seen it (A64-9)
+
+On a processor without `FEAT_ETS2` a core may take a translation fault at an address whose entry another core has already written and told of. So a translation fault from a program is held against the tables before anybody hears of it: inside the call, as the trap is judged, `Kernel::reaches_now(address, access)`. Yes means back to the same instruction, and one more in a count the boot says; no means the fault is reported as always. Only translation faults: one for want of a permission is what it says. A program that faults so for ever spends its own time.
