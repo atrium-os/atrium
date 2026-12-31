@@ -130,6 +130,12 @@ pub const MOST_OWED_MICROS: u64 = 150;
 /// words, though not in a row (review finding C-B-15).
 pub const MOST_OWED_STEPS: u64 = 16;
 
+/// The least time ahead for which a core's timer is set, in
+/// microseconds, on a machine that is no slower than processors are:
+/// more than the way from that write to a program's first
+/// instruction and some instructions of the program.
+pub const LEAST_AHEAD_MICROS: u64 = 5;
+
 /// The counts one step of zeroing takes at `base`, which nobody uses
 /// yet: the least of a few, since a hypervisor may give the memory at
 /// its first use, or take the processor meanwhile.
@@ -156,6 +162,14 @@ pub struct Notes {
 }
 
 impl Notes {
+    /// What was written down.
+    fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.taken
+            .iter()
+            .take(self.count)
+            .map(|t| (t.base, t.bytes))
+    }
+
     /// Nothing taken.
     #[must_use]
     pub const fn none() -> Notes {
@@ -246,9 +260,109 @@ pub struct Found<'a, W: Words> {
     pub times: [u64; 2],
 }
 
+/// Whether two ranges, each a base and a size in bytes, have a byte in
+/// common. One that ends beyond the last address meets everything.
+fn meet((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> bool {
+    match (a.checked_add(a_bytes), b.checked_add(b_bytes)) {
+        (Some(a_end), Some(b_end)) => a < b_end && b < a_end,
+        _ => true,
+    }
+}
+
+impl<W: Words> Found<'_, W> {
+    /// What an architecture's half may have got wrong and nothing
+    /// later would notice (review finding C-SD-2). Looked at before
+    /// anything is made of it.
+    ///
+    /// # Errors
+    /// What is wrong.
+    pub fn check(&self) -> Result<(), &'static str> {
+        // The processors: each once, and this is one of them.
+        if usize::from(self.boot_core) >= self.processors.len() {
+            return Err("the core that boots is not among the processors");
+        }
+        let twice = |(n, id): (usize, &u32)| self.processors.iter().take(n).any(|o| o == id);
+        if self.processors.iter().enumerate().any(twice) {
+            return Err("two processors have one number");
+        }
+        // A timer set for no time ahead lets a thread come back
+        // without an instruction made (review finding C-B-16).
+        let micros = |n: u64| n.saturating_mul(self.time_hz.unwrap_or(0)) / 1_000_000;
+        if self.least < micros(LEAST_AHEAD_MICROS) {
+            return Err("a timer's least lead is shorter than any machine's");
+        }
+        // The free memory is nobody's, all of it.
+        let meets_free = |range| {
+            self.free
+                .ranges()
+                .any(|(a, end)| meet(range, (a, end.saturating_sub(a))))
+        };
+        if self
+            .fenced
+            .iter()
+            .any(|o| meets_free((o.base.raw(), o.bytes)))
+        {
+            return Err("registers of the kernel's lie in free memory");
+        }
+        let device = |r: &handed::Range| (r.base, bytes_of(r.bits));
+        if self.handed.ranges().iter().map(device).any(meets_free) {
+            return Err("a device's registers lie in free memory");
+        }
+        let fenced = |range| {
+            self.fenced
+                .iter()
+                .any(|o| meet(range, (o.base.raw(), o.bytes)))
+        };
+        if self.handed.ranges().iter().map(device).any(fenced) {
+            return Err("a device's registers are the kernel's");
+        }
+        if self
+            .task
+            .is_some_and(|(base, bytes)| bytes == 0 || meets_free((base, bytes)))
+        {
+            return Err("the first program's file is empty or lies in free memory");
+        }
+        if self.notes.ranges().any(meets_free) {
+            return Err("what was taken is still free");
+        }
+        let noted = self
+            .notes
+            .ranges()
+            .fold(0u64, |all, (_, bytes)| all.saturating_add(bytes));
+        if self.free.bytes().checked_add(noted) != Some(self.free_bytes) {
+            return Err("what was taken and what is free are not what there was");
+        }
+        Ok(())
+    }
+
+    /// Whether the firmware's bytes are all the random numbers there
+    /// are.
+    const fn alone(&self) -> bool {
+        self.source.is_none() && self.generator.is_none() && self.seeds.enough && self.seeds.given
+    }
+}
+
+impl Seeds {
+    /// Whether no word says by itself that it is not random: none is
+    /// nought or all ones, and no two are one, the kernel's and the
+    /// root task's among them. A firmware that gives the same bytes
+    /// at every start is not found by this, nor by anything else here
+    /// (review finding C-SD-1).
+    fn plausible(&self) -> bool {
+        let mut all = self.kernel.iter().chain(&self.task);
+        let mut whole = true;
+        while let Some(word) = all.next() {
+            whole &= *word != 0 && *word != u64::MAX && !all.clone().any(|o| o == word);
+        }
+        whole
+    }
+}
+
 /// Why the boot stopped here, after a line that says so.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {
+    /// An architecture's half found what cannot be ([`Found::check`]).
+    Found(&'static str),
     /// Not enough free memory for the kernel's own objects.
     NoMemory,
     /// Too much free memory would be handed to nobody: this many
@@ -313,10 +427,15 @@ pub fn rest<P: Platform, L: Write>(
     let (mut free, mut notes) = (found.free.clone(), found.notes);
     let cores = u8::try_from(found.processors.len()).map_err(|_| Refused::NoMemory)?;
     let halved = <<P::Words as Words>::Arch as Architecture>::KERNEL_HALF;
-    let alone = found.seeds.given
-        && found.seeds.enough
-        && found.source.is_none()
-        && found.generator.is_none();
+    if let Err(why) = found.check() {
+        say!("columen: STOP what was found of the machine: {why}");
+        return Err(Refused::Found(why));
+    }
+    let alone = found.alone();
+    if alone && !found.seeds.plausible() {
+        say!("columen: STOP the firmware's random bytes are not random, and there are no others");
+        return Err(Refused::NoRandom);
+    }
 
     // The kernel proper's memory, taken once.
     let reach = free.clone();

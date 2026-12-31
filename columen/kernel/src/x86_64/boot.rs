@@ -5,7 +5,7 @@
 use super::Platform;
 #[cfg(feature = "checking")]
 use crate::rest::SweepsFrom;
-use crate::rest::{rest, Found, Notes, Refused, Seeds, Told};
+use crate::rest::{rest, Found, Notes, Refused, Seeds, Told, LEAST_AHEAD_MICROS};
 use crate::{handed, iommu, own, window};
 use columen_abi::boot::Why;
 use columen_core::{Fault, Header, Kernel, Owned, Phys};
@@ -412,6 +412,9 @@ pub enum Stopped {
     Map(memory::Error),
     /// The firmware's tables could not be used.
     Firmware(acpi::Error),
+    /// What was found of the machine cannot be
+    /// ([`crate::rest::Found::check`]).
+    Found(&'static str),
     /// Not enough free memory for the kernel's own objects.
     NoMemory,
     /// Too much free memory would be handed to nobody: this many
@@ -447,6 +450,7 @@ pub enum Stopped {
 impl From<Refused> for Stopped {
     fn from(why: Refused) -> Stopped {
         match why {
+            Refused::Found(why) => Stopped::Found(why),
             Refused::NoMemory => Stopped::NoMemory,
             Refused::Lost(bytes) => Stopped::Lost(bytes),
             Refused::NoRandom => Stopped::NoRandom,
@@ -659,12 +663,6 @@ impl<W: Words> paging::Pages for Loaded<'_, W> {
         (at.is_multiple_of(8) && self.1.holds(at, 8)).then(|| self.0.store(at, word))
     }
 }
-
-/// The least time ahead for which a core's timer is set, in
-/// microseconds, on a machine that is no slower than processors are:
-/// more than the way from that write to a program's first
-/// instruction and some instructions of the program.
-pub const LEAST_AHEAD_MICROS: u64 = 5;
 
 /// The same in times as long as this machine takes to read the time
 /// and write the timer, which is most of what that way is on a

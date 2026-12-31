@@ -128,7 +128,9 @@ impl Handed {
             .all(|r| end(r.base, r.bits).is_some_and(|r_to| to <= r.base || r_to <= base))
     }
 
-    fn put(&mut self, range: Range) -> bool {
+    /// One more range. `false` if there is no room for it. Whether it
+    /// may be handed out is for the caller to have looked at.
+    pub fn put(&mut self, range: Range) -> bool {
         let Some(place) = self.ranges.get_mut(self.count) else {
             return false;
         };
