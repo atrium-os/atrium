@@ -1,0 +1,10 @@
+next72: why does 1 wake in 560 still lose a new graphics queue's first job (next71)? Module mod-vgq.ko and si-leftover = rdna2-gfxoff-default 97f075343, kernel ATRIUM.
+Two guests, about 2 h: gap (what is decided before the run is at the top of gap.sh; about 40 min), then power, whatever gap says (as in next70 and next71, not run yet; about 75 min).
+Before: sudo bash powerlog.sh > power.log   in this folder, left running (it ends by itself after 3 h; it only reads the RAPL counters). run.sh refuses to start without it.
+Start: /data/booking/box run --who atrium-igpu --mem 14 -q alone --gpu --time 3h -- bash run.sh
+Power, decided before the run:
+ - Which figure counts: the first of package less cores, the SMU's SOC rail, the SMU's VDD rail that a 60 s vector load raises by 2 W or more in each of 3 tries, and by twice what the cores moved. None of them, but the GFX clock (200 MHz) or its busy figure (20 points) rose each time: the meter cannot see the iGPU, NO. Those did not rise either: the load failed, INCONCLUSIVE.
+ - Then gfxoff 0 and 1 by turns, 3 times each, 330 s an arm, the first 30 s dropped, once idle and once with a job each 16 ms.
+ - PASS: at idle the median saving is 0.5 W or more and every arm with it on is below every arm with it off; at 16 ms on costs at most 0.5 W more.
+ - At 16 ms GFX is never let off (an allow goes out 100 ms after the last job), so that arm shows a cost, not a saving.
+ - The guest's clock is measured against the host's before and after; a drift over 2 s voids the verdict.

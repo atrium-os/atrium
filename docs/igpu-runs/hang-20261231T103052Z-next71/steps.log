@@ -1,0 +1,100 @@
+10:31:52.902 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+10:31:52.920 guest 0: at: start
+10:32:19.750 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+10:32:20.522 guest 0: reboot into the atrium kernel
+10:32:45.915 guest 0: the run
+REPORT arm wz run 1: -1 us: 0 of 20 lost, off 4314 to 10644 us
+REPORT arm wz run 1: 0 us: 0 of 20 lost, off 4283 to 10619 us
+REPORT arm wz run 1: 50 us: 0 of 20 lost, off 3788 to 10659 us
+REPORT arm wz run 1: 100 us: 0 of 20 lost, off 4406 to 10698 us
+REPORT arm wz run 1: 200 us: 0 of 20 lost, off 4499 to 10834 us
+REPORT arm wz run 1: 300 us: 0 of 20 lost, off 4040 to 10917 us
+REPORT arm wz run 1: 500 us: 0 of 20 lost, off 4796 to 11121 us
+REPORT arm wz run 1: 1000 us: 0 of 20 lost, off 1043 to 11863 us
+REPORT arm wz run 1: 2000 us: 0 of 20 lost, off 6301 to 12606 us
+REPORT arm wz run 1: 5000 us: 0 of 20 lost, off 8768 to 15627 us
+REPORT arm wz run 1: 10000 us: 0 of 20 lost, off 14296 to 20622 us
+REPORT arm wz run 1: 0 of 220 lost, setup 0
+REPORT arm wz run 2: -1 us: 2 of 11 lost, off 4306 to 10613 us
+REPORT arm wz run 2: 0 us: 2 of 11 lost, off 4065 to 10589 us
+REPORT arm wz run 2: 50 us: 2 of 11 lost, off 4347 to 10669 us
+REPORT arm wz run 2: 100 us: 2 of 11 lost, off 4399 to 10703 us
+REPORT arm wz run 2: 200 us: 2 of 11 lost, off 4472 to 10788 us
+REPORT arm wz run 2: 300 us: 2 of 11 lost, off 4573 to 10922 us
+REPORT arm wz run 2: 500 us: 2 of 11 lost, off 4789 to 11086 us
+REPORT arm wz run 2: 1000 us: 2 of 11 lost, off 5328 to 11592 us
+REPORT arm wz run 2: 2000 us: 2 of 11 lost, off 6282 to 12607 us
+REPORT arm wz run 2: 5000 us: 2 of 10 lost, off 9136 to 15605 us
+REPORT arm wz run 2: 10000 us: 2 of 10 lost, off 13178 to 20598 us
+REPORT arm wz run 2: 22 of 119 lost, setup 0
+REPORT arm wz run 3: -1 us: 0 of 20 lost, off 4267 to 9380 us
+REPORT arm wz run 3: 0 us: 0 of 20 lost, off 4298 to 4374 us
+REPORT arm wz run 3: 50 us: 0 of 20 lost, off 3817 to 4411 us
+REPORT arm wz run 3: 100 us: 0 of 20 lost, off 138 to 10664 us
+REPORT arm wz run 3: 200 us: 0 of 20 lost, off 4490 to 9527 us
+REPORT arm wz run 3: 300 us: 0 of 20 lost, off 4043 to 10849 us
+REPORT arm wz run 3: 500 us: 0 of 20 lost, off 4774 to 11039 us
+REPORT arm wz run 3: 1000 us: 0 of 20 lost, off 4784 to 5366 us
+REPORT arm wz run 3: 2000 us: 0 of 20 lost, off 6295 to 6395 us
+REPORT arm wz run 3: 5000 us: 0 of 20 lost, off 9297 to 14292 us
+REPORT arm wz run 3: 10000 us: 0 of 20 lost, off 14272 to 14373 us
+REPORT arm wz run 3: 0 of 220 lost, setup 0
+REPORT arm wc run 1: -1 us: 0 of 20 lost, off 4317 to 10696 us
+REPORT arm wc run 1: 0 us: 0 of 20 lost, off 3739 to 10612 us
+REPORT arm wc run 1: 50 us: 0 of 20 lost, off 4337 to 10661 us
+REPORT arm wc run 1: 100 us: 0 of 20 lost, off 4373 to 10728 us
+REPORT arm wc run 1: 200 us: 0 of 20 lost, off 4493 to 10820 us
+REPORT arm wc run 1: 300 us: 0 of 20 lost, off 4573 to 10882 us
+REPORT arm wc run 1: 500 us: 0 of 20 lost, off 4760 to 11117 us
+REPORT arm wc run 1: 1000 us: 0 of 20 lost, off 5298 to 11591 us
+REPORT arm wc run 1: 2000 us: 0 of 20 lost, off 6286 to 12602 us
+REPORT arm wc run 1: 5000 us: 0 of 20 lost, off 9286 to 15606 us
+REPORT arm wc run 1: 10000 us: 0 of 20 lost, off 14274 to 20597 us
+REPORT arm wc run 1: 0 of 220 lost, setup 0
+REPORT arm wc run 2: -1 us: 2 of 16 lost, off 4322 to 10649 us
+REPORT arm wc run 2: 0 us: 2 of 15 lost, off 4282 to 10597 us
+REPORT arm wc run 2: 50 us: 2 of 15 lost, off 2246 to 10647 us
+REPORT arm wc run 2: 100 us: 2 of 15 lost, off 4352 to 10683 us
+REPORT arm wc run 2: 200 us: 2 of 15 lost, off 4463 to 10802 us
+REPORT arm wc run 2: 300 us: 2 of 15 lost, off 4612 to 10898 us
+REPORT arm wc run 2: 500 us: 2 of 15 lost, off 4777 to 11128 us
+REPORT arm wc run 2: 1000 us: 2 of 15 lost, off 5307 to 11604 us
+REPORT arm wc run 2: 2000 us: 2 of 15 lost, off 6293 to 12596 us
+REPORT arm wc run 2: 5000 us: 2 of 15 lost, off 8732 to 15614 us
+REPORT arm wc run 2: 10000 us: 2 of 15 lost, off 13753 to 20622 us
+REPORT arm wc run 2: 22 of 166 lost, setup 0
+REPORT arm wc run 3: -1 us: 0 of 20 lost, off 4308 to 10624 us
+REPORT arm wc run 3: 0 us: 0 of 20 lost, off 4302 to 10590 us
+REPORT arm wc run 3: 50 us: 0 of 20 lost, off 3752 to 10655 us
+REPORT arm wc run 3: 100 us: 0 of 20 lost, off 4397 to 10705 us
+REPORT arm wc run 3: 200 us: 0 of 20 lost, off 4466 to 10814 us
+REPORT arm wc run 3: 300 us: 0 of 20 lost, off 4593 to 10924 us
+REPORT arm wc run 3: 500 us: 0 of 20 lost, off 4766 to 11121 us
+REPORT arm wc run 3: 1000 us: 0 of 20 lost, off 5261 to 11599 us
+REPORT arm wc run 3: 2000 us: 0 of 20 lost, off 5792 to 12607 us
+REPORT arm wc run 3: 5000 us: 0 of 20 lost, off 9293 to 15599 us
+REPORT arm wc run 3: 10000 us: 0 of 20 lost, off 14296 to 20614 us
+REPORT arm wc run 3: 0 of 220 lost, setup 0
+REPORT arm tz run 1: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tz run 2: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tz run 3: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tz run 4: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tz run 5: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tz run 6: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tc run 1: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tc run 2: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tc run 3: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tc run 4: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tc run 5: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm tc run 6: 6 of 6 parts without a loss, off_waits 0, resets 0
+REPORT arm ti run 1: wakes 13, allowed off 7766 ms
+REPORT arm ti run 2: wakes 13, allowed off 7760 ms
+REPORT arm ti run 3: wakes 13, allowed off 7769 ms
+gate FAIL: the control's wakes really came within 1 ms of the arming, 3 of 3
+REPORT arm wz: 22 lost in all
+gate FAIL: with the wait none of 220 is lost, and no wake came sooner than 2000 us, 3 of 3
+VGQ at: FAIL, 6 of 6 checks ran, 2 failed
+10:36:57.587 guest 0: at: rc 1
+10:36:57.597 guest 0: its results are on disk (121 files)
+10:37:04.765 down; iGPU driver: vfio-pci
+10:37:04.772 guest 0: stopped here, to look first
