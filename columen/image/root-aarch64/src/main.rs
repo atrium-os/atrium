@@ -275,7 +275,7 @@ mod wire {
     use super::{now, Info, Kernel, ObjectType, SlotAddr};
     use columen_abi::arguments::NO_SLOT;
     use columen_abi::boot::{Device, Group, Processor, What};
-    use columen_abi::{Access, Error, Method};
+    use columen_abi::{Access, Error, Method, ENDLESS};
 
     /// Where its registers are mapped.
     const REGISTERS: u64 = 0x401f_0000;
@@ -380,6 +380,35 @@ mod wire {
                 return 25 | n << 16;
             }
         }
+        // An `Ack` from another core lets it come again, on this one.
+        let other = info
+            .entries::<Processor>()
+            .zip(0u64..)
+            .find(|(p, _)| !p.boot && p.left == 0)
+            .map(|(_, n)| n);
+        let (Some(sched), Some(control)) = (slot(What::Sched), slot(What::SchedControl)) else {
+            return 5;
+        };
+        let move_to = |to: u64| {
+            kernel.call(control, Method::SchedControlConfigure, &[at(sched), ENDLESS, 0, to])
+        };
+        if let Some(other) = other {
+            // Moved there and back: no wait with a deadline is made
+            // there (a thread that moved itself is not woken by its
+            // deadline on the core it moved to; told to the kernel).
+            if move_to(other) != 0 {
+                return 30;
+            }
+            let acked = kernel.method(handler, Method::IrqHandlerAck);
+            if move_to(core) != 0 {
+                return 31;
+            }
+            let heard = came();
+            let again = came();
+            if acked != 0 || !heard || again {
+                return 32 | u64::from(acked != 0) << 16 | u64::from(heard) << 17 | u64::from(again) << 18;
+            }
+        }
         // Down again: the last `Ack` brings nothing.
         write32(REGISTERS + IMSC, 0);
         if kernel.method(handler, Method::IrqHandlerAck) != 0 {
@@ -388,14 +417,77 @@ mod wire {
         if came() || came() {
             return 27;
         }
+        // The line let go on this core while the other core takes it
+        // (with the kernel image's delays, late), and bound again here
+        // at once: whatever the other core does with what it took,
+        // nothing stops, the handler let go hears nothing, and the new
+        // one hears the line, which is still up, once.
+        #[cfg(feature = "late")]
+        if let Some(other) = other {
+            let Some(root) = slot(What::Root) else {
+                return 6;
+            };
+            let (bell2, second, third) = (free + 4, free + 5, free + 6);
+            let delete = |slot: u32| kernel.call(root, Method::CNodeDelete, &[u64::from(slot)]);
+            let issue = |on: u64, to: u32| {
+                kernel.call(
+                    irq,
+                    Method::IrqControlIssueHandler,
+                    &[at(block), at(device), LINE, 1, on, at(to)],
+                )
+            };
+            let steps = [
+                delete(handler),
+                make(ObjectType::Notification, 0, block, bell2),
+                issue(other, second),
+                kernel.call(second, Method::IrqHandlerSetNotification, &[at(bell2)]),
+            ];
+            if let Some(n) = steps.iter().position(|s| *s != 0) {
+                let status = steps.get(n).copied().unwrap_or(0);
+                return (40 + u64::try_from(n).unwrap_or(0)) | (status << 16);
+            }
+            // Up, to the other core; let go and bound here while it is
+            // on its way there.
+            write32(REGISTERS + IMSC, TXIM);
+            // A two-hundredth of a second for it to be taken there,
+            // within the kernel image's delay of a fiftieth.
+            let until = now().saturating_add(tick / 2);
+            while now() < until {}
+            let let_go = delete(second);
+            let bound = issue(core, third);
+            let told = kernel.call(third, Method::IrqHandlerSetNotification, &[at(bell)]);
+            if let_go != 0 || bound != 0 || told != 0 {
+                return 44 | (let_go << 16) | (bound << 24) | (told << 32);
+            }
+            let heard = came();
+            let again = came();
+            write32(REGISTERS + IMSC, 0);
+            let acked = kernel.method(third, Method::IrqHandlerAck);
+            let after = came();
+            let gone = kernel.wait_until(bell2, now()) == 0;
+            if !heard || again || acked != 0 || after || gone {
+                return 45
+                    | u64::from(heard) << 16
+                    | u64::from(again) << 17
+                    | u64::from(acked != 0) << 18
+                    | u64::from(after) << 19
+                    | u64::from(gone) << 20;
+            }
+            if delete(third) != 0 {
+                return 46;
+            }
+        }
         0
     }
+
 
     /// Say how it went.
     pub fn said(kernel: Kernel, step: u64) {
         if step == 0 {
             kernel.say("a line's driver heard it once, and once more");
             kernel.say("for each of 4 Acks; masked, it heard nothing");
+            #[cfg(feature = "late")]
+            kernel.say("let go and bound again while taken: heard once");
         } else {
             kernel.say("a line's driver: wrong at step (and saw):");
             super::second::say_words(kernel, [step & 0xffff, step >> 16, 0, 0]);

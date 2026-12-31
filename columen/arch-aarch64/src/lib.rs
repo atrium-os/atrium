@@ -585,6 +585,18 @@ impl Core {
         gic::taken(iar)
     }
 
+    /// The interrupt the CPU interface would give this core next
+    /// (`ICC_HPPIR1_EL1`), taking nothing; none for a spurious one. For
+    /// a test image's delays.
+    #[must_use]
+    pub fn highest_pending(&self) -> Option<u32> {
+        let hppir: u64;
+        // SAFETY: reading the highest priority pending interrupt changes
+        // nothing.
+        unsafe { asm!("mrs {}, icc_hppir1_el1", out(reg) hppir, options(nostack, nomem)) };
+        gic::taken(hppir)
+    }
+
     /// A random number from the processor's generator (`RNDR`), if it
     /// gave one. Asked only where `ID_AA64ISAR0_EL1.RNDR` says the
     /// processor has it: elsewhere it is an undefined instruction.

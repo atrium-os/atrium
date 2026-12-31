@@ -457,6 +457,61 @@ if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--uart2'; then
             esac
         done
     done
+    # The line let go while another core takes it, and bound again
+    # (reviews C-LN-7, C-LN-11), and an interrupt no line is, left
+    # pending at the boot. With `late-take` the other core waits a
+    # fiftieth of a second between taking the line and the lock: the
+    # unbinding must land there (the line is off at its end, which is
+    # a drop alone, and the handler let go heard nothing), or the run
+    # fails. With `late-read` it waits before it takes it: under HVF
+    # the GIC takes back what the unbinding switched off, so the core
+    # finds nothing; a late take would be said. Neither may stop.
+    RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+        cargo "+$TOOLCHAIN" build --quiet --release \
+        --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-root-aarch64 --target aarch64-unknown-none-softfloat --features late
+    cp "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-root-aarch64" "$WORK/late-root.elf"
+    for knob in late-take late-read pend-ungiven; do
+        RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/wire" \
+            cargo "+$TOOLCHAIN" build --quiet --release \
+            --manifest-path "$ROOT/columen/image/Cargo.toml" \
+            -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features "test,$knob"
+        "$OBJCOPY" -O binary "$TARGET/wire/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/$knob.img"
+        root="$WORK/late-root.elf"
+        [ "$knob" = pend-ungiven ] && root="$WORK/wire-root.elf"
+        status=0
+        "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 2 --uart2 --kernel "$WORK/$knob.img" \
+            --initrd "$root" >"$WORK/$knob.log" 2>&1 || status=$?
+        log="$WORK/$knob.log"
+        ok=
+        if [ "$status" = 0 ] && ! grep -q "STOP" "$log" && grep -q "EL0: for each of 4 Acks; masked, it heard nothing" "$log"; then
+            case "$knob" in
+            late-take)
+                grep -q "EL0: let go and bound again while taken: heard once" "$log" \
+                    && grep -q "line 38 was taken before it was unbound: its end a drop alone" "$log" && ok=1 ;;
+            late-read)
+                grep -q "EL0: let go and bound again while taken: heard once" "$log" && ok=1 ;;
+            pend-ungiven)
+                grep -q "interrupt 40, which no line is, left pending: true" "$log" && ok=1 ;;
+            esac
+        fi
+        if [ -z "$ok" ]; then
+            grep -A1 "EL0: a line's\|STOP\|taken late\|unbound" "$log" | tail -6
+            echo "  FAIL the line with $knob (status $status)"
+            failed=1
+            continue
+        fi
+        case "$knob" in
+        late-take) echo "  ok a line taken while another core let it go ends with its drop alone, its old handler hearing nothing, and nothing stops" ;;
+        late-read)
+            if grep -q "taken late" "$log"; then
+                echo "  ok a line taken late, after it was bound again elsewhere, ended whole for nobody: $(grep -c 'taken late' "$log") times"
+            else
+                echo "  note a line read late: HVF took it back when it was let go, so no core took it late; nothing stopped"
+            fi ;;
+        pend-ungiven) echo "  ok an interrupt that no line is, left pending at the boot, never came" ;;
+        esac
+    done
     if names "$TARGET/plain"; then
         echo "  FAIL the image that ships names the test's device of lines alone"
         failed=1
