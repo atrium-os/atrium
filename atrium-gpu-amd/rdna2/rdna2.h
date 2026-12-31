@@ -379,39 +379,14 @@ struct rdna2_softc {
 	u_int			gfxoff_allows, gfxoff_wakes;
 	u_int			allow_pings;	/* the KIQ answered before one */
 	sbintime_t		allowed_at;	/* the last allow; gfx_sx */
-	/*
-	 * No wake sooner than this after RLC power gating was armed for an
-	 * allow: gating under way is let finish (rdna2_gfx_get). gfx_sx.
-	 */
-	sbintime_t		armed_at;
-	int			off_min_us;	/* kenv off_min_us */
-	u_int			off_waits;	/* wakes that waited for it */
-	u_int			off_last_us;	/* armed to the last wake */
+	u_int			off_last_us;	/* the last wake: since the allow */
 	u_int			dis_last_us;	/* its DisallowGfxOff's answer */
 	u_int			ping_last_us;	/* and its ping's */
-	int			pg_delay;	/* kenv pg_delay: RLC_PG_DELAY_3 */
-	/*
-	 * The last wake, for a lost first job (rdna2_gfxoff_say): from the SMU's
-	 * answer to the enable bit cleared, and RLC_GPM_STAT before and after that.
-	 */
-	u_int			clear_last_us;
-	uint32_t		stat_before, stat_after, pg_after;
-	/* Test knobs (sysctls), 0 as shipped. */
-	int			wake_gap_us;	/* a delay before that clear */
-	int			smu_poll_us;	/* poll the SMU this finely, 2 ms */
-	int			allow_ms;	/* the allow's delay, not 100 ms */
-	int			pg_never;	/* kenv: allow with power gating off */
+	u_int			pg_found;	/* wakes that found RLC power gating on */
 	u_int			gfxoff_ms;	/* from allows to wakes, summed */
 	u_int			allow_ping_skips;	/* it could not be asked */
 	u_int			allow_ping_fails;	/* or not: a reset owed */
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
-	/*
-	 * RLC power gating only while GFX may go off: set just before each
-	 * AllowGfxOff, cleared after each wake's ping (rdna2_gfx_get). gfx_sx.
-	 */
-	bool			pg_hold;	/* kenv pg_hold, default 1 */
-	bool			gating_on;	/* rdna2_gfxoff_rlc put it on */
-	u_int			pg_ons, pg_offs;
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
@@ -666,6 +641,7 @@ bool	rdna2_reg(const struct rdna2_ip_ver *v, u_int seg, uint32_t reg,
 	    uint64_t *byte);				/* rdna2_pci.c */
 bool	rdna2_read_any(struct rdna2_softc *sc, uint64_t byte, uint32_t *v);
 bool	rdna2_write_any(struct rdna2_softc *sc, uint64_t byte, uint32_t v);
+#define PPSMC_MSG_DisallowGfxOff	23
 int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    uint32_t *resp);				/* rdna2_smu.c */
 bool	rdna2_rlc_running(struct rdna2_softc *sc);

@@ -1041,10 +1041,6 @@ rdna2_attach(device_t dev)
 	    "ms GFXOFF was allowed, up to the last wake (not proof it was off)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "off_waits", CTLFLAG_RD, &sc->off_waits, 0,
-	    "wakes that came so soon after an allow that they waited");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "dis_last_us", CTLFLAG_RD, &sc->dis_last_us, 0,
 	    "us the SMU took to answer the last wake's DisallowGfxOff");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
@@ -1053,44 +1049,16 @@ rdna2_attach(device_t dev)
 	    "us the KIQ took to answer the last wake's ping");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "clear_last_us", CTLFLAG_RD, &sc->clear_last_us, 0,
-	    "us from the SMU's OK to RLC power gating off, the last wake");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "stat_before", CTLFLAG_RD, &sc->stat_before, 0,
-	    "RLC_GPM_STAT before the last wake turned RLC power gating off");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "stat_after", CTLFLAG_RD, &sc->stat_after, 0,
-	    "RLC_GPM_STAT after it");
-	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "wake_gap_us", CTLFLAG_RW, &sc->wake_gap_us, 0,
-	    "test: a wake waits this long before that (us)");
-	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "smu_poll_us", CTLFLAG_RW, &sc->smu_poll_us, 0,
-	    "test: poll the SMU this finely for 2 ms (0: each ms)");
-	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "allow_ms", CTLFLAG_RW, &sc->allow_ms, 0,
-	    "test: GFXOFF this long after the last use (0: 100 ms)");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "off_last_us", CTLFLAG_RD, &sc->off_last_us, 0,
-	    "us from power gating armed for an allow to the last wake");
+	    "us from the allow to the last wake");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "allow_ping_skips", CTLFLAG_RD, &sc->allow_ping_skips, 0,
 	    "times it could not be asked (tried again each second)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0,
-	    "times RLC power gating was set before GFXOFF was allowed");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
-	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "pg_offs", CTLFLAG_RD, &sc->pg_offs, 0,
-	    "times RLC power gating was cleared after a wake");
+	    "pg_found", CTLFLAG_RD, &sc->pg_found, 0,
+	    "wakes that found RLC power gating on (cleared; should be 0)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,

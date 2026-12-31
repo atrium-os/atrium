@@ -393,8 +393,8 @@ recover_dead(struct rdna2_softc *sc)
 }
 
 /*
- * Clock and power gating on again, only once the graphics CP has read a
- * clear-state preamble, as at attach (gfx_v10_0: late_init, after cp_resume).
+ * Clock gating on again, only once the graphics CP has read a clear-state
+ * preamble, as at attach (gfx_v10_0: late_init, after cp_resume).
  * With gating first a new graphics queue never read its ring (2026-12-30, 12 of
  * 12). A live graphics queue read it in rdna2_hq_restore. If none did, gating
  * stays off until the next reset or attach. reset_sx held.
@@ -417,8 +417,8 @@ recover_gating(struct rdna2_softc *sc)
 	if (ready)
 		rdna2_gfxoff_rlc(sc, true);
 	else
-		device_printf(sc->dev, "recover: no graphics queue ran: clock and "
-		    "power gating stay off\n");
+		device_printf(sc->dev, "recover: no graphics queue ran: clock "
+		    "gating stays off\n");
 }
 
 /*
