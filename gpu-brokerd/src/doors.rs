@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use portcullis_ipc::{
     InstanceSnapshotEntry, Request, Response, ServiceSnapshotEntry, PROTO_VERSION,
 };
 
-use crate::cache::{open_persona_cache_dir, AttestationKey};
+use crate::cache::{persona_leaf_name, AttestationKey};
 use crate::ctl::GpuManager;
 use crate::policy::{
     app_id_from_jail_name, is_valid_app_id, is_valid_username, load_user_target_budget_for_app,
@@ -38,9 +38,14 @@ pub const WORKER_APP_SHADER_COMPILE: &str = "org.atrium.shader-compile";
 pub const GPU_MAX_DOORS: usize = 256;
 pub const MAX_GLOBAL_EXECUTORS: usize = 64;
 pub const MAX_PER_UID_EXECUTORS: usize = 8;
+pub const MAX_PER_APP_EXECUTORS: usize = 4;
 pub const MAX_GLOBAL_COMPILES: usize = 8;
 pub const MAX_PER_UID_COMPILES: usize = 2;
+pub const MAX_PER_APP_COMPILES: usize = 1;
 pub const MAX_BG_COMPILES_FOCUS: usize = 1;
+/// Hard wall-clock lifetime enforced by the broker reaper on one-shot compile jails
+/// so a stalled peer cannot hold a compile slot indefinitely (Finding 2).
+pub const COMPILE_WALL_CLOCK_DEADLINE: Duration = Duration::from_secs(30);
 pub const MAX_LAUNCH_THREADS: usize = 16;
 pub const MAX_LAUNCH_QUEUE: usize = 32;
 const MAX_DOOR_FRAME: usize = 4096;
@@ -300,10 +305,11 @@ impl AuthoritySnapshot {
     }
 
     /// Resolve a `portcullis-doors` [`DoorInfo`] to its authoritative human
-    /// `owner` username and unsanitized `app_id` without needing `/etc/pwd.db`
-    /// inside the `gpu-brokerd` jail (handles both primary app jails and helper
-    /// `worker_jails` such as `ludus-worker`).
-    pub fn resolve_owner_and_app_for_door(&self, door: &DoorInfo) -> Option<(&str, &str)> {
+    /// `owner` username, unsanitized `app_id`, and `persona` (defaulting to
+    /// `"personal"` only when `portcullisd` explicitly reports `persona: None`
+    /// for a matched instance), handling both primary app jails and helper
+    /// `worker_jails` such as `ludus-worker`.
+    pub fn resolve_door_identity(&self, door: &DoorInfo) -> Option<(&str, &str, &str)> {
         for inst in &self.instances {
             let gen_ok = |g: u64| door.jail_gen == 0 || g == 0 || g == door.jail_gen;
             let jid_ok = door.jid <= 0 || inst.jid <= 0 || inst.jid == door.jid;
@@ -317,13 +323,32 @@ impl AuthoritySnapshot {
                     .iter()
                     .any(|w| w.jail_name == door.jail_name && gen_ok(w.jail_gen));
             if direct_match || worker_match {
-                if is_valid_username(&inst.owner) && is_valid_app_id(&inst.app_id) {
-                    return Some((inst.owner.as_str(), inst.app_id.as_str()));
+                if !is_valid_username(&inst.owner) || !is_valid_app_id(&inst.app_id) {
+                    return None;
                 }
-                return None;
+                let persona = match inst.persona.as_deref() {
+                    Some(p)
+                        if !p.is_empty()
+                            && p.len() <= 64
+                            && p.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+                    {
+                        p
+                    }
+                    Some(_) => return None,
+                    None => "personal",
+                };
+                return Some((inst.owner.as_str(), inst.app_id.as_str(), persona));
             }
         }
         None
+    }
+
+    /// Resolve a `portcullis-doors` [`DoorInfo`] to its authoritative human
+    /// `owner` username and unsanitized `app_id`.
+    pub fn resolve_owner_and_app_for_door(&self, door: &DoorInfo) -> Option<(&str, &str)> {
+        self.resolve_door_identity(door)
+            .map(|(owner, app_id, _)| (owner, app_id))
     }
 }
 
@@ -332,8 +357,89 @@ impl AuthoritySnapshot {
 pub struct SessionCounters {
     pub global_executors: usize,
     pub per_uid_executors: HashMap<u32, usize>,
+    pub per_app_executors: HashMap<(u32, String), usize>,
     pub global_compiles: usize,
     pub per_uid_compiles: HashMap<u32, usize>,
+    pub per_app_compiles: HashMap<(u32, String), usize>,
+}
+
+impl SessionCounters {
+    pub fn try_acquire_compile(
+        &mut self,
+        owner_uid: u32,
+        app_scope: &str,
+        focus_active: bool,
+        focus_u0: bool,
+    ) -> bool {
+        let max_global = if focus_active && !focus_u0 {
+            MAX_BG_COMPILES_FOCUS
+        } else {
+            MAX_GLOBAL_COMPILES
+        };
+        let uid_cnt = self.per_uid_compiles.get(&owner_uid).copied().unwrap_or(0);
+        let app_key = (owner_uid, app_scope.to_string());
+        let app_cnt = self.per_app_compiles.get(&app_key).copied().unwrap_or(0);
+        if self.global_compiles >= max_global
+            || uid_cnt >= MAX_PER_UID_COMPILES
+            || app_cnt >= MAX_PER_APP_COMPILES
+        {
+            return false;
+        }
+        self.global_compiles += 1;
+        *self.per_uid_compiles.entry(owner_uid).or_insert(0) += 1;
+        *self.per_app_compiles.entry(app_key).or_insert(0) += 1;
+        true
+    }
+
+    pub fn release_compile(&mut self, owner_uid: u32, app_scope: &str) {
+        self.global_compiles = self.global_compiles.saturating_sub(1);
+        if let Some(n) = self.per_uid_compiles.get_mut(&owner_uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_uid_compiles.remove(&owner_uid);
+            }
+        }
+        let app_key = (owner_uid, app_scope.to_string());
+        if let Some(n) = self.per_app_compiles.get_mut(&app_key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_app_compiles.remove(&app_key);
+            }
+        }
+    }
+
+    pub fn try_acquire_executor(&mut self, owner_uid: u32, app_scope: &str) -> bool {
+        let uid_cnt = self.per_uid_executors.get(&owner_uid).copied().unwrap_or(0);
+        let app_key = (owner_uid, app_scope.to_string());
+        let app_cnt = self.per_app_executors.get(&app_key).copied().unwrap_or(0);
+        if self.global_executors >= MAX_GLOBAL_EXECUTORS
+            || uid_cnt >= MAX_PER_UID_EXECUTORS
+            || app_cnt >= MAX_PER_APP_EXECUTORS
+        {
+            return false;
+        }
+        self.global_executors += 1;
+        *self.per_uid_executors.entry(owner_uid).or_insert(0) += 1;
+        *self.per_app_executors.entry(app_key).or_insert(0) += 1;
+        true
+    }
+
+    pub fn release_executor(&mut self, owner_uid: u32, app_scope: &str) {
+        self.global_executors = self.global_executors.saturating_sub(1);
+        if let Some(n) = self.per_uid_executors.get_mut(&owner_uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_uid_executors.remove(&owner_uid);
+            }
+        }
+        let app_key = (owner_uid, app_scope.to_string());
+        if let Some(n) = self.per_app_executors.get_mut(&app_key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_app_executors.remove(&app_key);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -346,7 +452,9 @@ struct LiveWorker {
     sock: UnixStream,
     kind: SlotKind,
     owner_uid: u32,
+    app_scope: String,
     label: String,
+    deadline: Option<Instant>,
 }
 
 static INSTANCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -470,8 +578,18 @@ fn worker_reaper_loop(
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let mut expired: Vec<LiveWorker> = Vec::new();
         let mut pfds: Vec<libc::pollfd> = {
-            let guard = live_workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = live_workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].deadline.is_some_and(|dl| now >= dl) {
+                    expired.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
             guard
                 .iter()
                 .map(|w| libc::pollfd {
@@ -481,6 +599,20 @@ fn worker_reaper_loop(
                 })
                 .collect()
         };
+        // Reap any compile worker whose wall-clock deadline expired by dropping its
+        // supervision socket (portcullisd tears down the worker jail on EOF) and
+        // freeing its compile slot immediately (Finding 2).
+        for w in expired {
+            warn!(
+                "gpu-brokerd: worker {} exceeded wall-clock deadline; dropping supervision socket and freeing slot",
+                w.label
+            );
+            drop(w.sock);
+            match w.kind {
+                SlotKind::Compile => release_compile_slot(&counters, w.owner_uid, &w.app_scope),
+                SlotKind::Executor => release_executor_slot(&counters, w.owner_uid, &w.app_scope),
+            }
+        }
         if pfds.is_empty() {
             std::thread::sleep(Duration::from_millis(100));
             continue;
@@ -529,8 +661,8 @@ fn worker_reaper_loop(
                 }
             }
             match w.kind {
-                SlotKind::Compile => release_compile_slot(&counters, w.owner_uid),
-                SlotKind::Executor => release_executor_slot(&counters, w.owner_uid),
+                SlotKind::Compile => release_compile_slot(&counters, w.owner_uid, &w.app_scope),
+                SlotKind::Executor => release_executor_slot(&counters, w.owner_uid, &w.app_scope),
             }
         }
     }
@@ -569,29 +701,46 @@ fn handle_launch_job(
         }
     };
 
+    let snapshot = AuthoritySnapshot::fetch(portcullis_sock).ok();
+    let door_identity = snapshot
+        .as_ref()
+        .and_then(|s| s.resolve_door_identity(&job.door));
+    let (auth_persona, app_scope) = match door_identity {
+        Some((_, app_id, persona)) => (
+            Some(persona),
+            crate::cache::format_isolation_scope(persona, app_id),
+        ),
+        None => (
+            None,
+            crate::cache::canonical_app_scope(&job.door.jail_name).to_string(),
+        ),
+    };
+
     match proto {
         ClientProtocol::ShaderCompile => {
-            // Bounded shader compile concurrency (spec §6.1, §7).
+            // Bounded shader compile concurrency: global, per-person, and per-app (Finding 2).
             {
                 let mut c = counters.lock().unwrap_or_else(|e| e.into_inner());
-                let max_global = if job.focus_active && !job.focus_u0 {
-                    MAX_BG_COMPILES_FOCUS
-                } else {
-                    MAX_GLOBAL_COMPILES
-                };
-                let uid_cnt = c.per_uid_compiles.get(&job.door.owner_uid).copied().unwrap_or(0);
-                if c.global_compiles >= max_global || uid_cnt >= MAX_PER_UID_COMPILES {
-                    warn!("gpu-brokerd: shader-compile concurrency cap hit for uid {}", job.door.owner_uid);
+                if !c.try_acquire_compile(
+                    job.door.owner_uid,
+                    &app_scope,
+                    job.focus_active,
+                    job.focus_u0,
+                ) {
+                    warn!(
+                        "gpu-brokerd: shader-compile concurrency cap hit for uid {} app {}",
+                        job.door.owner_uid, app_scope
+                    );
                     return;
                 }
-                c.global_compiles += 1;
-                *c.per_uid_compiles.entry(job.door.owner_uid).or_insert(0) += 1;
             }
-            let key_fd = match attestation.dup_for_worker() {
+            // Per-(owner, persona, app) derived HMAC subkey (Finding 7): a compromised
+            // compile jail can never sign ISA accepted by another app or persona.
+            let key_fd = match attestation.dup_for_app_compiler(job.door.owner_uid, &app_scope) {
                 Ok(fd) => fd,
                 Err(e) => {
                     warn!("gpu-brokerd: attestation memfd dup failed: {e}");
-                    release_compile_slot(counters, job.door.owner_uid);
+                    release_compile_slot(counters, job.door.owner_uid, &app_scope);
                     return;
                 }
             };
@@ -610,37 +759,35 @@ fn handle_launch_job(
                         sock,
                         kind: SlotKind::Compile,
                         owner_uid: job.door.owner_uid,
+                        app_scope,
                         label,
+                        deadline: Some(Instant::now() + COMPILE_WALL_CLOCK_DEADLINE),
                     });
                 }
                 Err(e) => {
                     warn!("gpu-brokerd: ExecInstance({WORKER_APP_SHADER_COMPILE}) failed: {e}");
-                    release_compile_slot(counters, job.door.owner_uid);
+                    release_compile_slot(counters, job.door.owner_uid, &app_scope);
                 }
             }
         }
         ClientProtocol::Native | ClientProtocol::Aqueduct => {
             {
                 let mut c = counters.lock().unwrap_or_else(|e| e.into_inner());
-                let uid_cnt = c.per_uid_executors.get(&job.door.owner_uid).copied().unwrap_or(0);
-                if c.global_executors >= MAX_GLOBAL_EXECUTORS || uid_cnt >= MAX_PER_UID_EXECUTORS {
-                    warn!("gpu-brokerd: executor concurrency cap hit for uid {}", job.door.owner_uid);
+                if !c.try_acquire_executor(job.door.owner_uid, &app_scope) {
+                    warn!(
+                        "gpu-brokerd: executor concurrency cap hit for uid {} app {}",
+                        job.door.owner_uid, app_scope
+                    );
                     return;
                 }
-                c.global_executors += 1;
-                *c.per_uid_executors.entry(job.door.owner_uid).or_insert(0) += 1;
             }
 
             let chosen = gpu_mgr.choose_for_app(job.door.gpu_preference, false, job.thermal);
             let res = match (proto, chosen) {
                 (ClientProtocol::Native, Some(gpu_idx)) => {
+                    let _ = cache_root; // Read-only broker storage is for system shaders only (Finding 5).
                     let target = gpu_mgr.isa_name(gpu_idx).unwrap_or("gfx1036");
-                    let snapshot = AuthoritySnapshot::fetch(portcullis_sock).ok();
-                    let fallback_user = if snapshot
-                        .as_ref()
-                        .and_then(|s| s.resolve_owner_and_app_for_door(&job.door))
-                        .is_some()
-                    {
+                    let fallback_user = if door_identity.is_some() {
                         None
                     } else {
                         username_for_uid(job.door.owner_uid)
@@ -652,47 +799,106 @@ fn handle_launch_job(
                         &job.door,
                         job.thermal,
                     );
+                    // Finding 5: persist compiled app shaders ONLY inside the authoritative
+                    // persona's encrypted Tessera key group; if portcullisd cannot identify
+                    // the persona or open its encrypted key group, fail closed to memory-only.
+                    let cache_fd = match auth_persona {
+                        Some(persona) => {
+                            let leaf = persona_leaf_name(job.door.owner_uid, &app_scope, target);
+                            match request_persona_cache_dir(
+                                portcullis_sock,
+                                job.door.owner_uid,
+                                persona,
+                                &leaf,
+                            ) {
+                                Ok(fd) => Some(fd),
+                                Err(e) => {
+                                    info!(
+                                        "gpu-brokerd: persona key-group shader cache unavailable for {} ({persona}): {e}; keeping compiled shaders in memory only",
+                                        job.door.jail_name
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        None => {
+                            info!(
+                                "gpu-brokerd: authoritative persona unavailable for {}; keeping compiled shaders in memory only",
+                                job.door.jail_name
+                            );
+                            None
+                        }
+                    };
                     match (
                         gpu_mgr.mint_app_client(gpu_idx, job.door.jid, job.door.owner_uid, true),
-                        attestation.dup_for_native_worker(budget),
-                        open_persona_cache_dir(cache_root, job.door.owner_uid, &job.door.jail_name, target),
+                        attestation.dup_for_app_native_worker(
+                            job.door.owner_uid,
+                            &app_scope,
+                            budget,
+                        ),
                     ) {
-                        (Ok(dev_fd), Ok(key_fd), Ok(cache_fd)) => {
-                            // Native executor fd layout: 0=client, 1=stderr, 2=stderr,
-                            // 3=device_fd, 4=cache_dir_fd, 5=sealed_hmac_budget_memfd (48 B).
-                            // Broker's copy of `dev_fd` drops immediately when scope exits!
-                            let fds: [RawFd; 6] = [
-                                job.stream.as_raw_fd(),
-                                2,
-                                2,
-                                dev_fd.as_raw_fd(),
-                                cache_fd.as_raw_fd(),
-                                key_fd.as_raw_fd(),
-                            ];
-                            exec_worker_jail(portcullis_sock, WORKER_APP_NATIVE, &fds)
+                        (Ok(dev_fd), Ok(key_fd)) => {
+                            // Native executor fd layout:
+                            //   with persona key-group dirfd: [0=client, 1=stderr, 2=stderr, 3=dev_fd, 4=cache_dir_fd, 5=key_memfd]
+                            //   in-memory-only fallback:      [0=client, 1=stderr, 2=stderr, 3=dev_fd, 4=key_memfd]
+                            if let Some(cfd) = cache_fd {
+                                let fds: [RawFd; 6] = [
+                                    job.stream.as_raw_fd(),
+                                    2,
+                                    2,
+                                    dev_fd.as_raw_fd(),
+                                    cfd.as_raw_fd(),
+                                    key_fd.as_raw_fd(),
+                                ];
+                                exec_worker_jail(portcullis_sock, WORKER_APP_NATIVE, &fds)
+                            } else {
+                                let fds: [RawFd; 5] = [
+                                    job.stream.as_raw_fd(),
+                                    2,
+                                    2,
+                                    dev_fd.as_raw_fd(),
+                                    key_fd.as_raw_fd(),
+                                ];
+                                exec_worker_jail(portcullis_sock, WORKER_APP_NATIVE, &fds)
+                            }
                         }
-                        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                        (Err(e), _) | (_, Err(e)) => Err(e),
                     }
                 }
                 (ClientProtocol::Aqueduct, Some(gpu_idx)) => {
                     let target = gpu_mgr.isa_name(gpu_idx).unwrap_or("gfx1036");
-                    match (
-                        gpu_mgr.mint_app_client(gpu_idx, job.door.jid, job.door.owner_uid, false),
-                        open_persona_cache_dir(cache_root, job.door.owner_uid, &job.door.jail_name, target),
-                    ) {
-                        (Ok(dev_fd), Ok(cache_fd)) => {
-                            // Direct Vulkan executor fd layout: 0=client, 1=stderr, 2=stderr,
-                            // 3=device_fd, 4=cache_dir_fd (descriptors = 2).
-                            let fds: [RawFd; 5] = [
-                                job.stream.as_raw_fd(),
-                                2,
-                                2,
-                                dev_fd.as_raw_fd(),
-                                cache_fd.as_raw_fd(),
-                            ];
-                            exec_worker_jail(portcullis_sock, WORKER_APP_DIRECT, &fds)
+                    let cache_fd = auth_persona.and_then(|persona| {
+                        let leaf = persona_leaf_name(job.door.owner_uid, &app_scope, target);
+                        request_persona_cache_dir(
+                            portcullis_sock,
+                            job.door.owner_uid,
+                            persona,
+                            &leaf,
+                        )
+                        .ok()
+                    });
+                    match gpu_mgr.mint_app_client(gpu_idx, job.door.jid, job.door.owner_uid, false) {
+                        Ok(dev_fd) => {
+                            if let Some(cfd) = cache_fd {
+                                let fds: [RawFd; 5] = [
+                                    job.stream.as_raw_fd(),
+                                    2,
+                                    2,
+                                    dev_fd.as_raw_fd(),
+                                    cfd.as_raw_fd(),
+                                ];
+                                exec_worker_jail(portcullis_sock, WORKER_APP_DIRECT, &fds)
+                            } else {
+                                let fds: [RawFd; 4] = [
+                                    job.stream.as_raw_fd(),
+                                    2,
+                                    2,
+                                    dev_fd.as_raw_fd(),
+                                ];
+                                exec_worker_jail(portcullis_sock, WORKER_APP_DIRECT, &fds)
+                            }
                         }
-                        (Err(e), _) | (_, Err(e)) => Err(e),
+                        Err(e) => Err(e),
                     }
                 }
                 (ClientProtocol::Aqueduct, None) => {
@@ -715,31 +921,73 @@ fn handle_launch_job(
                         sock,
                         kind: SlotKind::Executor,
                         owner_uid: job.door.owner_uid,
+                        app_scope,
                         label,
+                        deadline: None,
                     });
                 }
                 Err(e) => {
                     warn!("gpu-brokerd: worker launch failed for {}: {e}", job.door.jail_name);
-                    release_executor_slot(counters, job.door.owner_uid);
+                    release_executor_slot(counters, job.door.owner_uid, &app_scope);
                 }
             }
         }
     }
 }
 
-fn release_compile_slot(counters: &Mutex<SessionCounters>, owner_uid: u32) {
+fn release_compile_slot(counters: &Mutex<SessionCounters>, owner_uid: u32, app_scope: &str) {
     let mut c = counters.lock().unwrap_or_else(|e| e.into_inner());
-    c.global_compiles = c.global_compiles.saturating_sub(1);
-    if let Some(n) = c.per_uid_compiles.get_mut(&owner_uid) {
-        *n = n.saturating_sub(1);
-    }
+    c.release_compile(owner_uid, app_scope);
 }
 
-fn release_executor_slot(counters: &Mutex<SessionCounters>, owner_uid: u32) {
+fn release_executor_slot(counters: &Mutex<SessionCounters>, owner_uid: u32, app_scope: &str) {
     let mut c = counters.lock().unwrap_or_else(|e| e.into_inner());
-    c.global_executors = c.global_executors.saturating_sub(1);
-    if let Some(n) = c.per_uid_executors.get_mut(&owner_uid) {
-        *n = n.saturating_sub(1);
+    c.release_executor(owner_uid, app_scope);
+}
+
+fn request_persona_cache_dir(
+    portcullis_sock: &Path,
+    owner_uid: u32,
+    persona: &str,
+    leaf: &str,
+) -> io::Result<OwnedFd> {
+    let mut s = UnixStream::connect(portcullis_sock)?;
+    let timeout = Some(Duration::from_secs(2));
+    s.set_read_timeout(timeout)?;
+    s.set_write_timeout(timeout)?;
+    match round_trip(&mut s, &Request::Hello { version: PROTO_VERSION })? {
+        Response::Hello { .. } => {}
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected Hello reply: {other:?}"),
+            ));
+        }
+    }
+    write_request(
+        &mut s,
+        &Request::PersonaServiceDir {
+            uid: owner_uid,
+            persona: persona.to_string(),
+            leaf: leaf.to_string(),
+        },
+    )?;
+    match read_response(&mut s)? {
+        Response::PersonaServiceDirReady => {
+            let fds = recv_fds(&s, 1)?;
+            let fd = fds.into_iter().next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "PersonaServiceDirReady sent zero fds",
+                )
+            })?;
+            Ok(fd)
+        }
+        Response::Error { message } => Err(io::Error::new(io::ErrorKind::PermissionDenied, message)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected PersonaServiceDir reply: {other:?}"),
+        )),
     }
 }
 
@@ -1232,5 +1480,124 @@ quality_bias = "fixed"
         let err = peek_client_protocol(&rx, Duration::from_millis(50), None)
             .expect_err("EOF after partial prefix must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn per_app_compile_and_executor_caps_prevent_single_app_starvation() {
+        let mut c = SessionCounters::default();
+        assert!(c.try_acquire_compile(1001, "org.example.a", false, false));
+        assert!(!c.try_acquire_compile(1001, "org.example.a", false, false));
+        assert!(c.try_acquire_compile(1001, "org.example.b", false, false));
+        assert!(!c.try_acquire_compile(1001, "org.example.c", false, false));
+        c.release_compile(1001, "org.example.a");
+        assert!(c.try_acquire_compile(1001, "org.example.c", false, false));
+        c.release_compile(1001, "org.example.b");
+        c.release_compile(1001, "org.example.c");
+        assert_eq!(c.global_compiles, 0);
+        assert!(c.per_app_compiles.is_empty());
+
+        for _ in 0..MAX_PER_APP_EXECUTORS {
+            assert!(c.try_acquire_executor(1001, "org.example.a"));
+        }
+        assert!(!c.try_acquire_executor(1001, "org.example.a"));
+        for _ in 0..MAX_PER_APP_EXECUTORS {
+            assert!(c.try_acquire_executor(1001, "org.example.b"));
+        }
+        assert!(!c.try_acquire_executor(1001, "org.example.c"));
+        for _ in 0..MAX_PER_APP_EXECUTORS {
+            c.release_executor(1001, "org.example.a");
+            c.release_executor(1001, "org.example.b");
+        }
+        assert_eq!(c.global_executors, 0);
+        assert!(c.per_app_executors.is_empty());
+    }
+
+    #[test]
+    fn resolve_door_identity_tracks_named_personas_and_worker_jails_and_fails_closed() {
+        use portcullis_ipc::{InstanceSnapshotEntry, WorkerJailRef};
+
+        let snap = AuthoritySnapshot {
+            instances: vec![
+                InstanceSnapshotEntry {
+                    jail_name: "atrium_alice_org_example_game__p_work".into(),
+                    jid: 41,
+                    jail_gen: 7,
+                    app_id: "org.example.game".into(),
+                    owner: "alice".into(),
+                    uid: 50001,
+                    persona: Some("work".into()),
+                    interactive_realtime: false,
+                    worker_jails: vec![WorkerJailRef {
+                        jail_name: "atrium_worker_ludus_99".into(),
+                        jail_gen: 8,
+                    }],
+                },
+                InstanceSnapshotEntry {
+                    jail_name: "app-org-example-game--p-personal".into(),
+                    jid: 43,
+                    jail_gen: 9,
+                    app_id: "org.example.game".into(),
+                    owner: "alice".into(),
+                    uid: 50002,
+                    persona: None,
+                    interactive_realtime: false,
+                    worker_jails: vec![],
+                },
+            ],
+            services: vec![],
+        };
+
+        // 1. Primary named-persona jail (`__p_work`) resolves authoritatively to `"work"`.
+        let work_door = DoorInfo {
+            jid: 41,
+            jail_gen: 7,
+            uid: 50001,
+            owner_uid: 1001,
+            jail_name: "atrium_alice_org_example_game__p_work".into(),
+            gpu_preference: GpuPreference::Auto,
+        };
+        assert_eq!(
+            snap.resolve_door_identity(&work_door),
+            Some(("alice", "org.example.game", "work"))
+        );
+
+        // 2. Helper worker jail with NO persona suffix inherits parent's `"work"` persona!
+        let worker_door = DoorInfo {
+            jid: 42,
+            jail_gen: 8,
+            uid: 50099,
+            owner_uid: 1001,
+            jail_name: "atrium_worker_ludus_99".into(),
+            gpu_preference: GpuPreference::Auto,
+        };
+        assert_eq!(
+            snap.resolve_door_identity(&worker_door),
+            Some(("alice", "org.example.game", "work"))
+        );
+
+        // 3. Matched instance with `persona: None` resolves to `"personal"`.
+        let personal_door = DoorInfo {
+            jid: 43,
+            jail_gen: 9,
+            uid: 50002,
+            owner_uid: 1001,
+            jail_name: "app-org-example-game--p-personal".into(),
+            gpu_preference: GpuPreference::Auto,
+        };
+        assert_eq!(
+            snap.resolve_door_identity(&personal_door),
+            Some(("alice", "org.example.game", "personal"))
+        );
+
+        // 4. Unknown / unrecognized door fails closed (`None`) — never guesses `"personal"`.
+        let unknown_door = DoorInfo {
+            jid: 99,
+            jail_gen: 1,
+            uid: 50077,
+            owner_uid: 1001,
+            jail_name: "atrium_unknown_app".into(),
+            gpu_preference: GpuPreference::Auto,
+        };
+        assert_eq!(snap.resolve_door_identity(&unknown_door), None);
     }
 }

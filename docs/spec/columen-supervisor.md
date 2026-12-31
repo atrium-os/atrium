@@ -12,7 +12,7 @@ The cell that starts every service and app, decides what each may reach, hears w
 Several things that are built wait for it: whoever says `End` for an asker that is gone (loader §8c), the badges that say what an app may
 ask of the scheduler (scheduler §24), and the restarts that the system design promises (§9.1).
 
-**Not in this slice:** signatures and `atrium.toml` itself (§3), files from the store, the principal table as a page mapped in every server (§8), personas, more than one
+**Not in this slice:** signatures and `atrium.toml` itself (§3), files from the store (since built: [its note](columen-store-programs.md)), the principal table as a page mapped in every server (§8), personas, more than one
 instance of an app, a person who is told, updates.
 
 ## 2. What it holds
@@ -38,7 +38,7 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 
 | in an entry | |
 |---|---|
-| name, file | the file's bytes are in the supervisor's own program, as read-only data. The loader has their hashes on its list, and the supervisor's own |
+| name, file | the file's length, its hash, and its bytes, which are in the supervisor's own program as read-only data, or in the store ([note](columen-store-programs.md)). The loader has their hashes on its list, and the supervisor's own |
 | account's limit, sizes of its CNode and stack | as `Begin` wants them |
 | time | a reserve (a passive server; it starts on a shared time all the same, §4) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
 | serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread. With each: which kinds of capability it takes with a message, and how many (none has to be written too), and the deadline its clients call it with |
@@ -114,6 +114,7 @@ One endpoint and one thread. Who speaks is told by the badge.
 | a cell | `Ready`, once | the epoch |
 | a cell | `Done`: it has nothing more to do | none; it is ended |
 | the kernel, for a cell | its fault | none; §5 |
+| the one entry that `fetches` | `Next`, `Part`, `None`: programs from the store | what is wanted next ([note](columen-store-programs.md) §5) |
 | whoever may manage | `List`, `State` of an entry, `CutOffs`, `Stop`, `Start`, `Events` | §16, and for `Events` the [log's note](columen-log.md) §13 |
 
 - **A cell has one or two things to say in its life.** Anything else, or a second `Ready`, is taken for a failure and ends it. The supervisor runs on its own time and not on the caller's, so a cell that calls without a pause would use that up. So one call too many costs the cell its life and the supervisor one
@@ -225,7 +226,7 @@ On a boot (§14's cells): one makes the store stop with each call, and has no wa
 | call | word | answer |
 |---|---|---|
 | `List` | which entry, from 0 | how many there are, its name (32 bytes at most) |
-| `State` | which | starts, runs, ends, or down (done, failed, stopped by hand); epoch; number of the last instance; failures in the last minute (it counts to five) |
+| `State` | which | starts, runs, ends, or down (done, failed, stopped by hand); epoch; number of the last instance; failures in the last minute (it counts to five); since when it waits for its program from the store, or nought |
 | `CutOffs` | which, the latest first | the client's and the service's instance, the client's names that lead there, who called, for whom, when |
 | `Stop` | which | at once; it is ended and stays down. One that is down already stays as it is, so a failure is still told as one |
 | `Start` | which | at once: who runs and has lost its way to this one, a bit for each entry. One that is down is started, and its failures and what it did to services are forgotten. One that runs goes on |

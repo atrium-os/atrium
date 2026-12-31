@@ -232,6 +232,18 @@ pub struct Capabilities {
     /// RCTL and `dummynet` leases forwarded to `jaild`. Default-deny.
     #[serde(default)]
     pub lease_control: bool,
+
+    /// Optional top-level dotdir name (e.g. `".gpu-cache"`) that portcullisd may
+    /// create inside a persona's open encrypted key group for this service via
+    /// `Request::PersonaServiceDir`. Default-deny (`None`).
+    #[serde(default)]
+    pub persona_state_dir: Option<String>,
+
+    /// When true alongside `persona_state_dir`, leaf directories are created
+    /// `02770` owned by `(exec.uid, exec.gid)` so worker jails carrying the
+    /// service's supplementary gid can access their own handed-off `dirfd`.
+    #[serde(default)]
+    pub persona_state_group_rw: bool,
 }
 
 fn default_true() -> bool { true }

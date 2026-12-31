@@ -96,6 +96,8 @@ pub struct Display {
     patience: Duration,
     /// Where `present` encodes a frame.
     bytes: Vec<u8>,
+    /// Cached display refresh rate in Hz reported by `frescod` `DisplayInfoResponse`.
+    refresh_hz: Option<u32>,
     /// For a measurement: microseconds of each frame's copy, of its
     /// messages to the compositor, and of the wait for the compositor (to
     /// give a shared object back, or to have taken the frame). The first
@@ -157,7 +159,7 @@ impl Display {
             return Err(invalid("the compositor gave an impossible window extent"));
         }
         conn.set_read_timeout(Some(WAIT))?;
-        Ok((Self { conn, window, frame: (width, height), extent, points, input: Queue::default(), hidden: false, more: true, gone: None, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
+        Ok((Self { conn, window, frame: (width, height), extent, points, input: Queue::default(), hidden: false, more: true, gone: None, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), refresh_hz: None, parts: Default::default() }, token))
     }
 
     /// Open a decorated top-level window on `stream` (a `frescod` Unix socket)
@@ -224,6 +226,7 @@ impl Display {
             way: Way::Untried,
             patience: WAIT,
             bytes: Vec::new(),
+            refresh_hz: None,
             parts: Default::default(),
         })
     }
@@ -252,6 +255,29 @@ impl Display {
         self.window
     }
 
+    /// Cached display refresh rate in Hz, if previously queried from `frescod`.
+    pub fn refresh_hz(&self) -> Option<u32> {
+        self.refresh_hz
+    }
+
+    /// Query `frescod` for the output's refresh rate in Hz (rounded from
+    /// `refresh_mhz` and clamped to `24..=480` Hz), caching the result.
+    pub fn query_refresh_hz(&mut self) -> Option<u32> {
+        if let Ok(info) = self.conn.display_info() {
+            self.record_refresh_mhz(info.refresh_mhz);
+        }
+        self.refresh_hz
+    }
+
+    fn record_refresh_mhz(&mut self, refresh_mhz: u32) {
+        if refresh_mhz > 0 {
+            let hz = refresh_mhz.saturating_add(500) / 1000;
+            if hz > 0 {
+                self.refresh_hz = Some(hz.clamp(24, 480));
+            }
+        }
+    }
+
     fn texture_node(&mut self) -> io::Result<()> {
         // Sizes are at most MAX_SIDE, exact in an f32.
         let (w, h) = (self.extent.0 as f32, self.extent.1 as f32);
@@ -272,7 +298,8 @@ impl Display {
         self.end_frame()?;
         // An ordered round trip on the same connection: the compositor has
         // taken the frame before this returns.
-        self.conn.display_info()?;
+        let info = self.conn.display_info()?;
+        self.record_refresh_mhz(info.refresh_mhz);
         Ok(())
     }
 
@@ -409,7 +436,8 @@ impl Display {
             Ok(ring) => {
                 self.way = Way::Shared(ring);
                 self.share(shown)?;
-                self.conn.display_info()?;
+                let info = self.conn.display_info()?;
+                self.record_refresh_mhz(info.refresh_mhz);
                 self.events()?;
                 match &self.way {
                     Way::Shared(ring) if !ring.holds_any() => {
@@ -1009,5 +1037,44 @@ mod tests {
             drop(display);
             t.join().unwrap();
         }
+    }
+
+    #[test]
+    fn query_refresh_hz_reads_compositor_millihertz() {
+        use aqueduct::flag;
+        use fresco_protocol::control::{OP_DISPLAY_INFO, OP_WINDOW_CREATE};
+        use fresco_protocol::{encode as wire, DisplayInfoResponse, WindowCreateReply, CLASS_DISPLAY};
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut c = aqueduct::Connection::wrap(server).unwrap();
+            let _ = c.recv_message().unwrap();
+            let reply = wire(&WindowCreateReply { window_id: 91, scale_milli: 1000 }).unwrap();
+            c.send_message(CLASS_DISPLAY, OP_WINDOW_CREATE, flag::IS_RESPONSE, &reply).unwrap();
+            while let Ok(m) = c.recv_message() {
+                if m.op == OP_DISPLAY_INFO {
+                    let info = DisplayInfoResponse {
+                        width: 2560,
+                        height: 1440,
+                        reserved_top: 24,
+                        refresh_mhz: 119_980,
+                        scale_milli: 1000,
+                    };
+                    let _ = c.send_message(
+                        CLASS_DISPLAY,
+                        OP_DISPLAY_INFO,
+                        flag::IS_RESPONSE,
+                        &wire(&info).unwrap(),
+                    );
+                }
+            }
+        });
+        let mut display = Display::open_toplevel(client, 16, 16, "Refresh").unwrap();
+        assert_eq!(display.refresh_hz(), None);
+        assert_eq!(display.query_refresh_hz(), Some(120));
+        assert_eq!(display.refresh_hz(), Some(120));
+        drop(display);
+        t.join().unwrap();
     }
 }

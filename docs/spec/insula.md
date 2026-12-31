@@ -961,6 +961,14 @@ app. Renders via Pergola windows over Fresco. No HTML, no CSS,
 no DOM. The toolkit ships with the platform; the app does not
 redownload React-shaped runtime per visit.
 
+> **Amended 2026-12-31 (D0, [atrium-webview.md](atrium-webview.md) §0.1):**
+> Pergola remains the platform UI model and **first-party apps never use HTML/CSS**.
+> One named compatibility exception is admitted for **existing web code**: an installed,
+> signed third-party app may draw its UI from bundled HTML/CSS/JS inside a zero-capability,
+> JIT-off Limen worker (`org.atrium.webview.engine`, running Ladybird) with no remote scripts
+> and no weakening of Atrium's security invariants. New apps continue to target Pergola (or a
+> declarative library on Pergola, §10.7).
+
 ### 10.2 Documents
 
 Documents (Wikipedia, blogs, news articles, papers) are

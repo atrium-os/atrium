@@ -19,7 +19,7 @@ use columen_abi::{
     NO_WAIT,
 };
 use columen_loader::calls::{BEGIN, END, FILE, RETIME};
-use columen_loader::client::{Asker, New, No as NoCell, PART};
+use columen_loader::client::{Asker, Named, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
@@ -1259,7 +1259,7 @@ impl Bench {
     ) -> Result<u64, NoCell> {
         let (k, asker) = (root.k, self.loader.asker);
         let new = New { account, ..NEW };
-        let (number, _) = asker.begin(&k, LOADED, PROBE_FILE.len(), &new, soon())?;
+        let (number, _) = asker.begin(&k, LOADED, &PROBE_FILE_NAMED, &new, soon())?;
         asker.file(&k, LOADED, PROBE_FILE, &soon)?;
         if !account {
             let service = (self.parent.slot(), Rights::WRITE);
@@ -1287,7 +1287,7 @@ impl Bench {
     ) -> Result<(), NoCell> {
         let (k, asker) = (root.k, self.loader.asker);
         let serves = what == Given::Serves;
-        asker.begin(&k, cell, PROBE_FILE.len(), &NEW, soon())?;
+        asker.begin(&k, cell, &PROBE_FILE_NAMED, &NEW, soon())?;
         asker.file(&k, cell, PROBE_FILE, &soon)?;
         asker.give(&k, cell, (what, number), (slot, rights), soon())?;
         if serves {
@@ -1299,15 +1299,16 @@ impl Bench {
     }
 
     /// The probe's file with byte `at` another, as far as the loader
-    /// takes it.
+    /// takes it under this name.
     fn damaged<G: Gate>(
         &self,
         root: &Root<'_, Noted<G>>,
         (at, byte): (usize, u8),
+        named: &Named,
         soon: impl Fn() -> u64,
     ) -> Result<(), NoCell> {
         let (k, asker) = (root.k, self.loader.asker);
-        asker.begin(&k, LOADED, PROBE_FILE.len(), &NEW, soon())?;
+        asker.begin(&k, LOADED, named, &NEW, soon())?;
         let mut before = 0usize;
         for part in PROBE_FILE.chunks(PART) {
             let mut bytes = [0u8; PART];
@@ -1422,14 +1423,14 @@ fn loading<G: Gate>(
 
     let last = PROBE_FILE.len().saturating_sub(1);
     let bit = PROBE_FILE.last().map_or(0, |b| b ^ 1);
-    let changed = bench.damaged(root, (last, bit), soon);
+    let changed = bench.damaged(root, (last, bit), &PROBE_FILE_NAMED, soon);
     let ended = asker.end(&k, LOADED, soon);
     said.check(
         "one-bit-changed-is-refused",
         changed == Err(NoCell::NotAllowed) && ended == Ok(()) && none(&k),
     );
     // On the list, with its first segment to be written and run.
-    let both = bench.damaged(root, WRITTEN_AND_RUN, soon);
+    let both = bench.damaged(root, WRITTEN_AND_RUN, &WRITTEN_AND_RUN_NAMED, soon);
     let ended = asker.end(&k, LOADED, soon);
     said.check(
         "written-and-run-is-refused",
@@ -1444,7 +1445,7 @@ fn loading<G: Gate>(
             let heard = root.next(None, soon());
             began.is_ok() && whole_probe(root, &heard, LOADED, 0b1110)
         } else {
-            let began = asker.begin(&k, LOADED, PROBE_FILE.len(), &NEW, soon());
+            let began = asker.begin(&k, LOADED, &PROBE_FILE_NAMED, &NEW, soon());
             let part = PROBE_FILE.get(..PART).unwrap_or(&[]);
             began.is_ok() && asker.part(&k, LOADED, 0, part, soon()).is_ok()
         };
@@ -2574,8 +2575,8 @@ fn paced<G: Gate>(
             continue;
         }
         // Some of the loader's longest steps, on this task's time.
-        let (asker, len) = (bench.loader.asker, PROBE_FILE.len());
-        let begun = asker.begin(&k, OTHER, len, &NEW, soon());
+        let asker = bench.loader.asker;
+        let begun = asker.begin(&k, OTHER, &PROBE_FILE_NAMED, &NEW, soon());
         let filled = begun.and_then(|_| asker.file(&k, OTHER, PROBE_FILE, &soon));
         let ended = asker.end(&k, OTHER, &soon);
         busy = busy && filled.is_ok() && ended.is_ok();
@@ -2972,9 +2973,6 @@ fn to_and_fro<G: Gate>(
     let part = |counts: u64| counts.saturating_mul(1000).checked_div(all).unwrap_or(0);
     Ok((part(away), part(charged)))
 }
-
-/// Where the first program header has its flags, and all of them.
-const WRITTEN_AND_RUN: (usize, u8) = (68, 7);
 
 /// The rest of what is offered, on objects made for it.
 fn tour<G: Gate>(

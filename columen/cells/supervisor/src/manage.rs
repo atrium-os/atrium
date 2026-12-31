@@ -207,7 +207,7 @@ impl<G: Gate> Supervisor<'_, G> {
             row.epoch,
             row.number,
             u64::try_from(failures).ok()?,
-            0,
+            row.waits.since,
             0,
         ])
     }

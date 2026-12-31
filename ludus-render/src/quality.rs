@@ -511,4 +511,21 @@ mod tests {
             assert!(d.render_height >= 1 && d.render_height <= h);
         }
     }
+
+    #[test]
+    fn high_refresh_display_match_budget_triggers_drs_downscale() {
+        let mut qc = QualityController::new((1920, 1080));
+        qc.set_display_refresh_hz(120);
+        qc.set_target_budget(TargetBudget {
+            target_frame_us: 0, // MatchDisplay
+            quality_bias: QualityBias::Balanced,
+            thermal_tier: ThermalTier::Nominal,
+        });
+        assert_eq!(qc.effective_target_us(), 8_333);
+        // 9.5 ms exceeds 90% of the 120 Hz budget (7.5 ms) even though it is well
+        // below a 60 Hz budget, so DRS must downscale immediately.
+        let d = qc.observe_frame(9_500);
+        assert!(d.drs_scale < 1.0, "expected downscale at 120 Hz, got {:?}", d);
+        assert!(d.render_width < 1920 && d.render_height < 1080);
+    }
 }

@@ -25,6 +25,8 @@ mod program {
     use columen_scheduler::Class;
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    include!(concat!(env!("OUT_DIR"), "/LISTED.rs"));
+
     cell_entry!(main);
 
     #[panic_handler]
@@ -445,6 +447,8 @@ mod program {
         const WORDS: usize = 200;
         const PARTS: u64 = 8;
         const BYTES: u64 = 1600;
+        let [a, b, c, d] = LISTED;
+        let begin = [1, PARTS * BYTES, 2, 5, 14, 0, a, b, c, d];
         /// Of no request: the loader looks at it and says no.
         const NONE: u16 = 99;
         // How soon it breaks one off: when the loader has just begun,
@@ -514,12 +518,12 @@ mod program {
             }
             if how == CUTS_IN_TURN {
                 ask(NONE, &[], &[]);
-                ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
+                ask(BEGIN, &begin, &[]);
                 ask(NONE, &[], &[]);
                 ask(END, &[1], &[]);
                 continue;
             }
-            ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
+            ask(BEGIN, &begin, &[]);
             for n in 0..PARTS {
                 let mut part = [n; WORDS + 2];
                 part[0] = 1;
