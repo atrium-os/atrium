@@ -13,8 +13,8 @@
 #![no_std]
 #![no_main]
 
-use columen_abi::boot::{self, Info, Object, What};
-use columen_abi::{MessageInfo, Method, SlotAddr, Trap};
+use columen_abi::boot::{self, Info, Memory, Object, What};
+use columen_abi::{Error, MessageInfo, Method, ObjectType, SlotAddr, Trap};
 use core::arch::asm;
 
 /// The kernel as this program reaches it: the page of trap stubs,
@@ -57,6 +57,35 @@ impl Kernel {
     fn method(self, slot: u32, method: Method) -> u64 {
         let info = MessageInfo::new(method.raw(), 0, 0).map_or(0, MessageInfo::raw);
         self.trap(Trap::Call.raw(), SlotAddr::root(slot).raw(), info, [0; 5])
+    }
+
+    /// Call a method with message words, and give back its status.
+    fn call(self, slot: u32, method: Method, words: &[u64]) -> u64 {
+        let count = u8::try_from(words.len()).unwrap_or(0);
+        let info = MessageInfo::new(method.raw(), count, 0).map_or(0, MessageInfo::raw);
+        let mut w = [0u64; 3];
+        for (to, from) in w.iter_mut().zip(words) {
+            *to = *from;
+        }
+        let [a, b, c] = w;
+        // The words are in `x4` on; `x2` and `x3` are nought.
+        self.trap(
+            Trap::Call.raw(),
+            SlotAddr::root(slot).raw(),
+            info,
+            [0, 0, a, b, c],
+        )
+    }
+
+    /// `Wait` on the notification in `slot` until the counter reaches
+    /// `deadline`: the status.
+    fn wait_until(self, slot: u32, deadline: u64) -> u64 {
+        self.trap(
+            Trap::Wait.raw(),
+            SlotAddr::root(slot).raw(),
+            0,
+            [0, deadline, 0, 0, 0],
+        )
     }
 
     /// A test image's line, as `columen_abi::test_image::SAY` has it:
@@ -122,21 +151,67 @@ pub extern "C" fn _start(at: u64) -> ! {
         };
         kernel.say(line);
     }
-    #[cfg(not(feature = "test"))]
-    let _ = info;
     let yielded = kernel.trap(Trap::Yield.raw(), 0, 0, [0; 5]);
+    // A wait that only time ends: on a notification of its own making,
+    // until a hundredth of a second from now. The core has nothing
+    // else to run and waits for its timer meanwhile.
+    let block = info
+        .entries::<Memory>()
+        .max_by_key(|m| m.bits)
+        .map_or(0, |m| m.slot);
+    let bell = info.header().free_first;
+    let made = loop {
+        let status = kernel.call(
+            block,
+            Method::UntypedRetype,
+            &[
+                u64::from(ObjectType::Notification.raw()),
+                0,
+                SlotAddr::root(bell).raw(),
+            ],
+        );
+        if status != u64::from(Error::Preempted.raw()) {
+            break status;
+        }
+    };
+    let hz = counter_rate();
+    let waited = kernel.wait_until(bell, now().saturating_add(hz / 100));
+    let timed_out = made == 0 && waited == u64::from(Error::TimedOut.raw());
     #[cfg(feature = "test")]
     kernel.say(if yielded == 0 {
         "a yield came back with nothing wrong"
     } else {
         "a yield came back with an error"
     });
+    #[cfg(feature = "test")]
+    kernel.say(if timed_out {
+        "a wait of 10 ms timed out, as it was to"
+    } else {
+        "a wait did not end by its time"
+    });
     #[cfg(not(feature = "test"))]
-    let _ = yielded;
+    let _ = (yielded, timed_out);
     // Nothing more to do: the thread stops itself, and the call does
     // not return while nobody resumes it.
     kernel.method(thread, Method::ThreadSuspend);
     stop()
+}
+
+/// The counter's count now (`CNTVCT_EL0`, which the kernel lets EL0
+/// read).
+fn now() -> u64 {
+    let count: u64;
+    // SAFETY: a read of the virtual counter changes nothing.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack)) };
+    count
+}
+
+/// How many counts a second (`CNTFRQ_EL0`).
+fn counter_rate() -> u64 {
+    let hz: u64;
+    // SAFETY: a read of the counter's rate changes nothing.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
+    hz
 }
 
 /// The program cannot go on: an instruction that is none, which is

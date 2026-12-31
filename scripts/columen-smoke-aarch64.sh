@@ -111,7 +111,9 @@ status=0
 missing=""
 for line in "the loader left the first program's file at" "the kernel proper booted on arm64" "first cell built:" \
     "the first program to EL0 at" "EL0: the first program runs on arm64" "EL0: it was told of its trap page, thread and more" \
-    "EL0: a yield came back with nothing wrong" "no thread runs on the core: the first program has stopped" \
+    "EL0: a yield came back with nothing wrong" "no thread runs on the core: it waits for its timer" \
+    "the core waited, and a thread is ready again" "EL0: a wait of 10 ms timed out, as it was to" \
+    "no thread runs on the core, and nothing is to wake it" "the timer is off and no interrupt is pending" \
     "first program done" "guest stopped: TestExit(0)"; do
     grep -q "$line" "$WORK/first.log" || missing="$missing [$line]"
 done

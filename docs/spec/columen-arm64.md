@@ -185,4 +185,23 @@ Review of babf29972 (no High):
 - **Medium-Low, arm64's part of C-SD-2.** Where `/chosen` says the file is, is now checked in `boot` before anything is found (`boot::file_wrong`, a host test for each case, and a boot that stops on three of them). The file must not be empty or wrap. It must lie in one range of `/memory`, in no reservation, and outside the image and the tree's own bytes (`Given::kept`). Otherwise the kernel would read a root task from wherever the tree points, devices' registers among it.
 - **`registers_ok`** says why the state is not checked there: `resume`, and `clean` on the first way out, cut it each time a thread leaves for EL0. A change that drops that cut must check the state there instead.
 - **The page of zeros** loaded for a core that runs no program is the boot's eighth page. Before the first program starts, the image asserts that this page is aligned, inside the image (so never handed out) and all zeros. Nothing after the boot writes it.
-- **Not built yet:** an idle core that waits for interrupts (`WFI` with the controller's interrupts open), a second core, and ASIDs.
+- **Not built yet:** a second core, and ASIDs.
+
+**An idle core waits (2026-12-31).** `run::waits` is x86-64's loop (`waits` in its image), in the same order:
+1. whether the timer fired;
+2. the time, `advance`, then `expire`;
+3. the controller told, `interrupt_cost`;
+4. `serve_saying`, `retimed`.
+
+It then leaves for the thread the kernel put on the core, looks again, or waits with `WFI`. Interrupts stay masked from the last look to `WFI`, which a pending interrupt ends all the same. A core with no thread and no timer set has nothing to wake it: one core and no device, so the test image ends there.
+
+The timer is noted by `On::timer` and written by `leaves`, the last thing before the core goes to EL0 or waits (C-B-16, as x86-64's `Machine::leaves`), so the least lead is not spent on the kernel's way out.
+
+The first program now also makes a notification from its largest block and `Wait`s on it until 10 ms from now. The core waits for its timer, the wait ends `TimedOut`, the program says so and stops itself. The smoke requires each of those lines.
+
+Review of 04bfe1a43 (no High):
+1. **A timer that is not wanted is written off**, with `CNTV_CTL.ENABLE` clear, never only forgotten. Left on, its level interrupt would stay asserted after it fired: `WFI` would end at once and spin, and a later acknowledge would find a 27 nobody expects. The rule is `hal::aarch64::timer::Timer`, under host tests: asked, noted, written as the core leaves, off written once, a fired timer off. The image checks, where nothing is to wake the core, that the timer is off and `ISR_EL1` shows nothing pending, and the smoke requires the line that says so.
+2. **A deadline nearer than the least lead** when the core leaves is set for the least lead and fires right after the program's first instruction. That is right, and `Timer::raised` counts it: arm64's counterpart of x86-64's `taken_back` (C-B-16), so that C-B-16's measures have the same word on both. The test image says the count.
+3. **"Idle with no timer: the image ends"** holds only while no device's interrupt is handed out. Once the GIC hands out SPIs, such a core waits with `WFI` too.
+
+For a second core, per the kernel thread: `interrupt`, `wake` and `retime` become SGIs; `forget` is broadcast inner shareable; `kept()` is one per core, with the kernel itself behind the lock; the one mutable reference to everything holds only while there is one core.

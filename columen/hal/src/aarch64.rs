@@ -14,4 +14,5 @@ pub mod order;
 pub mod places;
 pub mod registers;
 pub mod tables;
+pub mod timer;
 pub mod trap;
