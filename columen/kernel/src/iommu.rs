@@ -20,12 +20,12 @@
 //!    keeps them apart where a port can.
 
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, MAX_IOMMUS};
-use columen_hal::amdvi;
 use columen_hal::devices::{Raw, Reach};
-use columen_hal::iommu::{self, Io, Unit};
-use columen_hal::paging::PAGE;
 use columen_hal::pci;
 use columen_hal::ram::Words;
+use columen_hal::x86_64::amdvi;
+use columen_hal::x86_64::iommu::{self, Io, Unit};
+use columen_hal::x86_64::paging::PAGE;
 use columen_hal::x86_64::UNITS_VECTOR;
 
 /// The memory one unit is given: its device table, a page of

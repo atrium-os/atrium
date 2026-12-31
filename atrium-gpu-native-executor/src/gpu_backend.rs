@@ -1224,12 +1224,18 @@ impl GpuBackend {
             (2, 0) => {
                 let jid = draw.joints.ok_or("missing joints buffer for (2, 0)")?;
                 let b = self.buffers.get(&jid).ok_or("unknown joints buffer")?;
-                Ok((b.alloc.gpu_va(), JOINTS_BLOCK as u32))
+                let sz = u32::try_from(b.total_bytes)
+                    .unwrap_or(u32::MAX)
+                    .min(JOINTS_BLOCK as u32);
+                Ok((b.alloc.gpu_va(), sz))
             }
             (3, 0) => {
                 let oid = draw.own.ok_or("missing own buffer for (3, 0)")?;
                 let b = self.buffers.get(&oid).ok_or("unknown own buffer")?;
-                Ok((b.alloc.gpu_va(), OWN_BYTES))
+                let sz = u32::try_from(b.total_bytes)
+                    .unwrap_or(u32::MAX)
+                    .min(OWN_BYTES);
+                Ok((b.alloc.gpu_va(), sz))
             }
             _ => Err("unsupported UBO (set, binding) in shader ABI"),
         }

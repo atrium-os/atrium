@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("CARGO_FEATURE_TEST_KERNEL").is_some() {
         take_in("PROBE", "COLUMEN_CELL_PROBE", machine)?;
         whole("PROBE_FILE", "COLUMEN_CELL_PROBE")?;
+        written_and_run("PROBE_FILE", "COLUMEN_CELL_PROBE")?;
     }
     Ok(())
 }
@@ -53,19 +54,49 @@ fn hash(name: &str, variable: &str) -> Result<(), Box<dyn Error>> {
 /// Write `$OUT_DIR/<name>.rs`, the bytes of the file the variable
 /// names, or none.
 fn whole(name: &str, variable: &str) -> Result<(), Box<dyn Error>> {
-    let bytes = match env::var(variable) {
-        Ok(path) => format!("include_bytes!({:?})", fs::canonicalize(path)?),
-        Err(_) => "&[]".to_owned(),
+    let (bytes, file) = match env::var(variable) {
+        Ok(path) => (
+            format!("include_bytes!({:?})", fs::canonicalize(&path)?),
+            fs::read(path)?,
+        ),
+        Err(_) => ("&[]".to_owned(), Vec::new()),
     };
     let text = format!(
         "/// The file of {variable}, as it was when this was built.\n\
-         pub static {name}: &[u8] = {bytes};\n"
+         pub static {name}: &[u8] = {bytes};\n\
+         /// What it is called to the loader.\n\
+         pub const {name}_NAMED: Named = Named {{ length: {}, hash: {:?} }};\n",
+        file.len(),
+        columen_sha256::Sha256::of(&file),
     );
     fs::write(
         Path::new(&env::var("OUT_DIR")?).join(format!("{name}.rs")),
         text,
     )?;
     Ok(())
+}
+
+/// Add to `$OUT_DIR/<name>.rs` the same file with its first segment to be
+/// written and run: which byte that changes and to what, and its name to the
+/// loader.
+fn written_and_run(name: &str, variable: &str) -> Result<(), Box<dyn Error>> {
+    // Where the first program header has its flags, and all of them.
+    let (at, all) = (68, 7);
+    let mut file = env::var(variable).map_or(Ok(Vec::new()), fs::read)?;
+    if let Some(byte) = file.get_mut(at) {
+        *byte = all;
+    }
+    let to = Path::new(&env::var("OUT_DIR")?).join(format!("{name}.rs"));
+    let mut text = fs::read_to_string(&to)?;
+    text += &format!(
+        "/// The byte that makes its first segment one to be written and run.\n\
+         pub const WRITTEN_AND_RUN: (usize, u8) = ({at}, {all});\n\
+         /// What it is called to the loader then.\n\
+         pub const WRITTEN_AND_RUN_NAMED: Named = Named {{ length: {}, hash: {:?} }};\n",
+        file.len(),
+        columen_sha256::Sha256::of(&file),
+    );
+    Ok(fs::write(to, text)?)
 }
 
 /// Write `$OUT_DIR/<name>.rs`, the program in the file the variable

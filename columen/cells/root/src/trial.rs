@@ -22,10 +22,12 @@ use columen_scheduler::LAST_NUMBER;
 use columen_supervisor::calls::{MANAGER, READY};
 use columen_supervisor::client::{Manager, No, State};
 use columen_supervisor::events::{Event as Happened, What, Wrong};
+use columen_supervisor::fetch::NoFile;
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES,
-    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, STARTS, STRAYS_TO, TIDIES, WIDE, WRITES,
+    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED, STRAYS_TO, TIDIES,
+    WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -36,9 +38,10 @@ const LOG: usize = 0;
 const WITNESS: usize = 3;
 /// The times there are once everything is settled: the supervisor's, that
 /// of the one that asks, of the driver, of whoever uses the disk, and of
-/// those who read files, change them and tidy up, and the reserves of the store, the witness, the
+/// those who read files, change them and tidy up, of whoever brings programs
+/// from the store and of the one it brought, and the reserves of the store, the witness, the
 /// log, the files, their disk, the other disk and the device manager.
-const TIMES: u64 = 14;
+const TIMES: u64 = 16;
 /// How long all of them may take, in nanoseconds: some two times what it
 /// takes on a slow machine, which is up to two and a half minutes.
 const PATIENCE: u64 = 300_000_000_000;
@@ -71,7 +74,9 @@ impl Seen {
         let ([_, drives, ..], [_, looked, ..]) = (self.of(DRIVES), self.of(LOOKS));
         let ([_, blocks, ..], [_, reads, ..]) = (self.of(BLOCKS), self.of(READS));
         let ([_, changes, ..], [_, tidies, ..]) = (self.of(CHANGES), self.of(TIDIES));
+        let [_, stored, ..] = self.of(STORED);
         last == BROKEN.saturating_add(1)
+            && stored != 0
             && changes != 0
             && tidies != 0
             && drives != 0
@@ -80,9 +85,17 @@ impl Seen {
             && looked != 0
             && hoped != 0
             && wrote != 0
-            && (loud, never) == (STARTS, STARTS)
+            && tried(loud)
+            && tried(never)
             && self.times == TIMES
     }
+}
+
+/// Whether that is how often one is started that fails each time: six times,
+/// and once or more again on a slow machine, for only those of the last
+/// minute count. The supervisor's own tests hold it to the number.
+fn tried(times: u64) -> bool {
+    (STARTS..=2 * STARTS).contains(&times)
 }
 
 /// How often it is looked, a tenth of a second apart, whether something
@@ -104,6 +117,7 @@ fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -
 fn settled<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     (way, scheduler, free): (Cap<Endpoint>, &Scheduler, u64),
+    by: Manager,
 ) -> Seen {
     let k = root.k;
     let (core, clock) = (root.own.core, root.clock);
@@ -112,6 +126,16 @@ fn settled<G: Gate>(
         at.unwrap_or(FOREVER)
     };
     let end = after(PATIENCE);
+    // Those that fail each time are not to be started once more.
+    let are_down = || {
+        let until = after(10_000_000_000);
+        let names = [&b"loud"[..], b"never", b"spoiled", b"absent"];
+        names.iter().all(|name| {
+            let n = entry_of(&k, by, name, until).unwrap_or(u64::MAX);
+            let state = by.state(&k, n, until);
+            state.is_ok_and(|s| s.how == How::Failed)
+        })
+    };
     loop {
         let mut seen = Seen {
             told: [[0; 6]; ROLES],
@@ -123,7 +147,7 @@ fn settled<G: Gate>(
         }
         let state = scheduler.way.state(&k, core, soon);
         seen.times = state.map_or(0, |state| free.saturating_sub(state.more));
-        if seen.is_settled() || counter() >= end {
+        if seen.is_settled() && are_down() || counter() >= end {
             let line = Line::new().text("root trial times");
             line.hex(seen.times).say(k.gate);
             for (role, told) in (0u64..).zip(&seen.told) {
@@ -179,8 +203,8 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 9], new: bool) {
-    let [served, broken, given_up, loud, times, devices, disk, files, changes] = names;
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 10], new: bool) {
+    let [served, broken, given_up, loud, times, devices, disk, files, changes, stored] = names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
     // calls that stood in the queue are answered by the next.
@@ -201,10 +225,10 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 9], new: b
     let [_, hoped, answers, _, end, _] = seen.of(HOPES);
     said.check(
         given_up,
-        starts == STARTS && (hoped, answers, end) == (1, 0, 1),
+        tried(starts) && (hoped, answers, end) == (1, 0, 1),
     );
     let [_, _, starts, answered, ..] = seen.of(LOUD);
-    said.check(loud, (starts, answered) == (STARTS, 0));
+    said.check(loud, tried(starts) && answered == 0);
     // One got a second time and no third, and none is left of it.
     let [_, held, given, more, ..] = seen.of(HOLDS);
     said.check(times, (held, given, more, seen.times) == (1, 1, 0, TIMES));
@@ -231,6 +255,10 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 9], new: b
     let ([_, _, rounds, _, wrong, _], [_, _, tidy, _, odd, _]) =
         (seen.of(CHANGES), seen.of(TIDIES));
     said.check(changes, rounds != 0 && tidy != 0 && (wrong, odd) == (0, 0));
+    // One runs whose program is in the store alone, and nobody ever does
+    // whose program is not there as it was named.
+    let ([_, told, epoch, ..], other) = (seen.of(STORED), seen.of(SPOILED));
+    said.check(stored, (told, epoch) == (1, 1) && other == [0; 6]);
 }
 
 /// Whether what the driver told is of its device: what it was told that
@@ -289,7 +317,7 @@ impl Happens {
             // Before the third time it is not cut off.
             What::CutOff(..) if event.instance == breaks && self.stopped == BROKEN => &mut self.cut,
             What::Wrong(Wrong::Said(READY)) if loud => &mut self.spoke,
-            What::Down(Why::Failed) if loud && self.spoke == STARTS => &mut self.given_up,
+            What::Down(Why::Failed) if loud && tried(self.spoke) => &mut self.given_up,
             _ if store || loud => &mut self.odd,
             _ => return,
         };
@@ -319,13 +347,14 @@ fn manages<G: Gate>(
     let all = by.list(&k, 0, until).map(|e| e.entries);
     let behind = by.list(&k, it.entries, until);
     let [number, ..] = seen.of(ASKS);
+    let ([_, starts, ..], [_, _, spoke, ..]) = (seen.of(NEVER), seen.of(LOUD));
     let runs = by.state(&k, asks, until);
     let failed = by.state(&k, never, until);
     said.check(
         "a-manager-is-told-what-there-is",
         (all, behind) == (Ok(it.entries), Err(No::Refused))
             && runs.is_ok_and(|s| (s.how, s.epoch, s.number) == (How::Runs, 1, number))
-            && failed.is_ok_and(|s| (s.how, s.epoch) == (How::Failed, STARTS)),
+            && failed.is_ok_and(|s| (s.how, s.epoch) == (How::Failed, starts)),
     );
     let [breaks, ..] = seen.of(BREAKS);
     let cut = by.cut_off(&k, 0, until);
@@ -359,7 +388,7 @@ fn manages<G: Gate>(
     let all = Happens {
         stopped: BROKEN,
         cut: 1,
-        spoke: STARTS,
+        spoke,
         given_up: 1,
         odd: 0,
     };
@@ -542,6 +571,106 @@ fn devices<G: Gate>(
     Ok(())
 }
 
+/// How the last of an entry's events are that say that its program could
+/// not be had: how many, whether all of them are this one, and how often it
+/// was said that it waits.
+fn told_of<G: Gate>(
+    k: &Kernel<'_, G>,
+    by: Manager,
+    entry: u64,
+    file: NoFile,
+    until: u64,
+) -> (u64, bool, u64) {
+    let (mut count, mut all, mut waits, mut from) = (0u64, true, 0u64, 0);
+    // There are 16 at most of each.
+    for _ in 0..600u32 {
+        let Ok(event) = by.event(k, from, until) else {
+            break;
+        };
+        from = event.number.saturating_add(1);
+        let whose = InstanceBadge::from_raw(event.instance).entry();
+        if u64::try_from(whose) != Ok(entry) {
+            continue;
+        }
+        match event.what {
+            What::Wrong(Wrong::File(not)) => {
+                count = count.saturating_add(1);
+                all &= not == file;
+            }
+            What::Wrong(_) | What::Fault(..) | What::Runs(_) => all = false,
+            What::Waits => waits = waits.saturating_add(1),
+            _ => {}
+        }
+    }
+    (count, all, waits)
+}
+
+/// Programs that are in no image, but only their hashes
+/// (docs/spec/columen-store-programs.md §8).
+fn programs<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (it, witness): (&Supervisor, Cap<Endpoint>),
+) -> Result<(), Error> {
+    let k = root.k;
+    let (index, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let own = root.own.root;
+    own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
+    let by = Manager(Cap::at(at));
+    let until = root.within(180_000_000_000);
+    let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
+    // One has a byte changed, and one is not there: each was tried as often
+    // as any that fails, and nothing of either ever ran.
+    for (name, file, check) in [
+        (
+            &b"spoiled"[..],
+            NoFile::Changed,
+            "a-changed-file-never-runs",
+        ),
+        (
+            b"absent",
+            NoFile::Absent,
+            "a-file-that-is-not-there-is-said",
+        ),
+    ] {
+        let entry = entry(name);
+        let failed = comes_to(root, (by, entry), |s| s.how == How::Failed);
+        let (count, all, _) = told_of(&k, by, entry, file, until);
+        let line = Line::new().text("root program").hex(file.raw());
+        line.hex(count).hex(all.into()).say(k.gate);
+        said.check(
+            check,
+            failed.is_some_and(|s| s.epoch == count) && tried(count) && all,
+        );
+    }
+    // Whoever runs needs neither the store nor who brought it any more. When
+    // it is started again it does, and waits as long as they are away.
+    let (stored, fetch) = (entry(b"stored"), entry(b"fetch"));
+    let first = look(&k, witness, STORED, until);
+    let [who, ..] = first;
+    let ended = (by.stop(&k, fetch, until), by.stop(&k, stored, until));
+    let started = by.start(&k, stored, until);
+    let waits = comes_to(root, (by, stored), |s| s.waits != 0 && s.how != How::Runs);
+    let nobody = look(&k, witness, STORED, until) == first;
+    let goes_on = by.start(&k, fetch, until);
+    let runs = comes_to(root, (by, stored), |s| s.how == How::Runs);
+    let tells = becomes(root, until, || {
+        let [is, _, epoch, ..] = look(&k, witness, STORED, until);
+        is > who && epoch == 2
+    });
+    said.check(
+        "who-waits-for-its-program-is-seen",
+        ended == (Ok(()), Ok(())) && started.is_ok() && waits.is_some() && nobody,
+    );
+    said.check(
+        "a-program-comes-again-from-the-store",
+        goes_on.is_ok() && tells && runs.is_some_and(|s| (s.epoch, s.failures) == (2, 0)),
+    );
+    own.delete(&k, index)?;
+    root.slots.give_back(index);
+    Ok(())
+}
+
 /// Look ten times a second until it is so, and not beyond that time.
 fn becomes<G: Gate>(root: &mut Root<'_, Noted<G>>, until: u64, so: impl Fn() -> bool) -> bool {
     for _ in 0..LOOKS_AGAIN {
@@ -672,7 +801,7 @@ impl Lines {
             let text = line.text.iter().flat_map(|word| word.to_le_bytes());
             let length = usize::from(line.about.length);
             let text = text.take(length);
-            let is_named = text.clone().eq(SPOILED.bytes());
+            let is_named = text.clone().eq(SPOILED_CHUNK.bytes());
             named.set(named.get().saturating_add(is_named.into()));
             line.about.severity == Severity::Error && (is_named || text.eq(UNSURE.bytes()))
         });
@@ -734,7 +863,7 @@ impl Lines {
 }
 
 /// What the store says of the file that the script spoiled.
-const SPOILED: &str = "a blob is not what its name says";
+const SPOILED_CHUNK: &str = "a blob is not what its name says";
 /// And of a superblock whose write or flush had no answer in time.
 const UNSURE: &str = "nobody knows if the last change is on the disk";
 
@@ -800,8 +929,12 @@ pub(crate) fn run<G: Gate>(
     let ask = Rights::WRITE;
     root.own.root.mint(&k, witness, index, ask, 1)?;
     let way: Cap<Endpoint> = Cap::at(way);
+    let (manages_at, by) = root.slots.take().ok_or(Error::NoSlot)?;
+    let all = it.endpoint.slot();
+    root.own.root.mint(&k, all, manages_at, ask, MANAGER)?;
+    let by = Manager(Cap::at(by));
 
-    let first = settled(root, (way, scheduler, before.unwrap_or(0)));
+    let first = settled(root, (way, scheduler, before.unwrap_or(0)), by);
     checks(
         said,
         &first,
@@ -815,6 +948,7 @@ pub(crate) fn run<G: Gate>(
             "a-disk-is-read-and-written",
             "files-are-read",
             "files-are-changed",
+            "a-program-comes-from-the-store",
         ],
         true,
     );
@@ -848,6 +982,7 @@ pub(crate) fn run<G: Gate>(
     manages(root, said, (&it, way), &first)?;
     logged(root, said, &it, &first)?;
     devices(root, said, (&it, way))?;
+    programs(root, said, (&it, way))?;
 
     // It stops itself, and the next one starts everything anew.
     let heard = make_it_fault(root);
@@ -859,7 +994,7 @@ pub(crate) fn run<G: Gate>(
         said.why(e);
     }
     said.check("supervisor-starts-again", at_once && again == Ok(()));
-    let second = settled(root, (way, scheduler, before.unwrap_or(0)));
+    let second = settled(root, (way, scheduler, before.unwrap_or(0)), by);
     checks(
         said,
         &second,
@@ -873,6 +1008,7 @@ pub(crate) fn run<G: Gate>(
             "disk-again",
             "files-again",
             "changes-again",
+            "program-again",
         ],
         false,
     );
@@ -885,8 +1021,10 @@ pub(crate) fn run<G: Gate>(
     let ((_, last), (next, _)) = (numbers(&first), numbers(&second));
     said.check("no-number-twice", last.is_some() && last < next);
 
-    root.own.root.delete(&k, index)?;
-    root.slots.give_back(index);
+    for slot in [index, manages_at] {
+        root.own.root.delete(&k, slot)?;
+        root.slots.give_back(slot);
+    }
     let entries = it.entries;
     let down = it.down(root, scheduler.way);
     if let Err(e) = &down {
@@ -898,7 +1036,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 23 && down == Ok(()) && after == before && before.is_some(),
+        entries == 27 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

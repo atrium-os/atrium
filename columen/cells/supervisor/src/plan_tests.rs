@@ -9,6 +9,7 @@ extern crate std;
 use crate::devices::Description;
 use crate::plan::*;
 use columen_abi::{ObjectType, Taking};
+use columen_loader::client::Named;
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Bounds, Class, Manifest};
 use std::boxed::Box;
@@ -30,9 +31,17 @@ const fn serves(name: &'static str) -> Option<Serves> {
     })
 }
 
+const FILE: Program = Program {
+    named: Named {
+        length: 6,
+        hash: [7; 32],
+    },
+    bytes: Some(b"a file"),
+};
+
 const SERVER: Entry = Entry {
     name: "files",
-    file: b"a file",
+    file: FILE,
     limit: 4,
     slot_bits: 5,
     stack_bits: 14,
@@ -51,6 +60,7 @@ const SERVER: Entry = Entry {
     serves: serves("files"),
     uses: &[],
     again: true,
+    fetches: false,
     devices: Devices::None,
     stops: false,
     interrupts: 0,
@@ -268,13 +278,14 @@ fn what_is_given_fits() {
         change(&mut entry);
         wrong(vec![entry])
     };
-    let faults: [fn(&mut Entry); 6] = [
+    let faults: [fn(&mut Entry); 7] = [
         |e| e.slot_bits = 3,
         |e| e.slot_bits = 14,
         |e| e.stack_bits = 11,
         |e| e.stack_bits = 17,
         |e| e.limit = 0,
-        |e| e.file = &[],
+        |e| e.file.named.length = 0,
+        |e| e.file.named.length = 5,
     ];
     for fault in faults {
         assert_eq!(sized(fault), Some(Wrong::Size(0)));
@@ -671,4 +682,68 @@ fn the_supervisor_maps_nothing() {
             assert!(!source.contains(word), "{name} has {word}");
         }
     }
+}
+
+/// A program in the store needs somebody who fetches it, and whoever that
+/// one waits for, through whomever, is in the image.
+#[test]
+fn whoever_fetches_does_not_wait_for_itself() {
+    let far = Program {
+        bytes: None,
+        ..FILE
+    };
+    let uses = |name: &'static str| -> &'static [Uses] {
+        vec![Uses {
+            name,
+            number: 1,
+            rights: 0,
+            shares: 0,
+        }]
+        .leak()
+    };
+    let server = |name, to: &'static [Uses]| Entry {
+        name,
+        serves: serves(name),
+        uses: to,
+        ..SERVER
+    };
+    // The store calls the disk, which calls the log.
+    let whole = || {
+        vec![
+            server("log", &[]),
+            server("disk", uses("log")),
+            server("files", uses("disk")),
+            Entry {
+                name: "fetch",
+                uses: uses("files"),
+                fetches: true,
+                ..APP
+            },
+            Entry {
+                name: "far",
+                uses: uses("files"),
+                file: far,
+                ..APP
+            },
+        ]
+    };
+    assert_eq!(wrong(whole()), None);
+    let plan = Plan::new(whole().leak(), &MACHINE).unwrap();
+    assert_eq!(plan.fetcher(), Some(3));
+    for n in 0..4 {
+        let mut entries = whole();
+        entries[n].file = far;
+        assert_eq!(wrong(entries), Some(Wrong::Fetches(n)));
+    }
+    let mut entries = whole();
+    entries[3].fetches = false;
+    assert_eq!(wrong(entries), Some(Wrong::Fetches(4)));
+    let mut entries = whole();
+    entries[4].fetches = true;
+    entries[4].file = FILE;
+    assert_eq!(wrong(entries), Some(Wrong::Fetches(4)));
+    // Its length is within bounds too.
+    let mut entries = whole();
+    entries[4].file.named.length = 0;
+    assert_eq!(wrong(entries), Some(Wrong::Size(4)));
 }

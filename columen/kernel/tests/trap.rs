@@ -8,11 +8,11 @@
     clippy::panic
 )]
 
-use columen_hal::descriptors::{
+use columen_hal::uart::Log;
+use columen_hal::x86_64::descriptors::{
     debug, flag, Frame, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA,
 };
-use columen_hal::syscall::{CALL, CALL_32, FMASK_VALUE};
-use columen_hal::uart::Log;
+use columen_hal::x86_64::syscall::{CALL, CALL_32, FMASK_VALUE};
 use columen_kernel::trap::{name, stop, Entry, Places, Told, Trapped};
 
 /// An entry on a machine where no core stops and this one may.
@@ -644,7 +644,7 @@ fn an_entry_on_a_stack_that_is_no_cores_stops() {
 /// and both anywhere else in the kernel, stop.
 #[test]
 fn a_core_that_waits_is_asked_only_where_it_halted() {
-    use columen_hal::apic::SPURIOUS_VECTOR;
+    use columen_hal::x86_64::apic::SPURIOUS_VECTOR;
     use columen_hal::x86_64::SERVE_VECTOR;
     let (asks, gone) = (u64::from(SERVE_VECTOR), u64::from(SPURIOUS_VECTOR));
     let told = Told::default();

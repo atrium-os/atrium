@@ -1,0 +1,11 @@
+[package]
+name = "probe"
+version = "0.0.1"
+edition = "2021"
+[profile.release]
+panic = "abort"
+opt-level = "s"
+[profile.dev]
+panic = "abort"
+
+[workspace]

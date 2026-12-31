@@ -14,6 +14,12 @@ fn every_bit_fits_and_is_its_own() {
         assert_eq!(seen & can.bit(), 0, "{can:?}");
         seen |= can.bit();
     }
+    let mut seen = 0u64;
+    for can in columen_abi::aarch64::Can::ALL {
+        assert!(can.raw() < 64);
+        assert_eq!(seen & can.bit(), 0, "{can:?}");
+        seen |= can.bit();
+    }
 }
 
 #[test]

@@ -17,7 +17,7 @@ use crate::cores::CoreMemory;
 use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
 use crate::mem::{within, Fault, Mem, Phys};
-use crate::pte::KERNEL_HALF;
+use crate::pte::{Architecture, KERNEL_HALF};
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 
 /// The most capabilities above any capability in the derivation tree.
@@ -817,6 +817,11 @@ impl<M: Mem> Kernel<M> {
                 control(at, ObjectType::IoPorts)?,
                 ObjectType::IoPorts,
             ));
+        }
+        // A processor whose kernel has a root of its own takes no half
+        // of a top table for it.
+        if b.kernel_half.is_some() && !M::Arch::KERNEL_HALF {
+            return Err(bad);
         }
         // Everything named is apart from everything else named: what
         // a user can come to write (the memory the system is made

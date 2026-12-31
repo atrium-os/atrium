@@ -7,6 +7,7 @@
 
 use crate::devices::Description;
 use columen_abi::Taking;
+use columen_loader::client::Named;
 use columen_loader::{CELL_SLOT_BITS, MOST_ENTRIES as MOST_GIVEN, MOST_FILE, STACK_BITS};
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest, MOST_DEADLINE};
@@ -126,13 +127,25 @@ impl Devices {
     }
 }
 
+/// A cell's program (docs/spec/columen-store-programs.md §2). The build
+/// writes it down from the file.
+#[derive(Clone, Copy, Debug)]
+pub struct Program {
+    /// How long its file is and which hash it has: no other one is started
+    /// for it.
+    pub named: Named,
+    /// Its bytes; or nothing if they are in the store, in the file whose
+    /// name is the hash.
+    pub bytes: Option<&'static [u8]>,
+}
+
 /// One service or app.
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
     /// What it is called where somebody reads it.
     pub name: &'static str,
-    /// Its program's file.
-    pub file: &'static [u8],
+    /// Its program.
+    pub file: Program,
     /// The most chunks its account is to have.
     pub limit: u32,
     /// The slots of its CNode, as a power of two.
@@ -159,6 +172,9 @@ pub struct Entry {
     pub uses: &'static [Uses],
     /// Whether it is started again when it stops.
     pub again: bool,
+    /// Whether it brings the programs that are in the store. Then it, and
+    /// whatever its calls can lead to, has to be in the image itself.
+    pub fetches: bool,
     /// What it has to do with devices.
     pub devices: Devices,
     /// A driver begins by stopping whatever its device still does, through
@@ -218,6 +234,9 @@ pub enum Wrong {
     /// driver that has no way to whoever does, or whose device is another
     /// entry's too.
     Devices(usize),
+    /// Its program is in the store and nobody fetches it, or whoever does
+    /// can't without this one; or it is a second one that does.
+    Fetches(usize),
     /// It may have its device reach memory, and has no device or no
     /// memory.
     Transfers(usize),
@@ -240,6 +259,8 @@ pub struct Plan {
     leads: [u32; MOST_ENTRIES],
     /// Who manages the devices.
     manager: Option<usize>,
+    /// Who fetches programs from the store.
+    fetcher: Option<usize>,
     /// What is shared, the largest first: so nothing is lost between two.
     regions: [Option<Region>; MOST_REGIONS],
 }
@@ -265,6 +286,7 @@ impl Plan {
             servers: [[0; MOST_USES]; MOST_ENTRIES],
             leads: [0; MOST_ENTRIES],
             manager: None,
+            fetcher: None,
             regions: [None; MOST_REGIONS],
         };
         let mut n = 0;
@@ -307,6 +329,9 @@ impl Plan {
         }
         plan.leads = closed(plan.leads);
         waits = closed(waits);
+        if let Err(wrong) = plan.fetches(&waits) {
+            return Err(wrong);
+        }
         let mut n = 0;
         while n < entries.len() {
             if waits[n] >> n & 1 == 1 {
@@ -318,6 +343,34 @@ impl Plan {
             Ok(()) => Ok(plan),
             Err(wrong) => Err(wrong),
         }
+    }
+
+    /// Look up who fetches programs from the store. Whoever it has to wait
+    /// for, in whichever way, can't be one of those.
+    const fn fetches(&mut self, waits: &[u32; MOST_ENTRIES]) -> Result<(), Wrong> {
+        let entries = self.entries;
+        let mut n = 0;
+        while n < entries.len() {
+            if entries[n].fetches {
+                if self.fetcher.is_some() {
+                    return Err(Wrong::Fetches(n));
+                }
+                self.fetcher = Some(n);
+            }
+            n += 1;
+        }
+        let mut n = 0;
+        while n < entries.len() {
+            let may = match self.fetcher {
+                Some(f) => n != f && waits[f] >> n & 1 == 0,
+                None => false,
+            };
+            if entries[n].file.bytes.is_none() && !may {
+                return Err(Wrong::Fetches(n));
+            }
+            n += 1;
+        }
+        Ok(())
     }
 
     /// Look up what is shared.
@@ -623,6 +676,12 @@ impl Plan {
         self.manager
     }
 
+    /// Which entry fetches programs from the store.
+    #[must_use]
+    pub const fn fetcher(&self) -> Option<usize> {
+        self.fetcher
+    }
+
     /// Who serves the `i`th name that entry `n` uses.
     #[must_use]
     pub fn server(&self, n: usize, i: usize) -> Option<usize> {
@@ -744,7 +803,11 @@ impl Entry {
             && *STACK_BITS.start() <= stack
             && stack <= *STACK_BITS.end()
             && self.limit != 0
-            && !self.file.is_empty()
-            && self.file.len() as u64 <= MOST_FILE
+            && self.file.named.length != 0
+            && self.file.named.length as u64 <= MOST_FILE
+            && match self.file.bytes {
+                Some(bytes) => bytes.len() == self.file.named.length,
+                None => true,
+            }
     }
 }

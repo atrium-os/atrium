@@ -9,6 +9,21 @@ pub const READY: u16 = 1;
 /// It has nothing more to do. There is no answer: it is ended.
 pub const DONE: u16 = 2;
 
+/// From whoever fetches files for others, and from nobody else
+/// (docs/spec/columen-store-programs.md §5): what is wanted? Once, first of
+/// all. Answer, as to the next two: [`WANTED`], once something is.
+pub const NEXT: u16 = 3;
+/// Likewise: the next part of what was wanted last, its bytes eight to a
+/// word with the first the lowest: [`columen_loader::calls::MOST_PART`]
+/// words, or all that are left, of which the last may have more bytes than
+/// the file.
+pub const PART: u16 = 4;
+/// Likewise: that can't be had. Word: [`crate::fetch::NoFile`].
+pub const NONE: u16 = 5;
+/// The answer to those: from which byte on, how many bytes the whole file
+/// has, and its hash in four words, the first byte the lowest.
+pub const WANTED: u16 = 2;
+
 /// The answer to [`READY`].
 pub const HEARD: u16 = 0;
 /// The answer to whoever is nobody that runs.
@@ -24,8 +39,9 @@ pub const MANAGER: u64 = 1;
 /// ([`crate::manage::MOST_NAME`] at most).
 pub const LIST: u16 = 1;
 /// How an entry is. Word: which. Answer: [`crate::manage::How`], its
-/// epoch, the number of its last instance and how often it failed within
-/// the last minute.
+/// epoch, the number of its last instance, how often it failed within
+/// the last minute, and since when it waits for its file from the store, or
+/// nought.
 pub const STATE: u16 = 2;
 /// Whom the supervisor cut off from a service. Word: which, from the
 /// latest on; refused behind the last. Answer: the client's and the

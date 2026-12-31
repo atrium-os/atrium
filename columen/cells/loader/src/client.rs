@@ -60,6 +60,15 @@ pub struct AtWork {
     pub answered: bool,
 }
 
+/// The file a cell is to be made of: no other one starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Named {
+    /// How many bytes it has.
+    pub length: usize,
+    /// Its hash.
+    pub hash: [u8; columen_sha256::LENGTH],
+}
+
 /// An asker's way to the loader. A cell is named with a number of the
 /// asker's choice.
 #[derive(Clone, Copy, Debug)]
@@ -116,28 +125,34 @@ impl Asker {
         self.ask(k, &Message { label, words, caps }, deadline)
     }
 
-    /// A new cell with a file of `length` bytes: the numbers of its
+    /// A new cell of this file, which is still to come: the numbers of its
     /// accounts, its own and that of its file's copy.
     ///
     /// # Errors
-    /// The loader's. After all but [`No::Refused`] it is to be ended.
+    /// The loader's. After all but [`No::Refused`] it is to be ended;
+    /// [`No::NotAllowed`] if the file is not on the loader's list.
     pub fn begin<G: Gate>(
         self,
         k: &Kernel<'_, G>,
         cell: u64,
-        length: usize,
+        file: &Named,
         new: &New,
         deadline: u64,
     ) -> Result<(u64, u64), No> {
-        let length = u64::try_from(length).map_err(|_| No::Refused)?;
-        let words = [
+        let length = u64::try_from(file.length).map_err(|_| No::Refused)?;
+        let mut words = [0; 10];
+        let (first, last) = words.split_at_mut(6);
+        first.copy_from_slice(&[
             cell,
             length,
             new.limit,
             u64::from(new.slot_bits),
             u64::from(new.stack_bits),
             u64::from(new.account),
-        ];
+        ]);
+        for (word, bytes) in last.iter_mut().zip(file.hash.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*bytes);
+        }
         self.plain(k, calls::BEGIN, &words, deadline)
             .map(|[own, copy, ..]| (own, copy))
     }
@@ -175,9 +190,9 @@ impl Asker {
         part: &[u8],
         deadline: u64,
     ) -> Result<u64, No> {
-        let mut words = [0u64; calls::MOST_PART + 2];
-        let mut count = 2usize;
-        for (word, bytes) in words.iter_mut().skip(2).zip(part.chunks(8)) {
+        let mut words = [0u64; calls::MOST_PART];
+        let mut count = 0usize;
+        for (word, bytes) in words.iter_mut().zip(part.chunks(8)) {
             let mut whole = [0u8; 8];
             for (to, from) in whole.iter_mut().zip(bytes) {
                 *to = *from;
@@ -185,9 +200,28 @@ impl Asker {
             *word = u64::from_le_bytes(whole);
             count = count.saturating_add(1);
         }
-        let [name, went, ..] = &mut words;
-        (*name, *went) = (cell, before);
         let said = words.get(..count).filter(|_| part.len() <= PART);
+        self.words(k, cell, before, said.ok_or(No::Refused)?, deadline)
+    }
+
+    /// The same, for bytes that came as words, as [`calls::FILE`] has them.
+    ///
+    /// # Errors
+    /// The loader's; [`No::Refused`] for more than [`calls::MOST_PART`].
+    pub fn words<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        cell: u64,
+        before: u64,
+        part: &[u64],
+        deadline: u64,
+    ) -> Result<u64, No> {
+        let mut words = [0u64; calls::MOST_PART + 2];
+        let [name, went, rest @ ..] = &mut words;
+        (*name, *went) = (cell, before);
+        let rest = rest.get_mut(..part.len()).ok_or(No::Refused)?;
+        rest.copy_from_slice(part);
+        let said = words.get(..part.len().saturating_add(2));
         let said = said.ok_or(No::Refused)?;
         self.plain(k, calls::FILE, said, deadline)
             .map(|[left, ..]| left)

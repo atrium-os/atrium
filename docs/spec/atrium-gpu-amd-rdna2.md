@@ -1051,23 +1051,51 @@ Checks on the iGPU (log
 Not done: blaming the client that caused the reset (all unlanded work
 fails alike), and resubmitting innocent work.
 
+**Nothing is freed under a failed TLB flush (2026-12-31).** Until a GPU reset has
+completed, a destroyed VM keeps its VMID and tables (sysctl `vmids_dead`), a copy
+queue its window (`cq_parked`), and BO pages wait with those parked for a GL2 flush
+(`gl2_parked_pages`). The first two are bounded by the VMIDs and the window slots;
+past `RDNA2_GL2_PARKED_MAX` pages no new BO is given out. Before, the tables and the
+window went back at once and the BO pages once their VM was idle, while the hub could
+still hold translations of them. Only root is known to make a flush fail: inject 0x1, or
+sysctl `flush_fail`, which `si_leftover flushpark` uses to check all this. At detach
+kept tables go back once bus mastering is off (`rdna2_cp_free`).
+
 ### GFXOFF (2026-12-25)
 
-**Unsafe: leave `gfxoff=1` off. It loses graphics work in normal use** (kit next59,
-2026-12-31, `docs/igpu-runs/hang-20261230T214513Z-next59` on branch
-`rdna2-hang-trail`): once an app's graphics queue has closed, the next one made does
-not run its jobs. The CP reads the ring, then PFP and ME stay on the job's
-INDIRECT_BUFFER packet, and only a GPU reset helps. No kill is needed. It takes clock
-gating and RLC power gating together: 0 of 3 runs passed with both on, also when
-`AllowGfxOff` was never sent, and 3 of 3 with either one left out (`gfxoff_cg=0`, or
-no `GFX_PG_ENABLE`). A queue that stays open keeps working, idle gaps included. The
-cause is not known yet. In kit next62 (`hang-20261230T222344Z-next62`) one of three
-cures held, 6 of 6: every VMID's hub context written again and the TLB flushed before
-the queue is mapped and before its first job. Changing the queue in RLC safe mode, and
-no gating while no graphics queue is mapped, did not help. At the stall those contexts
-read right and no fault is latched, and writing and flushing then no longer helps.
-Which part of the cure works is still to be split. (Trial code on branch
-`rdna2-gate-probe`.)
+**A graphics queue's first job was lost with `gfxoff=1`** (kits next59 to next67,
+2026-12-31, `docs/igpu-runs` on branch `rdna2-hang-trail`). It takes clock gating and RLC
+power gating together. The first job of a queue just made is lost when it comes while GFX
+is clock-gated and power gating is due but not done, about 100 to 330 us after the
+clear-state preamble, later with a longer `RLC_PG_DELAY_3`. The CP takes the
+INDIRECT_BUFFER packet, no fetch of the IB is under way, and only a GPU reset helps. A
+queue that has run a job lost none of 8400 more, after gaps of 0 to 3 ms. Why only the
+first job is not known. No TLB flush or context rewrite cures it (next63).
+
+The cure (`pg_hold`): RLC power gating only while GFX may go off. `gfx_pg` sets
+`GFX_PG_ENABLE` just before each `AllowGfxOff` (100 ms after the last hold) and clears it
+after each wake's ping, so that while GFX is in use the RLC never gates it. If the bit
+can't be set, no allow goes out; if it can't be cleared, GFX is taken as lost. In next67 0
+of 546 first jobs were lost with it, at the times where without it each run lost its
+first. What it gives up is power gating between jobs less than 100 ms apart. kenv
+`pg_hold=0` is the old way (the negative control); sysctls `pg_ons`, `pg_offs`. With
+`gfxoff=0` nothing changes.
+
+Run on the iGPU (kit next68, 2026-12-31, no freeze). With the cure 0 of 2100 first jobs
+were lost: 540 on queues made by the call that woke GFX and 1560 back to back, sent at
+once, 100 us and 150 us after the queue was made, turns off and on. With `pg_hold=0` the
+new queue's first job was lost 3 of 3. The hang, kill, reset and turns modes passed with
+`gfxoff=1`, and so did a soak of 25 attaches of 10 wakes: 1329 wakes in that guest. The
+power with one queue and a small job each 16 or 500 ms was too noisy (GFX 1.5 to 7.8 W) to
+show what the cure costs.
+The merged driver, with the fix for memory after a failed flush, passed the full set with
+`gfxoff=0` (kit next69: 5, 3 and 55 checks).
+
+What did not work (branch `rdna2-gq-first`): the bit cleared only while a queue starts, and
+an empty kernel IB run on it before the bit is set again. That IB itself never landed, 30
+of 30. It came within microseconds of the bit's change and of the preamble; which of the
+two matters is not known, so `si_leftover wakenew` makes queues in the very call that
+wakes GFX.
 
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
@@ -1103,10 +1131,11 @@ no graphics queue at all the gating stays off, and that is logged.
 The driver has no suspend method. One added later must first hold GFX on
 (`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
 
-Before `gfxoff=1` can be the default (review, 2026-12-30), besides the fault above:
+Before `gfxoff=1` can be the default (review, 2026-12-30), still owed after the full run with the cure above:
 - several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
   over several cold boots, with crash recording on;
-- the idle power it saves, measured: without that there is no reason to switch;
+- the idle power it saves, measured, less what `pg_hold` gives up between jobs: without
+  that there is no reason to switch;
 - the case left open closed: a KIQ that was wedged, unnoticed, before GFX went off
   costs the device at the next wake. A KIQ ping before each allow would find it.
 

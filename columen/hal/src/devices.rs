@@ -14,9 +14,9 @@
 //! of each, and no more of its page.
 
 use crate::acpi::{self, ConfigSpaces, IoApic, Iommus, MAX_IOMMUS, MAX_IO_APICS, MAX_SEGMENTS};
-use crate::ioapic;
-use crate::paging::PAGE;
 use crate::pci::{self, Config};
+use crate::x86_64::ioapic;
+use crate::x86_64::paging::PAGE;
 
 /// One access to registers at a physical address. Made by the code
 /// that touches hardware, through the device region; called by
@@ -549,7 +549,7 @@ mod tests {
     /// page.
     #[test]
     fn an_interrupt_controller_is_reached_by_its_two_registers_alone() {
-        use crate::ioapic::Pins;
+        use crate::x86_64::ioapic::Pins;
         const PINS: u64 = 0xfec0_0000;
         let controllers = [
             IoApic {

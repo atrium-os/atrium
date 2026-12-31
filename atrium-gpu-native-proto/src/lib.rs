@@ -39,8 +39,8 @@ pub use wire::{
     read_request, read_response, write_request, write_response, BlendMode, BufferUse, DrawDesc,
     GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc, QualityBias,
     ReadbackMode, Request, Response, RowsDesc, ShareFormat, ShareTarget, TargetBudget, ThermalTier,
-    CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-    CAP_VISBUF, MAX_TARGET_FRAME_US,
+    CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHADER_SOURCE_CACHE,
+    CAP_SHOW, CAP_TIMESTAMPS, CAP_VISBUF, MAX_TARGET_FRAME_US,
 };
 
 /// Wire frame magic bytes (`AGNP`: Atrium GPU Native Protocol).
@@ -51,6 +51,14 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// a `ShaderRef::CompiledGen` signed under a newer broker HMAC generation
 /// (`docs/spec/gpu-brokerd.md` §5.2.3).
 pub const ERR_HMAC_GENERATION_STALE: u16 = 5;
+/// Non-fatal `Response::Error.code` returned when a `ShaderRef::CachedSource`
+/// entry was evicted or failed integrity checks between `LookupShader` and
+/// `LoadCompiledPipeline`, instructing the client to compile and retry.
+pub const ERR_SHADER_CACHE_MISS: u16 = 6;
+/// Compiler/ABI version mixed into source-hash shader cache keys so compiler
+/// upgrades (such as enabling `robust_buffer_access`) cleanly invalidate stale
+/// on-disk ISA entries without reusing incompatible binaries (Finding 3).
+pub const SHADER_CACHE_COMPILER_VERSION: u32 = 2;
 /// Fixed little-endian frame header byte length (`magic + version + op + len`).
 pub const FRAME_HEADER_BYTES: usize = 12;
 /// Hard per-frame payload ceiling (16 MiB), checked before any allocation.

@@ -121,7 +121,7 @@ Steps 1 to 3 are done; what was built is §12.
 
 - **Writing.** The next note ([columen-store-writing.md](columen-store-writing.md)). What it may throw away is decided by two things here, the files that are open and the one table of blocks, so it begins with that. The order of what is written, the journal, free space and what may be thrown away are where a file system loses data, and are 25,000 lines around FreeBSD's vnodes today. It has to be decided first how much of the format's writers is taken from the C core.
 - **Sealed volumes** ([tessera-encryption.md](tessera-encryption.md), [tessera-fde.md](tessera-fde.md)). They are opened in the store's cell, never below it, so the disk's driver sees ciphertext only. It gets the volume's key at boot and those of people from Arca when they sign in. What is planned (told to Shankar on 2026-12-30): the disk that a system is installed on is always sealed, with a recovery key; what goes to other computers, as FAT and NTFS, is not, and is shown to be so. It comes before Columen is installed on a machine that somebody uses.
-- Programs of the plan from the store instead of from the supervisor's file. That needs somebody to say which hash a program has to have.
+- Programs of the plan from the store instead of from the supervisor's file: [its own note](columen-store-programs.md).
 - Clients that come and go, memory that they share, files handed from one to another.
 - Extended attributes, snapshots, quotas.
 

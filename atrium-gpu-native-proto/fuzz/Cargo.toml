@@ -1,0 +1,21 @@
+[package]
+name = "atrium-gpu-native-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.atrium-gpu-native-proto]
+path = ".."
+
+[[bin]]
+name = "wire_stateful"
+path = "fuzz_targets/wire_stateful.rs"
+test = false
+doc = false
+bench = false

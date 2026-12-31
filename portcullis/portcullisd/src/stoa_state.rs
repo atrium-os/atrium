@@ -18,7 +18,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Under the persona's apps folder.
 const DIR: &str = ".stoa";
@@ -127,14 +127,83 @@ fn sealed(_fd: &OwnedFd) -> Result<(), String> {
     Err("no encrypted volumes here".into())
 }
 
+/// (owner, group, mode) of what is open on `fd`.
+fn stat_fd_full(fd: &OwnedFd) -> Result<(u32, u32, u32), String> {
+    let m = fs::File::from(fd.try_clone().map_err(|e| e.to_string())?)
+        .metadata()
+        .map_err(|e| e.to_string())?;
+    Ok((m.uid(), m.gid(), m.mode() & 0o7777))
+}
+
+/// The folder `name` in the one open on `dir`, made if missing (owned by
+/// `(uid, gid)`, `mode`), opened without following a link and checked on what
+/// was opened.
+fn dir_at_owner(dir: &OwnedFd, name: &str, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String> {
+    let c = cstr(name)?;
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), (mode & 0o777) as libc::mode_t) } == 0 {
+        // SAFETY: as above; AT_SYMLINK_NOFOLLOW so a link swapped in is not followed.
+        if unsafe { libc::fchownat(dir.as_raw_fd(), c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(format!("chown {name}: {}", io::Error::last_os_error()));
+        }
+        // Apply exact mode (including setgid bit 02000 when requested) via fchmod on the opened fd.
+        let fd = open_at(dir, name)?;
+        // SAFETY: `fd` is a valid directory descriptor owned by this scope.
+        if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err(format!("fchmod {name}: {}", io::Error::last_os_error()));
+        }
+        if stat_fd_full(&fd)? != (uid, gid, mode) {
+            return Err(format!("{name} has an unexpected owner or mode"));
+        }
+        return Ok(fd);
+    } else {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(format!("create {name}: {e}"));
+        }
+    }
+    let fd = open_at(dir, name)?;
+    if stat_fd_full(&fd)? != (uid, gid, mode) {
+        return Err(format!("{name} has an unexpected owner or mode"));
+    }
+    Ok(fd)
+}
+
 /// The open `sessions` folder of `uid`'s `persona`, for the stoad running
 /// as `stoad_uid`. `Err` says why the session is kept in memory only.
 pub fn dir_for(stoad_uid: u32, uid: u32, person: &str, persona: &str) -> Result<OwnedFd, String> {
+    service_dir_for(stoad_uid, stoad_uid, uid, person, persona, DIR, SESSIONS, false)
+}
+
+/// Open (creating if absent) `<persona apps dir>/<top_dir>/<leaf>` strictly
+/// inside an open encrypted Tessera key group for `uid`'s `persona`.
+/// `Err` explains why the calling service must keep this state in memory only.
+#[allow(clippy::too_many_arguments)]
+pub fn service_dir_for(
+    service_uid: u32,
+    service_gid: u32,
+    uid: u32,
+    person: &str,
+    persona: &str,
+    top_dir: &str,
+    leaf: &str,
+    group_rw: bool,
+) -> Result<OwnedFd, String> {
     if uid < 1000 || !portcullis_overlay::plain_segment(person) {
         return Err(format!("uid {uid} is not a person"));
     }
     if persona != "personal" && !portcullis_peer::valid_person_persona(persona) {
         return Err(format!("{persona:?} is not a persona"));
+    }
+    if !top_dir.starts_with('.')
+        || top_dir.len() < 2
+        || top_dir.len() > 64
+        || !portcullis_overlay::plain_segment(&top_dir[1..])
+    {
+        return Err(format!("invalid service top_dir {top_dir:?}"));
+    }
+    if leaf.is_empty() || leaf.len() > 64 || !portcullis_overlay::plain_segment(leaf) {
+        return Err(format!("invalid service leaf {leaf:?}"));
     }
     let home = portcullis_overlay::home_of(person).ok_or_else(|| format!("{person} has no home"))?;
     let home = fs::canonicalize(&home).map_err(|e| format!("{}: {e}", home.display()))?;
@@ -142,10 +211,13 @@ pub fn dir_for(stoad_uid: u32, uid: u32, person: &str, persona: &str) -> Result<
     // Nothing is made in a folder outside an open key group: asked first,
     // and again on what was made.
     sealed(&parent)?;
-    let top = dir_at(&parent, DIR, 0, 0o700)?;
-    let fd = dir_at(&top, SESSIONS, stoad_uid, 0o700)?;
+    let top = dir_at(&parent, top_dir, 0, 0o700)?;
+    let mode = if group_rw { 0o2770 } else { 0o700 };
+    let fd = dir_at_owner(&top, leaf, service_uid, service_gid, mode)?;
     sealed(&fd)?;
-    eprintln!("portcullisd: Stoa sessions of {person} ({persona}) are kept in their key group");
+    eprintln!(
+        "portcullisd: {top_dir}/{leaf} of {person} ({persona}) is kept in their key group"
+    );
     Ok(fd)
 }
 

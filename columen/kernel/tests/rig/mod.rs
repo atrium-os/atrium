@@ -23,14 +23,14 @@
 pub mod cell;
 
 use columen_core::SlotName;
-use columen_hal::apic;
-use columen_hal::extended::{self, Extended};
-use columen_hal::features::control::{self, Registers};
 use columen_hal::handover::{entry_words, Handover};
 use columen_hal::memory::{Free, Region, CONVENTIONAL, WRITE_BACK};
-use columen_hal::paging::{self, Pages, Use, HUGE};
 use columen_hal::ram::Words;
-use columen_hal::syscall;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::extended::{self, Extended};
+use columen_hal::x86_64::features::control::{self, Registers};
+use columen_hal::x86_64::paging::{self, Pages, Use, HUGE};
+use columen_hal::x86_64::syscall;
 use columen_kernel::{boot, Booted, Platform, Stopped};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -53,6 +53,8 @@ pub struct Memory {
 pub const LEFT: u64 = 0xdead_beef_dead_beef;
 
 impl Words for Memory {
+    type Arch = columen_core::X86_64;
+    fn order(&mut self, _: columen_core::Order) {}
     fn load(&self, at: u64) -> u64 {
         assert_eq!(at % 8, 0);
         self.loads.set(self.loads.get() + 1);
@@ -469,10 +471,10 @@ pub fn controllers(number: u32) -> bool {
     number == apic::msr::BASE || number == apic::msr::DEADLINE || (0x800..0x900).contains(&number)
 }
 
-/// The registers [`columen_hal::alike`] compares, but the page
+/// The registers [`columen_hal::x86_64::alike`] compares, but the page
 /// attribute table.
 pub fn compared(number: u32) -> bool {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     number == msr::REVISION
         || number == msr::CAPABILITY
         || number == msr::DEFAULT
@@ -484,7 +486,7 @@ pub fn compared(number: u32) -> bool {
 /// sets them on a small machine: two variable ranges, the fixed
 /// ones, everything else written back.
 pub fn usual_ranges() -> std::collections::BTreeMap<u32, u64> {
-    use columen_hal::alike::msr;
+    use columen_hal::x86_64::alike::msr;
     let mut ranges = std::collections::BTreeMap::new();
     ranges.insert(msr::REVISION, 0x0b40_4023);
     ranges.insert(msr::CAPABILITY, 1 << 10 | 1 << 8 | 2);
@@ -593,7 +595,7 @@ impl Registers for Machine {
                 };
                 self.controller.insert(n, value & !lost);
             }
-            n if compared(n) && n != columen_hal::alike::msr::CAPABILITY => {
+            n if compared(n) && n != columen_hal::x86_64::alike::msr::CAPABILITY => {
                 assert!(self.ranges.insert(n, value).is_some(), "{n:#x} written");
             }
             _ => panic!("register {number:#x} written"),
@@ -614,24 +616,6 @@ impl Extended for Machine {
 impl Platform for Machine {
     type Words = Memory;
     type Raw = Wires;
-    fn msr_if_there(&self, number: u32) -> Option<u64> {
-        match (number, self.secret) {
-            (0x10a, Some((says, _, _))) => return Some(says),
-            (0x1b01, Some((_, held, _))) => return held,
-            _ => {}
-        }
-        Some(control::Registers::msr(self, number))
-    }
-    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
-        if let (0x1b01, Some((_, held, kept))) = (which.number(), self.secret.as_mut()) {
-            if *kept == Written::Kept {
-                *held = Some(value);
-            }
-            return *kept != Written::Refused;
-        }
-        control::Registers::set_msr(self, which.number(), value);
-        true
-    }
     fn words(&self) -> Memory {
         self.memory.clone()
     }
@@ -646,15 +630,6 @@ impl Platform for Machine {
         let look = self.flag_looks.get();
         self.flag_looks.set(look + 1);
         self.interrupts_from.is_some_and(|from| look >= from)
-    }
-    fn old_controllers(&mut self) -> [u8; 2] {
-        let stores = self.memory.stores.borrow().len();
-        let mut m = self.wires.model.borrow_mut();
-        m.made.push(('p', 0, 0, 0, stores));
-        self.old
-    }
-    fn opened_pins(&self) -> Option<u8> {
-        self.opened
     }
     fn direct(&self) -> u64 {
         self.direct
@@ -672,6 +647,84 @@ impl Platform for Machine {
         assert!(!found.write && !found.run && !found.user && !found.global);
         self.window_reads.set(self.window_reads.get() + 1);
         self.memory.load(at)
+    }
+    fn random(&mut self) -> Option<u64> {
+        let r = self.random?;
+        self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
+        self.randoms += 1;
+        let change = self.random_change.get(self.randoms as usize - 1);
+        Some(r ^ change.copied().unwrap_or(0))
+    }
+    fn seed(&mut self) -> Option<u64> {
+        self.seeds += 1;
+        let r = self.seed?;
+        self.seed = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
+        Some(r)
+    }
+    fn time(&self) -> u64 {
+        if let Some((step, _, _)) = self.ticks {
+            self.ticked.set(self.ticked.get() + step);
+            return self.ticked.get();
+        }
+        let n = self.time_reads.get();
+        self.time_reads.set(n + 1);
+        // Those after them are of steps of zeroing.
+        let later = n.saturating_sub(2) as u64 * self.step_takes;
+        self.times[n.min(2)] + later
+    }
+    fn reload_root(&mut self) {
+        self.reloads += 1;
+        self.stores_at_reload = self.memory.stores.borrow().len();
+    }
+    fn entry(&self, vector: u8) -> u64 {
+        ENTRY + u64::from(vector) * ENTRY_EACH
+    }
+    fn spare(&self) -> bool {
+        self.spare
+    }
+    fn state(&self) -> (u64, u64) {
+        self.state
+    }
+    fn counter(&mut self) -> u64 {
+        let Some((_, hz, step)) = self.power else {
+            return 0;
+        };
+        self.clock_looks.set(self.clock_looks.get() + 1);
+        self.nanos.set(self.nanos.get() + step);
+        (u128::from(self.nanos.get()) * u128::from(hz) / 1_000_000_000) as u64
+    }
+}
+impl columen_kernel::x86_64::Platform for Machine {
+    fn msr_if_there(&self, number: u32) -> Option<u64> {
+        match (number, self.secret) {
+            (0x10a, Some((says, _, _))) => return Some(says),
+            (0x1b01, Some((_, held, _))) => return held,
+            _ => {}
+        }
+        Some(control::Registers::msr(self, number))
+    }
+    fn set_msr_if_taken(
+        &mut self,
+        which: columen_hal::x86_64::features::Refusable,
+        value: u64,
+    ) -> bool {
+        if let (0x1b01, Some((_, held, kept))) = (which.number(), self.secret.as_mut()) {
+            if *kept == Written::Kept {
+                *held = Some(value);
+            }
+            return *kept != Written::Refused;
+        }
+        control::Registers::set_msr(self, which.number(), value);
+        true
+    }
+    fn old_controllers(&mut self) -> [u8; 2] {
+        let stores = self.memory.stores.borrow().len();
+        let mut m = self.wires.model.borrow_mut();
+        m.made.push(('p', 0, 0, 0, stores));
+        self.old
+    }
+    fn opened_pins(&self) -> Option<u8> {
+        self.opened
     }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let mut r = match leaf {
@@ -725,49 +778,12 @@ impl Platform for Machine {
         }
         r
     }
-    fn random(&mut self) -> Option<u64> {
-        let r = self.random?;
-        self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
-        self.randoms += 1;
-        let change = self.random_change.get(self.randoms as usize - 1);
-        Some(r ^ change.copied().unwrap_or(0))
-    }
-    fn seed(&mut self) -> Option<u64> {
-        self.seeds += 1;
-        let r = self.seed?;
-        self.seed = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
-        Some(r)
-    }
-    fn time(&self) -> u64 {
-        if let Some((step, _, _)) = self.ticks {
-            self.ticked.set(self.ticked.get() + step);
-            return self.ticked.get();
-        }
-        let n = self.time_reads.get();
-        self.time_reads.set(n + 1);
-        // Those after them are of steps of zeroing.
-        let later = n.saturating_sub(2) as u64 * self.step_takes;
-        self.times[n.min(2)] + later
-    }
-    fn reload_root(&mut self) {
-        self.reloads += 1;
-        self.stores_at_reload = self.memory.stores.borrow().len();
-    }
-    fn entry(&self, vector: u8) -> u64 {
-        ENTRY + u64::from(vector) * ENTRY_EACH
-    }
     fn flush_caches(&mut self) {
         self.flushes += 1;
     }
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         let stores = self.memory.stores.borrow().len();
         self.loaded.push((segments, interrupts, stores));
-    }
-    fn spare(&self) -> bool {
-        self.spare
-    }
-    fn state(&self) -> (u64, u64) {
-        self.state
     }
     fn power_timer(&mut self, port: u16) -> Option<u32> {
         let (at, _, step) = self.power?;
@@ -781,14 +797,6 @@ impl Platform for Machine {
         // 24 bits, and it goes round inside the first measurement.
         let count = u128::from(self.nanos.get()) * 3_579_545 / 1_000_000_000;
         Some((count as u32).wrapping_add(0x00ff_ffff - 100_000) & 0x00ff_ffff)
-    }
-    fn counter(&mut self) -> u64 {
-        let Some((_, hz, step)) = self.power else {
-            return 0;
-        };
-        self.clock_looks.set(self.clock_looks.get() + 1);
-        self.nanos.set(self.nanos.get() + step);
-        (u128::from(self.nanos.get()) * u128::from(hz) / 1_000_000_000) as u64
     }
     fn calls(&self) -> syscall::Entries {
         CALLS

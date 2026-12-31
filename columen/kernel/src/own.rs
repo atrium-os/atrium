@@ -7,12 +7,12 @@
 //! table.
 
 use crate::Platform;
-use columen_hal::descriptors::{self, GDT_WORDS, TSS_WORDS};
 use columen_hal::memory::{Free, PAGE};
-use columen_hal::paging::{self, Stacks, DIRECT, INTERRUPT_TABLE, STACK_PAGES};
 use columen_hal::ram::Words;
+use columen_hal::x86_64::descriptors::{self, GDT_WORDS, TSS_WORDS};
+use columen_hal::x86_64::paging::{self, Stacks, DIRECT, INTERRUPT_TABLE, STACK_PAGES};
 
-pub use columen_hal::syscall::TASK_AT;
+pub use columen_hal::x86_64::syscall::TASK_AT;
 
 /// The pages a test image gets for its own use.
 pub const SPARE_PAGES: u64 = 8;
@@ -65,7 +65,7 @@ pub fn first_state<P: Platform>(
     p: &P,
     mapped: &Free,
     page: u64,
-    state: &columen_hal::extended::State,
+    state: &columen_hal::x86_64::extended::State,
 ) -> Option<()> {
     use paging::Pages;
     let mut b = Building {

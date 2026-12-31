@@ -31,7 +31,7 @@ pub const MOST: usize = 64;
 
 /// The word, and who is told. A page of zeros holds one in which
 /// nothing stops and nothing runs, which is how the kernel makes it
-/// (`crate::paging::STOPPING`).
+/// (`crate::x86_64::paging::STOPPING`).
 #[derive(Debug)]
 #[repr(C)]
 pub struct Stopping {
@@ -148,7 +148,7 @@ impl Stopping {
     /// not know its number). Whether it was had: then `tell` was
     /// given, for every other core that runs, its number at its
     /// interrupt controller, to send it the interrupt nothing holds
-    /// back (`crate::apic::command::nmi`), and the caller says why
+    /// back (`crate::x86_64::apic::command::nmi`), and the caller says why
     /// the machine stops. Where it was not had another core
     /// stops the machine already, or this one does and came here
     /// again, and the caller halts with nothing said.

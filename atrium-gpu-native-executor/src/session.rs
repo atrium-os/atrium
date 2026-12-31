@@ -102,7 +102,8 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
 
     let target = backend.shader_target();
     let transport_supports_fdpass = share_sock_fd.is_some();
-    let caps_flags = backend.caps_flags(transport_supports_fdpass);
+    let caps_flags = backend.caps_flags(transport_supports_fdpass)
+        | atrium_gpu_native_proto::CAP_SHADER_SOURCE_CACHE;
     let supports_show = (caps_flags & atrium_gpu_native_proto::CAP_SHOW) != 0;
     let supports_export_share = (caps_flags & atrium_gpu_native_proto::CAP_EXPORT_SHARE) != 0;
 
@@ -277,14 +278,16 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                     ctx.require_attestation,
                 ) {
                     Ok(r) => r,
-                    Err(e) if e.is_hmac_generation_stale() => {
+                    Err(e) if e.is_hmac_generation_stale() || e.is_shader_cache_miss() => {
                         validator.rollback_pipeline(id, prev_max_pipeline_id);
                         let resp = Response::Error {
                             code: e.code,
                             message: truncate_utf8(&e.message, MAX_STRING_BYTES),
                         };
                         if let Err(we) = send_response(writer, &resp) {
-                            return SessionOutcome::Poisoned(format!("write stale-gen reply failed: {we}"));
+                            return SessionOutcome::Poisoned(format!(
+                                "write non-fatal pipeline error reply failed: {we}"
+                            ));
                         }
                         continue;
                     }
@@ -476,6 +479,28 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                     return fail_and_close(writer, e.code, &e.message);
                 }
             },
+            Request::LookupShader {
+                stage,
+                source_spirv_sha256,
+                vertex_layout_hash,
+                mrt_remap,
+                compiler_version,
+            } => {
+                let hit = ctx
+                    .cache
+                    .lookup_by_source(
+                        target,
+                        stage,
+                        &source_spirv_sha256,
+                        &vertex_layout_hash,
+                        mrt_remap,
+                        compiler_version,
+                    )
+                    .is_some();
+                if let Err(e) = send_response(writer, &Response::LookupShader { hit }) {
+                    return SessionOutcome::Poisoned(format!("write LookupShader reply failed: {e}"));
+                }
+            }
             Request::Shutdown => {
                 let _ = send_response(writer, &Response::Ok);
                 return SessionOutcome::CleanExit;
@@ -484,10 +509,10 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
     }
 }
 
-/// Resolve BOTH `ShaderRef::SystemAot` and `ShaderRef::Compiled`, run unified
-/// cross-stage VS→FS varying and `ps_primitive_id => gs_prim_export` validation
-/// (closing M3 handoff note #3), and route validated `ShaderRef::Compiled`
-/// shaders through the executor-owned `ByteDiskCache`.
+/// Resolve `ShaderRef::SystemAot`, `ShaderRef::Compiled`, `ShaderRef::CompiledGen`,
+/// and `ShaderRef::CachedSource`, run unified cross-stage VS→FS varying and
+/// `ps_primitive_id => gs_prim_export` validation (closing M3 handoff note #3),
+/// and route validated compiled shaders through the executor-owned `ByteDiskCache`.
 pub fn resolve_and_validate_pipeline(
     desc: atrium_gpu_native_proto::PipelineCreateDesc,
     aot: Option<&AotArchive>,
@@ -530,6 +555,19 @@ pub fn resolve_and_validate_pipeline_gen(
         attestation_key_gen,
         require_attestation,
     )?;
+    let expected_attrs = atrium_gpu_native_proto::vertex_attrs_for_pipeline(
+        desc.vertex_stride,
+        desc.uv_offset,
+        desc.normal_offset,
+        desc.rows,
+        desc.skin_offset,
+    )
+    .map_err(|e| BackendError::invalid(e.to_string()))?;
+    if vs.manifest.abi.vertex_attributes != expected_attrs {
+        return Err(BackendError::invalid(
+            "resolved vertex shader attributes disagree with pipeline layout",
+        ));
+    }
     let fs = match &desc.fragment {
         Some(fref) => Some(resolve_shader_ref(
             fref,
@@ -544,8 +582,8 @@ pub fn resolve_and_validate_pipeline_gen(
         None => None,
     };
 
-    // Unified cross-stage VS->FS compatibility check (covers SystemAot+Compiled,
-    // Compiled+SystemAot, SystemAot+SystemAot, and Compiled+Compiled).
+    // Unified cross-stage VS->FS compatibility check (covers SystemAot, Compiled,
+    // CompiledGen, and CachedSource in any combination).
     if let Some(ref frag) = fs {
         for &(loc, _) in &frag.manifest.ps_inputs {
             if !vs.manifest.vs_params.contains(&loc) {
@@ -658,6 +696,28 @@ fn resolve_shader_ref(
                     "cached shader manifest disagreed with validated wire shader",
                 ));
             }
+            Ok(resolved)
+        }
+        ShaderRef::CachedSource {
+            source_spirv_sha256,
+            vertex_layout_hash,
+            mrt_remap,
+            compiler_version,
+        } => {
+            let resolved = cache
+                .lookup_by_source(
+                    expected_target,
+                    expected_stage,
+                    source_spirv_sha256,
+                    vertex_layout_hash,
+                    *mrt_remap,
+                    *compiler_version,
+                )
+                .ok_or_else(|| {
+                    BackendError::shader_cache_miss(
+                        "executor source-hash shader cache miss; compile and upload CompiledShader",
+                    )
+                })?;
             Ok(resolved)
         }
     }
