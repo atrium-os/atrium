@@ -28,10 +28,17 @@ use columen_hal::descriptors::{
     Frame, FRAME_BYTES, FRAME_CS, FRAME_WORDS, GDT_WORDS, KERNEL_CODE, KERNEL_DATA, TASK,
     USER_CODE, USER_DATA, VECTORS, WITH_ERROR_CODE,
 };
+#[cfg(feature = "forbid-extended")]
+use columen_hal::features::control::Registers;
 use columen_hal::paging::{core_at, Stacks, CALL_TOP, KEPT_ABOVE, MOST_CORES, OWN_EACH};
 use columen_hal::registers::canonical;
 use columen_hal::syscall::{Entries, CALL, CALL_32, FMASK, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT};
 use core::arch::{asm, global_asm};
+
+/// The bit of CR0 that says the floating-point and vector registers are
+/// another task's: an instruction that uses one is fault 7.
+#[cfg(feature = "forbid-extended")]
+const TASK_SWITCHED: u64 = 1 << 3;
 
 /// How far apart the stubs are.
 pub const STUB_BYTES: u64 = 16;
@@ -690,11 +697,49 @@ impl Core {
         columen_hal::paging::DIRECT.checked_add(area)
     }
 
+    /// From here on an instruction that uses a floating-point or
+    /// vector register is a fault (the bit in CR0 for a task whose
+    /// registers are not loaded): the kernel uses none, and a kernel
+    /// that checks itself has the processor hold it to that. Not in
+    /// a kernel to run, which would write the register twice at each
+    /// entry.
+    #[cfg(feature = "forbid-extended")]
+    #[inline(never)]
+    pub fn forbid_extended(&mut self) {
+        let now = self.cr0();
+        self.set_cr0(now | TASK_SWITCHED);
+    }
+
+    /// The opposite, for the save, the load and the way out to a
+    /// program. Says whether they were forbidden.
+    #[cfg(feature = "forbid-extended")]
+    #[inline(never)]
+    pub fn allow_extended(&mut self) -> bool {
+        let now = self.cr0();
+        self.set_cr0(now & !TASK_SWITCHED);
+        now & TASK_SWITCHED != 0
+    }
+
+    /// Use the registers the kernel must not use, for a smoke image
+    /// that shows the processor refuses it.
+    #[cfg(feature = "touch-extended")]
+    #[inline(never)]
+    pub fn touch_extended(&mut self) {
+        // SAFETY: the instruction forgets which x87 exceptions are
+        // pending and changes nothing else. A smoke image runs it to
+        // be stopped at it.
+        unsafe {
+            asm!("fnclex", options(nomem, nostack, preserves_flags));
+        }
+    }
+
     /// Save the extended registers `mask` names into the page at
     /// this physical address. Nothing is saved if the page is not
     /// under the direct map.
     pub fn save(&mut self, area: u64, mask: u64) {
         let Some(at) = self.area(area) else { return };
+        #[cfg(feature = "forbid-extended")]
+        let forbidden = self.allow_extended();
         let (low, high) = ((mask & 0xffff_ffff) as u32, (mask >> 32) as u32);
         // SAFETY: the instruction writes at most a page at `at`,
         // which `area` found to be inside the direct map. The caller
@@ -711,6 +756,10 @@ impl Core {
         unsafe {
             asm!("xsave64 [{}]", in(reg) at, in("eax") low, in("edx") high, options(nostack));
         }
+        #[cfg(feature = "forbid-extended")]
+        if forbidden {
+            self.forbid_extended();
+        }
     }
 
     /// Load the extended registers `mask` names from the page at
@@ -722,6 +771,8 @@ impl Core {
             return false;
         };
         let (low, high) = ((mask & 0xffff_ffff) as u32, (mask >> 32) as u32);
+        #[cfg(feature = "forbid-extended")]
+        let forbidden = self.allow_extended();
         // SAFETY: the instruction reads at most a page at `at`,
         // inside the direct map. It changes only the registers the
         // kernel itself never uses (the kernel is built without
@@ -729,6 +780,10 @@ impl Core {
         // general protection fault at `columen_restore_at`, which
         // the handler turns into the function's other return.
         let loaded = unsafe { columen_restore(at, low, high) };
+        #[cfg(feature = "forbid-extended")]
+        if forbidden {
+            self.forbid_extended();
+        }
         loaded == 1
     }
 

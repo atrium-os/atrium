@@ -257,6 +257,11 @@ pub struct Arrived {
     /// Whether its memory type ranges were not the boot processor's
     /// and were written as that has them.
     pub ranges_given: bool,
+    /// What it can do of what programs are told
+    /// ([`columen_hal::common`]).
+    pub can: u64,
+    /// Whether its instructions' times tell of their data.
+    pub timing: crate::Timing,
 }
 
 /// What a processor does to itself when it arrives, on the kernel's
@@ -323,7 +328,11 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
         }
     }
     crate::timer_on(p, expect.once.is_some()).map_err(Left::Controller)?;
-    Ok(Arrived { ranges_given })
+    Ok(Arrived {
+        ranges_given,
+        can: columen_hal::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
+        timing: crate::secret_timing(p),
+    })
 }
 
 /// Write the page a processor begins on: the code, and the words it

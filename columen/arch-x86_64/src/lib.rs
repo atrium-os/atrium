@@ -296,9 +296,12 @@ impl Registers for Core {
     }
 
     fn set_cr0(&mut self, value: u64) {
-        // SAFETY: the one caller is `features::control::apply`, which
+        // SAFETY: the callers are `features::control::apply`, which
         // keeps protected mode and paging on and turns write
-        // protection on; the running program writes only what its
+        // protection on, the memory type ranges' writer, which has
+        // the caches off meanwhile, and `Core::forbid_extended` with
+        // its opposite, which change the one bit for registers the
+        // kernel does not use; the running program writes only what its
         // tables map writable, so nothing it does becomes a fault.
         unsafe {
             asm!("mov cr0, {}", in(reg) value, options(nostack, preserves_flags));
