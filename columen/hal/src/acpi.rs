@@ -1041,6 +1041,7 @@ pub(crate) mod tests {
             };
         }
         Iommus {
+            guarded: false,
             units,
             count: 1,
             asked: [Asked::default(); MAX_ASKED],
