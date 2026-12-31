@@ -672,8 +672,10 @@ impl<C: Cpu> Machine<C> {
         // After the write, and without a look at the time of its own:
         // what comes between the two is taken from the program.
         #[cfg(feature = "measure")]
-        self.doings
-            .add(soonest.saturating_sub(self.least) | waits, asked.max(soonest));
+        self.doings.add(
+            soonest.saturating_sub(self.least) | waits,
+            asked.max(soonest),
+        );
         // An interrupt of the setting before may wait by now. The one
         // that is set here would come a moment after it, when the
         // kernel has asked for another count, and look early.
