@@ -12,6 +12,7 @@ pub mod el2;
 pub mod fdt;
 pub mod firmware;
 pub mod gic;
+pub mod lines;
 pub mod order;
 pub mod places;
 pub mod registers;

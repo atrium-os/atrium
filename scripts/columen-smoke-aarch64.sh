@@ -63,6 +63,20 @@ for kind in frame cycle move probe gap; do
     fi
 done
 
+# A group's wires on the GIC (lines design step 2): the host tests hold,
+# and each plant of the order of §3 fails them.
+LINES="aarch64::lines"
+CARGO_TARGET_DIR="$TARGET/host" cargo "+$TOOLCHAIN" test --quiet --manifest-path "$ROOT/columen/hal/Cargo.toml" \
+    --lib "$LINES" >"$WORK/lines.log" 2>&1 || { cat "$WORK/lines.log"; echo "  FAIL the lines' host tests"; exit 1; }
+for plant in plant-end-first plant-edge-told; do
+    if CARGO_TARGET_DIR="$TARGET/host" cargo "+$TOOLCHAIN" test --quiet --manifest-path "$ROOT/columen/hal/Cargo.toml" \
+        --lib --features "$plant" "$LINES" >"$WORK/lines-$plant.log" 2>&1; then
+        echo "  FAIL the lines' host tests passed the $plant plant"
+        exit 1
+    fi
+done
+echo "  ok a line is held from its arrival to its Ack and switched on unpended, on the host; both plants fail it"
+
 failed=0
 run() {
     name=$1
