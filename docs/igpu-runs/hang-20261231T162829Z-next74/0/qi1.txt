@@ -1,0 +1,45 @@
+RESULT: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+GATE idlejob-off PASS
+GATE idlejob-landed PASS
+GATE idlejob-kept PASS
+si_leftover idlejob: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.pg_found: 0
+dev.atrium_gpu_amd_rdna2.0.allow_pings: 0
+dev.atrium_gpu_amd_rdna2.0.allow_ping_fails: 0
+dev.atrium_gpu_amd_rdna2.0.allow_ping_skips: 0
+dev.atrium_gpu_amd_rdna2.0.off_last_us: 0
+dev.atrium_gpu_amd_rdna2.0.gfxoff_ms: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.cleans: 0
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allows: 0
+dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes: 0
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allow_skips: 0
+dev.atrium_gpu_amd_rdna2.0.pings: 0
+dev.atrium_gpu_amd_rdna2.0.ping_max_us: 0
+dev.atrium_gpu_amd_rdna2.0.gfx_refused: 0
+dev.atrium_gpu_amd_rdna2.0.hq_maps: 917
+dev.atrium_gpu_amd_rdna2.0.hq_map_us: 1437
+dev.atrium_gpu_amd_rdna2.0.hq_unmaps: 917
+dev.atrium_gpu_amd_rdna2.0.hq_unmap_us: 40
+dev.atrium_gpu_amd_rdna2.0.copy_charges: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.spared_jobs: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+dev.atrium_gpu_amd_rdna2.0.switches: 0
+dev.atrium_gpu_amd_rdna2.0.switch_hangs: 0
+dev.atrium_gpu_amd_rdna2.0.me_cntl: 0
+dev.atrium_gpu_amd_rdna2.0.clean_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.clean_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.gds_zero_failed: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word: 1765865002
+dev.atrium_gpu_amd_rdna2.0.gds_word_reg: 4294967295

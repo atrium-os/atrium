@@ -1,0 +1,49 @@
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+si_leftover wakejob: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.pg_found: 0
+dev.atrium_gpu_amd_rdna2.0.allow_pings: 21
+dev.atrium_gpu_amd_rdna2.0.allow_ping_fails: 0
+dev.atrium_gpu_amd_rdna2.0.allow_ping_skips: 0
+dev.atrium_gpu_amd_rdna2.0.off_last_us: 1095135
+dev.atrium_gpu_amd_rdna2.0.gfxoff_ms: 22795
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.cleans: 12
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allows: 21
+dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes: 21
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allow_skips: 0
+dev.atrium_gpu_amd_rdna2.0.pings: 21
+dev.atrium_gpu_amd_rdna2.0.ping_max_us: 14
+dev.atrium_gpu_amd_rdna2.0.gfx_refused: 0
+dev.atrium_gpu_amd_rdna2.0.hq_maps: 52
+dev.atrium_gpu_amd_rdna2.0.hq_map_us: 4894
+dev.atrium_gpu_amd_rdna2.0.hq_unmaps: 51
+dev.atrium_gpu_amd_rdna2.0.hq_unmap_us: 34
+dev.atrium_gpu_amd_rdna2.0.copy_charges: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.spared_jobs: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 12
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 130
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 231
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+dev.atrium_gpu_amd_rdna2.0.switches: 0
+dev.atrium_gpu_amd_rdna2.0.switch_hangs: 0
+dev.atrium_gpu_amd_rdna2.0.me_cntl: 0
+dev.atrium_gpu_amd_rdna2.0.clean_us_last: 128
+dev.atrium_gpu_amd_rdna2.0.clean_us_max: 227
+dev.atrium_gpu_amd_rdna2.0.gds_zero_failed: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word_reg: 4294967295

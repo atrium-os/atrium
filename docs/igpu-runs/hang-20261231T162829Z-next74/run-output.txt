@@ -1,0 +1,174 @@
+box: job 673 starting (alone, 14 GB, gpu)
+CAPTURE ON
+16:29:30.111 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+16:29:30.130 guest 0: quick: start
+16:29:56.950 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:29:57.723 guest 0: reboot into the atrium kernel
+16:30:24.786 guest 0: the run
+REPORT queues by the KIQ, run 1: 29 maps, slowest 1138 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 8303 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 4513 us; 29 unmaps, slowest 31 us
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+16:32:43.590 guest 0: quick: rc 0
+16:32:43.603 guest 0: its results are on disk (49 files)
+16:32:50.771 down; iGPU driver: vfio-pci
+16:32:50.795 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:32:50.807 host healthy after guest 0
+16:33:50.836 quiet: 0.13 cores in use over 60 s: claude-desktop[8642] 0.10, claude-desktop[8063] 0.03, gnome-shell[5602] 0.03, claude-desktop[7982] 0.02
+16:33:50.843 guest 1: power: start
+16:34:17.443 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:34:18.193 guest 1: reboot into the atrium kernel
+16:34:46.618 guest 1: the run
+VGQ power: PASS, 3 of 3 checks ran, 0 failed
+17:25:43.511 guest 1: power: rc 0
+the guest's clock less the host's: -0.0, +0.5 s
+arm x0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm a1: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b1: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a2: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b2: gfxoff_ms 150905 allows 1 wakes 1 pg_found 0
+arm a3: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b3: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a4: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b4: gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+arm a5: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b5: gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+arm a6: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b6: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a7: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b7: gfxoff_ms 150904 allows 1 wakes 1 pg_found 0
+arm x8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm x9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+busiest programs, mean cores: claude-desktop 0.10, gnome-shell 0.03, antigravity-app 0.01, grep 0.01, localsearch-3 0.00, git 0.00
+round 8: y 27.90 W (11 of 11 windows, cores 0.31), x 27.79 W (11 of 11 windows, cores 0.25); 2.9 W a W of cores; x less y -0.11
+round 9: x 28.04 W (11 of 11 windows, cores 0.34), y 28.19 W (11 of 11 windows, cores 0.27); 6.7 W a W of cores; x less y -0.16
+round 1: a 29.19 W (11 of 11 windows, cores 0.49), b 26.63 W (11 of 11 windows, cores 0.28); 5.9 W a W of cores; a less b +2.56
+round 2: b 26.24 W (11 of 11 windows, cores 0.26), a 28.01 W (11 of 11 windows, cores 0.28); 0.8 W a W of cores; a less b +1.77
+round 3: a 27.91 W (11 of 11 windows, cores 0.26), b 26.44 W (11 of 11 windows, cores 0.30); 4.5 W a W of cores; a less b +1.47
+round 4: b 25.84 W (11 of 11 windows, cores 0.26), a 27.64 W (11 of 11 windows, cores 0.27); 11.8 W a W of cores; a less b +1.80
+round 5: a 27.53 W (11 of 11 windows, cores 0.28), b 26.06 W (11 of 11 windows, cores 0.27); 5.7 W a W of cores; a less b +1.47
+round 6: b 26.27 W (11 of 11 windows, cores 0.31), a 27.71 W (11 of 11 windows, cores 0.39); 8.7 W a W of cores; a less b +1.44
+off less on: median +1.62 W over 6 rounds (+1.44 to +2.56), 0 under 0.5 W
+A/A pairs, off less off: -0.11, -0.16 W
+POWER: NO RESULT: 6 of 7 rounds and 2 of 3 A/A pairs usable
+17:25:43.556 guest 1: its results are on disk (170 files)
+17:25:50.719 down; iGPU driver: vfio-pci
+17:25:50.733 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:25:50.746 host healthy after guest 1
+17:25:50.751 guest 2: wake: start
+17:26:17.371 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:26:18.201 guest 2: reboot into the atrium kernel
+17:26:44.661 guest 2: the run
+REPORT soak ac1: wakesoak: lost (5): wake 256, 4563 us after the allow, SMU 9755 us, ping 53 us, wakes 1
+REPORT soak ac1: RESULT: wakesoak: from 100 us after the allow: 0 of 84 lost
+REPORT soak ac1: RESULT: wakesoak: from 300 us after the allow: 1 of 76 lost
+REPORT soak ac1: RESULT: wakesoak: from 1000 us after the allow: 0 of 97 lost
+REPORT soak ac1: RESULT: wakesoak: SMU's OK after 9324 us (6776 to 10390), ping 11 us (10 to 53)
+REPORT soak ac1: RESULT: wakesoak: 1 lost, 257 wakes of ours, 0 left out, setup 0
+REPORT soak ws1: RESULT: wakesoak: from 100 us after the allow: 0 of 75 lost
+REPORT soak ws1: RESULT: wakesoak: from 300 us after the allow: 0 of 77 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000 us after the allow: 0 of 64 lost
+REPORT soak ws1: RESULT: wakesoak: from 3000 us after the allow: 0 of 67 lost
+REPORT soak ws1: RESULT: wakesoak: from 10000 us after the allow: 0 of 56 lost
+REPORT soak ws1: RESULT: wakesoak: from 30000 us after the allow: 0 of 150 lost
+REPORT soak ws1: RESULT: wakesoak: from 100000 us after the allow: 0 of 228 lost
+REPORT soak ws1: RESULT: wakesoak: from 300000 us after the allow: 0 of 63 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000000 us after the allow: 0 of 70 lost
+REPORT soak ws1: RESULT: wakesoak: SMU's OK after 232 us (26 to 893), ping 12 us (11 to 23)
+REPORT soak ws1: RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+REPORT soak ws2: RESULT: wakesoak: from 100 us after the allow: 0 of 64 lost
+REPORT soak ws2: RESULT: wakesoak: from 300 us after the allow: 0 of 79 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000 us after the allow: 0 of 64 lost
+REPORT soak ws2: RESULT: wakesoak: from 3000 us after the allow: 0 of 80 lost
+REPORT soak ws2: RESULT: wakesoak: from 10000 us after the allow: 0 of 59 lost
+REPORT soak ws2: RESULT: wakesoak: from 30000 us after the allow: 0 of 152 lost
+REPORT soak ws2: RESULT: wakesoak: from 100000 us after the allow: 0 of 219 lost
+REPORT soak ws2: RESULT: wakesoak: from 300000 us after the allow: 0 of 68 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000000 us after the allow: 0 of 65 lost
+REPORT soak ws2: RESULT: wakesoak: SMU's OK after 240 us (27 to 853), ping 12 us (11 to 22)
+REPORT soak ws2: RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+REPORT wakes of this module: 3268 in       23 runs, slowest ping 70 us, slowest map 8447 us
+VGQ wake: PASS, 6 of 6 checks ran, 0 failed
+17:47:28.793 guest 2: wake: rc 0
+17:47:28.806 guest 2: its results are on disk (154 files)
+17:47:35.976 down; iGPU driver: vfio-pci
+17:47:35.990 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:47:36.332 host healthy after guest 2
+17:47:36.861 guest 3: silent: start
+17:48:02.632 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:48:03.657 guest 3: reboot into the atrium kernel
+17:48:30.760 guest 3: the run
+REPORT silent KIQ, kd run 1: resets 1, dead 0, allow_ping_fails 1, charges 0, wakes 12, allow_pings 12 of 12 allows
+REPORT silent KIQ, kd run 2: resets 1, dead 0, allow_ping_fails 1, charges 0, wakes 12, allow_pings 12 of 12 allows
+REPORT silent KIQ, kd run 3: resets 1, dead 0, allow_ping_fails 1, charges 0, wakes 12, allow_pings 12 of 12 allows
+REPORT silent KIQ, ko run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 3: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 3: RESULT: wakefirst: 0, resets 1, dead 0
+VGQ silent: PASS, 4 of 4 checks ran, 0 failed
+17:50:29.729 guest 3: silent: rc 0
+17:50:29.741 guest 3: its results are on disk (70 files)
+17:50:36.914 down; iGPU driver: vfio-pci
+17:50:36.930 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:50:36.942 host healthy after guest 3
+17:50:36.947 guest 4: full: start
+17:51:03.538 iGPU at the start of guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:51:04.271 guest 4: reboot into the atrium kernel
+17:51:30.638 guest 4: the run
+REPORT copies, try 1: counts: RESULT: copyspare: setup 0, child 0; 42 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 2: counts: RESULT: copyspare: setup 0, child 0; 42 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 3: counts: RESULT: copyspare: setup 0, child 0; 42 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT compute stops, this module, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT wakes of this module: 883 in      234 runs, slowest ping 29 us, slowest map 10142 us
+VGQ full (next44): PASS, 56 of 56 checks ran, 0 failed
+18:17:59.747 guest 4: full: rc 0
+18:17:59.766 guest 4: its results are on disk (1450 files)
+18:18:07.459 down; iGPU driver: vfio-pci
+18:18:07.599 iGPU after guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:18:07.718 host healthy after guest 4
+18:18:07.770 guest 5: follow: start
+18:18:33.702 iGPU at the start of guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:18:34.505 guest 5: reboot into the atrium kernel
+18:18:59.929 guest 5: the run
+REPORT copies, try 1: counts: RESULT: copyspare: setup 0, child 0; 42 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 2: counts: RESULT: copyspare: setup 0, child 0; 41 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 3: counts: RESULT: copyspare: setup 0, child 0; 43 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT busy apps killed, this module, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 3: RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+REPORT handover, middle of 3: turns on 98.2 us a job, main 91.6; turns off 1437 us an owner, main 1360
+REPORT handover, middle with turns off: 1437 us against main's 1360 us, within main's plus 10 ms; slowest single change 1910 us, main's 2014 us
+REPORT wakes of this module: 212 in       48 runs, slowest ping 31 us, slowest map 8475 us
+VGQ follow (next45): PASS, 15 of 15 checks ran, 0 failed
+18:24:56.164 guest 5: follow: rc 0
+18:24:56.177 guest 5: its results are on disk (322 files)
+18:25:03.354 down; iGPU driver: vfio-pci
+18:25:03.369 iGPU after guest 5: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:25:03.382 host healthy after guest 5
+18:25:03.387 guest 6: lost: start
+18:25:29.973 iGPU at the start of guest 6: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+18:25:30.709 guest 6: reboot into the atrium kernel
+18:25:57.823 guest 6: the run
+gate FAIL: the lost ping was seen: one wake, no answer, the device given up
+gate FAIL: and no GPU reset was tried
+VGQ lost: FAIL, 2 of 2 checks ran, 2 failed
+18:26:15.327 guest 6: lost: rc 1
+18:26:15.339 guest 6: its results are on disk (8 files)
+18:26:22.513 down; iGPU driver: vfio-pci
+18:26:22.523 guest 6: a lost ping was not caught: stopped
+18:26:22.528 THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)
+
+[exited with code 1]

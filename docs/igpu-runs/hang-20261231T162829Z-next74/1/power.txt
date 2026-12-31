@@ -1,0 +1,33 @@
+the guest's clock less the host's: -0.0, +0.5 s
+arm x0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm a1: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b1: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a2: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b2: gfxoff_ms 150905 allows 1 wakes 1 pg_found 0
+arm a3: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b3: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a4: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b4: gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+arm a5: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b5: gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+arm a6: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b6: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a7: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b7: gfxoff_ms 150904 allows 1 wakes 1 pg_found 0
+arm x8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm x9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+busiest programs, mean cores: claude-desktop 0.10, gnome-shell 0.03, antigravity-app 0.01, grep 0.01, localsearch-3 0.00, git 0.00
+round 8: y 27.90 W (11 of 11 windows, cores 0.31), x 27.79 W (11 of 11 windows, cores 0.25); 2.9 W a W of cores; x less y -0.11
+round 9: x 28.04 W (11 of 11 windows, cores 0.34), y 28.19 W (11 of 11 windows, cores 0.27); 6.7 W a W of cores; x less y -0.16
+round 1: a 29.19 W (11 of 11 windows, cores 0.49), b 26.63 W (11 of 11 windows, cores 0.28); 5.9 W a W of cores; a less b +2.56
+round 2: b 26.24 W (11 of 11 windows, cores 0.26), a 28.01 W (11 of 11 windows, cores 0.28); 0.8 W a W of cores; a less b +1.77
+round 3: a 27.91 W (11 of 11 windows, cores 0.26), b 26.44 W (11 of 11 windows, cores 0.30); 4.5 W a W of cores; a less b +1.47
+round 4: b 25.84 W (11 of 11 windows, cores 0.26), a 27.64 W (11 of 11 windows, cores 0.27); 11.8 W a W of cores; a less b +1.80
+round 5: a 27.53 W (11 of 11 windows, cores 0.28), b 26.06 W (11 of 11 windows, cores 0.27); 5.7 W a W of cores; a less b +1.47
+round 6: b 26.27 W (11 of 11 windows, cores 0.31), a 27.71 W (11 of 11 windows, cores 0.39); 8.7 W a W of cores; a less b +1.44
+off less on: median +1.62 W over 6 rounds (+1.44 to +2.56), 0 under 0.5 W
+A/A pairs, off less off: -0.11, -0.16 W
+POWER: NO RESULT: 6 of 7 rounds and 2 of 3 A/A pairs usable
