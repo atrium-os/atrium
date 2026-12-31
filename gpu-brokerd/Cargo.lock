@@ -69,6 +69,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-gpu-native-proto"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "atrium-gpu-rs"
 version = "0.1.0"
 dependencies = [
@@ -208,6 +215,7 @@ name = "gpu-brokerd"
 version = "0.1.0"
 dependencies = [
  "atrium-fdpass",
+ "atrium-gpu-native-proto",
  "atrium-gpu-rs",
  "atrium-listen",
  "env_logger",

@@ -274,10 +274,9 @@ mod arm {
     /// A table, or at the last level a page; without it, above the
     /// last level, a block.
     pub(super) const TABLE_OR_PAGE: u64 = 1 << 1;
-    /// Entry 1 of the memory attributes the hardware layer sets
-    /// (`MAIR_EL1`): a device's registers. Entry 0 is ordinary
-    /// memory.
-    pub(super) const DEVICE: u64 = 1 << 2;
+    /// A device's registers; without it, ordinary memory.
+    pub(super) const DEVICE: u64 = super::Aarch64::DEVICE_MEMORY << 2;
+    const _: () = assert!(super::Aarch64::ORDINARY_MEMORY == 0);
     /// EL0 may reach it.
     pub(super) const USER: u64 = 1 << 6;
     pub(super) const READ_ONLY: u64 = 1 << 7;
@@ -295,6 +294,14 @@ mod arm {
     /// In an entry that points to a table: the kernel runs nothing
     /// beneath it.
     pub(super) const KERNEL_NEVER_RUNS_BENEATH: u64 = 1 << 59;
+}
+
+impl Aarch64 {
+    /// Which of the memory attributes the hardware layer sets
+    /// (`MAIR_EL1`) an entry for ordinary memory names.
+    pub const ORDINARY_MEMORY: u64 = 0;
+    /// And one for a device's registers.
+    pub const DEVICE_MEMORY: u64 = 1;
 }
 
 impl Architecture for Aarch64 {

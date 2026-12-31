@@ -793,12 +793,13 @@ fn on_arm64_every_register_has_one_job_and_the_image_has_a_place_for_each_word()
     // The instructions as the architecture encodes them: `SVC #0`,
     // `RET` (through `x30`), `BRK #0`.
     let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    assert_eq!(word(&TRAP_PAGE_CODE[..4]), 0b11010100_000 << 21 | 0b00001);
+    assert_eq!(word(&TRAP_PAGE_CODE[..4]), 0xd400_0000 | 0b1);
     assert_eq!(word(&TRAP_PAGE_CODE[4..]), 0xd65f_0000 | 30 << 5);
-    assert_eq!(word(&TRAP_PAGE_FILL), 0b11010100_001 << 21);
+    assert_eq!(word(&TRAP_PAGE_FILL), 0xd400_0000 | 1 << 21);
     // No class makes a cause that says a trap, and what is said of an
     // address outside fits where the processor's words do.
-    assert!((0..64u64).all(|class| CAUSE | class != 0 && CAUSE & class == 0));
+    assert_ne!(CAUSE, 0);
+    assert!((0..64u64).all(|class| CAUSE & class == 0));
     assert_eq!(OUTSIDE_ERROR & !ERROR_MASK, 0);
     let spec = spec();
     let flat = section(&spec, "### 5.2 Entry")

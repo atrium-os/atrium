@@ -19,3 +19,5 @@ path = "fuzz_targets/wire_stateful.rs"
 test = false
 doc = false
 bench = false
+
+[workspace]

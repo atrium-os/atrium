@@ -101,15 +101,21 @@ pub const fn first_state(features: Features) -> u64 {
 /// with the kernel's thread: 35, without `TPIDRRO_EL0`, in
 /// `columen_abi::aarch64`'s order.
 pub const WORDS: usize = 35;
-const _: () = assert!(
-    columen_abi::aarch64::REGISTER_IMAGE == 35
-        && columen_abi::aarch64::STACK_WORD == 31
-        && columen_abi::aarch64::INSTRUCTION_WORD == 32
-        && columen_abi::aarch64::STATE_WORD == 33
-        && columen_abi::aarch64::THREAD_WORD == 34
-);
+const _: () = {
+    use columen_abi::aarch64::{
+        INSTRUCTION_WORD, REGISTER_IMAGE, STACK_WORD, STATE_WORD, THREAD_WORD,
+    };
+    assert!(REGISTER_IMAGE == 35 && WORDS == 35);
+    assert!(core::mem::offset_of!(Registers, general) == 0);
+    assert!(core::mem::offset_of!(Registers, stack) == STACK_WORD * 8);
+    assert!(core::mem::offset_of!(Registers, instruction) == INSTRUCTION_WORD * 8);
+    assert!(core::mem::offset_of!(Registers, state) == STATE_WORD * 8);
+    assert!(core::mem::offset_of!(Registers, thread) == THREAD_WORD * 8);
+};
 
-/// A thread's registers.
+/// A thread's registers, laid out as the entry code saves them and as
+/// the image of `Thread.ReadRegisters` has them.
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Registers {
     /// `x0` to `x30`.
