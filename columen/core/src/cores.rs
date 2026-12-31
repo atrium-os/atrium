@@ -58,7 +58,7 @@ use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
 use crate::mem::{within, Fault, Mem, Phys};
 use crate::object::Irq;
 use crate::object::TrapPage;
-use crate::pte;
+use crate::pte::{self, Architecture};
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
 mod stand;
@@ -1666,6 +1666,54 @@ impl<M: Mem> Kernel<M> {
             (false, Some(offset)) => Trapped::Dispatch(page.address | u64::from(offset)),
             (false, None) => Trapped::Fault,
         })
+    }
+
+    /// Whether the tables of the address space the calling core's
+    /// thread runs in let the program do `access` at `address` now.
+    ///
+    /// For the fault of an architecture on which another core may
+    /// still find nothing where an entry was just written (arm64
+    /// without `FEAT_ETS2`; review finding A64-9). There a fault for
+    /// want of an entry says nothing yet: if this says yes, the
+    /// program runs its instruction again and nobody is told. A
+    /// program that faults like this for ever spends its own time.
+    ///
+    /// # Errors
+    /// As [`Kernel::judge_trap`].
+    pub fn reaches_now(&self, address: u64, access: Access) -> Result<bool, Fault> {
+        let core = self.caller.ok_or(Fault::BadAddress(address))?;
+        let block = self.block(core)?;
+        let corrupt = Fault::Corrupt(block);
+        let run = self.run_of(block)?.ok_or(corrupt)?;
+        let space =
+            Header::lookup(&self.mem, self.keys, run.space.0, run.space.1)?.ok_or(corrupt)?;
+        self.reached(space, address, access)
+    }
+
+    /// The same for a program that runs in `space`.
+    pub(crate) fn reached(
+        &self,
+        space: Header,
+        address: u64,
+        access: Access,
+    ) -> Result<bool, Fault> {
+        // Not the kernel's half, whose entries are no program's.
+        if address >> M::Arch::USER_BITS != 0 {
+            return Ok(false);
+        }
+        let Some(mut table) = space.top(&self.mem, self.keys)? else {
+            return Ok(false);
+        };
+        for level in 1..=MAX_TABLE_LEVELS {
+            let index = pte::index(address, level).ok_or(Fault::Corrupt(table.at()))?;
+            table = match table.below(&self.mem, index)? {
+                // No table hangs here: a page, or nothing.
+                0 => return Ok(M::Arch::allows(table.entry(&self.mem, index)?, access)),
+                raw => Header::from_link(&self.mem, self.keys, raw)?,
+            };
+        }
+        // A table beneath the last level.
+        Err(Fault::Corrupt(table.at()))
     }
 
     // ---- the calls of a core ----

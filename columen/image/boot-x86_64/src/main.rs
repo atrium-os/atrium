@@ -414,29 +414,6 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
             return firmware::FAILED;
         }
     };
-    // The last act before leaving: from here until the kernel has
-    // its IOMMUs on, no device may start a transfer. The firmware is
-    // asked for nothing but its memory map after this, and its own
-    // drivers are told to stop when it is left.
-    if let Some(devices) = &ready.devices {
-        let quieted = quiet(devices);
-        say(
-            &firmware,
-            format_args!(
-                "columen-boot: bus mastering taken from {} of {} functions",
-                quieted.cleared, quieted.functions
-            ),
-        );
-        if let Some((segment, number)) = quieted.deaf {
-            say(
-                &firmware,
-                format_args!(
-                    "columen-boot: STOP function {number:#x} of segment {segment} keeps bus mastering"
-                ),
-            );
-            return firmware::FAILED;
-        }
-    }
     say(
         &firmware,
         format_args!("columen-boot: leaving the firmware"),
@@ -446,11 +423,14 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
         // service and the map it was asked about is stale.
         return firmware::FAILED;
     };
-    // Again, for what the firmware's drivers switched back on while
-    // they were told to stop. The firmware's console went with the
-    // firmware: this is said on the port the kernel speaks on next.
-    // A function that keeps the bit is the kernel's to stop for,
-    // which looks at every one before it touches an IOMMU.
+    // From here until the kernel has its IOMMUs on, no device may
+    // start a transfer. Not before the firmware is left: its drivers
+    // are told to stop only then, and one that still writes to its
+    // disk would wait for ever for a device that can't answer. The
+    // firmware's console went with the firmware: this is said on the
+    // port the kernel speaks on next. A function that keeps the bit
+    // is the kernel's to stop for, which looks at every one before it
+    // touches an IOMMU.
     if let Some(devices) = &ready.devices {
         let quieted = quiet(devices);
         // SAFETY: of the value only the I/O ports are used, which
@@ -460,7 +440,7 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
         let mut serial = uart::Serial::start(io, uart::COM1);
         let _ = writeln!(
             serial,
-            "columen-boot: after the firmware, bus mastering taken from {} more of {} functions",
+            "columen-boot: after the firmware, bus mastering taken from {} of {} functions",
             quieted.cleared, quieted.functions
         );
     }

@@ -947,10 +947,14 @@ run that tests H5 adds the emulator's unit and does not waive.
 moment the firmware lets go until step 4, a device with bus mastering on writes
 where it likes. Three things, in order of strength:
 
-- the loader, as its last act before it leaves boot services and again right
-  after, clears bus-master enable in the command register of every function it
-  finds through the MCFG, bridges included (a bridge with it clear forwards
-  nothing upstream). It reads each back and says how many it cleared;
+- the loader, right after it has left boot services, clears bus-master enable
+  in the command register of every function it finds through the MCFG, bridges
+  included (a bridge with it clear forwards nothing upstream). It reads each
+  back and says how many it cleared. Not before it leaves: the firmware tells
+  its drivers to stop only then, and one that writes to its disk at that
+  moment (EDK2 keeps its variables in a file on a writable FAT volume) waits
+  for ever for a device that has lost the bit. What a device could do in the
+  moments between is no more than it could do while the kernel was copied;
 - the kernel does the same walk again in step 6 and refuses a function whose
   enable is set;
 - what stays trusted and goes into the trusted-base table: a device that ignores
@@ -2166,13 +2170,14 @@ taken it away), and two cases by hand.
     script refuses those words in any other kind. A machine that has a unit
     gets it started whatever the image waives.
   - *The loader* (H5-2) reads the MCFG and the IVRS where the firmware has
-    them and takes bus mastering from every function (`pci::quiet`, the
-    IOMMUs' own left alone) as its last act before it reads the final
-    memory map, says "bus mastering taken from C of F functions", stops
-    if one kept it, and does the walk again right after the firmware is
-    left, saying "after the firmware, bus mastering taken from C more of
-    F functions" on the serial port (the firmware's console is gone by
-    then). It does so with or without an IVRS (the review of b485f96):
+    them, and right after it has left the firmware it takes bus mastering
+    from every function (`pci::quiet`, the IOMMUs' own left alone) and says
+    "after the firmware, bus mastering taken from C of F functions" on the
+    serial port (the firmware's console is gone by then). A function that
+    keeps the bit is refused by the kernel, which looks at every one again.
+    Until 31 December 2026 it did this before leaving too, and the boot
+    stopped for good with a writable FAT volume attached (H5-2).
+    It does so with or without an IVRS (the review of b485f96):
     an image for a machine with no IOMMU starts from the state the real
     one starts from.
   - *The units' memory is out of the kernel proper's reach*: it leaves

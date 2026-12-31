@@ -499,6 +499,46 @@ mod tests {
         refused(&mut w, frame, Error::Sealed);
     }
 
+    /// What a fault for want of an entry is held against (review
+    /// finding A64-9): the tables as they are at that moment, for that
+    /// access and that page alone.
+    #[test]
+    fn a_program_reaches_what_is_mapped_now_and_as_it_is_mapped() {
+        const ALL: [Access; 3] = [Access::Read, Access::Write, Access::Exec];
+        let mut w = world();
+        let (frame, space) = (w.name(FRAME), w.name(SPACE));
+        let of = w.object(SPACE);
+        let can = |w: &World, at: u64| ALL.map(|a| w.k.reached(of, at, a).unwrap());
+        for (access, wanted) in [
+            (Access::Read, [true, false, false]),
+            (Access::Write, [true, true, false]),
+        ] {
+            // The tables are there and the page is not.
+            assert_eq!(can(&w, AT), [false; 3]);
+            w.k.map(frame, space, AT, access, None).unwrap();
+            assert_eq!(can(&w, AT), wanted);
+            assert_eq!(can(&w, AT + 0xfff), wanted);
+            // The pages beside it, places without a table at each
+            // level, and what is no program's.
+            for other in [
+                AT - 1,
+                AT + 0x1000,
+                AT + (1 << 21),
+                AT + (1 << 30),
+                AT + (1 << 39),
+                AT + (1 << 47),
+                AT + (1 << 48),
+                u64::MAX,
+            ] {
+                assert_eq!(can(&w, other), [false; 3], "{other:#x}");
+            }
+            w.k.unmap(frame).unwrap();
+        }
+        assert_eq!(can(&w, AT), [false; 3]);
+        // Nobody asks: no core runs anything.
+        assert!(w.k.reaches_now(AT, Access::Read).is_err());
+    }
+
     #[test]
     fn a_threads_registers_are_kept_where_only_they_are() {
         let mut w = world();
