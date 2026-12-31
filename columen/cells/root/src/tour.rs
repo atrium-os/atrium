@@ -1751,7 +1751,10 @@ fn giving<G: Gate>(
         if let Err(e) = &part {
             said.why(e);
         }
-        said.check(name, part.is_ok_and(|part| (220..=280).contains(&part)));
+        // Who is stopped and started again all the time may lose by it, but it
+        // never gains.
+        let least = if how == CHEATS { 150 } else { 220 };
+        said.check(name, part.is_ok_and(|part| (least..=280).contains(&part)));
     }
     // One that breaks its calls off has the loader go on on its reserve
     // for it, and that is charged to its time (scheduler's note §27): so
