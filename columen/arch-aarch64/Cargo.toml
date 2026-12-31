@@ -16,6 +16,7 @@ entry = []
 # it (the second thread's unmap).
 plant-local-forget = []
 plant-no-forget = []
+plant-forget-first = ["columen-hal/plant-forget-first"]
 
 # Not the workspace's lints: those forbid unsafe code. The same list
 # otherwise, and three more that hold this crate to its rule.

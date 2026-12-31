@@ -147,14 +147,14 @@ else
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes
-# them, except the six that may hold unsafe code (the two architecture
-# crates, the three images and the first program), which must instead
+# them, except the seven that may hold unsafe code (the two architecture
+# crates, the three images and the two first programs), which must instead
 # refuse an unsafe block
 # without its reason and one that does two things.
 # The cells' three are the same, and are no part of the kernel's trusted
 # base: a wrong line there harms the cell it runs in.
 CELLS_UNSAFE="cells/probe cells/root cells/rt"
-UNSAFE_CRATES="arch-aarch64 arch-x86_64 image/boot-x86_64 image/kernel-aarch64 image/kernel-x86_64 image/root-x86_64"
+UNSAFE_CRATES="arch-aarch64 arch-x86_64 image/boot-x86_64 image/kernel-aarch64 image/kernel-x86_64 image/root-aarch64 image/root-x86_64"
 : >"$WORK/lint.log"
 for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
     crate=${toml#"$ROOT/columen/"}
@@ -184,7 +184,7 @@ if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
     bad "a crate is outside the safety lints"
 else
-    ok "every crate takes the safety lints; the six of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
+    ok "every crate takes the safety lints; the seven of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -302,7 +302,7 @@ done
 everywhere=$(unsafe_in "$ROOT/columen")
 planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
 if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
-    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's six crates, $((total - kernels)) in the cells' three, none elsewhere)"
+    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's seven crates, $((total - kernels)) in the cells' three, none elsewhere)"
 else
     [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
     bad "unsafe code differs from columen/TRUSTED.md (in the named crates $total, in all of columen $everywhere, planted $planted of 2)"

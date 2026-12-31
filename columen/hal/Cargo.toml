@@ -20,6 +20,10 @@ measure = []
 # image shows with it that a refused write is gone on from. Never in
 # a kernel that ships.
 refusable-test = []
+# A plant: a space that shares ASID 0 is loaded with the number
+# forgotten while the old root is still in (`aarch64::asid::load`),
+# which the boot's check refuses. Never in a kernel that ships.
+plant-forget-first = []
 
 [dependencies]
 columen-abi = { path = "../abi" }

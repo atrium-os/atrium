@@ -33,6 +33,12 @@ skew = ["test"]
 # say that the host hides it.
 local-forget = ["test", "columen-arch-aarch64/plant-local-forget"]
 no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
+# A plant: TCR_EL1.AS read as clear, which the boot must refuse where
+# the ASIDs have sixteen bits.
+narrow-asid = ["test"]
+# A plant: a space that shares ASID 0 loaded with the number forgotten
+# first, while the old root is in; the boot must refuse it.
+forget-first = ["test", "columen-arch-aarch64/plant-forget-first"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
