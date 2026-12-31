@@ -265,9 +265,10 @@ impl Core {
                 asm!("mrs {}, cntfrq_el0", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above; `ISB` first, so the count is not read
-            // ahead of what came before it.
+            // ahead of what came before it; nor by the compiler, which
+            // is not told that this leaves memory alone.
             Id::Cntvct => unsafe {
-                asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack))
+                asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack))
             },
             // SAFETY: as above.
             Id::Isar0 => unsafe {

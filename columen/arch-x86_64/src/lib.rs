@@ -219,7 +219,9 @@ impl Core {
     /// count, would then say another moment than the code does
     /// (review finding C-T-15). `LFENCE` before it waits for
     /// everything earlier, and after it holds back everything
-    /// later.
+    /// later. The compiler is held to the same: it is not told that
+    /// the instructions leave memory alone, or it might read the count
+    /// before a lock is taken, or a word another core wrote is read.
     #[must_use]
     pub fn time(&self) -> u64 {
         let (low, high): (u32, u32);
@@ -230,7 +232,7 @@ impl Core {
             // instruction before anything set the word that leads
             // here ([`Core::order_by_rdtscp`]).
             unsafe {
-                asm!("rdtscp", "lfence", out("eax") low, out("edx") high, out("ecx") _, options(nomem, nostack, preserves_flags));
+                asm!("rdtscp", "lfence", out("eax") low, out("edx") high, out("ecx") _, options(nostack, preserves_flags));
             }
             return u64::from(high) << 32 | u64::from(low);
         }
@@ -239,7 +241,7 @@ impl Core {
         // 0 neither can be refused, and every x86-64 processor has
         // both.
         unsafe {
-            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nostack, preserves_flags));
         }
         u64::from(high) << 32 | u64::from(low)
     }
