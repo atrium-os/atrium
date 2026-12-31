@@ -14,13 +14,13 @@
 #![no_main]
 
 use columen_abi::{aarch64, test_image};
-use columen_arch_aarch64::{Core, Direct, Frame, Frames, Id, Pl011, Sys};
+use columen_arch_aarch64::{Core, DeviceFrame, Direct, Frame, Frames, Id, Pl011, Sys};
 use columen_hal::aarch64::control::{self, Control};
 use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
 use columen_hal::aarch64::tables as rules;
 use columen_hal::aarch64::trap::{self, Entry};
-use columen_hal::aarch64::{board, fdt, firmware};
+use columen_hal::aarch64::{board, fdt, firmware, gic};
 use core::arch::global_asm;
 use core::fmt::Write;
 
@@ -135,11 +135,141 @@ const fn word(which: u32) -> u32 {
     }
 }
 
+macro_rules! say {
+    ($($t:tt)*) => {{
+        let _ = writeln!(serial(), $($t)*);
+    }};
+}
+
 /// The devices this image uses, by the board's constants (no device is
 /// taken from a device tree; the board's own description comes later):
-/// Vaahana's PL011.
-const DEVICES: [(u64, u64); 1] = [(board::VAAHANA_PL011, rules::PAGE)];
-const _: () = assert!(board::VAAHANA_PL011 + rules::PAGE <= rules::DEVICES_BYTES);
+/// Vaahana's PL011 and GIC distributor; this core's redistributor is
+/// found among the board's and added.
+const PL011: (u64, u64) = (board::VAAHANA_PL011, rules::PAGE);
+const DISTRIBUTOR: (u64, u64) = (gic::VAAHANA_DISTRIBUTOR, gic::DISTRIBUTOR_BYTES);
+const _: () = assert!(
+    board::VAAHANA_PL011 + rules::PAGE <= rules::DEVICES_BYTES
+        && gic::VAAHANA_REDISTRIBUTORS_END <= rules::DEVICES_BYTES
+);
+
+/// Device registers at physical `at`, `bytes` of them, through
+/// `DEVICES`.
+fn frame(at: u64, bytes: u64) -> DeviceFrame {
+    let base = usize::try_from(rules::DEVICES.wrapping_add(at)).unwrap_or(0);
+    // SAFETY: the board's GIC frames lie in the first GiB, which the
+    // entry's tables map at `DEVICES` as device memory, and the kernel's
+    // map the distributor and this core's redistributor there too
+    // (`tables::kernel` with them); one core runs, and the kernel alone
+    // writes them.
+    unsafe { DeviceFrame::at(base, bytes) }
+}
+
+/// This core's redistributor among the board's, by `GICR_TYPER`'s
+/// affinity, and its size; none if the walk ends without it.
+fn redistributor(mpidr: u64) -> Option<(u64, u64)> {
+    let mut at = gic::VAAHANA_REDISTRIBUTORS;
+    while at < gic::VAAHANA_REDISTRIBUTORS_END {
+        let typer = frame(at, gic::REDISTRIBUTOR_BYTES).read64(gic::GICR_TYPER);
+        let stride = gic::stride(typer);
+        if gic::is_core(typer, mpidr) {
+            return Some((at, stride));
+        }
+        if gic::is_last(typer) || typer == u64::MAX {
+            return None;
+        }
+        at = at.saturating_add(stride);
+    }
+    None
+}
+
+/// Wait, at most `bound` counts of the counter, for `done`.
+fn until(core: &Core, bound: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = core.id(Id::Cntvct).saturating_add(bound);
+    while core.id(Id::Cntvct) < end {
+        if done() {
+            return true;
+        }
+    }
+    done()
+}
+
+/// The GIC as `columen_hal::aarch64::gic` decides, then the virtual
+/// timer's interrupt taken through it once: pending at the core with
+/// `DAIF` masked, acknowledged as 27, ended.
+fn interrupts(core: &mut Core, conduit: Conduit, redistributor: (u64, u64), rate: u64) {
+    let bound = firmware::timer_bound(rate);
+    let mut distributor = frame(DISTRIBUTOR.0, DISTRIBUTOR.1);
+    let _ = distributor.write(gic::GICD_CTLR, 0);
+    let quiet = |d: &DeviceFrame| d.read(gic::GICD_CTLR) & gic::RWP == 0;
+    if !until(core, bound, || quiet(&distributor)) {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC distributor did not settle"),
+        );
+    }
+    let lines = gic::shared_lines(distributor.read(gic::GICD_TYPER));
+    let shared = gic::FIRST_SHARED.saturating_add(lines);
+    let mut written = true;
+    for w in gic::distributor(gic::FIRST_SHARED, shared) {
+        written &= distributor.write(w.offset, w.value);
+    }
+    let _ = distributor.write(gic::GICD_CTLR, gic::DISTRIBUTOR_ON);
+    if !written || !until(core, bound, || quiet(&distributor)) {
+        stop(
+            core,
+            conduit,
+            format_args!("the GIC distributor was not set"),
+        );
+    }
+    let mut control = frame(redistributor.0, redistributor.1);
+    let waker = control.read(gic::GICR_WAKER) & !gic::PROCESSOR_SLEEP;
+    let _ = control.write(gic::GICR_WAKER, waker);
+    if !until(core, bound, || {
+        control.read(gic::GICR_WAKER) & gic::CHILDREN_ASLEEP == 0
+    }) {
+        stop(
+            core,
+            conduit,
+            format_args!("this core's redistributor did not wake"),
+        );
+    }
+    let mut sgi = frame(
+        redistributor.0.saturating_add(gic::SGI_FRAME),
+        gic::SGI_FRAME,
+    );
+    for w in gic::redistributor() {
+        written &= sgi.write(w.offset, w.value);
+    }
+    core.interrupt_interface_on();
+    if !written {
+        stop(
+            core,
+            conduit,
+            format_args!("this core's redistributor was not set"),
+        );
+    }
+    // The timer, unmasked: its interrupt pends with DAIF masked.
+    core.write(Sys::CntvTval, firmware::timer_ahead(rate));
+    core.write(Sys::CntvCtl, 1);
+    let pending = until(core, bound, || core.interrupt_pending());
+    let taken = core.take_interrupt();
+    core.write(Sys::CntvCtl, 0);
+    if let Some(number) = taken {
+        core.ended(number);
+    }
+    if !pending || taken != Some(gic::VIRTUAL_TIMER) {
+        stop(
+            core,
+            conduit,
+            format_args!("the timer's interrupt: pending {pending}, taken {taken:?}"),
+        );
+    }
+    say!(
+        "columen: GICv3 on, {lines} shared lines; the virtual timer's interrupt {} came through it",
+        gic::VIRTUAL_TIMER
+    );
+}
 
 /// The serial line of the one machine this image knows.
 fn serial() -> Pl011 {
@@ -149,12 +279,6 @@ fn serial() -> Pl011 {
     // memory. One core runs and each line is written whole by one call,
     // so no two writers are ever at it together.
     unsafe { Pl011::at(base) }
-}
-
-macro_rules! say {
-    ($($t:tt)*) => {{
-        let _ = writeln!(serial(), $($t)*);
-    }};
 }
 
 /// The physical address size `ID_AA64MMFR0_EL1.PARange` says, in bits.
@@ -319,6 +443,17 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         after.saturating_sub(before)
     );
 
+    // This core's redistributor, found through the entry's window on
+    // the first GiB, before the kernel's tables map only what is used.
+    let Some(redistributor) = redistributor(core.id(Id::Mpidr)) else {
+        stop(
+            &mut core,
+            conduit,
+            format_args!("no GIC redistributor names this core"),
+        );
+    };
+    let devices = [PL011, DISTRIBUTOR, redistributor];
+
     // The kernel's tables and the program's, in the frames set aside.
     let bits = physical_bits(core.id(Id::Mmfr0) & 0xf);
     let ram = match rules::direct(&read.memory, &read.reserved) {
@@ -380,7 +515,7 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
     // `delta` above it; no Rust value lives in it.
     let mut memory = unsafe { Frames::reserved(start, end, delta) };
     let mut frames = rules::Frames::new(&mut memory, start, end);
-    let kernel = rules::kernel(&mut frames, &image, ram.iter(), &DEVICES);
+    let kernel = rules::kernel(&mut frames, &image, ram.iter(), &devices);
     let program = rules::user(&mut frames, &image, &tables::PROGRAM);
     let (kernel, program) = match (kernel, program) {
         (Ok(kernel), Ok(program)) => (kernel, program),
@@ -438,6 +573,8 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         kernel.address(),
         program.address()
     );
+
+    interrupts(&mut core, conduit, redistributor, rate);
 
     // The direct map walked over every range it has, and the kernel's
     // memory as `columen_hal::ram` reaches it, each `Order` kept once.
