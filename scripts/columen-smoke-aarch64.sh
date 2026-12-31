@@ -110,8 +110,8 @@ fi
 for cores in 1 4 2-el2; do
     case "$cores" in
     1) flags="--smp 1"; others="no other core to run a second thread on" ;;
-    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table's memory used again: no walk" ;;
-    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table's memory used again: no walk" ;;
+    4) flags="--smp 4"; others="core 1 started by PSCI: its counter in step with the boot core's|core 3 started by PSCI|3 more cores started|core 1 took the serve interrupt|core 3 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each" ;;
+    2-el2) flags="--smp 2 --el2"; others="entered at EL2|core 1 started by PSCI|core 1 took the serve interrupt|waited for other cores to forget what it took away|a second thread ran on another core|it was moved in its wait and timed out|its page went at once when it was unmapped|after a wake, a start, a move, on an idle|core, and with its table taken: each heard|and its table reused: no walk, 8 rounds each" ;;
     esac
     status=0
     # shellcheck disable=SC2086
@@ -168,7 +168,10 @@ for plant in no-forget local-forget nsh local-forget,tell-check nsh,tell-check w
         # it (§6). Window 0 was once seen to pass under no-forget, of
         # fourteen boots.
         case "$plant" in
-            no-forget) echo "$failures" | grep -qE '^[0-]12-4[-5]$' && caught=1 || caught= ;;
+            # Windows 2, 4 and 5 run eight rounds each, as once each
+            # held in some boots (§6); window 0 was once seen to pass,
+            # and is told, not required.
+            no-forget) echo "$failures" | grep -qE '^[0-]12-45$' && caught=1 || caught= ;;
             local-forget | nsh)
                 if grep -q "STOP: what an unmap forgets: " "$WORK/$name-$cores.log" && grep -q "guest stopped: TestExit(1)" "$WORK/$name-$cores.log"; then
                     echo "  ok the plant $plant on $cores cores stops the boot: $(sed -n 's/.*STOP: what an unmap forgets: \(.*\)/\1/p' "$WORK/$name-$cores.log" | head -1 | tr -d '\r')"
