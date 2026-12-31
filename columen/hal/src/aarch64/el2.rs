@@ -66,6 +66,11 @@ pub const VTTBR: u64 = 0;
 /// bits (29, 28, 23, 22, 20, 11), the MMU, caches and alignment check
 /// off, little-endian. The firmware leaves it UNKNOWN.
 pub const SCTLR_EL1: u64 = 0x30d0_0800;
+/// `SCTLR_EL2` as the step writes it first, before anything else at
+/// EL2: its RES1 bits, the MMU and caches off, little-endian. A UEFI
+/// loader may enter with EL2's MMU on (review of ee86b8b4c); with it
+/// off, what the step and the vectors run is at its physical address.
+pub const SCTLR_EL2: u64 = 0x30c5_0830;
 /// `SPSR_EL2` for the `ERET`: EL1h with `D`, `A`, `I` and `F` masked.
 pub const SPSR: u64 = 0b0101 | 0xf << 6;
 

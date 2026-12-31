@@ -16,6 +16,8 @@
 #![cfg(target_arch = "aarch64")]
 
 use columen_hal::aarch64::el2::Conduit;
+use columen_hal::aarch64::registers::Clean;
+use columen_hal::aarch64::tables::{Memory, Root};
 use core::arch::asm;
 
 #[cfg(feature = "entry")]
@@ -47,8 +49,6 @@ pub enum Sys {
     Mair,
     /// `TCR_EL1`: how the tables are walked.
     Tcr,
-    /// `TTBR0_EL1`: the lower half's table, with its ASID.
-    Ttbr0,
     /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
     /// cannot read.
     Tpidr,
@@ -136,13 +136,6 @@ impl Core {
             },
             // SAFETY: as for MAIR_EL1.
             Sys::Tcr => unsafe { asm!("msr tcr_el1, {}", "isb", in(reg) value, options(nostack)) },
-            // SAFETY: a table that maps the code running and its stack
-            // as they are, or the MMU is off; the caller has made it
-            // through `Frames`, which holds nothing of the running
-            // program's.
-            Sys::Ttbr0 => unsafe {
-                asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack))
-            },
             // SAFETY: a word for the kernel's own use; nothing else reads it.
             Sys::Tpidr => unsafe {
                 asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
@@ -189,10 +182,6 @@ impl Core {
             },
             // SAFETY: as above.
             Sys::Tcr => unsafe { asm!("mrs {}, tcr_el1", out(reg) value, options(nomem, nostack)) },
-            // SAFETY: as above.
-            Sys::Ttbr0 => unsafe {
-                asm!("mrs {}, ttbr0_el1", out(reg) value, options(nomem, nostack))
-            },
             // SAFETY: as above.
             Sys::Tpidr => unsafe {
                 asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
@@ -296,15 +285,72 @@ impl Core {
         }
     }
 
-    /// Go to EL0 at `instruction` with its stack at `stack` and
-    /// `SPSR_EL1` at `state`. Comes back only by an exception, to the
-    /// vectors.
-    pub fn to_el0(&mut self, instruction: u64, stack: u64, state: u64) -> ! {
-        // SAFETY: the caller made `state` by
-        // `columen_hal::aarch64::registers::Registers::clean`, which keeps
-        // only the condition flags, so the `ERET` lands at EL0t with
-        // nothing masked; what EL0 can reach is what the loaded tables
-        // give it, as the hardware layer decides (`tables::leaf`).
+    /// Turn the MMU and caches on with `sctlr` (A64-7, review of
+    /// ee86b8b4c). What was written with the caches off went to memory;
+    /// a line the firmware left cached could be read in its place once
+    /// they are on, by the table walker first. So every line of
+    /// `from..to` is forgotten (`DC IVAC`, `DSB SY`), then every
+    /// instruction line (`IC IALLU`, `DSB ISH`, `ISB`), and only then is
+    /// `SCTLR_EL1` written (`ISB`).
+    ///
+    /// # Safety
+    /// The tables loaded map the code running at the address it runs
+    /// at, and `from..to` holds nothing written with the caches on that
+    /// is not yet in memory: with them off, nothing is.
+    pub unsafe fn mmu_on(&mut self, sctlr: u64, from: u64, to: u64) {
+        // SAFETY: as the caller promises; forgetting a line of what was
+        // written with the caches off loses nothing.
+        unsafe {
+            asm!(
+                "mrs {step}, ctr_el0",
+                "ubfx {step}, {step}, #16, #4",
+                "mov {mask}, #4",
+                "lsl {step}, {mask}, {step}",
+                "sub {mask}, {step}, #1",
+                "bic {at}, {at}, {mask}",
+                "2:",
+                "dc ivac, {at}",
+                "add {at}, {at}, {step}",
+                "cmp {at}, {to}",
+                "b.lo 2b",
+                "dsb sy",
+                "ic iallu",
+                "dsb ish",
+                "isb",
+                "msr sctlr_el1, {sctlr}",
+                "isb",
+                at = inout(reg) from => _,
+                to = in(reg) to,
+                sctlr = in(reg) sctlr,
+                step = out(reg) _,
+                mask = out(reg) _,
+                options(nostack)
+            )
+        }
+    }
+
+    /// Load `TTBR0_EL1` with a top table the hardware layer made
+    /// ([`Root`]: only `tables::make` makes one), ASID 0, then `ISB`.
+    pub fn load_root(&mut self, root: &Root) {
+        let value = root.address();
+        // SAFETY: the tables under a `Root` map the image at its own
+        // address with its rights, so the code running goes on running;
+        // nothing else is mapped but what `tables::make` decides.
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) value, options(nostack)) }
+    }
+
+    /// Go to EL0 with `registers`' instruction, stack and state. Comes
+    /// back only by an exception, to the vectors.
+    pub fn to_el0(&mut self, registers: &Clean) -> ! {
+        let r = registers.registers();
+        let (instruction, stack, state) = (r.instruction, r.stack, r.state);
+        // SAFETY: `Clean` is made only by
+        // `columen_hal::aarch64::registers::clean`, which keeps only what
+        // a program sets itself, so the `ERET` lands at EL0t with nothing
+        // masked; what EL0 can reach is what the loaded tables give it,
+        // as the hardware layer decides (`tables::leaf`). After the
+        // `ERET`, `DSB NSH` and `ISB`: a core that ran straight on in
+        // speculation stops there (the kernel's thread, 2026-12-31).
         unsafe {
             asm!(
                 "msr sp_el0, {stack}",
@@ -312,6 +358,8 @@ impl Core {
                 "msr spsr_el1, {state}",
                 "isb",
                 "eret",
+                "dsb nsh",
+                "isb",
                 stack = in(reg) stack,
                 instruction = in(reg) instruction,
                 state = in(reg) state,
@@ -434,5 +482,11 @@ impl Frames {
         // writes it as a Rust value.
         unsafe { place.write_volatile(word) };
         true
+    }
+}
+
+impl Memory for Frames {
+    fn write(&mut self, at: u64, word: u64) -> bool {
+        Frames::write(self, at, word)
     }
 }

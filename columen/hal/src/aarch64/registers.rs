@@ -125,6 +125,19 @@ pub enum Refused {
     Stack(u64),
 }
 
+/// Registers [`clean`] made: the only ones a thread is sent to EL0 with
+/// (`columen_arch_aarch64::Core::to_el0`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Clean(Registers);
+
+impl Clean {
+    /// The registers.
+    #[must_use]
+    pub const fn registers(&self) -> &Registers {
+        &self.0
+    }
+}
+
 /// What of the given registers a thread may have: the same, with the
 /// state cut down to [`kept`] and [`STATE_SET`] added. The
 /// thread's pointer is the program's and may hold anything: the
@@ -142,17 +155,17 @@ pub enum Refused {
 /// # Errors
 /// The first address that is not a user's, at or above [`USER_END`]:
 /// one given from outside, which the kernel will not hand on.
-pub fn clean(given: &Registers, features: Features) -> Result<Registers, Refused> {
+pub fn clean(given: &Registers, features: Features) -> Result<Clean, Refused> {
     if given.instruction >= USER_END {
         return Err(Refused::Instruction(given.instruction));
     }
     if given.stack >= USER_END {
         return Err(Refused::Stack(given.stack));
     }
-    Ok(Registers {
+    Ok(Clean(Registers {
         state: given.state & kept(features) | STATE_SET,
         ..*given
-    })
+    }))
 }
 
 /// Whether a saved state is one [`clean`] could have made: what the
@@ -187,7 +200,7 @@ mod tests {
                 state: 1 << bit,
                 ..Registers::default()
             };
-            let left = clean(&given, NONE).unwrap().state;
+            let left = clean(&given, NONE).unwrap().registers().state;
             assert_eq!(left != 0, (28..32).contains(&bit), "bit {bit}");
             assert!(returns_to_el0(left, NONE));
         }
@@ -200,7 +213,7 @@ mod tests {
                 state: 1 << bit,
                 ..Registers::default()
             };
-            let left = clean(&given, ALL).unwrap().state;
+            let left = clean(&given, ALL).unwrap().registers().state;
             let own = (28..32).contains(&bit) || [24, 25, 12, 11, 10].contains(&bit);
             assert_eq!(left != 0, own, "bit {bit}");
             assert!(returns_to_el0(left, ALL));
@@ -235,7 +248,7 @@ mod tests {
             state: 0xf << 6 | 0x5 | 1 << 4 | 1 << 21 | 1 << 20,
             ..Registers::default()
         };
-        assert_eq!(clean(&given, ALL).unwrap().state, 0);
+        assert_eq!(clean(&given, ALL).unwrap().registers().state, 0);
         assert!(!returns_to_el0(0x3c5, ALL));
     }
 

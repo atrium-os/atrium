@@ -73,6 +73,11 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         );
     }
     // A kernel that entered at EL2 owns it: its PSCI goes by SMC.
+    // Entered at EL2, the step left nothing there that answers, so the
+    // firmware is at EL3 (or a hypervisor that takes `SMC`). Entered at
+    // EL1 the conduit is assumed `HVC` until the description's `/psci`
+    // `method` is read (review of ee86b8b4c, Low); the call below
+    // stops the boot if the assumption is wrong.
     let conduit = if level == Level::Two {
         Conduit::Smc
     } else {
@@ -173,7 +178,7 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
     // SAFETY: the linker set this memory aside after the stack, for the
     // tables alone; no Rust value lives in it, and the MMU is off.
     let mut frames = unsafe { Frames::reserved(base, limit) };
-    let root = match tables::make(&mut frames) {
+    let root = match rules::make(&mut frames, &tables::layout()) {
         Ok(root) => root,
         Err(wrong) => stop(
             &mut core,
@@ -183,9 +188,12 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
     };
     core.write(Sys::Mair, rules::MAIR);
     core.write(Sys::Tcr, rules::tcr(core.id(Id::Mmfr0) & 0xf));
-    core.write(Sys::Ttbr0, root);
+    core.load_root(&root);
     core.tables_changed();
-    core.write(Sys::Sctlr, control::sctlr(true));
+    let (from, to) = tables::writable();
+    // SAFETY: the tables just loaded map the image at its own address
+    // (`tables::make`), and nothing was written with the caches on.
+    unsafe { core.mmu_on(control::sctlr(true), from, to) };
     let read = core.read(Sys::Sctlr);
     if read != control::sctlr(true) {
         stop(
@@ -194,7 +202,10 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
             format_args!("SCTLR_EL1 reads back {read:#x} with the MMU on"),
         );
     }
-    say!("columen: MMU on, 4 KiB pages, 48-bit space, tables at {root:#x}");
+    say!(
+        "columen: MMU on, 4 KiB pages, 48-bit space, tables at {:#x}",
+        root.address()
+    );
 
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
@@ -214,10 +225,10 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
     };
     say!(
         "columen: to EL0 at {:#x}, state {:#x} ({features:?})",
-        program.instruction,
-        program.state
+        program.registers().instruction,
+        program.registers().state
     );
-    core.to_el0(program.instruction, program.stack, program.state)
+    core.to_el0(&program)
 }
 
 /// Stop loudly: say why, and end the run with a failure.

@@ -17,7 +17,8 @@
 //! at EL2, and `number` what `x7` held (a call's number, from EL0).
 //!
 //! The image's linker script gives `__columen_stack_top`, the end of
-//! the boot core's stack, 16-aligned.
+//! the boot core's stack, 16-aligned, and `__columen_writable` to
+//! `__columen_image_end`, all the image writes before its MMU is on.
 //!
 //! Only the kernel's image has this code.
 
@@ -42,6 +43,41 @@ global_asm!(
     "msr daifset, #0xf",
     "mov x19, x0",
     "mrs x20, CurrentEL",
+    // The MMU and caches off at the level entered: a UEFI loader
+    // enters with them on (review of ee86b8b4c). The image is linked
+    // where it runs, so what runs next is where it was.
+    "cmp x20, #8",
+    "b.ne 8f",
+    "ldr x1, ={sctlr_el2}",
+    "msr sctlr_el2, x1",
+    "b 9f",
+    "8:",
+    "ldr x1, ={sctlr_el1}",
+    "msr sctlr_el1, x1",
+    "9:",
+    "isb",
+    // Every cached line of what the image writes with the caches off
+    // (its stack and the frames of its first tables) is forgotten
+    // before it is written: the firmware ran with the caches on and
+    // may have left lines there, dirty or clean, that would later be
+    // written back over it or read in its place. Again before the MMU
+    // goes on (`Core::mmu_on`).
+    "adrp x1, __columen_writable",
+    "add x1, x1, :lo12:__columen_writable",
+    "adrp x2, __columen_image_end",
+    "add x2, x2, :lo12:__columen_image_end",
+    "mrs x3, ctr_el0",
+    "ubfx x3, x3, #16, #4",
+    "mov x4, #4",
+    "lsl x4, x4, x3",
+    "sub x3, x4, #1",
+    "bic x1, x1, x3",
+    "10:",
+    "dc ivac, x1",
+    "add x1, x1, x4",
+    "cmp x1, x2",
+    "b.lo 10b",
+    "dsb sy",
     "adrp x1, __columen_stack_top",
     "add x1, x1, :lo12:__columen_stack_top",
     "mov sp, x1",
@@ -108,6 +144,8 @@ global_asm!(
     "msr spsr_el2, x1",
     "isb",
     "eret",
+    "dsb nsh",
+    "isb",
     // At EL1, from the firmware or from the step.
     ".balign 4",
     "3:",
@@ -165,5 +203,6 @@ global_asm!(
     mdcr = const el2::MDCR_TRAPS,
     vttbr = const el2::VTTBR,
     sctlr_el1 = const el2::SCTLR_EL1,
+    sctlr_el2 = const el2::SCTLR_EL2,
     spsr = const el2::SPSR,
 );

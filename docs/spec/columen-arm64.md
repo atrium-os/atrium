@@ -118,6 +118,9 @@ The reviewer found two Highs, both rules the draft did not state. They are rules
 
 How the review placed the five choices of §2 and §3: the entry format behind `Entries`, the cut of `Platform` and memory order are fine as directions (memory order with A64-3's scope); the call registers and saved image once A64-1(a) is in; `made_code` once A64-2 is in. For §4 the reviewer also prefers (A).
 
+**A64-7 (Medium, review of ee86b8b4c): caches at the MMU switch.** What the boot writes with the caches off (its stack, its first tables) is in memory, but a line the firmware left in a cache could be read in its place once they are on, by the table walker first, or written back over it. The entry turns the MMU and caches off at the level it came in at (`SCTLR_EL2` or `SCTLR_EL1`), then forgets every line of the image's writable part (`DC IVAC`) before writing it; `Core::mmu_on` forgets them again, then the instruction lines (`IC IALLU`), and only then turns the MMU and caches on. Vaahana passed without it only because its caches never held a stale line.
+- **Lows from that review, to do:** the conduit at an EL1 entry comes from the description's `/psci` `method`, not an assumption (the PSCI check stops the boot meanwhile); the kernel's pages move to `TTBR1_EL1` before a second address space exists, and every `TTBR0` leaf is then asserted `nG`; a fault at EL1 gets its own stack (and later a guard page), so that a bad stack pointer does not loop in the vector. Done: `SCTLR_EL2` is written with the MMU off first at an EL2 entry.
+
 ## 7. Steps
 
 1. This note, read by the kernel's thread and the reviewer.

@@ -17,13 +17,16 @@ pub const VA_BITS: u32 = 48;
 /// `T0SZ` and `T1SZ`.
 pub const TSZ: u64 = 64 - 48;
 
-/// `MAIR_EL1`: attribute 0 device-nGnRE, attribute 1 normal memory,
-/// write-back, read and write allocate, inner and outer.
-pub const MAIR: u64 = 0x04 | 0xff << 8;
-/// Attribute index of device memory.
-pub const DEVICE: u64 = 0;
+/// `MAIR_EL1`: attribute 0 normal memory, write-back, read and write
+/// allocate, inner and outer; attribute 1 device-nGnRE. The order of
+/// `columen_core::Aarch64`'s entries (the kernel's thread, 2026-12-31):
+/// the other way round, the core's entries would make RAM device memory
+/// and give a cell's device registers a cached mapping.
+pub const MAIR: u64 = 0xff | 0x04 << 8;
 /// Attribute index of normal memory.
-pub const NORMAL: u64 = 1;
+pub const NORMAL: u64 = 0;
+/// Attribute index of device memory.
+pub const DEVICE: u64 = 1;
 
 /// `TCR_EL1`: `T0SZ`, `T1SZ`, 4 KiB granules in both halves, inner
 /// shareable write-back walks, `EPD1 = 1` (no upper half yet: the boot
@@ -150,9 +153,289 @@ pub fn index(address: u64, level: u32) -> Option<usize> {
     usize::try_from((address >> shift) & 0x1ff).ok()
 }
 
+/// Memory the boot's first tables are written in.
+pub trait Memory {
+    /// Write `word` at `at`; false where `at` is not memory set aside
+    /// for the tables.
+    fn write(&mut self, at: u64, word: u64) -> bool;
+}
+
+/// A top table made by [`make`], the only value `TTBR0_EL1` is loaded
+/// with: its mappings are the ones decided here, each with its rights.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Root(u64);
+
+impl Root {
+    /// The top table's physical address.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Where the image's parts are, from its linker script, and where its
+/// first program goes.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// The kernel's code: the image's start.
+    pub code: u64,
+    /// Its constants.
+    pub constants: u64,
+    /// The page of the first program.
+    pub user: u64,
+    /// What the kernel writes: its stack and the tables' frames.
+    pub writable: u64,
+    /// The image's end.
+    pub end: u64,
+    /// The frames set aside for the tables, start.
+    pub frames: u64,
+    /// And end.
+    pub frames_end: u64,
+    /// Where EL0's program runs.
+    pub user_code: u64,
+    /// The top of its stack: the page below it is its stack.
+    pub user_stack: u64,
+}
+
+/// Why the tables could not be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrong {
+    /// The set-aside memory is too small.
+    Room,
+    /// An entry could not be made or written (an address out of place).
+    Entry(u64),
+}
+
+impl core::fmt::Display for Wrong {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Wrong::Room => write!(f, "the memory set aside is too small"),
+            Wrong::Entry(at) => write!(f, "an entry out of place at {at:#x}"),
+        }
+    }
+}
+
+/// Pages taken in turn from the set-aside memory, each zeroed.
+struct Taker<'a, M: Memory> {
+    memory: &'a mut M,
+    next: u64,
+    end: u64,
+}
+
+impl<M: Memory> Taker<'_, M> {
+    fn take(&mut self) -> Result<u64, Wrong> {
+        let page = self.next;
+        let end = page.checked_add(PAGE).ok_or(Wrong::Room)?;
+        if end > self.end {
+            return Err(Wrong::Room);
+        }
+        let mut word = page;
+        while word < end {
+            if !self.memory.write(word, 0) {
+                return Err(Wrong::Entry(word));
+            }
+            word = word.checked_add(8).ok_or(Wrong::Room)?;
+        }
+        self.next = end;
+        Ok(page)
+    }
+
+    /// Write entry `index` of the table at `table`.
+    fn set(&mut self, table: u64, index: Option<usize>, entry: Option<u64>) -> Result<(), Wrong> {
+        let place = index
+            .and_then(|i| u64::try_from(i).ok())
+            .and_then(|i| i.checked_mul(8))
+            .and_then(|offset| table.checked_add(offset))
+            .ok_or(Wrong::Entry(table))?;
+        let entry = entry.ok_or(Wrong::Entry(place))?;
+        if self.memory.write(place, entry) {
+            Ok(())
+        } else {
+            Err(Wrong::Entry(place))
+        }
+    }
+}
+
+/// Make the boot core's first tables in `memory`, at `layout.frames`:
+/// the first GiB (devices) as device memory, the image page by page with
+/// each part's rights (code [`Kind::KernelCode`], constants and the
+/// program's page [`Kind::KernelConstant`], the rest
+/// [`Kind::KernelData`]), and EL0's program and one page of stack.
+///
+/// # Errors
+/// [`Wrong::Room`] if the frames are too few, [`Wrong::Entry`] for an
+/// address that cannot be mapped or written.
+pub fn make<M: Memory>(memory: &mut M, layout: &Layout) -> Result<Root, Wrong> {
+    let mut t = Taker {
+        memory,
+        next: layout.frames,
+        end: layout.frames_end,
+    };
+    let l0 = t.take()?;
+    let l1 = t.take()?;
+    let l2 = t.take()?;
+    let l3 = t.take()?;
+    let user_l2 = t.take()?;
+    let user_l3 = t.take()?;
+    let user_stack = t.take()?;
+
+    t.set(l0, index(0, 0), table(l1))?;
+    // The first GiB: devices.
+    t.set(l1, index(0, 1), block(0, 1, Kind::Device))?;
+    // The image, in one 2 MiB block's span.
+    let span = layout.code & !((1 << 21) - 1);
+    if layout.end.saturating_sub(span) > 1 << 21 {
+        return Err(Wrong::Entry(layout.end));
+    }
+    t.set(l1, index(span, 1), table(l2))?;
+    t.set(l2, index(span, 2), table(l3))?;
+    let parts = [
+        (layout.code, layout.constants, Kind::KernelCode),
+        (layout.constants, layout.user, Kind::KernelConstant),
+        (layout.user, layout.writable, Kind::KernelConstant),
+        (layout.writable, layout.end, Kind::KernelData),
+    ];
+    for (start, end, kind) in parts {
+        let mut at = start;
+        while at < end {
+            t.set(l3, index(at, 3), page(at, kind))?;
+            at = at.checked_add(PAGE).ok_or(Wrong::Room)?;
+        }
+    }
+    // EL0's program and stack.
+    if index(layout.user_code, 1) == index(span, 1) || index(layout.user_code, 0) != Some(0) {
+        return Err(Wrong::Entry(layout.user_code));
+    }
+    t.set(l1, index(layout.user_code, 1), table(user_l2))?;
+    t.set(user_l2, index(layout.user_code, 2), table(user_l3))?;
+    t.set(
+        user_l3,
+        index(layout.user_code, 3),
+        page(layout.user, Kind::UserCode),
+    )?;
+    let stack_page = layout.user_stack.checked_sub(PAGE).ok_or(Wrong::Room)?;
+    if index(stack_page, 2) != index(layout.user_code, 2) || stack_page == layout.user_code {
+        return Err(Wrong::Entry(stack_page));
+    }
+    t.set(
+        user_l3,
+        index(stack_page, 3),
+        page(user_stack, Kind::UserData),
+    )?;
+    Ok(Root(l0))
+}
+
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
 mod tests {
     use super::*;
+
+    const WORDS: usize = 24 * 512;
+
+    /// The frames as an array, for the host: from `base` to `end`.
+    struct Fake {
+        words: [u64; WORDS],
+        base: u64,
+        end: u64,
+    }
+
+    impl Fake {
+        fn new(l: &Layout) -> Fake {
+            Fake {
+                words: [0; WORDS],
+                base: l.frames,
+                end: l.frames_end,
+            }
+        }
+
+        fn get(&self, at: u64) -> Option<u64> {
+            let i = usize::try_from((at - self.base) / 8).ok()?;
+            self.words.get(i).copied()
+        }
+    }
+
+    impl Memory for Fake {
+        fn write(&mut self, at: u64, word: u64) -> bool {
+            if at < self.base || at >= self.end || at % 8 != 0 {
+                return false;
+            }
+            let i = usize::try_from((at - self.base) / 8).unwrap();
+            self.words[i] = word;
+            true
+        }
+    }
+
+    fn layout() -> Layout {
+        Layout {
+            code: 0x4008_0000,
+            constants: 0x4008_4000,
+            user: 0x4008_6000,
+            writable: 0x4008_7000,
+            end: 0x400a_f000,
+            frames: 0x4009_7000,
+            frames_end: 0x400a_f000,
+            user_code: 0x8000_0000,
+            user_stack: 0x8000_2000,
+        }
+    }
+
+    /// Walk `memory`'s tables from `root` to the leaf of `address`.
+    fn walk(memory: &Fake, root: &Root, address: u64) -> Option<u64> {
+        let mut table = root.address();
+        for level in 0..4 {
+            let i = u64::try_from(index(address, level)?).ok()?;
+            let entry = memory.get(table + i * 8)?;
+            if entry & 1 == 0 {
+                return None;
+            }
+            if level == 3 || entry & 0b10 == 0 {
+                return Some(entry);
+            }
+            table = entry & ADDRESS;
+        }
+        None
+    }
+
+    #[test]
+    fn the_tables_map_each_part_with_its_rights() {
+        let l = layout();
+        let mut m = Fake::new(&l);
+        let root = make(&mut m, &l).unwrap();
+        assert_eq!(root.address(), l.frames);
+        let leaf_of = |a| walk(&m, &root, a).unwrap() & !ADDRESS & !0b11;
+        assert_eq!(leaf_of(l.code), leaf(Kind::KernelCode));
+        assert_eq!(leaf_of(l.constants), leaf(Kind::KernelConstant));
+        assert_eq!(leaf_of(l.user), leaf(Kind::KernelConstant));
+        assert_eq!(leaf_of(l.writable), leaf(Kind::KernelData));
+        assert_eq!(leaf_of(0x0900_0000), leaf(Kind::Device));
+        assert_eq!(leaf_of(l.user_code), leaf(Kind::UserCode));
+        assert_eq!(walk(&m, &root, l.user_code).unwrap() & ADDRESS, l.user);
+        assert_eq!(leaf_of(l.user_stack - PAGE), leaf(Kind::UserData));
+        assert_eq!(walk(&m, &root, l.end), None);
+        assert_eq!(walk(&m, &root, l.user_stack), None);
+    }
+
+    #[test]
+    fn too_few_frames_or_a_clash_is_refused() {
+        let mut l = layout();
+        l.frames_end = l.frames + 3 * PAGE;
+        let mut m = Fake::new(&l);
+        assert_eq!(make(&mut m, &l), Err(Wrong::Room));
+        let mut l = layout();
+        l.user_code = 0x4010_0000;
+        let mut m = Fake::new(&l);
+        assert!(make(&mut m, &l).is_err());
+    }
+
+    #[test]
+    fn mair_matches_the_indices() {
+        assert_eq!((MAIR >> (NORMAL * 8)) & 0xff, 0xff);
+        assert_eq!((MAIR >> (DEVICE * 8)) & 0xff, 0x04);
+    }
 
     #[test]
     fn nothing_is_writable_and_executable() {
