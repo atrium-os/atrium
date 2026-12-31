@@ -50,8 +50,39 @@ struct Held {
     taken: Option<u32>,
     /// The fault last run again (C-SF-1).
     retry: trap::Retry,
+    /// What the kernel last asked of the timer, not yet written: it is
+    /// written as the last thing before the core leaves for a program
+    /// or waits, so that the least lead is not spent on the kernel's
+    /// own way out (review finding C-B-16, `Machine::leaves` on
+    /// x86-64).
+    timer: Option<Option<u64>>,
+    /// Whether the timer is set now.
+    armed: bool,
     /// How the firmware is called, to end the run.
     conduit: Conduit,
+}
+
+/// The last thing before the core leaves for a program or waits: the
+/// timer written as the kernel last asked, at least the least lead
+/// ahead of now.
+fn leaves(core: &mut Core, held: &mut Held) {
+    match held.timer.take() {
+        None => {}
+        Some(None) => {
+            core.write(Sys::CntvCtl, 0);
+            held.armed = false;
+        }
+        Some(Some(at)) => {
+            let now = core.id(Id::Cntvct);
+            let ahead = at
+                .saturating_sub(now)
+                .max(held.least)
+                .min(i32::MAX.unsigned_abs().into());
+            core.write(Sys::CntvTval, ahead);
+            core.write(Sys::CntvCtl, 1);
+            held.armed = true;
+        }
+    }
 }
 
 /// One entry's hardware: the core, and what it keeps.
@@ -150,19 +181,9 @@ impl Hardware for On<'_> {
             r.set(Place::Capability, value);
         }
     }
+    // Noted; written by `leaves`.
     fn timer(&mut self, _: u32, at: Option<u64>) {
-        match at {
-            None => self.core.write(Sys::CntvCtl, 0),
-            Some(at) => {
-                let now = self.core.id(Id::Cntvct);
-                let ahead = at
-                    .saturating_sub(now)
-                    .max(self.held.least)
-                    .min(i32::MAX.unsigned_abs().into());
-                self.core.write(Sys::CntvTval, ahead);
-                self.core.write(Sys::CntvCtl, 1);
-            }
-        }
+        self.held.timer = Some(at);
     }
     fn retime(&mut self, _: u64) {}
     // The stack and the instruction are a program's addresses. The
@@ -315,6 +336,8 @@ pub fn begin(
         least,
         taken: None,
         retry: trap::Retry::default(),
+        timer: None,
+        armed: false,
         conduit,
     };
     // SAFETY: as for `keep`: only the field's place is taken.
@@ -374,6 +397,7 @@ pub fn begin(
                 "columen: the first program to EL0 at {:#x}, its tables loaded",
                 clean.registers().instruction
             );
+            leaves(core, &mut kept.held);
             core.to_el0(&clean)
         }
         Err(refused) => stop(
@@ -399,6 +423,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
                 // The timer's condition cleared first, then the end
                 // told as the kernel handled it (`gic::TIMER_END`).
                 core.write(Sys::CntvCtl, 0);
+                kept.held.armed = false;
                 kept.held.taken = Some(gic::VIRTUAL_TIMER);
                 Entry::Interrupt(Interrupt::Timer)
             }
@@ -454,26 +479,111 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
     };
     match went {
         Went::Back => match kept.held.registers {
-            Some(r) => frame.set(&registers::resume(&r, kept.held.able)),
+            Some(r) => {
+                frame.set(&registers::resume(&r, kept.held.able));
+                leaves(core, &mut kept.held);
+            }
             None => stop(
                 core,
                 conduit,
                 format_args!("back to a thread with no registers"),
             ),
         },
-        Went::Idle => {
-            say!("columen: no thread runs on the core: the first program has stopped");
-            if cfg!(feature = "test") {
-                say!("columen: first program done");
-                end(core, conduit, 0)
-            }
-            say!("columen: this kernel does not wait for interrupts yet");
-            end(core, conduit, 0)
-        }
+        Went::Idle => waits(core),
         other => stop(
             core,
             conduit,
             format_args!("the kernel's entry went {other:?}"),
         ),
+    }
+}
+
+/// What a core that runs no thread does: it waits for an interrupt,
+/// and tells the kernel of what came, in x86-64's order (`waits` in
+/// its image): whether the timer fired, then the time, `advance`,
+/// `expire`, the controller told, `serve_saying`, `retimed`. Then it
+/// leaves for the thread the kernel put on it, looks again, or waits.
+/// Interrupts stay masked from the last look to `WFI`, which a pending
+/// one ends all the same: none is lost between the two. One core: the
+/// idle word needs no lock yet.
+#[inline(never)]
+fn waits(core: &mut Core) -> ! {
+    let kept = kept();
+    let conduit = kept.held.conduit;
+    let Ok(booted) = kept.booted.as_mut() else {
+        stop(core, conduit, format_args!("a wait with no kernel"));
+    };
+    let mut said = false;
+    loop {
+        // Asked before the time is read: one that fires between the
+        // two is not early.
+        let fired = kept.held.armed && core.read(Sys::CntvCtl) & 0b100 != 0;
+        if fired {
+            // The condition cleared, then the interrupt taken from the
+            // controller so that its end can be told.
+            core.write(Sys::CntvCtl, 0);
+            kept.held.armed = false;
+            kept.held.taken = core.take_interrupt();
+        }
+        let now = core.id(Id::Cntvct);
+        let k = &mut booted.kernel;
+        k.advance(now);
+        let mut on = On {
+            core: &mut *core,
+            held: &mut kept.held,
+        };
+        let looked = (|| {
+            if fired {
+                k.expire(0, &mut on)?;
+                on.handled();
+                let spent = on.core.id(Id::Cntvct).saturating_sub(now);
+                k.interrupt_cost(0, None, spent)?;
+            }
+            k.serve_saying(0, &mut on)?;
+            k.retimed(0, &mut on)?;
+            match k.thread_on(0)? {
+                Some(_) => Ok(Some(true)),
+                None if k.is_idle(0)? => Ok(None),
+                None => k.look_again(0, &mut on).map(|_| Some(false)),
+            }
+        })();
+        match looked {
+            Ok(Some(true)) => {
+                let Some(r) = kept.held.registers else {
+                    stop(
+                        core,
+                        conduit,
+                        format_args!("a thread on the core with no registers"),
+                    );
+                };
+                if said {
+                    say!("columen: the core waited, and a thread is ready again");
+                }
+                leaves(core, &mut kept.held);
+                core.to_el0(&registers::resume(&r, kept.held.able))
+            }
+            Ok(Some(false)) => {}
+            Ok(None) => {
+                leaves(core, &mut kept.held);
+                if !kept.held.armed {
+                    // Nothing will wake the core: one core, no device.
+                    say!("columen: no thread runs on the core, and nothing is to wake it");
+                    if cfg!(feature = "test") {
+                        say!("columen: first program done");
+                    }
+                    end(core, conduit, 0)
+                }
+                if !said {
+                    say!("columen: no thread runs on the core: it waits for its timer");
+                    said = true;
+                }
+                core.wait();
+            }
+            Err(fault) => stop(
+                core,
+                conduit,
+                format_args!("the kernel, where the core waits: {fault:?}"),
+            ),
+        }
     }
 }

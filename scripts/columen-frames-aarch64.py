@@ -59,7 +59,7 @@ ENTRY_CODE = {"columen_image_start", "columen_vectors", "columen_replace_kernel_
 # Code that, at its end, sets the stack pointer to the stack's top
 # again and leaves for EL0 (`Core::to_el0`, inlined): read for its
 # frame, with that one setting allowed.
-TO_EL0 = {"columen_aarch64_main", "columen_aarch64_trap", "columen_kernel_aarch64::run::begin"}
+TO_EL0 = {"columen_aarch64_main", "columen_aarch64_trap", "columen_kernel_aarch64::run::begin", "columen_kernel_aarch64::run::waits"}
 # The places the kernel is entered at, and which stack each runs on.
 ENTRIES = {
     "columen_aarch64_main": "boot",
