@@ -20406,6 +20406,11 @@ fn a_line_arrives_once_for_each_ack_alike_in_both() {
     assert!(w.fire(0, name) && w.arrive(2, vector));
     assert_eq!(by(&mut w, 0, Op::Delete(line, 10)), JoinOutcome::Waiting);
     assert!(!w.fire(0, name));
+    // For the cores, of which one may have taken it before, and not for
+    // the IOMMU. Until they have answered nobody gets the line.
+    let waits = |w: &World, party| w.cored().joined.waits_for(0, party);
+    assert!(waits(&w, Some(1)) && waits(&w, Some(2)) && !waits(&w, None));
+    assert_eq!(by(&mut w, 1, issue(name, 1, line)), JoinOutcome::Busy);
     w.settle();
     assert_eq!(by(&mut w, 0, issue(name, 1, line)), JoinOutcome::Done);
     assert!(!w.fire(0, name));

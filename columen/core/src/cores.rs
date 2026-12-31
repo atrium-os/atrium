@@ -707,13 +707,14 @@ impl<M: Mem> Kernel<M> {
 
     /// A handler is unbound: the IOMMU may remember its entries, and
     /// its core takes what arrives at its vector for its, until each
-    /// has answered. The handler stays until then.
+    /// has answered. The handler stays until then. Of a line the IOMMU
+    /// knows nothing and is not asked; every core is.
     pub(crate) fn note_handler(&mut self, h: Header, irq: &Irq) -> Result<(), Fault> {
         if self.cores.is_none() {
             return Ok(());
         }
         let born = h.born(&self.mem)?;
-        let mut e = Self::bare(What::Handler, h, born, true);
+        let mut e = Self::bare(What::Handler, h, born, !irq.of_line());
         e.vaddr = irq.word().ok_or(Fault::Corrupt(h.at()))?;
         self.name(e)
     }

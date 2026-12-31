@@ -659,7 +659,11 @@ mod tests {
         // while nobody has it; the next handler is made.
         gic.apply_all(lines.off(EDGE, false).unwrap());
         assert!(gic.settled, "off holds once RWP says so");
-        assert_eq!(lines.taken(EDGE), Some((0, 3)), "the last handler's, which is unbound");
+        assert_eq!(
+            lines.taken(EDGE),
+            Some((0, 3)),
+            "the last handler's, which is unbound"
+        );
         gic.raise(EDGE);
         gic.apply_all(lines.on(EDGE, (1, 4), CORE).unwrap());
         let told = gic.take(EDGE);
