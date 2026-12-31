@@ -54,6 +54,7 @@
 #define RLC_SRM_CNTL			0x4c80
 #define RLC_SRM_CNTL_ENABLE		0x00000001u
 #define RLC_SRM_CNTL_AUTO_INCR		0x00000002u
+#define RLC_GPM_STAT			0x4e6e	/* segment 1 */
 #define GFX_ALLOW_DELAY_MS		100	/* amdgpu's GFX_OFF_DELAY_ENABLE */
 #define RDNA2_OFF_MIN_US	2000	/* gating is due 200 us after GFX idles */
 #define GFX_PING_MS			100	/* the slowest of 750 took 1.0 ms */
@@ -311,6 +312,8 @@ gfx_pg(struct rdna2_softc *sc, bool on)
 	int err;
 
 	mtx_lock(&sc->hq_mtx);
+	if (!on)
+		sc->stat_before = gc1_r(sc, RLC_GPM_STAT);
 	err = rdna2_rlc_safe_mode(sc, true);
 	if (err == 0) {
 		v = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_GFX_PG_ENABLE;
@@ -322,6 +325,10 @@ gfx_pg(struct rdna2_softc *sc, bool on)
 			err = EIO;
 	}
 	(void)rdna2_rlc_safe_mode(sc, false);
+	if (!on) {
+		sc->pg_after = gc1_r(sc, RLC_PG_CNTL);
+		sc->stat_after = gc1_r(sc, RLC_GPM_STAT);
+	}
 	mtx_unlock(&sc->hq_mtx);
 	if (err != 0)
 		device_printf(sc->dev, "gfxoff: RLC power gating %s failed "
@@ -341,7 +348,8 @@ static bool
 gfx_pg_allow(struct rdna2_softc *sc)
 {
 	sc->armed_at = sbinuptime();
-	if (!sc->pg_hold || !sc->gating_on || gfx_pg(sc, true) == 0)
+	if (!sc->pg_hold || !sc->gating_on || sc->pg_never ||
+	    gfx_pg(sc, true) == 0)
 		return (true);
 	if (gfx_pg(sc, false) != 0) {
 		sc->gfx_off = sc->gfx_lost = true;
@@ -469,7 +477,7 @@ gfx_off_settle(struct rdna2_softc *sc)
 void
 rdna2_gfx_get(struct rdna2_softc *sc)
 {
-	sbintime_t t0;
+	sbintime_t t0, up;
 
 	if (!sc->gfxoff_on)
 		return;
@@ -481,10 +489,12 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		    sc->allowed_at));
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
 		if (rdna2_gfxoff_forbid(sc, "a hold") == 0) {
+			up = sbinuptime();
 			sc->gfxoff_wakes++;
-			sc->dis_last_us = (u_int)((sbinuptime() - t0) /
-			    SBT_1US);
+			sc->dis_last_us = (u_int)((up - t0) / SBT_1US);
 			gfx_ping(sc);
+			if (sc->wake_gap_us > 0)
+				DELAY(MIN(sc->wake_gap_us, 10000));
 			/*
 			 * While GFX is in use the RLC does not power-gate it: a
 			 * new graphics queue's first job is lost when it comes
@@ -495,6 +505,8 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 				sc->gfx_off = sc->gfx_lost = true;
 				gfx_give_up(sc);
 			}
+			sc->clear_last_us = (u_int)((sbinuptime() - up) /
+			    SBT_1US);
 		} else
 			gfx_give_up(sc);
 	}
@@ -514,8 +526,24 @@ rdna2_gfx_put(struct rdna2_softc *sc)
 	}
 	if (--sc->gfx_holds == 0 && sc->fe_tq != NULL)
 		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task,
-		    MAX(1, GFX_ALLOW_DELAY_MS * hz / 1000));
+		    MAX(1, (sc->allow_ms > 0 ? MIN(sc->allow_ms, 10000) :
+		    GFX_ALLOW_DELAY_MS) * hz / 1000));
 	sx_xunlock(&sc->gfx_sx);
+}
+
+/* A graphics queue is stuck: its last wake, and power gating now. GFX held. */
+void
+rdna2_gfxoff_say(struct rdna2_softc *sc)
+{
+	if (!sc->gfxoff_on || sc->gfx_off)
+		return;
+	device_printf(sc->dev, "gfxoff: the last wake (%u): %u us after the "
+	    "arming, SMU %u us, ping %u us, cleared %u us after the SMU's OK; "
+	    "RLC_GPM_STAT %#x before, %#x after, RLC_PG_CNTL %#x; now %#x, "
+	    "RLC_PG_CNTL %#x\n", sc->gfxoff_wakes, sc->off_last_us,
+	    sc->dis_last_us, sc->ping_last_us, sc->clear_last_us,
+	    sc->stat_before, sc->stat_after, sc->pg_after,
+	    gc1_r(sc, RLC_GPM_STAT), gc1_r(sc, RLC_PG_CNTL));
 }
 
 /* May GC registers be touched now? For reads that must not wake GFX. */
@@ -565,6 +593,8 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	sc->off_min_us = RDNA2_OFF_MIN_US;
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.off_min_us", &sc->off_min_us);
 	sc->off_min_us = MIN(MAX(sc->off_min_us, 0), 20000);
+	/* Tests: does the SMU power GFX down without RLC power gating? */
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.pg_never", &sc->pg_never);
 	/* For a test of what the wait depends on: the RLC's idle delay. */
 	sc->pg_delay = RLC_PG_DELAY_3_CGPG_HYST;
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.pg_delay", &sc->pg_delay);

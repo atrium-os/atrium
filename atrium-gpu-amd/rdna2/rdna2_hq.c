@@ -2351,6 +2351,7 @@ gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	    "%#x CP_STALLED_STAT1 %#x GRBM_STATUS %#x ME header %#x PFP "
 	    "header %#x\n", v[0], v[1], v[2], v[3], v[11], v[4], v[5], v[6],
 	    v[7], v[8], v[9], v[10]);
+	rdna2_gfxoff_say(sc);
 }
 
 /*

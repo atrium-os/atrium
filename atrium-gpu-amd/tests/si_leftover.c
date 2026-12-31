@@ -6063,6 +6063,23 @@ wake_new(void)
 	gate("wakenew", setup == 0 && lost == 0 && all && p == 6);
 }
 
+/* A new client, its IB written, no queue. */
+static int
+gap_client(struct cl *c)
+{
+	cl_step = 0;
+	cl_close(c);
+	if (cl_open(c, fd, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0)
+		return (-1);
+	cl_step = 1;
+	if (cl_pass(c, 1, 0x6b500000u, 0) != 0)
+		return (-1);
+	cl_step = 2;
+	close(c->q);
+	c->q = -1;
+	return (0);
+}
+
 /*
  * wakeat: (kenv gfxoff 1) a graphics queue made, and its first job sent, at a
  * set time after an allow: `now` is as the allow begins (the call that makes the
@@ -6156,6 +6173,9 @@ wake_at(void)
 			done[i]++;
 			close(c.q);
 			c.q = -1;
+			/* Its sync object keeps the error: each loss once. */
+			if (e != 0 && gap_client(&c) != 0)
+				setup = 6;
 		}
 	}
 	for (i = 0; i < (int)nitems(at); i++) {
@@ -6185,6 +6205,149 @@ wake_at(void)
 	check(setup == 0 && all == 0, "wakeat: no first job lost", NULL);
 	gate("wakeat-ran", setup == 0 && tried > 0);
 	gate("wakeat", setup == 0 && all == 0 && tried == n * (int)nitems(at));
+}
+
+/*
+ * wakegap: (kenv gfxoff 1) is a new graphics queue's first job lost when RLC power
+ * gating is cleared some time after the wake? Each wake is made by the call that
+ * makes the queue, and the driver waits wake_gap_us between its ping and the clear:
+ * the times in SI_GAPS ("0,100,200"), in turn, SI_WA (20) wakes of each. A lost job
+ * costs a GPU reset and that client, so the next one is a new client: each loss is
+ * counted once. A time that lost SI_WA_LOST (5) is not tried again. By the time from
+ * the SMU's OK to the clear, 100 us a line, and by RLC_GPM_STAT before the clear:
+ * the wakes and the losses. Run it alone: a wake that is not ours is left out.
+ */
+#define WG_T	12
+#define WG_ST	24
+#define WG_N	8192	/* wakes whose times are kept */
+static void
+wake_gap(void)
+{
+	static long dis[WG_N], ping[WG_N];
+	const char *list = getenv("SI_GAPS");
+	int n = env_int("SI_WA", 20), most = env_int("SI_WA_LOST", 5);
+	int gap[WG_T], done[WG_T] = { 0 }, lost[WG_T] = { 0 }, nt = 0;
+	int hn[32] = { 0 }, hl[32] = { 0 }, sn[WG_ST] = { 0 }, sl[WG_ST] = { 0 };
+	long st[WG_ST], a, w, us, b, ds, pg, lo[WG_T], hi[WG_T];
+	int i, r, e, k, ns = 0, setup = 0, all = 0, tried = 0, other = 0, nl = 0;
+	int nd = 0;
+	struct timespec t0, tl[3];
+	char *end;
+	struct cl c;
+
+	for (list = list != NULL ? list : "0"; nt < WG_T; list = end + 1) {
+		gap[nt++] = (int)strtol(list, &end, 10);
+		if (*end != ',')
+			break;
+	}
+	K = &kinds[2];
+	nwg = 1;
+	cl_none(&c);
+	if (gap_client(&c) != 0)
+		setup = 1;
+	for (r = 0; r < n && setup == 0; r++) {
+		for (i = 0; i < nt && setup == 0; i++) {
+			if (lost[i] >= most)
+				continue;
+			if (set_sysctl("wake_gap_us", gap[i]) != 0) {
+				setup = 5;
+				break;
+			}
+			a = dev_sysctl("gfxoff_allows");
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			while (dev_sysctl("gfxoff_allows") == a &&
+			    us_since(&t0) < 5e6)
+				usleep(200);
+			if (us_since(&t0) >= 5e6) {
+				setup = 2;
+				break;
+			}
+			w = dev_sysctl("gfxoff_wakes");
+			if (first_queue(&c, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
+				setup = 3;
+				break;
+			}
+			us = dev_sysctl("clear_last_us");
+			b = dev_sysctl("stat_before");
+			ds = dev_sysctl("dis_last_us");
+			pg = dev_sysctl("ping_last_us");
+			w = dev_sysctl("gfxoff_wakes") - w;
+			if ((e = cl_pass(&c, 1, 0, 0)) == 0)
+				e = cl_wait(&c, 5000);
+			if (e != 0)
+				printf("wakegap: lost (%d): gap %d us, cleared "
+				    "%ld us after the OK, SMU %ld us, ping %ld "
+				    "us, RLC_GPM_STAT %#lx before, %#lx after, "
+				    "wakes %ld\n", e, gap[i], us,
+				    ds, pg, b,
+				    dev_sysctl("stat_after"), w);
+			if (w != 1)
+				other++;
+			else {
+				if (nd < WG_N) {
+					dis[nd] = ds;
+					ping[nd++] = pg;
+				}
+				if (done[i]++ == 0)
+					lo[i] = hi[i] = us;
+				lo[i] = us < lo[i] ? us : lo[i];
+				hi[i] = us > hi[i] ? us : hi[i];
+				k = us < 3100 ? (int)(us / 100) : 31;
+				hn[k]++;
+				hl[k] += e != 0;
+				for (k = 0; k < ns && st[k] != b; k++)
+					;
+				if (k < WG_ST) {
+					if (k == ns)
+						st[ns++] = b;
+					sn[k]++;
+					sl[k] += e != 0;
+				}
+			}
+			close(c.q);
+			c.q = -1;
+			if (e != 0) {
+				lost[i]++;
+				if (gap_client(&c) != 0)
+					setup = 6;
+				/* A fourth GPU reset in a minute kills the device. */
+				e = nl++ % 3;
+				if (nl > 2)
+					while (us_since(&tl[nl % 3]) < 65e6)
+						usleep(100000);
+				clock_gettime(CLOCK_MONOTONIC, &tl[e]);
+			}
+		}
+	}
+	(void)set_sysctl("wake_gap_us", 0);
+	for (i = 0; i < nt; i++) {
+		tried += done[i];
+		all += lost[i];
+		if (done[i] != 0)
+			printf("RESULT: wakegap: %d us: %d of %d lost, cleared "
+			    "%ld to %ld us after the OK\n", gap[i], lost[i],
+			    done[i], lo[i], hi[i]);
+	}
+	for (k = 0; k < 32; k++)
+		if (hn[k] != 0)
+			printf("RESULT: wakegap: cleared %s%d us: %d of %d lost\n",
+			    k == 31 ? "from " : "within ", k == 31 ? 3100 :
+			    k * 100 + 100, hl[k], hn[k]);
+	for (k = 0; k < ns; k++)
+		printf("RESULT: wakegap: RLC_GPM_STAT %#lx: %d of %d lost\n",
+		    st[k], sl[k], sn[k]);
+	qsort(dis, (size_t)nd, sizeof(long), long_cmp);
+	qsort(ping, (size_t)nd, sizeof(long), long_cmp);
+	if (nd > 0)
+		printf("RESULT: wakegap: SMU's OK after %ld us (%ld to %ld), "
+		    "ping %ld us (%ld to %ld)\n", dis[nd / 2], dis[0],
+		    dis[nd - 1], ping[nd / 2], ping[0], ping[nd - 1]);
+	printf("RESULT: wakegap: %d of %d lost, %d left out, setup %d\n", all,
+	    tried, other, setup);
+	cl_step = 0;
+	cl_close(&c);
+	gate("wakegap-ran", setup == 0 && tried > 0 && other * 20 < tried);
+	gate("wakegap", setup == 0 && all == 0);
 }
 
 /*
@@ -7091,6 +7254,8 @@ gfx_turn_modes(const char *mode)
 		gpu_load();
 	else if (strcmp(mode, "wakeat") == 0)
 		wake_at();
+	else if (strcmp(mode, "wakegap") == 0)
+		wake_gap();
 	else if (strcmp(mode, "gfxpace") == 0)
 		gfx_pace();
 	else if (strcmp(mode, "wakenew") == 0)

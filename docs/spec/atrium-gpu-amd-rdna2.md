@@ -1099,7 +1099,17 @@ allow on). Every wake tested before came 100 ms or more after its allow. So a wa
 waits until `off_min_us` (kenv, 2000) after the bit was set, and only then sends
 `DisallowGfxOff`: GFX goes down first, and the wake is one like the others. It costs up
 to 2 ms, only for work that comes in those 2 ms. `off_min_us=0` is the negative control;
-sysctls `off_waits`, `off_last_us`. Not run on the iGPU yet.
+sysctls `off_waits`, `off_last_us`.
+
+**That was not the cause, or not all of it** (kit next71, 2026-12-31): 2 of 1123 wakes
+lost their job, one with the wait and one without, 10.6 and 15.6 ms after the bit was
+set. The SMU takes 4 to 10 ms to answer the allow, so the wait never came into play. What
+is suspected now is the time after the wake: from GFX up to the bit cleared, GFX is idle
+with gating armed, and the driver looks for the SMU's answer only each millisecond. If
+the RLC starts to gate in there, the clear comes in the middle of it. `si_leftover
+wakegap` tests that with a delay put in there (sysctl `wake_gap_us`), and kenv `pg_delay`,
+sysctl `smu_poll_us` and `clear_last_us` go with it. A stuck graphics queue's report ends
+with its last wake's times, `RLC_GPM_STAT` and `RLC_PG_CNTL` (`rdna2_gfxoff_say`).
 
 The same run showed that with `turns=1` GFX was never off for more than about 1 ms while a
 queue was open: `rdna2_turn_run`, which runs with the service task every 100 ms, held GFX

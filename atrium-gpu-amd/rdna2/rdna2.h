@@ -390,6 +390,17 @@ struct rdna2_softc {
 	u_int			dis_last_us;	/* its DisallowGfxOff's answer */
 	u_int			ping_last_us;	/* and its ping's */
 	int			pg_delay;	/* kenv pg_delay: RLC_PG_DELAY_3 */
+	/*
+	 * The last wake, for a lost first job (rdna2_gfxoff_say): from the SMU's
+	 * answer to the enable bit cleared, and RLC_GPM_STAT before and after that.
+	 */
+	u_int			clear_last_us;
+	uint32_t		stat_before, stat_after, pg_after;
+	/* Test knobs (sysctls), 0 as shipped. */
+	int			wake_gap_us;	/* a delay before that clear */
+	int			smu_poll_us;	/* poll the SMU this finely, 2 ms */
+	int			allow_ms;	/* the allow's delay, not 100 ms */
+	int			pg_never;	/* kenv: allow with power gating off */
 	u_int			gfxoff_ms;	/* from allows to wakes, summed */
 	u_int			allow_ping_skips;	/* it could not be asked */
 	u_int			allow_ping_fails;	/* or not: a reset owed */
@@ -675,6 +686,7 @@ uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
 void	rdna2_gfx_put(struct rdna2_softc *sc);
 bool	rdna2_gfx_is_held(struct rdna2_softc *sc);
+void	rdna2_gfxoff_say(struct rdna2_softc *sc);
 int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
 int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */

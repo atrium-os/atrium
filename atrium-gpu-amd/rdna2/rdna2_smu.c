@@ -44,13 +44,22 @@ smu_regs(struct rdna2_softc *sc, uint64_t *msg, uint64_t *arg, uint64_t *resp)
 static int
 smu_wait(struct rdna2_softc *sc, uint64_t resp, uint32_t *v)
 {
-	int i;
+	int i, us;
 
 	for (i = 0; i < SMU_WAIT_MS; i++) {
 		if (!rdna2_read_any(sc, resp, v))
 			return (ENXIO);
 		if (*v != 0)
 			return (0);
+		/* A finer look for the first 2 ms, for tests (smu_poll_us). */
+		for (us = 0; sc->smu_poll_us > 0 && i == 0 && us < 2000;
+		    us += sc->smu_poll_us) {
+			DELAY(MIN(sc->smu_poll_us, 1000));
+			if (!rdna2_read_any(sc, resp, v))
+				return (ENXIO);
+			if (*v != 0)
+				return (0);
+		}
 		pause("rdna2sm", MAX(1, hz / 1000));
 	}
 	return (ETIMEDOUT);
