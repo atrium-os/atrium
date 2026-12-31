@@ -544,7 +544,7 @@ fn devices<G: Gate>(
     let lacks = by.state(&k, entry(b"lacks"), until);
     said.check(
         "a-device-that-is-not-there-is-said",
-        lacks.is_ok_and(|s| (s.how, s.failures) == (How::Absent, 0)),
+        lacks.is_ok_and(|s| (s.how, s.failures_by_run_time) == (How::Absent, 0)),
     );
     // Every driver writes a word into its device, and tells what was there
     // before: to each it is as it was to the first one.
@@ -580,8 +580,8 @@ fn devices<G: Gate>(
         ended.0 == Ok(())
             && ended.1.is_ok()
             && again
-            && next.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 2, 0))
-            && driver.is_ok_and(|s| (s.how, s.failures) == (How::Runs, 0)),
+            && next.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 2, 0))
+            && driver.is_ok_and(|s| (s.how, s.failures_by_run_time) == (How::Runs, 0)),
     );
     // To whoever manages after that one the device is nobody's, and still
     // no other entry has it: the supervisor knows whose it was.
@@ -607,7 +607,7 @@ fn devices<G: Gate>(
         (who, epoch, wrong) == (user, 3, 0)
     });
     let disk = by.state(&k, entry(b"disk"), until);
-    let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
+    let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 3, 0));
     said.check("a-disk-goes-on-in-another-epoch", goes_on && disk);
     // So did the other disk's, and whoever reads the table there said the
     // places once more.
@@ -616,7 +616,7 @@ fn devices<G: Gate>(
         (epoch, wrong) == (3, 0) && rounds > parted::ROUNDS.saturating_add(3)
     });
     let parts = by.state(&k, entry(b"parts"), until);
-    let parts = parts.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 1, 0));
+    let parts = parts.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 1, 0));
     said.check("places-are-said-to-each-driver", placed && parts);
     // Whoever uses it is another now, and the driver the same: what they
     // share is there as the last one left it, and is written and read again.
@@ -630,7 +630,7 @@ fn devices<G: Gate>(
         who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1)
     });
     let other = by.state(&k, entry(b"disk"), until);
-    let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
+    let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 3, 0));
     let ended = ended.0 == Ok(()) && ended.1.is_ok();
     said.check("what-two-share-outlives-both", ended && finds && stays);
     files(root, said, (by, witness), until);
@@ -638,7 +638,7 @@ fn devices<G: Gate>(
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
         let line = Line::new().text("root device state").hex(n);
         match state {
-            Ok(s) => line.hex(s.epoch).hex(s.number).hex(s.failures),
+            Ok(s) => line.hex(s.epoch).hex(s.number).hex(s.failures_by_run_time),
             Err(_) => line.text("none"),
         }
         .say(k.gate);
@@ -764,7 +764,9 @@ fn programs<G: Gate>(
     );
     said.check(
         "a-program-comes-again-from-the-store",
-        goes_on.is_ok() && tells && runs.is_some_and(|s| (s.epoch, s.failures) == (2, 0)),
+        goes_on.is_ok()
+            && tells
+            && runs.is_some_and(|s| (s.epoch, s.failures_by_run_time) == (2, 0)),
     );
     own.delete(&k, index)?;
     root.slots.give_back(index);
@@ -822,7 +824,8 @@ fn files<G: Gate>(
             && by.start(&k, it, until).is_ok()
             && goes_on(root);
         let is = by.state(&k, it, until);
-        let is = is.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, epoch, 0));
+        let is =
+            is.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, epoch, 0));
         said.check(check, good && is);
     }
     for role in [READS, CHANGES, TIDIES] {

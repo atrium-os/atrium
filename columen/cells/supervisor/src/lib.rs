@@ -64,7 +64,7 @@ use plan::{bit, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 /// which each is followed by another start.
 const FREE: usize = 5;
 /// How often a service can stop for one entry's calls within a minute
-/// before that is cut off from it.
+/// that the service ran before that is cut off from it.
 const HARMS: usize = 3;
 /// Through how many callers it can stop at work for another within that
 /// time before that one is cut off as well.
@@ -322,7 +322,8 @@ impl Failures {
 }
 
 /// How long something ran, all its instances together, each from where it
-/// said that it is ready. Failures are counted by that clock and not by
+/// said that it is ready to its end, by the time counter: not what it had
+/// of a core. Failures and harms are counted by that clock and not by
 /// the time of day: what a start takes is the supervisor's and the
 /// loader's, and where it takes ten seconds or more there are never six
 /// failures within a minute, and one that fails each time would be
@@ -417,9 +418,9 @@ pub struct Row {
     ran: Ran,
     /// By how long it ran.
     failures: Failures,
-    /// When one stopped at a call of this one's.
+    /// When one stopped at a call of this one's, by how long that ran.
     harms: [Times<HARMS>; MOST_ENTRIES],
-    /// Through whom one stopped at work that was for this one.
+    /// Through whom one stopped at work that was for this one, the same.
     through: [Through; MOST_ENTRIES],
 }
 
@@ -1444,14 +1445,17 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// all have to lie.
     fn blame(&mut self, n: usize, fault: &Fault, now: u64) -> bool {
         let minute = self.millis(MINUTE);
+        // By how long the service ran: while it is down nobody harms it,
+        // and a slow machine's starts would hide who does each time.
+        let ran = self.rows.get(n).map_or(0, |row| row.ran.until(now));
         let Some(caller) = self.asked(fault.caller, n) else {
             return false;
         };
         let row = self.rows.get_mut(caller);
         let harms = row.and_then(|row| row.harms.get_mut(n));
         let often = harms.is_some_and(|harms| {
-            harms.add(now);
-            harms.since(now, minute) >= HARMS
+            harms.add(ran);
+            harms.since(ran, minute) >= HARMS
         });
         if often {
             self.cut_off_from(caller, n, fault, now);
@@ -1461,8 +1465,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             let row = self.rows.get_mut(whom);
             let through = row.and_then(|row| row.through.get_mut(n));
             let several = through.is_some_and(|through| {
-                through.add(caller, now);
-                through.since(now, minute) >= CALLERS
+                through.add(caller, ran);
+                through.since(ran, minute) >= CALLERS
             });
             if several {
                 self.cut_off_from(whom, n, fault, now);

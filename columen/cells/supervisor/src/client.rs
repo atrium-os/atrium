@@ -49,8 +49,10 @@ pub struct State {
     pub epoch: u64,
     /// The number of that one.
     pub number: u64,
-    /// How often it failed within the last minute that it ran.
-    pub failures: u64,
+    /// How often it failed within the last minute that it ran, which is
+    /// longer than one by the clock for one that was started again since:
+    /// from each `READY` to the end.
+    pub failures_by_run_time: u64,
     /// Since when it waits for its program from the store, by the time
     /// counter, or nought.
     pub waits: u64,
@@ -114,7 +116,7 @@ impl Manager {
             how: how.ok_or(No::Answer(0))?,
             epoch,
             number,
-            failures,
+            failures_by_run_time: failures,
             waits,
             longest,
         })

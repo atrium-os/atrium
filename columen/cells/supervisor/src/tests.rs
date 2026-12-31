@@ -1814,6 +1814,37 @@ fn harms_are_counted_within_a_minute() {
     b.down();
 }
 
+/// Whoever stops a service each time is cut off however long the service
+/// takes to come back, itself or in others' names.
+#[test]
+fn who_harms_is_cut_off_on_a_slow_machine() {
+    for through in [false, true] {
+        let mut b = Bench::new(71);
+        b.all_up();
+        let app = b.cell(0).unwrap();
+        for n in 1..=3 {
+            assert_eq!(b.supervisor.cut_off().count(), 0, "before the {n}. time");
+            if through {
+                // For the app, through another at each time.
+                let by = b.cell([1, NAMER, 1][n - 1]).unwrap().number;
+                b.fault_by(STORE, app.number, by);
+            } else {
+                b.fault(STORE, Some(app.number));
+            }
+            b.world.now.set(b.now() + 30 * HZ);
+            b.all_up();
+            if b.supervisor.cut_off().count() == 1 {
+                assert_eq!(n, if through { 2 } else { 3 });
+                break;
+            }
+        }
+        let cut: Vec<u64> = b.supervisor.cut_off().map(|cut| cut.client).collect();
+        assert_eq!(cut, [app.number]);
+        assert_eq!(b.supervisor.rows[STORE].failures, Failures::NONE);
+        b.down();
+    }
+}
+
 #[test]
 fn a_stranger_in_its_name_is_let_go() {
     let mut b = Bench::new(13);
