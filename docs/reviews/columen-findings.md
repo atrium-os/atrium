@@ -7735,3 +7735,9 @@ The cells that do as they like (core spec §4z) had only run on the software mac
 - **The boot in two halves (2026-12-31; the reviewer found nothing High).** `columen_kernel::rest` is the same on every architecture and takes one record of what was found ([columen-arm64-notes.md](../spec/columen-arm64-notes.md)).
   - **C-SD-1 (Medium), built but for arm64's part:** an arm64 processor without random numbers of its own may make its key from the firmware's bytes. Bytes that are plainly not random stop the boot. arm64's half has to wipe the firmware's copy; Vaahana's tree needs a new seed at each start, with a check that two boots differ.
   - **C-SD-2 (Medium), built:** `Found::check`, before anything is made of the record. Ten plants, one for each thing it looks at and one for the seeds, each found by its test.
+- **The calls and the first program without x86-64's registers (2026-12-31).** [columen-arm64-notes.md](../spec/columen-arm64-notes.md), "The calls and the first program". x86-64 does what it did; arm64's half is tested on a host with a hardware of the test's own.
+  - **A64-9 and C-SF-1, the kernel's call:** built, under the lock, with the machine's count.
+  - **No right widens in place (Low, the reviewer's), built:** `set_entry` refuses to make an entry in use another one.
+  - **The least lead of a timer** is worked out once (`rest::least_ahead`).
+  - **The stack a call takes on x86-64:** the check of the frames measures it at every build: 7,992 bytes of the 8,192 allowed, half of the core's stack; 9,872 with a fault of the kernel's own inside it.
+  - **Open (Low, the reviewer's):** the frame of `rest::rest`, 48 KiB on arm64.

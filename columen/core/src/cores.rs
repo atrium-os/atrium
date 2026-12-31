@@ -1668,8 +1668,8 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
-    /// Whether the tables of the address space the calling core's
-    /// thread runs in let the program do `access` at `address` now.
+    /// Whether the tables of the address space the thread of `core`
+    /// runs in let the program do `access` at `address` now.
     ///
     /// For the fault of an architecture on which another core may
     /// still find nothing where an entry was just written (arm64
@@ -1677,11 +1677,13 @@ impl<M: Mem> Kernel<M> {
     /// want of an entry says nothing yet: if this says yes, the
     /// program runs its instruction again and nobody is told. A
     /// program that faults like this for ever spends its own time.
+    /// Asked by the core that took the fault, with the kernel's lock:
+    /// what it answers is what the tables say then.
     ///
     /// # Errors
-    /// As [`Kernel::judge_trap`].
-    pub fn reaches_now(&self, address: u64, access: Access) -> Result<bool, Fault> {
-        let core = self.caller.ok_or(Fault::BadAddress(address))?;
+    /// The core runs no thread, or the kernel found its own memory
+    /// wrong.
+    pub fn reaches_now(&self, core: u32, address: u64, access: Access) -> Result<bool, Fault> {
         let block = self.block(core)?;
         let corrupt = Fault::Corrupt(block);
         let run = self.run_of(block)?.ok_or(corrupt)?;

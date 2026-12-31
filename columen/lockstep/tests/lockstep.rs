@@ -5065,6 +5065,8 @@ impl Hardware for Heard {
 }
 
 impl columen_kernel::call::Enters for Heard {
+    type Registers = columen_hal::x86_64::registers::Registers;
+    fn able(&self) {}
     fn device_begins(&mut self, _group: u16) {}
     fn time(&self) -> u64 {
         let now = self.now.get();
@@ -5285,6 +5287,8 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::x86_64::registers::
 /// the thread that entered are the hardware layer's own machine's,
 /// which is told everything the kernel says here.
 impl columen_kernel::call::Enters for Hw {
+    type Registers = columen_hal::x86_64::registers::Registers;
+    fn able(&self) {}
     fn time(&self) -> u64 {
         self.now
     }
@@ -16721,7 +16725,7 @@ fn a_trap_is_a_call_only_when_all_of_it_lies_in_the_trap_page() {
                 let cored = w.cored.as_deref_mut().unwrap();
                 let mut told = None;
                 let ran = w.kernel.run(1, &mut cored.hw, |k: &mut K| {
-                    told = Some(k.reaches_now(at, access)?);
+                    told = Some(k.reaches_now(1, at, access)?);
                     Ok(CP::Done)
                 });
                 assert!(matches!(ran, Ok(Ran::Done)));

@@ -57,15 +57,6 @@ pub type Booted<W> = rest::Made<W>;
 /// worth of the boot's stack.
 const NO_DEVICES: Handed = Handed::none();
 
-/// The least time ahead for which a core's timer is set, in
-/// microseconds, as on x86-64: more than the way from that write to a
-/// program's first instruction.
-pub const LEAST_AHEAD_MICROS: u64 = 5;
-
-/// The same in times as long as this machine takes to read the counter
-/// and write the timer; the larger of the two holds.
-pub const LEAST_AHEAD_WRITES: u64 = 8;
-
 /// The number a core is known by at the GIC, in the kernel's
 /// numbering: its four affinity fields, `Aff3.Aff2.Aff1.Aff0`.
 #[must_use]
@@ -114,19 +105,13 @@ pub fn free(ranges: &Ranges) -> Result<Free, memory::Error> {
     }))
 }
 
-/// The least lead of a timer here, in counts: from the middle one of
-/// a few writes that leave the timer off.
+/// The least lead of a timer here ([`rest::least_ahead`]).
 fn least_ahead<P: Platform>(p: &mut P, hz: u64) -> u64 {
-    let mut took = [0u64; 5];
-    for one in &mut took {
+    rest::least_ahead(hz, || {
         let from = p.time();
         p.timer_off();
-        *one = p.time().wrapping_sub(from);
-    }
-    took.sort_unstable();
-    let [_, _, middle, ..] = took;
-    (LEAST_AHEAD_MICROS.saturating_mul(hz) / 1_000_000)
-        .max(LEAST_AHEAD_WRITES.saturating_mul(middle))
+        p.time().wrapping_sub(from)
+    })
 }
 
 /// Boot on what the image found: one core, the one that runs.

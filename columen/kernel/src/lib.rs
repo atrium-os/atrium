@@ -24,6 +24,7 @@ pub mod others;
 pub mod own;
 pub mod rest;
 pub mod trap;
+pub mod user;
 pub mod window;
 pub mod x86_64;
 

@@ -787,6 +787,16 @@ impl Header {
 
     /// Write entry `index` and the kernel's word beside it. The caller
     /// says what comes before and after ([`crate::Order`]).
+    ///
+    /// An entry in use never becomes another: it is taken out first,
+    /// and what the processors keep of it with it. So no right of a
+    /// mapping is ever widened in place, and a fault for want of a right
+    /// is never one an older entry gave (arm64 relies on it: review of
+    /// be9afe21c). The callers look before; this is the one place where
+    /// entries of a program or a device are written, and it looks again.
+    ///
+    /// # Errors
+    /// `Corrupt`: an entry in use would have become another.
     pub(crate) fn set_entry<M: Mem>(
         self,
         m: &mut M,
@@ -796,6 +806,9 @@ impl Header {
     ) -> Result<(), Fault> {
         let at = self.table_word(m, 0, index)?;
         let beside = self.table_word(m, 1, index)?;
+        if entry != 0 && m.load(at)? != 0 {
+            return Err(Fault::Corrupt(self.at()));
+        }
         m.store(at, entry)?;
         m.store(beside, below)
     }

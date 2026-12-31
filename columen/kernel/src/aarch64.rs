@@ -6,6 +6,7 @@
 //! [`boot::Given`].
 
 pub mod boot;
+pub mod user;
 
 /// The arm64 part of a machine (the note on arm64 §2).
 pub trait Platform: crate::Platform {

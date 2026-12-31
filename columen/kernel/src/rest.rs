@@ -136,6 +136,27 @@ pub const MOST_OWED_STEPS: u64 = 16;
 /// instruction and some instructions of the program.
 pub const LEAST_AHEAD_MICROS: u64 = 5;
 
+/// The same in times as long as the machine takes to read the time
+/// and write the timer, which is most of what that way is on a
+/// machine where it is slow. The larger of the two holds.
+pub const LEAST_AHEAD_WRITES: u64 = 8;
+
+/// The least time ahead for which a core's timer is set, in counts of
+/// the time counter, which counts `hz` times a second: from the middle
+/// one of a few writes that leave the timer off, since a hypervisor may
+/// take the processor in one, and the first is met cold. `once` makes
+/// one such write and answers how many counts it took.
+pub fn least_ahead(hz: u64, mut once: impl FnMut() -> u64) -> u64 {
+    let mut took = [0u64; 5];
+    for one in &mut took {
+        *one = once();
+    }
+    took.sort_unstable();
+    let [_, _, middle, ..] = took;
+    (LEAST_AHEAD_MICROS.saturating_mul(hz) / 1_000_000)
+        .max(LEAST_AHEAD_WRITES.saturating_mul(middle))
+}
+
 /// The counts one step of zeroing takes at `base`, which nobody uses
 /// yet: the least of a few, since a hypervisor may give the memory at
 /// its first use, or take the processor meanwhile.
