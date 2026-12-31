@@ -3932,8 +3932,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         // Handlers the call unbinds: with the capability of their
         // device that they held, or with their own last capability.
-        // The IOMMU may remember their entries and each core's page
-        // names them for a vector.
+        // The IOMMU may remember their entries, unless they are lines,
+        // and each core's page names them for a vector.
         let mut handlers = [None; O];
         let mut vectors = [0u8; MOST_CORES];
         let mut groups = gone_groups;
@@ -3951,7 +3951,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     continue;
                 }
                 *named = Some(before.born);
-                device = true;
+                // Of a line the IOMMU knows nothing.
+                device |= !irq.of_line();
                 irq_groups |= 1u64
                     .checked_shl(u32::from(irq.group))
                     .ok_or(JoinError::Internal)?;
