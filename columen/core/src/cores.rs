@@ -59,7 +59,7 @@ use crate::mem::{within, Fault, Mem, Phys};
 use crate::object::Irq;
 use crate::object::TrapPage;
 use crate::pte::{self, Architecture};
-use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
+use columen_abi::{Access, ObjectType, MAX_FRAME_BITS, MAX_TABLE_LEVELS};
 
 mod stand;
 #[cfg(any(test, feature = "checking"))]
@@ -300,6 +300,17 @@ pub(crate) struct Run {
     /// The SchedContext the thread was bound to when the core took
     /// it.
     pub(crate) sched: Option<(u64, u64)>,
+}
+
+/// Where a page table is, or was when it was taken out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Reach {
+    /// The address space or DMA domain a walk to it begins at.
+    pub(crate) space: Header,
+    /// The first address that goes through it.
+    pub(crate) vaddr: u64,
+    /// How many: `2^bits`. All of them (48 bits) for a top table.
+    pub(crate) bits: u8,
 }
 
 /// A core's record, for whoever checks the kernel from outside.
@@ -909,12 +920,16 @@ impl<M: Mem> Kernel<M> {
         self.name(Self::bare(What::Space, space, born, dma))
     }
 
-    /// The address space or DMA domain from which a walk still reaches
-    /// this table, by the kernel's record of what is installed where.
-    pub(crate) fn reached_from(&self, table: Header) -> Result<Option<Header>, Fault> {
+    /// Where a walk still reaches this table, by the kernel's record of
+    /// what is installed where: from which address space or DMA domain,
+    /// and which addresses go through it.
+    pub(crate) fn reached_from(&self, table: Header) -> Result<Option<Reach>, Fault> {
         let Some(first) = table.place(&self.mem)? else {
             return Ok(None);
         };
+        let corrupt = Fault::Corrupt(table.at());
+        let bits = pte::table_bits(first.level).ok_or(corrupt)?;
+        let mut vaddr = 0u64;
         let mut at = table;
         let mut place = first;
         for _ in 0..MAX_TABLE_LEVELS {
@@ -924,11 +939,18 @@ impl<M: Mem> Kernel<M> {
             };
             if place.level == 1 {
                 let top = above.top(&self.mem, self.keys)?;
-                return Ok((top == Some(at)).then_some(above));
+                return Ok((top == Some(at)).then_some(Reach {
+                    space: above,
+                    vaddr,
+                    bits,
+                }));
             }
             if above.kind(&self.mem)? != ObjectType::PageTable || above.caps(&self.mem)? == 0 {
                 break;
             }
+            vaddr |= pte::table_bits(place.level)
+                .and_then(|shift| place.index.checked_shl(u32::from(shift)))
+                .ok_or(corrupt)?;
             let Some(next) = above.place(&self.mem)? else {
                 break;
             };
@@ -936,6 +958,59 @@ impl<M: Mem> Kernel<M> {
             place = next;
         }
         Ok(None)
+    }
+
+    /// Whether what is to be written for these addresses (`2^bits` from
+    /// `vaddr` on) in this address space or DMA domain has to wait: an
+    /// unanswered record took something out of the same place, and a
+    /// processor that has not answered would have the old and the new
+    /// there together (kernel spec §5.5 rule 9, review finding
+    /// C-PS-1). For a processor that matters where the size changes:
+    /// some stop with a machine check. So a table waits for a table
+    /// and for a large page that were there, a large page for a table,
+    /// and a small one for nothing. An IOMMU answers in its own time
+    /// and may take no two entries for an address at all: there
+    /// everything waits for everything.
+    ///
+    /// Only the place counts. Whoever removes elsewhere in the space,
+    /// however often, holds nobody back; and a new record of the same
+    /// place is made only by whoever put something there first, which
+    /// is in the way just as well.
+    pub(crate) fn place_waits(
+        &self,
+        space: Header,
+        dma: bool,
+        table: bool,
+        (vaddr, bits): (u64, u8),
+    ) -> Result<bool, Fault> {
+        let large = |bits| bits == MAX_FRAME_BITS;
+        if !dma && !table && !large(bits) {
+            return Ok(false);
+        }
+        let (at, born) = (space.at().raw(), space.born(&self.mem)?);
+        for core in self.telling() {
+            let block = self.block(core)?;
+            if self.block_word(block, cb::WAITING)? == 0 {
+                continue;
+            }
+            for i in 0..self.entries(block)? {
+                let e = self.entry(block, i)?;
+                let counts = match e.what {
+                    What::Table => true,
+                    What::Mapping => e.placed && (dma || (table && large(e.bits))),
+                    What::Space | What::Handler => false,
+                };
+                // (An entry of no place names no space.)
+                if !counts || (e.space, e.space_born) != (at, born) {
+                    continue;
+                }
+                let both = u32::from(bits.max(e.bits));
+                if (vaddr ^ e.vaddr).checked_shr(both).unwrap_or(0) == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// A page table is about to be taken out of where it is installed
@@ -952,9 +1027,15 @@ impl<M: Mem> Kernel<M> {
         let born = table.born(&self.mem)?;
         let root = self.reached_from(table)?;
         match (root, self.above_named(table)?) {
-            (Some(space), _) => {
-                self.note_space(space)?;
-                self.name(Self::bare(What::Table, table, born, false))
+            // The place it leaves goes into the record: the addresses
+            // it stood for, which for a top table is all there are.
+            (Some(from), _) => {
+                self.note_space(from.space)?;
+                let mut e = Self::bare(What::Table, table, born, false);
+                e.space = from.space.at().raw();
+                e.space_born = from.space.born(&self.mem)?;
+                (e.vaddr, e.bits) = (from.vaddr, from.bits);
+                self.name(e)
             }
             // The record waits for the IOMMU if the one that cut the
             // table loose does: nothing tells it to forget for this

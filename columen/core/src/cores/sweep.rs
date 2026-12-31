@@ -1,7 +1,7 @@
 //! What the sweep of the checking build (design §4w) asks of each
 //! core's block: its queues, its timer, what it runs and its record.
 
-use columen_abi::{Access, ObjectType};
+use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
 use crate::cores::What;
 use crate::handle::{Header, SlotAt};
@@ -10,6 +10,7 @@ use crate::kernel::Kernel;
 use crate::layout::{core_block as cb, handler, slot, ADDRESS};
 use crate::mem::{Fault, Mem, Phys};
 use crate::object::IrqState;
+use crate::pte;
 use crate::rank::MOST_LEVEL;
 use crate::sweep::{must, spare, Check, Rule, Swept};
 use crate::tree::MOST_HEIGHT;
@@ -357,11 +358,24 @@ impl<M: Mem> Kernel<M> {
         };
         let says = if bare {
             let none = (e.space, e.space_born, e.bits, e.device) == (0, 0, 0, 0);
+            // A table that was reached left a place: an aligned range
+            // of addresses, as many as go through a table of one of
+            // the levels. One that was not has none.
+            let range = 1u64
+                .checked_shl(u32::from(e.bits))
+                .and_then(|n| n.checked_sub(1));
+            let left = e.what == What::Table
+                && e.space != 0
+                && e.space_born < self.clock()
+                && (1..=MAX_TABLE_LEVELS).any(|l| pte::table_bits(l) == Some(e.bits))
+                && range.is_some_and(|r| e.vaddr & r == 0)
+                && e.vaddr >> 48 == 0
+                && e.device == 0;
             // From what a handler was unbound is in the word of the
             // address.
-            none && !e.placed
+            !e.placed
                 && e.access == Access::Read
-                && (e.vaddr != 0) == (e.what == What::Handler)
+                && (left || none && (e.vaddr != 0) == (e.what == What::Handler))
         } else {
             let place = slot::DEVICE_SIZE.get(e.device);
             let bits = match device {

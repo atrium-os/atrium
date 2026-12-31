@@ -124,6 +124,13 @@ pub(crate) fn span_bits(level: u8) -> Option<u32> {
     below.checked_mul(INDEX_BITS)?.checked_add(PAGE_BITS)
 }
 
+/// How many bits of addresses go through one table at `level`: what an
+/// entry of the level above stands for, and everything for the top one.
+pub(crate) fn table_bits(level: u8) -> Option<u8> {
+    let entries = span_bits(level)?.checked_add(INDEX_BITS)?;
+    u8::try_from(entries).ok()
+}
+
 /// The index of the entry for `vaddr` in a table at `level`.
 pub(crate) fn index(vaddr: u64, level: u8) -> Option<u64> {
     Some(vaddr.checked_shr(span_bits(level)?)? & TABLE_ENTRIES.checked_sub(1)?)

@@ -1385,6 +1385,9 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     fpu: [Option<(ObjId, u64)>; K],
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
+    /// Said of the next call from outside, since the model has no
+    /// addresses ([`Joined::place_was_taken_from`]).
+    place_taken_from: bool,
     /// Records posted so far.
     posted: u64,
     /// Whether the cores take what they run from the queues of ready
@@ -1479,6 +1482,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             running: [None; K],
             fpu: [None; K],
             records: [None; K],
+            place_taken_from: false,
             posted: 0,
             queues: false,
             idle: [Idle::Awake; K],
@@ -1493,6 +1497,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             cut_for: [None; K],
             stood_down: 0,
         }
+    }
+
+    /// Whether the next `Map` or `MapTable` goes to a place from which
+    /// an unanswered record took something that has to be forgotten
+    /// first (kernel spec §5.5 rule 9). The model has no addresses, so
+    /// whoever makes the call says so; the call then is `Busy`, unless
+    /// it is refused.
+    pub fn place_was_taken_from(&mut self, taken: bool) {
+        self.place_taken_from = taken;
     }
 
     /// The same cores, taking what they run from the queues of ready
@@ -3595,6 +3608,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             Err(Error::NoMemory) if self.held_in(call) => return Ok(JoinOutcome::Busy),
             Err(e) => return Ok(JoinOutcome::Refused(e)),
         };
+        // Rule 9: what was at the place is forgotten first.
+        if self.place_taken_from && (call.maps().is_some() || call.installs().is_some()) {
+            return Ok(JoinOutcome::Busy);
+        }
         let outcome = match progress {
             Progress::Done => JoinOutcome::Done,
             Progress::Preempted => JoinOutcome::Preempted,

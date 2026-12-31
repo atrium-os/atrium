@@ -7002,6 +7002,25 @@ Review of 2de36fe (no High). Asked for and built:
   names the timer's own and says at each setting whether one of the timer's waits in the controller. Next: the same
   record once more, from the boots that run anyway. Nothing but the count is known to be wrong: the look finds
   nothing due and ends no wait.
+- **C-PS-1 (Medium-High while open, the reviewer's, 2026-12-31, on both architectures), fixed:** between a removal and
+  the last core's answer another core could put a page table where a page of 2 MiB had been, or the other way round. A
+  core that had not answered then had one address in two sizes, which stops some processors with a machine check: any
+  cell with two threads could have tried for it, also on main up to dfdc7ee5a. Kernel spec §5.5 rule 9 is new:
+  such a call is `Busy` until the place is forgotten. The record of a table that is taken out now says which addresses
+  it was for. Only the place counts, so nobody can hold another back by removing elsewhere
+  (`whoever_removes_elsewhere_holds_no_table_back`). Tests: both directions
+  (`a_page_changes_its_size_only_when_nobody_remembers_the_old_one`), a device's page, a top table. Planted: no wait, the
+  space alone, a top table without its place, the large page ignored, the table ignored, a device's small page let
+  through: six of six found; and with the rule off in the kernel and in the harness's own reckoning, the look at what
+  the cores remember finds the two sizes. (A top table whose record named fewer addresses is no fault by itself: the
+  next one is for all addresses and overlaps it anyway.)
+- **A DMA domain's page mapped anew before the IOMMU has answered (asked by the arm64 thread's work, 2026-12-31),
+  fixed by the same rule:** harmless on the IOMMUs of x86-64, not allowed on an SMMU.
+- **Whose entries were made nought (the arm64 thread's and the reviewer's question, 2026-12-31), built:**
+  `Order::Cleared` says so, with the number of the space, so that arm64 forgets for one space and not for all. It stays
+  a broadcast that is over before the lock is free. A shorter way, a store barrier there and the cores' own answers,
+  was looked at and is not safe: nothing holds a small `Map` back from the place. On the Mac a missing broadcast does
+  not show (its host broadcasts by itself), so that is owed to a board or to KVM on arm64.
 - **A64-13 (Medium, the reviewer's, 2026-12-31, on arm64's address-space numbers), built in the core:** a processor
   has 255 numbers for spaces at the least, so a cell that makes spaces could have used them all and kept everybody
   else, the root task included, from another. A space now gets the lowest free number when it is made and, where none

@@ -57,7 +57,9 @@ impl<M: Mem> Kernel<M> {
     /// not the user's, not a multiple of the frame's size or below
     /// 64 KiB, and for an executable mapping in a DMA domain; `Sealed`; `MappingConflict`;
     /// `Busy` while a record that some core has yet to answer names a
-    /// removed mapping of the frame that would have been in the way.
+    /// removed mapping of the frame that would have been in the way, or
+    /// says that a table was taken from where a large frame is to go;
+    /// in a DMA domain, that anything was taken from there.
     pub fn map(
         &mut self,
         frame: SlotName,
@@ -284,6 +286,11 @@ impl<M: Mem> Kernel<M> {
             dma,
             uncached: device,
         };
+
+        // What was here is forgotten first, where that matters.
+        if self.place_waits(s, dma, false, (vaddr, bits))? {
+            return Err(Error::Busy.into());
+        }
 
         // Commit. Nothing below is refused.
         if let Some((f, writers, executors)) = counts {
