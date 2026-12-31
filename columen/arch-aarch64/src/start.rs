@@ -309,6 +309,13 @@ global_asm!(
     "csel x2, x2, x3, ls",
     "columen_imm x1, {tcr}",
     "orr x1, x1, x2, lsl #32",
+    // TCR_EL1.AS where the ASIDs have sixteen bits (ASIDBits 0b0010):
+    // without it the top eight are ignored and two spaces alias.
+    "mrs x2, id_aa64mmfr0_el1",
+    "ubfx x2, x2, #4, #4",
+    "cmp x2, #2",
+    "cset x3, eq",
+    "orr x1, x1, x3, lsl #36",
     "msr tcr_el1, x1",
     "msr ttbr0_el1, x10",
     "msr ttbr1_el1, x13",
@@ -407,6 +414,13 @@ global_asm!(
     "csel x2, x2, x3, ls",
     "columen_imm x1, {tcr}",
     "orr x1, x1, x2, lsl #32",
+    // TCR_EL1.AS where the ASIDs have sixteen bits (ASIDBits 0b0010):
+    // without it the top eight are ignored and two spaces alias.
+    "mrs x2, id_aa64mmfr0_el1",
+    "ubfx x2, x2, #4, #4",
+    "cmp x2, #2",
+    "cset x3, eq",
+    "orr x1, x1, x3, lsl #36",
     "msr tcr_el1, x1",
     "adrp x10, __columen_boot",
     "add x10, x10, :lo12:__columen_boot",

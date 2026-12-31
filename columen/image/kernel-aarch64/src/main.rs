@@ -20,7 +20,7 @@ use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
 use columen_hal::aarch64::tables as rules;
 use columen_hal::aarch64::trap::{self, Entry};
-use columen_hal::aarch64::{board, fdt, firmware, gic};
+use columen_hal::aarch64::{asid, board, fdt, firmware, gic};
 use columen_kernel::aarch64::boot::Processors;
 use core::arch::global_asm;
 use core::fmt::Write;
@@ -715,6 +715,16 @@ extern "C" fn columen_aarch64_main(tree: u64, entered: u64, image: u64, tree_byt
         "columen: control registers as decided (SCTLR_EL1 {:#x})",
         control.sctlr
     );
+    let asids = asids_as_decided(&mut core, conduit);
+    say!(
+        "columen: ASIDs of {} bits, TCR_EL1.AS {}, no CnP",
+        if asids == asid::Size::Sixteen { 16 } else { 8 },
+        if asids == asid::Size::Sixteen {
+            "set"
+        } else {
+            "clear"
+        }
+    );
     say!(
         "columen: MMU on, the kernel's tables at {:#x} in the upper half, the program's alone in the lower at {:#x}",
         kernel.address(),
@@ -1237,6 +1247,40 @@ const MODE_KERNEL: u64 = 1;
 const WORD: u64 = 6;
 /// This core's number in the kernel's numbering.
 const CORE: u64 = 7;
+/// The ASIDs as the entry left them, read back: `TCR_EL1.AS` as
+/// `ASIDBits` says, `A1` clear, no `CnP` (A64-13's Lows). A test image
+/// built `narrow-asid` reads `AS` as clear, and must stop here where
+/// the processor has sixteen bits.
+fn asids_as_decided(core: &mut Core, conduit: Conduit) -> asid::Size {
+    let mmfr0 = core.id(Id::Mmfr0);
+    let tcr = core.id(Id::Tcr);
+    let tcr = if cfg!(feature = "narrow-asid") {
+        tcr & !asid::TCR_AS
+    } else {
+        tcr
+    };
+    let ttbr = [core.id(Id::Ttbr0), core.id(Id::Ttbr1)];
+    if let Some(wrong) = asid::wrong(mmfr0, tcr, ttbr) {
+        stop(
+            core,
+            conduit,
+            format_args!("the ASIDs: {wrong} (ID_AA64MMFR0_EL1 {mmfr0:#x}, TCR_EL1 {tcr:#x})"),
+        );
+    }
+    // The order a space that shares a number is loaded in, as the
+    // loads will run it: a plant (`forget-first`) forgets first.
+    let (empty, table) = (0x1000, 0x2000);
+    let steps = asid::load(table, asid::SHARED, empty, asid::Size::of(mmfr0));
+    if !asid::keeps_apart(&steps, empty) {
+        stop(
+            core,
+            conduit,
+            format_args!("the ASIDs: a shared number is forgotten with another root in"),
+        );
+    }
+    asid::Size::of(mmfr0)
+}
+
 /// Set by a core started by PSCI: [`IN_STEP`] once the kernel has it,
 /// [`OUT_OF_STEP`] if its counter is not in step with the boot core's.
 const ARRIVED: u64 = 8;
@@ -1519,6 +1563,7 @@ extern "C" fn columen_aarch64_secondary(state: u64, entered: u64) -> ! {
             format_args!("core {n}: a control register reads back wrong: {wrong:?}"),
         );
     }
+    let _ = asids_as_decided(&mut core, conduit);
     core.write(Sys::CntvCtl, 0);
     let Some(redistributor) = redistributor(core.id(Id::Mpidr)) else {
         stop(

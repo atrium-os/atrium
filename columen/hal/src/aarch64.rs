@@ -4,8 +4,10 @@
 //! here is what the review made rules of before any code (A64-1,
 //! A64-6) and the step down from EL2, each tested on the host.
 
+pub mod asid;
 pub mod board;
 pub mod control;
+pub mod deliver;
 pub mod el2;
 pub mod fdt;
 pub mod firmware;

@@ -15,6 +15,7 @@
 #![no_std]
 #![cfg(target_arch = "aarch64")]
 
+use columen_hal::aarch64::asid::{self, Step};
 use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::Ranges;
@@ -94,6 +95,8 @@ pub enum Id {
     Ttbr0,
     /// `TTBR1_EL1`: the kernel's tables.
     Ttbr1,
+    /// `TCR_EL1`, as the entry wrote it.
+    Tcr,
     /// `TPIDR_EL1`: where this core's state page is, at its link
     /// address ([`STATE_SELF`]). Written only by the entry
     /// (`start`), as the vectors and [`Core::to_el0`] find the core's
@@ -288,6 +291,8 @@ impl Core {
                 asm!("mrs {}, ttbr1_el1", out(reg) value, options(nomem, nostack))
             },
             // SAFETY: as above.
+            Id::Tcr => unsafe { asm!("mrs {}, tcr_el1", out(reg) value, options(nomem, nostack)) },
+            // SAFETY: as above.
             Id::Own => unsafe {
                 asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
             },
@@ -394,34 +399,57 @@ impl Core {
     }
 
     /// Load `TTBR0_EL1` with a program's top table that the kernel
-    /// proper built from its objects (`Hardware::load_root`), then forget
-    /// every translation of this core's.
+    /// proper built from its objects (`Hardware::load_root`), by the
+    /// steps `columen_hal::aarch64::asid::load` decided, in their order:
+    /// for a space that shares ASID 0, the empty root, `ISB`, `TLBI
+    /// ASIDE1`, `DSB NSH`, the space's root, `ISB`. Nothing else runs
+    /// between them, and the kernel touches no program's address until
+    /// it returns to one.
     ///
     /// # Safety
-    /// `table` is the physical address of a top table that the kernel's
-    /// objects hold, whose entries map only memory the kernel gave the
-    /// program, as user pages (the core's rules for tables), or a table
-    /// of zeros.
-    pub unsafe fn load_program_root(&mut self, table: u64) {
-        // SAFETY: the kernel runs in the upper half (`TTBR1_EL1`), so
-        // what runs goes on running; what the lower half holds is the
-        // caller's to answer for.
-        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) table, options(nostack)) }
-        self.tables_changed();
+    /// Every root in `steps` is the physical address of a top table
+    /// that the kernel's objects hold, whose entries map only memory
+    /// the kernel gave the program, as user pages (the core's rules for
+    /// tables), or a table of zeros.
+    pub unsafe fn load_program_root(&mut self, steps: &asid::Steps) {
+        for step in steps.iter().flatten() {
+            match *step {
+                // SAFETY: the kernel runs in the upper half
+                // (`TTBR1_EL1`), so what runs goes on running; what the
+                // lower half holds is the caller's to answer for.
+                Step::Root(value) => unsafe {
+                    asm!("msr ttbr0_el1, {}", in(reg) value, options(nostack, preserves_flags))
+                },
+                // SAFETY: a barrier; nothing in memory changes.
+                Step::Isb => unsafe { asm!("isb", options(nostack, preserves_flags)) },
+                // SAFETY: forgetting this core's translations for a
+                // number only makes it walk the tables again.
+                Step::Forget(number) => unsafe {
+                    asm!(
+                        "tlbi aside1, {}",
+                        in(reg) u64::from(number) << 48,
+                        options(nostack, preserves_flags)
+                    )
+                },
+                // SAFETY: a barrier; nothing in memory changes.
+                Step::Dsb => unsafe { asm!("dsb nsh", options(nostack, preserves_flags)) },
+            }
+        }
     }
 
-    /// A plant's [`Core::load_program_root`] that forgets nothing, as a
-    /// load will with ASIDs: only what is forgotten for the core then
-    /// clears its translations.
+    /// A plant's [`Core::load_program_root`] that forgets nothing, even
+    /// of a shared number: `root` is `TTBR0_EL1`'s value, the table with
+    /// its number (`asid::ttbr0`). Only what is forgotten for the core
+    /// then clears its translations.
     ///
     /// # Safety
     /// As for [`Core::load_program_root`], and translations of the
     /// program's from before are still the tables' or the plant's to
     /// answer for.
     #[cfg(feature = "plant-no-forget")]
-    pub unsafe fn load_program_root_keeping(&mut self, table: u64) {
+    pub unsafe fn load_program_root_keeping(&mut self, root: u64) {
         // SAFETY: as for `load_program_root`.
-        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) table, options(nostack)) }
+        unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) root, options(nostack)) }
     }
 
     /// Load `TTBR1_EL1` with the kernel's top table ([`KernelRoot`]:

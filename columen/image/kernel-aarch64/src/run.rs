@@ -15,7 +15,8 @@ use columen_abi::test_image;
 use columen_arch_aarch64::{
     own, Core, Direct, Frame, Id, Sys, INTERRUPTED, STATE_ROOT, STATE_SELF,
 };
-use columen_core::{Answered, GroupSet, Hardware, Header, Irq, Mem, Phys, THREAD_REGISTERS};
+use columen_core::{GroupSet, Hardware, Header, Irq, Mem, Phys, THREAD_REGISTERS};
+use columen_hal::aarch64::asid;
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::fdt::CPUS;
 use columen_hal::aarch64::firmware;
@@ -226,6 +227,15 @@ fn held() -> &'static mut Held {
     unsafe { &mut *place }
 }
 
+/// The ASID of the space being loaded, as the kernel proper gave it
+/// (`Header::space_number`): its own, or [`asid::SHARED`] when none
+/// was free. One the space cannot say is taken as the shared one, which
+/// is forgotten at every load and so mixes no two spaces.
+fn number<M: Mem>(mem: &M, root: Option<(Header, Header)>) -> u16 {
+    root.and_then(|(space, _)| space.space_number(mem).ok())
+        .map_or(asid::SHARED, u16::from)
+}
+
 /// The thread's registers in its object, from its body.
 fn area<M: Mem>(mem: &M, thread: Header) -> Option<u64> {
     thread
@@ -256,22 +266,31 @@ impl Hardware for On<'_> {
             Some(Ok(table)) => table.raw(),
             Some(Err(_)) => self.held.empty,
         };
+        let size = asid::Size::of(self.core.id(Id::Mmfr0));
+        let number = number(mem, root);
         // A plant's core keeps its translations on every load after its
-        // first of a program's tables, as it will with ASIDs.
+        // first of a program's tables, even of a shared number: each
+        // space keeps its number, so that only what the unmaps leave
+        // undone is seen.
         #[cfg(feature = "no-forget")]
         if crate::core_word(crate::PLANT) != 0 {
             // SAFETY: as below.
-            unsafe { self.core.load_program_root_keeping(table) };
+            unsafe {
+                self.core
+                    .load_program_root_keeping(asid::ttbr0(table, number, size))
+            };
             return;
         }
         #[cfg(feature = "no-forget")]
         if table != self.held.empty {
             keep_core_word(crate::PLANT, 1);
         }
+        let steps = asid::load(table, number, self.held.empty, size);
         // SAFETY: the table is a top table the kernel's objects hold,
         // made by the core's rules for tables (user pages of memory it
-        // gave), or the boot's page of zeros.
-        unsafe { self.core.load_program_root(table) };
+        // gave), or the boot's page of zeros, which is every root the
+        // steps write.
+        unsafe { self.core.load_program_root(&steps) };
     }
     fn load_registers<M: Mem>(&mut self, mem: &M, _: u32, thread: Header) {
         self.held.registers = area(mem, thread).and_then(|at| {
@@ -305,68 +324,19 @@ impl Hardware for On<'_> {
         thread: Header,
         answer: Result<u64, columen_abi::Error>,
     ) {
-        // As the answer of a call that did not wait: the status where
-        // the trap number was, what came where the capability was
-        // named, and what an earlier answer went without beside it.
-        let (status, value) = match answer {
-            Ok(value) => (0, value),
-            Err(error) => (u64::from(error.raw()), 0),
-        };
-        let status = match thread.untold(mem) {
-            Ok(Answered::Whole) | Err(_) => status,
-            Ok(answered) => status | answered.marks(),
-        };
-        // And the words of a message or of an answer that came with it,
-        // with their header: the thread carries them until now (kernel
-        // design §6.1). An error comes alone.
-        let message = match (answer, thread.message(mem)) {
-            (Ok(_), Ok(message)) => message,
-            (Err(_), Ok(_)) => None,
-            (_, Err(_)) => stop(
-                self.core,
-                self.held.conduit,
-                format_args!("a thread to deliver to that is no thread"),
-            ),
-        };
-        use columen_abi::aarch64 as abi;
-        let mut places = [(abi::TRAP, status); 3 + columen_core::MESSAGE_WORDS];
-        let mut count = 2usize;
-        if let Some(place) = places.get_mut(1) {
-            *place = (abi::CAPABILITY, value);
-        }
-        if let Some(message) = message {
-            let words = abi::WORDS.into_iter().zip(message.words);
-            let all = core::iter::once((abi::INFO, message.info)).chain(words);
-            for (place, word) in places.iter_mut().skip(2).zip(all) {
-                *place = word;
-                count = count.saturating_add(1);
-            }
-        }
-        let places = places.into_iter().take(count);
-        // The registers are the core's if the thread entered here and
-        // they have not left since; otherwise they are where the thread
-        // keeps them, and are read from there when the core leaves for
-        // it.
-        if let Some(r) = self.held.registers.as_mut() {
-            let mut general = r.words();
-            for (register, word) in places {
-                if let Some(place) = general.get_mut(usize::from(register.raw())) {
-                    *place = word;
-                }
-            }
-            *r = Registers::from_words(&general);
-            return;
-        }
-        let Some(at) = area(mem, thread) else {
+        // As `columen_hal::aarch64::deliver` puts it, which the
+        // kernel's tests run.
+        let (registers, words) = (self.held.registers.as_mut(), &mut self.held.words);
+        let put =
+            columen_hal::aarch64::deliver::deliver(mem, registers, thread, answer, |at, word| {
+                words.store(at, word);
+            });
+        if let Err(lost) = put {
             stop(
                 self.core,
                 self.held.conduit,
-                format_args!("a thread to deliver to with no registers"),
+                format_args!("an answer for a thread that is none: {lost:?}"),
             );
-        };
-        for (register, word) in places {
-            let to = at.wrapping_add(u64::from(register.raw()).wrapping_mul(8));
-            self.held.words.store(to, word);
         }
     }
     // Noted; written by `leaves`.
@@ -700,8 +670,13 @@ pub fn arrives(core: &mut Core) -> ! {
             core.wait();
         }
     }
+    let size = asid::Size::of(core.id(Id::Mmfr0));
+    let steps = asid::load(held.empty, asid::SHARED, held.empty, size);
     // SAFETY: the boot's page of zeros, which maps nothing.
-    unsafe { core.load_program_root(held.empty) };
+    unsafe { core.load_program_root(&steps) };
+    // The entry's identity map goes with every translation of it, which
+    // may be global and so no number's.
+    core.tables_changed();
     let guard = lock(core);
     let Ok(booted) = guard.shared.booted.as_mut() else {
         stop(core, conduit, format_args!("a core arrived with no kernel"));

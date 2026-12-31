@@ -179,6 +179,47 @@ for plant in no-forget local-forget; do
         fi
     done
 done
+# The ASIDs as the entry left them: with sixteen bits TCR_EL1.AS must
+# be set, and a plant that reads it clear must stop the boot.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/narrow-asid" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,narrow-asid
+"$OBJCOPY" -O binary "$TARGET/narrow-asid/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/narrow-asid.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 2 --kernel "$WORK/narrow-asid.img" \
+    --initrd "$WORK/root.elf" >"$WORK/narrow-asid.log" 2>&1 || status=$?
+if grep -q "ASIDs of 16 bits, TCR_EL1.AS set" "$WORK/first-4.log"; then
+    if grep -q "STOP: the ASIDs: TCR_EL1.AS is not what ASIDBits says" "$WORK/narrow-asid.log" && grep -q "guest stopped: TestExit(1)" "$WORK/narrow-asid.log"; then
+        echo "  ok ASIDs of 16 bits with TCR_EL1.AS set, and the plant that reads it clear stops the boot"
+    else
+        tail -5 "$WORK/narrow-asid.log"
+        echo "  FAIL the plant narrow-asid did not stop the boot (status $status)"
+        failed=1
+    fi
+elif grep -q "ASIDs of 8 bits, TCR_EL1.AS clear" "$WORK/first-4.log"; then
+    echo "  ok ASIDs of 8 bits, TCR_EL1.AS clear (the narrow-asid plant needs sixteen and was not judged)"
+else
+    echo "  FAIL the boot did not say its ASIDs"
+    failed=1
+fi
+# A space that shares ASID 0 is loaded with the empty root in while
+# the number is forgotten; a plant that forgets first must stop the boot.
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET/forget-first" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none-softfloat --features test,forget-first
+"$OBJCOPY" -O binary "$TARGET/forget-first/aarch64-unknown-none-softfloat/release/columen-kernel-aarch64" "$WORK/forget-first.img"
+status=0
+"$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G --smp 2 --kernel "$WORK/forget-first.img" \
+    --initrd "$WORK/root.elf" >"$WORK/forget-first.log" 2>&1 || status=$?
+if grep -q "STOP: the ASIDs: a shared number is forgotten with another root in" "$WORK/forget-first.log" && grep -q "guest stopped: TestExit(1)" "$WORK/forget-first.log"; then
+    echo "  ok the plant forget-first, a shared ASID forgotten with the old root in, stops the boot"
+else
+    tail -5 "$WORK/forget-first.log"
+    echo "  FAIL the plant forget-first did not stop the boot (status $status)"
+    failed=1
+fi
 # A core whose counter is out of step with the boot core's stops the
 # boot, named, before the kernel has it (C-T-14): the `skew` image's
 # third core reads its counter a hundredth of a second ahead.
