@@ -102,6 +102,13 @@ impl Fetch {
     pub(crate) fn until(&self) -> u64 {
         self.asked.map_or(FOREVER, |asked| asked.until)
     }
+
+    /// Whoever fetches has so much longer.
+    pub(crate) fn more_time(&mut self, more: u64) {
+        if let Some(asked) = &mut self.asked {
+            asked.until = asked.until.saturating_add(more);
+        }
+    }
 }
 
 /// Whether there is somebody who fetches.

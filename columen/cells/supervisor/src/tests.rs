@@ -1693,6 +1693,52 @@ fn a_start_without_an_answer_is_told_as_that() {
     assert!(told > 10, "{told}");
 }
 
+/// Others say that they are ready while the supervisor waits for an answer
+/// longer than they have: each is heard, one after each step, also behind
+/// what somebody else said. One that says nothing is late all the same.
+#[test]
+fn who_is_ready_during_a_long_step_is_heard() {
+    let mut b = Bench::new(69);
+    b.settle();
+    let waits = |b: &Bench, n: usize| matches!(b.supervisor.rows[n].stage, Stage::Waiting(_));
+    assert!((0..4).all(|n| waits(&b, n)));
+    b.world.now.set(b.now() + HZ);
+    b.world.trouble.set(Some((0, Trouble::Lost)));
+    b.world.waits_out.set(true);
+    let before = b.now();
+    b.fault(NAMER, None);
+    for _ in 0..20 {
+        if b.world.trouble.get().is_none() {
+            break;
+        }
+        b.supervisor.step();
+    }
+    assert!(b.now() >= before + 10 * HZ, "nothing took long");
+    let others: Vec<usize> = (0..4).filter(|n| *n != NAMER).collect();
+    let [quiet, ready @ ..] = &others[..] else {
+        panic!()
+    };
+    // Behind what others said, who are nobody.
+    for _ in 0..4 {
+        b.supervisor.step();
+        let said = b.supervisor.hear(0, Said::Call(READY, 0, 0));
+        assert_eq!(said, Do::Answer(REFUSED, 0));
+    }
+    for n in ready {
+        b.supervisor.step();
+        let epoch = b.supervisor.rows[*n].epoch;
+        let said = b.says(*n, Said::Call(READY, 0, 0));
+        assert_eq!(said, Do::Answer(HEARD, epoch));
+        b.world.now.set(b.now() + HZ / 2);
+    }
+    b.world.now.set(b.now() + 5 * HZ);
+    b.settle();
+    let late = |(_, what): &(u64, What)| *what == What::Wrong(Wrong::Late);
+    assert!(story(&mut b, *quiet).iter().any(late));
+    b.all_up();
+    b.down();
+}
+
 /// What a service does after it has answered is its own doing, and
 /// neither its last caller's nor anybody's that one worked for.
 #[test]

@@ -591,8 +591,21 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     }
 
     /// It was at one thing since `from`. Whoever said meanwhile that it is
-    /// ready was not heard: what that took longer than a second is not on
-    /// them.
+    /// ready, or what it fetched, was not heard: what that took longer than
+    /// a second is not on them.
+    ///
+    /// They are ended in the end all the same: time went on by all it took,
+    /// and their deadlines by a second less, so each is nearer by a second
+    /// for each long thing, and by all it took for a short one. One who
+    /// keeps this busy only slows that down, by its own requests.
+    ///
+    /// One message is heard after each step, so one that was sent in the
+    /// meantime is heard before its sender is late, unless that had less
+    /// than a second left for each message before its own.
+    ///
+    /// No other deadline here ends a cell. `due` says when this looks at an
+    /// entry next, and what a cell starts on is taken back late rather than
+    /// early.
     fn was_held_up(&mut self, from: u64) {
         let took = (self.own.now)().saturating_sub(from);
         self.longest = self.longest.max(took);
@@ -602,6 +615,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 *until = until.saturating_add(more);
             }
         }
+        self.fetch.more_time(more);
     }
 
     /// Do the one thing that is due first, if it is due. When the next
