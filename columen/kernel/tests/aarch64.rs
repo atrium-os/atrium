@@ -290,5 +290,8 @@ fn a_group_of_lines_alone_is_told_and_given() {
     assert_eq!(count, Some(1));
     assert_eq!((groups[0].lines, groups[0].entries), (1, 0));
     assert!(b.kernel.give_lines(0, 1).is_ok(), "the group is made");
-    assert!(b.kernel.give_lines(0, 1).is_err(), "and its line given once");
+    assert!(
+        b.kernel.give_lines(0, 1).is_err(),
+        "and its line given once"
+    );
 }

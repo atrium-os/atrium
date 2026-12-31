@@ -3466,9 +3466,10 @@ impl World {
                 let entries: Vec<u64> = (0..512).filter(used).collect();
                 n = rng.pick(&entries).map_or(n, |i| 8 + i);
             }
-            // Nor is a handler's word of what arrived often drawn.
-            if kind == ObjectType::IrqHandler && rng.chance(20) {
-                n = 5;
+            // Nor are a handler's words of its entries and of what
+            // arrived often drawn.
+            if kind == ObjectType::IrqHandler && rng.chance(40) {
+                n = 4 + rng.below(2) as u64;
             }
             if n < 8 {
                 (header_name(kind), h.at().raw(), n)
@@ -3509,6 +3510,7 @@ impl World {
             1 if was != 0 => was.trailing_zeros(),
             2 => rng.below(8) as u32,
             3 if what == "table" && was != 0 => 5 + rng.below(2) as u32,
+            3 if what == "handler header" && word == 4 => 13 + rng.below(13) as u32,
             3 if what == "handler header" => rng.below(2) as u32,
             _ => rng.below(64) as u32,
         };
@@ -20419,6 +20421,43 @@ fn a_line_arrives_once_for_each_ack_alike_in_both() {
         JoinOutcome::Done
     );
     assert!(w.fire(0, name));
+}
+
+/// One call lets a line and a message's handler go, whichever it
+/// comes to first: the record waits for the IOMMU, which knows the
+/// message's entry, and for the cores.
+#[test]
+fn a_line_and_a_message_let_go_together_wait_for_the_iommu() {
+    for line_last in [false, true] {
+        let (mut w, first, second) = irq_world();
+        let (bell, message, line) = (slot(first, 1), slot(first, 2), slot(second, 0));
+        let control = w.model.irq_control_slot().unwrap();
+        let bind = |w: &mut World, index, dst| {
+            let issue = Op::IssueHandler {
+                control,
+                untyped: S::BOOT_UNTYPED_SLOT,
+                device: slot(first, 0),
+                span: (index, 1),
+                core: 2,
+                dst,
+            };
+            assert_eq!(by(w, 0, issue), JoinOutcome::Done);
+            assert_eq!(by(w, 0, Op::SetNotification(dst, bell)), JoinOutcome::Done);
+        };
+        bind(&mut w, columen_core::FIRST_LINE, line);
+        if !line_last {
+            by(&mut w, 0, Op::Delete(message, 10));
+            w.settle();
+            bind(&mut w, 0, message);
+        }
+        assert_eq!(by(&mut w, 0, Op::Revoke(bell, 10)), JoinOutcome::Waiting);
+        let joined = &w.cored().joined;
+        for handler in [message, line] {
+            assert!(joined.record_unbinds(0, object(&w, handler)), "{handler:?}");
+        }
+        assert!(joined.waits_for(0, None) && joined.waits_for(0, Some(2)));
+        w.settle();
+    }
 }
 
 /// What arrives before `Ack` is counted, and at the limit the

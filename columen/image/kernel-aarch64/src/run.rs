@@ -49,9 +49,6 @@ struct Shared {
     /// The kernel proper and what it was told at the boot, or why the
     /// boot stopped.
     booted: Result<Booted<Direct>, Stopped>,
-    /// Whether each core's timer is set, or will be as it leaves: told
-    /// under the lock, for the test image's end.
-    armed: [bool; CPUS],
     /// The lines the description gave, where each stands and whose it
     /// is (`columen_hal::aarch64::lines`).
     lines: Lines,
@@ -731,16 +728,12 @@ pub fn keep(
     // mapped, aligned, at least as large (asserted above); only the
     // fields' places are taken, nothing is read.
     let booted = unsafe { &raw mut (*place).shared.booted };
-    // SAFETY: as above.
-    let armed = unsafe { &raw mut (*place).shared.armed };
 
     // SAFETY: as above.
     let lock = unsafe { &raw mut (*place).lock };
     // SAFETY: as above, and writable; written once, at the boot,
     // before anything reads it, and before a second core runs.
     unsafe { booted.write(made()) };
-    // SAFETY: as above.
-    unsafe { armed.write([false; CPUS]) };
 
     // SAFETY: as above.
     unsafe {
@@ -1252,13 +1245,6 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
         Ok(went) => went,
         Err(fault) => stop(core, conduit, format_args!("the kernel's entry: {fault:?}")),
     };
-    if let Some(armed) = guard
-        .shared
-        .armed
-        .get_mut(usize::try_from(n).unwrap_or(usize::MAX))
-    {
-        *armed = held.timer.will_be_set();
-    }
     drop(guard);
     match went {
         Went::Back => match held.registers {
@@ -1372,9 +1358,13 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             match k.thread_on(n)? {
                 Some(_) => Ok(Next::Runs),
                 None if k.is_idle(n)? => {
+                    // A deadline is looked for where the kernel keeps
+                    // it, not at the cores' timers: a thread can wait on
+                    // one core with its deadline on another, which has
+                    // yet to hear of it and set its own.
                     let mut all = true;
                     for c in 0..cores {
-                        all &= k.is_idle(c)?;
+                        all &= k.is_idle(c)? && k.timer_of(c)?.is_none();
                     }
                     Ok(Next::Halts(all))
                 }
@@ -1385,13 +1375,6 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             say!("columen: core {n} took the serve interrupt in its wait, looked, and went on");
         }
         let armed = held.timer.will_be_set();
-        if let Some(mine) = shared
-            .armed
-            .get_mut(usize::try_from(n).unwrap_or(usize::MAX))
-        {
-            *mine = armed;
-        }
-        let none_armed = !shared.armed.iter().any(|a| *a);
         match looked {
             Ok(Next::Runs) => {
                 let Some(r) = held.registers else {
@@ -1410,7 +1393,7 @@ fn waits(core: &mut Core, held: &mut Held) -> ! {
             }
             Ok(Next::Looks) => drop(guard),
             Ok(Next::Halts(all)) => {
-                if boot && all && none_armed {
+                if boot && all {
                     // Nothing will wake any core: no thread anywhere,
                     // no timer set, and no device's interrupt is handed
                     // out yet. Once the GIC hands out SPIs, a core waits

@@ -708,7 +708,10 @@ impl<M: Mem> Kernel<M> {
     /// A handler is unbound: the IOMMU may remember its entries, and
     /// its core takes what arrives at its vector for its, until each
     /// has answered. The handler stays until then. Of a line the IOMMU
-    /// knows nothing and is not asked; every core is.
+    /// knows nothing and is not asked; every core is. That holds where
+    /// a line goes past the IOMMU, as to a GIC. On x86-64 an I/O APIC's
+    /// pin goes through the group's interrupt table: were lines given
+    /// there, the IOMMU would have to be asked (C-LN-10).
     pub(crate) fn note_handler(&mut self, h: Header, irq: &Irq) -> Result<(), Fault> {
         if self.cores.is_none() {
             return Ok(());
