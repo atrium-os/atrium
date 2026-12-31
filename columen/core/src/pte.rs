@@ -10,11 +10,10 @@
 //! lies elsewhere (C-D1). With it the kernel walks by its own words
 //! and never has to read an entry back as anything but "empty or not".
 //!
-//! The entry format here is x86-64's, four levels. arm64 with the 4 KiB
-//! granule has the same shape (512 entries, four levels, 48 bits) and
-//! other bits; it gets its own functions when that port is built, chosen
-//! at compile time like the constants in the ABI's per-architecture
-//! part.
+//! The entry's bits are the processor's ([`Architecture`]): x86-64's,
+//! and arm64's with the 4 KiB granule, which has the same shape (512
+//! entries, four levels). The memory a kernel runs on says which
+//! ([`crate::Mem::Arch`]), so both are built and tested on any host.
 //!
 //! A table installed in a DMA domain is read by the IOMMU, in its own
 //! format ([`Format::Iommu`]): AMD's (AMD-Vi), four levels, the first
@@ -26,6 +25,7 @@
 
 use crate::mem::Phys;
 use columen_abi::MAX_TABLE_LEVELS;
+use core::fmt::Debug;
 
 /// Entries in one table.
 pub const TABLE_ENTRIES: u64 = 512;
@@ -40,11 +40,47 @@ const _: () = assert!(KERNEL_HALF * 2 == TABLE_ENTRIES);
 const INDEX_BITS: u32 = 9;
 /// Address bits below the last level: one page.
 const PAGE_BITS: u32 = 12;
-/// Addresses below `2^USER_BITS` are the user's; the rest of the top
-/// table is the kernel's and no call reaches it (kernel spec §3.6).
-pub const USER_BITS: u32 = 47;
-// The user's part is the first half of the top table: entries 0 to 255.
-const _: () = assert!(USER_BITS + 1 == PAGE_BITS + INDEX_BITS * 4 && TABLE_ENTRIES == 512);
+/// The bits an address of four levels has.
+pub(crate) const LEVELS_BITS: u32 = 48;
+const _: () = assert!(LEVELS_BITS == PAGE_BITS + INDEX_BITS * 4 && TABLE_ENTRIES == 512);
+
+/// What a processor's translation tables are like, as far as the
+/// kernel proper has to know. Nothing is made of these types: they
+/// name a choice.
+pub trait Architecture: Copy + Clone + PartialEq + Eq + Debug + Default {
+    /// Addresses below `2^USER_BITS` are the user's (kernel spec
+    /// §3.6).
+    const USER_BITS: u32 = if Self::KERNEL_HALF {
+        LEVELS_BITS - 1
+    } else {
+        LEVELS_BITS
+    };
+    /// Whether the upper half of the top table of every address space
+    /// is the kernel's, the same in each. Where it is not, the
+    /// kernel's own mappings hang from another root, and all of a top
+    /// table is the user's.
+    const KERNEL_HALF: bool;
+    /// What a processor sets by itself in an entry it walks through
+    /// or writes by. The kernel reads none of it.
+    const USED: u64;
+    /// The entry that points to the table whose first page is at
+    /// `page`. Access is decided at the last level: every right of a
+    /// user is open here.
+    fn table_entry(page: Phys) -> u64;
+    /// The entry that maps the page at `page`, in a table at `level`:
+    /// for a user, readable, writable if `write`, executable if
+    /// `exec`. A page is never both; the kernel's rules see to that
+    /// before this is called.
+    fn leaf_entry(page: u64, level: u8, write: bool, exec: bool, uncached: bool) -> u64;
+}
+
+/// x86-64 with four levels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct X86_64;
+
+/// arm64 with four levels of the 4 KiB granule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Aarch64;
 /// No frame is mapped below this address: the first 64 KiB of every
 /// address space stay empty, so that a null pointer with a small
 /// offset, the kernel's included, never reads what a user put there
@@ -129,9 +165,9 @@ impl Format {
 
     /// Whether `vaddr` is an address this kind of space has and the
     /// first one an entry of a table at `level` covers.
-    pub(crate) fn starts_entry(self, vaddr: u64, level: u8) -> bool {
+    pub(crate) fn starts_entry<A: Architecture>(self, vaddr: u64, level: u8) -> bool {
         let bits = match self {
-            Format::Cpu => USER_BITS,
+            Format::Cpu => A::USER_BITS,
             Format::Iommu => DMA_BITS,
         };
         let Some(span) = span_bits(level) else {
@@ -159,9 +195,9 @@ impl Format {
     /// The entry that points to a table of `level` (2 to 4) whose
     /// first page is at `page`. Access is decided at the last level, so
     /// every right is open here.
-    pub(crate) fn table_entry(self, page: Phys, level: u8) -> Option<u64> {
+    pub(crate) fn table_entry<A: Architecture>(self, page: Phys, level: u8) -> Option<u64> {
         match self {
-            Format::Cpu => Some(table_entry(page)),
+            Format::Cpu => Some(A::table_entry(page)),
             Format::Iommu => {
                 // Levels at and below the table pointed to.
                 let below = MAX_TABLE_LEVELS.checked_add(1)?.checked_sub(level)?;
@@ -182,7 +218,7 @@ impl Format {
     /// The entry that maps the page at `page` in a table at `level`. A
     /// device reads it, writes it if `write`, and never runs it; a
     /// page of the level's own size has no level below it.
-    pub(crate) fn leaf_entry(
+    pub(crate) fn leaf_entry<A: Architecture>(
         self,
         page: u64,
         level: u8,
@@ -191,7 +227,7 @@ impl Format {
         uncached: bool,
     ) -> u64 {
         match self {
-            Format::Cpu => leaf_entry(page, level, write, exec, uncached),
+            Format::Cpu => A::leaf_entry(page, level, write, exec, uncached),
             Format::Iommu => {
                 let mut entry = page | IOMMU_PRESENT | IOMMU_READ;
                 if write {
@@ -203,36 +239,95 @@ impl Format {
     }
 }
 
-/// What a processor sets in an entry it walks through or writes by:
-/// accessed, and dirty. The kernel reads neither.
-#[cfg(any(test, feature = "checking"))]
-pub(crate) const USED: u64 = 1 << 5 | 1 << 6;
+impl Architecture for X86_64 {
+    const KERNEL_HALF: bool = true;
+    /// Accessed, and dirty.
+    const USED: u64 = 1 << 5 | 1 << 6;
 
-/// The entry that points to the table whose first page is at `page`.
-/// Access is decided at the last level, so every right is open here and
-/// execution is not disabled.
-pub(crate) fn table_entry(page: Phys) -> u64 {
-    page.raw() | PRESENT | WRITABLE | USER
+    fn table_entry(page: Phys) -> u64 {
+        page.raw() | PRESENT | WRITABLE | USER
+    }
+
+    fn leaf_entry(page: u64, level: u8, write: bool, exec: bool, uncached: bool) -> u64 {
+        let mut entry = page | PRESENT | USER;
+        if write {
+            entry |= WRITABLE;
+        }
+        if !exec {
+            entry |= NO_EXECUTE;
+        }
+        if uncached {
+            entry |= UNCACHED;
+        }
+        if level < MAX_TABLE_LEVELS {
+            entry |= LARGE;
+        }
+        entry
+    }
 }
 
-/// The entry that maps the page at `page`, in a table at `level`: for a
-/// user, readable, writable if `write`, executable if `exec`. A page is
-/// never both; the kernel's rules see to that before this is called.
-pub(crate) fn leaf_entry(page: u64, level: u8, write: bool, exec: bool, uncached: bool) -> u64 {
-    let mut entry = page | PRESENT | USER;
-    if write {
-        entry |= WRITABLE;
+/// arm64's bits (Arm ARM, VMSAv8-64 descriptors, first stage of
+/// EL1&0, 4 KiB granule).
+mod arm {
+    /// There is something here.
+    pub(super) const VALID: u64 = 1;
+    /// A table, or at the last level a page; without it, above the
+    /// last level, a block.
+    pub(super) const TABLE_OR_PAGE: u64 = 1 << 1;
+    /// Entry 1 of the memory attributes the hardware layer sets
+    /// (`MAIR_EL1`): a device's registers. Entry 0 is ordinary
+    /// memory.
+    pub(super) const DEVICE: u64 = 1 << 2;
+    /// EL0 may reach it.
+    pub(super) const USER: u64 = 1 << 6;
+    pub(super) const READ_ONLY: u64 = 1 << 7;
+    /// Shared by all processors.
+    pub(super) const INNER_SHAREABLE: u64 = 3 << 8;
+    /// The access flag. The kernel sets it, so that no processor has
+    /// to and none faults for want of it.
+    pub(super) const ACCESSED: u64 = 1 << 10;
+    /// Belongs to one address space.
+    pub(super) const NOT_GLOBAL: u64 = 1 << 11;
+    /// The kernel never runs it.
+    pub(super) const KERNEL_NEVER_RUNS: u64 = 1 << 53;
+    /// Nor a program.
+    pub(super) const USER_NEVER_RUNS: u64 = 1 << 54;
+    /// In an entry that points to a table: the kernel runs nothing
+    /// beneath it.
+    pub(super) const KERNEL_NEVER_RUNS_BENEATH: u64 = 1 << 59;
+}
+
+impl Architecture for Aarch64 {
+    const KERNEL_HALF: bool = false;
+    /// The hardware's own marking stays off (`TCR_EL1.HA` and `HD`).
+    const USED: u64 = 0;
+
+    fn table_entry(page: Phys) -> u64 {
+        page.raw() | arm::VALID | arm::TABLE_OR_PAGE | arm::KERNEL_NEVER_RUNS_BENEATH
     }
-    if !exec {
-        entry |= NO_EXECUTE;
+
+    fn leaf_entry(page: u64, level: u8, write: bool, exec: bool, uncached: bool) -> u64 {
+        let mut entry = page
+            | arm::VALID
+            | arm::USER
+            | arm::INNER_SHAREABLE
+            | arm::ACCESSED
+            | arm::NOT_GLOBAL
+            | arm::KERNEL_NEVER_RUNS;
+        if !write {
+            entry |= arm::READ_ONLY;
+        }
+        if !exec {
+            entry |= arm::USER_NEVER_RUNS;
+        }
+        if uncached {
+            entry |= arm::DEVICE;
+        }
+        if level == MAX_TABLE_LEVELS {
+            entry |= arm::TABLE_OR_PAGE;
+        }
+        entry
     }
-    if uncached {
-        entry |= UNCACHED;
-    }
-    if level < MAX_TABLE_LEVELS {
-        entry |= LARGE;
-    }
-    entry
 }
 
 #[cfg(test)]
@@ -250,25 +345,37 @@ mod tests {
             [1, 2, 3, 4].map(|l| span_bits(l).unwrap()),
             [39, 30, 21, 12]
         );
-        assert!(Format::Cpu.starts_entry(v, 4));
-        assert!(!Format::Cpu.starts_entry(v, 3));
-        assert!(Format::Cpu.starts_entry(5 << 39, 1));
-        assert!(!Format::Cpu.starts_entry(v | 8, 4));
+        assert!(Format::Cpu.starts_entry::<X86_64>(v, 4));
+        assert!(!Format::Cpu.starts_entry::<X86_64>(v, 3));
+        assert!(Format::Cpu.starts_entry::<X86_64>(5 << 39, 1));
+        assert!(!Format::Cpu.starts_entry::<X86_64>(v | 8, 4));
         // The last user address of the top table, and the first that is
         // not.
-        assert!(Format::Cpu.starts_entry(255 << 39, 1));
-        assert!(!Format::Cpu.starts_entry(256 << 39, 1));
-        assert!(!Format::Cpu.starts_entry(u64::MAX << 47, 1));
+        assert!(Format::Cpu.starts_entry::<X86_64>(255 << 39, 1));
+        assert!(!Format::Cpu.starts_entry::<X86_64>(256 << 39, 1));
+        assert!(!Format::Cpu.starts_entry::<X86_64>(u64::MAX << 47, 1));
         let page = Phys::new(0x7000).unwrap();
-        assert_eq!(table_entry(page), 0x7007);
+        assert_eq!(X86_64::table_entry(page), 0x7007);
         // A page: user, present, not executable unless asked; a large
         // one says so; a device's is uncached.
         let nx = 1u64 << 63;
-        assert_eq!(leaf_entry(0x7000, 4, false, false, false), nx | 0x7005);
-        assert_eq!(leaf_entry(0x7000, 4, true, false, false), nx | 0x7007);
-        assert_eq!(leaf_entry(0x7000, 4, false, true, false), 0x7005);
-        assert_eq!(leaf_entry(0x20_0000, 3, true, false, false), nx | 0x20_0087);
-        assert_eq!(leaf_entry(0x7000, 4, true, false, true), nx | 0x701f);
+        assert_eq!(
+            X86_64::leaf_entry(0x7000, 4, false, false, false),
+            nx | 0x7005
+        );
+        assert_eq!(
+            X86_64::leaf_entry(0x7000, 4, true, false, false),
+            nx | 0x7007
+        );
+        assert_eq!(X86_64::leaf_entry(0x7000, 4, false, true, false), 0x7005);
+        assert_eq!(
+            X86_64::leaf_entry(0x20_0000, 3, true, false, false),
+            nx | 0x20_0087
+        );
+        assert_eq!(
+            X86_64::leaf_entry(0x7000, 4, true, false, true),
+            nx | 0x701f
+        );
     }
 
     /// The hardware layer forgets a translation by its address alone
@@ -279,16 +386,16 @@ mod tests {
     fn no_entry_this_code_can_make_is_global() {
         const GLOBAL: u64 = 1 << 8;
         let page = Phys::new(0x7000).unwrap();
-        assert_eq!(table_entry(page) & GLOBAL, 0);
+        assert_eq!(X86_64::table_entry(page) & GLOBAL, 0);
         for level in 0..=8u8 {
             assert_eq!(
-                Format::Cpu.table_entry(page, level).unwrap_or(0) & GLOBAL,
+                Format::Cpu.table_entry::<X86_64>(page, level).unwrap_or(0) & GLOBAL,
                 0
             );
             for bits in 0..8u8 {
                 let (write, exec, uncached) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
                 for at in [0x7000, 0x20_0000, 0x4000_0000, 0x000f_ffff_ffff_f000] {
-                    let e = leaf_entry(at, level, write, exec, uncached);
+                    let e = X86_64::leaf_entry(at, level, write, exec, uncached);
                     assert_eq!(e & GLOBAL, 0, "{at:#x} at level {level}");
                 }
             }
@@ -309,17 +416,17 @@ mod tests {
         for at in [0x7000u64, 0x20_0000, 0x4000_0000, 0x000f_ffff_ffe0_0000] {
             let page = Phys::new(at).unwrap();
             for level in 2..=MAX_TABLE_LEVELS {
-                let e = Format::Cpu.table_entry(page, level).unwrap();
+                let e = Format::Cpu.table_entry::<X86_64>(page, level).unwrap();
                 assert_eq!(e, at | PRESENT | WRITABLE | USER);
                 assert_eq!(e & (BETWEEN | LARGE | NO_EXECUTE), 0);
             }
             for bits in 0..8u8 {
                 let (write, exec, uncached) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-                let small = leaf_entry(at, MAX_TABLE_LEVELS, write, exec, uncached);
+                let small = X86_64::leaf_entry(at, MAX_TABLE_LEVELS, write, exec, uncached);
                 assert_eq!(small & !FLAGS, at);
                 assert_eq!(small & (BETWEEN | LARGE), 0);
                 if at.is_multiple_of(1 << 21) {
-                    let large = leaf_entry(at, LARGE_LEVEL, write, exec, uncached);
+                    let large = X86_64::leaf_entry(at, LARGE_LEVEL, write, exec, uncached);
                     assert_eq!(large & !FLAGS, at);
                     assert_eq!(large & BETWEEN, 0);
                     assert_eq!(large & LARGE, LARGE);
@@ -336,27 +443,42 @@ mod tests {
         let page = Phys::new(0x7000).unwrap();
         // A pointer says how many levels lie below it: three under the
         // top table's entry, one above the last level.
-        assert_eq!(f.table_entry(page, 2), Some(r | w | 0x7000 | 3 << 9 | 1));
-        assert_eq!(f.table_entry(page, 3), Some(r | w | 0x7000 | 2 << 9 | 1));
-        assert_eq!(f.table_entry(page, 4), Some(r | w | 0x7000 | 1 << 9 | 1));
-        assert_eq!(f.table_entry(page, 1), None);
-        assert_eq!(f.table_entry(page, 5), None);
-        assert_eq!(f.table_entry(page, 0), None);
+        assert_eq!(
+            f.table_entry::<X86_64>(page, 2),
+            Some(r | w | 0x7000 | 3 << 9 | 1)
+        );
+        assert_eq!(
+            f.table_entry::<X86_64>(page, 3),
+            Some(r | w | 0x7000 | 2 << 9 | 1)
+        );
+        assert_eq!(
+            f.table_entry::<X86_64>(page, 4),
+            Some(r | w | 0x7000 | 1 << 9 | 1)
+        );
+        assert_eq!(f.table_entry::<X86_64>(page, 1), None);
+        assert_eq!(f.table_entry::<X86_64>(page, 5), None);
+        assert_eq!(f.table_entry::<X86_64>(page, 0), None);
         // A page: present and readable, writable if asked, no levels
         // below, at the last level and one above alike; nothing of the
         // processor's format.
-        assert_eq!(f.leaf_entry(0x7000, 4, false, false, false), r | 0x7001);
-        assert_eq!(f.leaf_entry(0x7000, 4, true, false, false), r | w | 0x7001);
         assert_eq!(
-            f.leaf_entry(0x20_0000, 3, true, false, false),
+            f.leaf_entry::<X86_64>(0x7000, 4, false, false, false),
+            r | 0x7001
+        );
+        assert_eq!(
+            f.leaf_entry::<X86_64>(0x7000, 4, true, false, false),
+            r | w | 0x7001
+        );
+        assert_eq!(
+            f.leaf_entry::<X86_64>(0x20_0000, 3, true, false, false),
             r | w | 0x20_0001
         );
-        assert_eq!(Format::Cpu.table_entry(page, 3), Some(0x7007));
+        assert_eq!(Format::Cpu.table_entry::<X86_64>(page, 3), Some(0x7007));
         // All 48 bits are a device's.
-        assert!(f.starts_entry(511 << 39, 1));
-        assert!(f.starts_entry(256 << 39, 1));
-        assert!(!f.starts_entry(1 << 48, 1));
-        assert!(!Format::Cpu.starts_entry(256 << 39, 1));
+        assert!(f.starts_entry::<X86_64>(511 << 39, 1));
+        assert!(f.starts_entry::<X86_64>(256 << 39, 1));
+        assert!(!f.starts_entry::<X86_64>(1 << 48, 1));
+        assert!(!Format::Cpu.starts_entry::<X86_64>(256 << 39, 1));
         // The two ranges nothing is mapped in, to the byte, for a frame
         // that begins before one too. Address 0 is a device's.
         assert!(f.may_hold(0, 4096));

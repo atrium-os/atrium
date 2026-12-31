@@ -9,7 +9,7 @@ use crate::layout::{
     endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS, SLOT_BITS,
 };
 use crate::mem::{within, Fault, Mem, Phys};
-use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
+use crate::pte::{Architecture, KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use crate::wait::{Answered, Message, MESSAGE_WORDS};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
 
@@ -741,6 +741,12 @@ impl Header {
     /// # Errors
     /// As [`Header::entry`]; `Corrupt` for a word that is neither.
     pub fn has_kernel_half<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        // Where the kernel has a root of its own, that word is one like
+        // the others.
+        if !M::Arch::KERNEL_HALF {
+            self.expect(m, ObjectType::PageTable)?;
+            return Ok(false);
+        }
         match self.below(m, KERNEL_HALF)? {
             0 => Ok(false),
             KERNEL_HALF_MARK => Ok(true),
@@ -756,6 +762,9 @@ impl Header {
         m: &mut M,
         from: Option<Option<Phys>>,
     ) -> Result<(), Fault> {
+        if !M::Arch::KERNEL_HALF {
+            return Ok(());
+        }
         let corrupt = Fault::Corrupt(self.at());
         for i in 0..KERNEL_HALF {
             let index = KERNEL_HALF.checked_add(i).ok_or(corrupt)?;
@@ -771,7 +780,13 @@ impl Header {
         m.store(beside, if from.is_some() { KERNEL_HALF_MARK } else { 0 })
     }
 
-    /// Write entry `index` and the kernel's word beside it.
+    /// Where entry `index` lies, for [`crate::Order`].
+    pub(crate) fn entry_place<M: Mem>(self, m: &M, index: u64) -> Result<Phys, Fault> {
+        self.table_word(m, 0, index)
+    }
+
+    /// Write entry `index` and the kernel's word beside it. The caller
+    /// says what comes before and after ([`crate::Order`]).
     pub(crate) fn set_entry<M: Mem>(
         self,
         m: &mut M,

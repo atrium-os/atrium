@@ -46,8 +46,8 @@ layers is right. The answers, and what the draft does not have yet:
 **1. The entry format: yes to a trait, not as a second type parameter.** The core's kernel is generic over its memory
 everywhere, so the architecture is an associated type of `Mem`: no signature gains a parameter, and the host builds
 and tests both. The trait holds more than the entries: the table and leaf formats, which part of a top table is the
-kernel's (none on arm64), the bits of a program's address (47 on x86-64, 48 on arm64), the used and dirty bits
-the sweep has to pass over (none on arm64), and the size of the saved image. The kernel's thread makes this change
+kernel's (none on arm64), the bits of a program's address (47 on x86-64, 48 on arm64) and the used and dirty bits
+the sweep has to pass over (none on arm64). The size of the saved image is the hal's and the ABI's; the core does not know it. The kernel's thread makes this change
 in `core`, `model` and `lockstep`.
 
 **2. `Platform`: yes to the cut, by a trait beneath instead of an associated type.** `Platform` keeps what every
@@ -92,18 +92,20 @@ to reach every core.
 - **An entry must not become visible before what it points to (High if left out).** The core zeroes a table or a
   frame, under an earlier hold of the lock perhaps, and then stores the entry. Another core's walker takes no
   lock. On arm64 a barrier (`DSB ISHST`) goes before the entry is stored.
-- **`DSB ISHST` in `forget` is too late.** `forget` runs on the core that *answers*. The barrier that completes a
+- **`DSB ISHST` in `forget` alone is not enough.** `forget` runs on the core that *answers*. The barrier that completes a
   store is the one of the core that made it, before it lets go of the lock and before it sends the interrupt. The same
-  after a new entry, or the program that is told of its mapping faults on it.
+  after a new entry, or the program that is told of its mapping faults on it. (The answering core needs its own before its `TLBI` as well.)
 - **Break before make is broken by the core as it is.** `Map` and `MapTable` take a place whose entry is nought,
   also while other cores have not answered for what was there. On x86-64 only the cell itself can be
   confused by that. On arm64 a core that holds the old translation when the new entry comes, above all of
   another size, may put the two together, and a hostile cell can bring that about on purpose. *Proposed:* the
   core that clears an entry invalidates it on all cores itself (`TLBI ...IS`, `DSB ISH`) before it lets go of the lock. The protocol of
   records and answers stays as it is for everything else.
-- So `Hardware` gains not one method but four, empty on x86-64: before an entry is stored, after entries are
-  stored, after entries are cleared (with the range or the whole space), and code. The kernel's thread adds them with the
-  test that each is called where it must be.
+- So there are four points and not one, empty on x86-64: before an entry is stored, after entries are
+  stored, after entries are cleared (with the range or the whole space), and code. *As built:* they are not methods of `Hardware` but one of the memory, `Mem::order`
+  with `columen_core::Order`, which the hal's `Words` passes to the architecture crate: they are about stores, and the calls that make them have no `Hardware` at hand.
+  The lockstep suite holds the kernel to them in every world: an entry not announced, announced early, written again before the old one is forgotten, or run
+  without `Order::Code` fails the test.
 - **A change of the root is not one step.** The new `TTBR0_EL1` with the same ASID lets a walk under way fill in an
   entry of the old one after the invalidation. Go by an empty root: walks off, `ISB`, `TLBI`, `DSB`, the new root, `ISB`, walks
   on. A program's entries are never global.
@@ -128,7 +130,8 @@ to reach every core.
 - *The kernel's thread:* `core`, `model`, `lockstep`, `abi`: the architecture of `Mem`, the four methods, the
   constants of `columen_abi::aarch64`, the rate page. It can begin before the moves end.
 - *To main:* the arm64 thread pushes its branch. The kernel's thread runs the whole check with the proofs and the boots, then merges.
-- *§4, how the machine is described:* the kernel's thread recommends (A) too, ACPI. It is Shankar's to choose.
+- *§4, how the machine is described:* settled by Shankar (2026-12-31): Forma first, with Vaahana's arm64 board as the first file, since most arm64 boards give no ACPI tables. ACPI on
+  arm64 comes later, for servers and laptops. The loader stays one UEFI application.
 
 ### With the reviewer's points (A64-1 to A64-5)
 

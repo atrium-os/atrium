@@ -844,19 +844,20 @@ impl<M: Mem> Kernel<M> {
     /// it and hold the frame: a live mapping always, and one that
     /// leads nowhere any more while the record that says so is
     /// unanswered (review findings C25-1 and C26-1: whoever removes it
-    /// does the work now and is never told to come back).
+    /// does the work now and is never told to come back). Returns the
+    /// address of a live mapping, if it was looked for.
     pub(crate) fn note_mapping(
         &mut self,
         cap: &CapWord,
         r: &MapRecord,
         bits: u8,
-    ) -> Result<(), Fault> {
+    ) -> Result<Option<u64>, Fault> {
         if self.cores.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let live = self.mapping_live(r)?;
         if live.is_none() && !self.told(r)? {
-            return Ok(());
+            return Ok(None);
         }
         self.name(Entry {
             what: What::Mapping,
@@ -871,7 +872,8 @@ impl<M: Mem> Kernel<M> {
             bits,
             vaddr: live.unwrap_or(0),
             device: device_word(cap).ok_or(Fault::Corrupt(cap.object.at()))?,
-        })
+        })?;
+        Ok(live)
     }
 
     fn bare(what: What, h: Header, born: u64, dma: bool) -> Entry {

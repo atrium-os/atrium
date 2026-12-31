@@ -845,6 +845,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
                     // It asks what this core's time counter says,
                     // to set its own beside it.
                     let asked = wake.asks.load(Ordering::Acquire);
+                    // Relaxed: only this core writes that word.
                     if asked != wake.answers.load(Ordering::Relaxed) {
                         wake.theirs.store(local.hw.cpu().time(), Ordering::Release);
                         wake.answers.store(asked, Ordering::Release);
