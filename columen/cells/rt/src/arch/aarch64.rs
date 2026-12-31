@@ -3,9 +3,9 @@
 //! What differs from x86-64's is the trap, the counter, the stops, the
 //! vector register of `hold`, `touch` and the entry's calling
 //! convention; the rest is the same code (to be shared with x86-64's
-//! once the cells thread agrees where). No `message`: what a device
-//! writes to send an interrupt on arm64 is the board's (an MSI frame,
-//! behind the SMMU), and the kernel does not say it yet.
+//! once the cells thread agrees where). `message` says none: what a
+//! device writes to send an interrupt on arm64 is the board's (an MSI
+//! frame, behind the SMMU), and that is not decided yet.
 
 use crate::buffer::{self, Buffer};
 use crate::clock::{self, Clock};
@@ -96,6 +96,15 @@ pub fn counter() -> u64 {
         asm!("isb", "mrs {}, cntvct_el0", "isb", out(reg) count, options(nomem, nostack, preserves_flags));
     }
     count
+}
+
+/// What a device writes, and where, to send the message that is entry
+/// `n` of its group's table: none on arm64 until the board's MSI frames
+/// are decided, so the device manager refuses a driver's interrupts
+/// before it writes anything to the device (the cells thread's choice).
+#[must_use]
+pub const fn message(_: u8) -> Option<(u64, u32)> {
+    None
 }
 
 /// The cell cannot go on: an instruction that is none, which is the
