@@ -25,10 +25,17 @@ struct Kernel {
 }
 
 impl Kernel {
-    /// Make a trap with up to six bytes' words in `x1` to `x6` and give
-    /// back its status.
+    /// Make a trap with `x1` the header and words in `x2` to `x6`, and
+    /// give back its status.
     fn trap(self, number: u64, capability: u64, info: u64, words: [u64; 5]) -> u64 {
         let [b, c, d, e, f] = words;
+        self.trap_all(number, capability, info, [b, c, d, e, f, 0, 0, 0])
+    }
+
+    /// As [`Kernel::trap`], with the last message words in `x8` to
+    /// `x10` as well.
+    fn trap_all(self, number: u64, capability: u64, info: u64, words: [u64; 8]) -> u64 {
+        let [b, c, d, e, f, g, h, i] = words;
         let status: u64;
         // SAFETY: the page is the one the kernel mapped for this
         // program to run and named in the boot information; it holds
@@ -46,7 +53,8 @@ impl Kernel {
                 inout("x1") info => _,
                 inout("x2") b => _, inout("x3") c => _, inout("x4") d => _,
                 inout("x5") e => _, inout("x6") f => _,
-                out("x8") _, out("x9") _, out("x10") _, out("x30") _,
+                inout("x8") g => _, inout("x9") h => _, inout("x10") i => _,
+                out("x30") _,
             );
         }
         status
@@ -63,17 +71,18 @@ impl Kernel {
     fn call(self, slot: u32, method: Method, words: &[u64]) -> u64 {
         let count = u8::try_from(words.len()).unwrap_or(0);
         let info = MessageInfo::new(method.raw(), count, 0).map_or(0, MessageInfo::raw);
-        let mut w = [0u64; 3];
+        let mut w = [0u64; 6];
         for (to, from) in w.iter_mut().zip(words) {
             *to = *from;
         }
-        let [a, b, c] = w;
-        // The words are in `x4` on; `x2` and `x3` are nought.
-        self.trap(
+        let [a, b, c, d, e, f] = w;
+        // The words are in `x4` to `x6` and `x8` to `x10`
+        // (`columen_abi::aarch64::WORDS`); `x2` and `x3` are nought.
+        self.trap_all(
             Trap::Call.raw(),
             SlotAddr::root(slot).raw(),
             info,
-            [0, 0, a, b, c],
+            [0, 0, a, b, c, d, e, f],
         )
     }
 
@@ -191,10 +200,292 @@ pub extern "C" fn _start(at: u64) -> ! {
     });
     #[cfg(not(feature = "test"))]
     let _ = (yielded, timed_out);
+    #[cfg(feature = "test")]
+    {
+        let others = info
+            .entries::<boot::Processor>()
+            .zip(0u64..)
+            .find(|(p, _)| !p.boot && p.left == 0)
+            .map(|(_, n)| n);
+        match others {
+            Some(core) => {
+                let step = second::run(kernel, &info, (block, bell, thread), core, hz);
+                second::said(kernel, step);
+            }
+            None => kernel.say("no other core to run a second thread on"),
+        }
+    }
     // Nothing more to do: the thread stops itself, and the call does
     // not return while nobody resumes it.
     kernel.method(thread, Method::ThreadSuspend);
     stop()
+}
+
+/// A second thread of this program, on another core (the kernel
+/// thread's order, 2026-12-31): it waits with a deadline, is moved to
+/// the boot core in its wait and times out there; moved back and woken,
+/// it writes a page that this thread then unmaps while it is in the
+/// program on its core, and the writes it can still make after that
+/// would show a translation the other core kept.
+#[cfg(feature = "test")]
+mod second {
+    use super::{now, Info, Kernel, ObjectType, SlotAddr, Trap};
+    use columen_abi::arguments::NO_SLOT;
+    use columen_abi::boot::What;
+    use columen_abi::{Access, Error, Method, Rights, ENDLESS, FOREVER};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Where its stack is mapped (a frame of 16 KiB).
+    const STACK: u64 = 0x4014_0000;
+    /// Where its page is mapped for it.
+    const THEIRS: u64 = 0x4018_0000;
+    /// Where the same page is mapped for this thread, through a copy of
+    /// the capability, which stays when the other mapping goes.
+    const MINE: u64 = 0x4019_0000;
+    /// Where this thread's message buffer is: a thread's registers are
+    /// written there.
+    const BUFFER: u64 = 0x401a_0000;
+    /// The page's words: what it counts, the status of its wait, that it
+    /// woke, when it woke, that it began.
+    const COUNT: u64 = 0;
+    const STATUS: u64 = 1;
+    const WOKE: u64 = 2;
+    const WOKE_AT: u64 = 3;
+    const BEGAN: u64 = 4;
+
+    fn word(at: u64, n: u64) -> &'static AtomicU64 {
+        let place: *mut u64 =
+            core::ptr::with_exposed_provenance_mut(usize::try_from(at + n * 8).unwrap_or(0));
+        // SAFETY: a page the kernel mapped for this program, writable,
+        // for as long as the mapping is there; its words are used only
+        // as atomics, by this thread and the other.
+        unsafe { AtomicU64::from_ptr(place) }
+    }
+
+    /// The other thread: it waits on `bell` until `deadline`, says how
+    /// that went, waits again until it is woken, and then counts.
+    extern "C" fn other(page: u64, bell: u64, deadline: u64, trap: u64) -> ! {
+        let kernel = Kernel { page: trap };
+        word(page, BEGAN).store(1, Ordering::Release);
+        let status = kernel.trap(Trap::Wait.raw(), bell, 0, [0, deadline, 0, 0, 0]);
+        word(page, WOKE_AT).store(now(), Ordering::Relaxed);
+        word(page, STATUS).store(status, Ordering::Relaxed);
+        word(page, WOKE).store(1, Ordering::Release);
+        let _ = kernel.trap(Trap::Wait.raw(), bell, 0, [0, FOREVER, 0, 0, 0]);
+        let count = word(page, COUNT);
+        loop {
+            // Relaxed: the other thread only looks whether it moves.
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Until `done` holds or a tenth of a second has gone.
+    fn until(hz: u64, done: impl Fn() -> bool) -> bool {
+        let end = now().saturating_add(hz / 10);
+        while now() < end {
+            if done() {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        done()
+    }
+
+    /// Say how it went: `0` all, otherwise the step that failed.
+    pub fn said(kernel: Kernel, step: u64) {
+        match step {
+            0 => {
+                kernel.say("a second thread ran on another core");
+                kernel.say("it was moved in its wait and timed out");
+                kernel.say("its page went at once when it was unmapped");
+            }
+            n => {
+                let mut line = *b"the second thread failed at step   ";
+                let len = line.len();
+                if let Some(d) = line.get_mut(len - 2) {
+                    *d = b'0' + u8::try_from(n / 10 % 10).unwrap_or(0);
+                }
+                if let Some(d) = line.get_mut(len - 1) {
+                    *d = b'0' + u8::try_from(n % 10).unwrap_or(0);
+                }
+                kernel.say(core::str::from_utf8(&line).unwrap_or("the second thread failed"));
+            }
+        }
+    }
+
+    /// The steps, each checked; the first that fails is the answer.
+    pub fn run(
+        kernel: Kernel,
+        info: &Info<'_>,
+        (block, bell, me): (u32, u32, u32),
+        core: u64,
+        hz: u64,
+    ) -> u64 {
+        let slot = |what| super::object(info, what).map_or(0, |o| o.slot);
+        let (space, root, control) = (
+            slot(What::Space),
+            slot(What::Root),
+            slot(What::SchedControl),
+        );
+        let free = bell + 1;
+        let (buffer, thread, sched, stack, page, copy, theirs) = (
+            free,
+            free + 1,
+            free + 2,
+            free + 3,
+            free + 4,
+            free + 5,
+            free + 6,
+        );
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let ok = |status: u64| status == 0;
+        let make = |kind: ObjectType, bits: u64, to: u32| loop {
+            let status = kernel.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), bits, at(to)],
+            );
+            if status != u64::from(Error::Preempted.raw()) {
+                break status;
+            }
+        };
+        let write = u64::from(Access::Write.raw());
+        let steps = [
+            make(ObjectType::Frame, 12, buffer),
+            kernel.call(
+                buffer,
+                Method::FrameMap,
+                &[at(space), BUFFER | write, NO_SLOT],
+            ),
+            kernel.call(me, Method::ThreadSetIpcBuffer, &[at(buffer)]),
+            make(ObjectType::Thread, 0, thread),
+            make(ObjectType::SchedContext, 0, sched),
+            make(ObjectType::Frame, 14, stack),
+            make(ObjectType::Frame, 12, page),
+            make(ObjectType::Notification, 0, theirs),
+            kernel.call(
+                stack,
+                Method::FrameMap,
+                &[at(space), STACK | write, NO_SLOT],
+            ),
+            kernel.call(
+                page,
+                Method::FrameMap,
+                &[at(space), THEIRS | write, NO_SLOT],
+            ),
+            kernel.call(
+                root,
+                Method::CNodeCopy,
+                &[
+                    at(page),
+                    u64::from(copy),
+                    u64::from(Rights::READ.union(Rights::WRITE).raw()),
+                ],
+            ),
+            kernel.call(copy, Method::FrameMap, &[at(space), MINE | write, NO_SLOT]),
+            kernel.call(
+                control,
+                Method::SchedControlConfigure,
+                &[at(sched), ENDLESS, 0, core],
+            ),
+            kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
+            kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
+            kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
+        ];
+        if let Some(n) = steps.iter().position(|s| !ok(*s)) {
+            return u64::try_from(n).unwrap_or(0) + 1;
+        }
+        // Its registers: the entry and its four words, its stack, and
+        // nothing to return to.
+        let deadline = now().saturating_add(hz / 50);
+        let image = |n: u64| word(BUFFER, u64::from(columen_abi::buffer::MESSAGE) + n);
+        for n in 0..u64::from(columen_abi::aarch64::REGISTER_IMAGE) {
+            image(n).store(0, Ordering::Relaxed);
+        }
+        let entry = other as extern "C" fn(u64, u64, u64, u64) -> ! as usize;
+        let trap = super::object(info, What::TrapPage).map_or(0, |o| o.value);
+        for (n, value) in [THEIRS, at(theirs), deadline, trap]
+            .into_iter()
+            .zip(0u64..)
+            .map(|(v, n)| (n, v))
+        {
+            image(n).store(value, Ordering::Relaxed);
+        }
+        image(columen_abi::aarch64::STACK_WORD as u64).store(STACK + 0x4000, Ordering::Relaxed);
+        image(columen_abi::aarch64::INSTRUCTION_WORD as u64)
+            .store(u64::try_from(entry).unwrap_or(0), Ordering::Relaxed);
+        if !ok(kernel.method(thread, Method::ThreadWriteRegisters)) {
+            return 20;
+        }
+        if !ok(kernel.method(thread, Method::ThreadResume)) {
+            return 21;
+        }
+        // It begins on its core and waits there.
+        if !until(hz, || word(MINE, BEGAN).load(Ordering::Acquire) == 1) {
+            return 22;
+        }
+        let soon = now().saturating_add(hz / 500);
+        while now() < soon {
+            core::hint::spin_loop();
+        }
+        if word(MINE, WOKE).load(Ordering::Acquire) != 0 {
+            return 23;
+        }
+        // Moved to this core in its wait; this thread then waits past
+        // its deadline, so that this core's timer must end its wait.
+        if !ok(kernel.call(
+            control,
+            Method::SchedControlConfigure,
+            &[at(sched), ENDLESS, 0, 0],
+        )) {
+            return 24;
+        }
+        let waited = kernel.wait_until(bell, deadline.saturating_add(hz / 50));
+        if waited != u64::from(Error::TimedOut.raw()) {
+            return 25;
+        }
+        let woke_at = word(MINE, WOKE_AT).load(Ordering::Relaxed);
+        if word(MINE, WOKE).load(Ordering::Acquire) != 1 {
+            return 26;
+        }
+        if word(MINE, STATUS).load(Ordering::Relaxed) != u64::from(Error::TimedOut.raw())
+            || woke_at < deadline
+        {
+            return 27;
+        }
+        // Moved back, and woken there: it counts on its core.
+        if !ok(kernel.call(
+            control,
+            Method::SchedControlConfigure,
+            &[at(sched), ENDLESS, 0, core],
+        )) {
+            return 28;
+        }
+        if !ok(kernel.trap(Trap::Signal.raw(), at(theirs), 0, [0; 5])) {
+            return 29;
+        }
+        let count = word(MINE, COUNT);
+        // Relaxed: only whether it moves is looked at.
+        if !until(hz, || count.load(Ordering::Relaxed) > 1000) {
+            return 30;
+        }
+        // Its mapping taken away while it writes through it, on its
+        // core: once the call is back no write can be made through it.
+        if !ok(kernel.method(page, Method::FrameUnmap)) {
+            return 31;
+        }
+        // Relaxed: as above.
+        let stood = count.load(Ordering::Relaxed);
+        let soon = now().saturating_add(hz / 100);
+        while now() < soon {
+            core::hint::spin_loop();
+        }
+        // Relaxed: as above.
+        if count.load(Ordering::Relaxed) != stood {
+            return 32;
+        }
+        0
+    }
 }
 
 /// The counter's count now (`CNTVCT_EL0`, which the kernel lets EL0
@@ -202,7 +493,9 @@ pub extern "C" fn _start(at: u64) -> ! {
 fn now() -> u64 {
     let count: u64;
     // SAFETY: a read of the virtual counter changes nothing.
-    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack)) };
+    // Not `nomem`, so that it stays where it is among the atomics of
+    // the page two threads share.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) count, options(nostack)) };
     count
 }
 
