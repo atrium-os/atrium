@@ -6985,8 +6985,14 @@ Review of 2de36fe (no High). Asked for and built:
   fault of this kind (mended in Vaahana's PR 187; it had shown three in one boot) shows none now in nine
   boots, three at a time, with waits up to 79 ms late. So it is another case than that one, in the
   kernel's count, the kernel or the machine: not known. An interrupt that comes too early costs a look at the
-  clock and ends no wait. Next, if it is seen again: that image's ring of settings and interrupts
-  in the image of the cells' boot.
+  clock and ends no wait. **Seen again on 2026-12-31**, in the sixth of
+  eight boots: 2,048,769 counts (2.0 ms) early, the latest end of a wait 47 ms late, so about 2 boots of 17. The
+  kernel's side was read for it: `expire` judges by the earliest count set since the last interrupt it
+  took, and no order was found in which the kernel forgets a count that can still fire, as long as a
+  write of the deadline replaces the one before it for good. Whether the software machine keeps to that
+  (its timer's thread stopped by the host between finding a deadline passed and raising the interrupt)
+  is asked of Vaahana's thread. If it does: that image's ring of settings and interrupts in the image
+  of the cells' boot.
 - **C-F-5 accepted by the reviewer** (2026-12-27); it asked for the state of a thread
   whose queued report ends as the slot is emptied, which the model test asserts: it
   runs its instruction again, faults, finds no endpoint and stops, counted.
