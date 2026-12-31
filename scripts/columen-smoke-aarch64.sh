@@ -40,8 +40,8 @@ run() {
         --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
     missing=""
     for line in "entered at $name" "control registers as decided" "PSCI 1." \
-        "the virtual timer fired" "MMU on" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
-        "trap path done" "guest stopped: TestExit(0)"; do
+        "the virtual timer fired" "MMU on" "each Order kept" "EL0: EL0 says hello by the trap" "fault 0x100 at 0x80000024, as it expected" "EL0: an SVC outside the trap page came back..." \
+        "every entry's frame was at the kernel stack's top" "trap path done" "guest stopped: TestExit(0)"; do
         grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
     done
     if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/$name.log"; then

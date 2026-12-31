@@ -11,7 +11,7 @@
 #![no_main]
 
 use columen_abi::{aarch64, test_image};
-use columen_arch_aarch64::{Core, Frame, Frames, Id, Pl011, Sys};
+use columen_arch_aarch64::{Core, Direct, Frame, Frames, Id, Pl011, Sys};
 use columen_hal::aarch64::control::{self, Control};
 use columen_hal::aarch64::el2::{self, Conduit, Level};
 use columen_hal::aarch64::registers::{self, Registers};
@@ -46,6 +46,15 @@ global_asm!(
     "b.ne 9f",
     "adr x9, 11f",
     "bl 20f",
+    // Sixteen traps more, each answered: the kernel's stack must be
+    // where it began after every one.
+    "mov x20, #16",
+    "30:",
+    "mov x7, #{yield_}",
+    "blr x19",
+    "cbnz x7, 9f",
+    "subs x20, x20, #1",
+    "b.ne 30b",
     "mov x7, #{wait}",
     "blr x19",
     "9:",
@@ -91,6 +100,7 @@ global_asm!(
     say_high = const test_image::SAY >> 16,
     outside = const test_image::OUTSIDE,
     wait = const WAIT,
+    yield_ = const YIELD,
     svc = const word(0),
     ret = const word(1),
     fill = const u32::from_le_bytes(aarch64::TRAP_PAGE_FILL),
@@ -109,6 +119,8 @@ const _: () = assert!(matches!(
 
 /// `Trap::Wait`'s number.
 const WAIT: u64 = 5;
+/// `Trap::Yield`'s number.
+const YIELD: u64 = 6;
 
 /// The trap page's first and second instruction.
 const fn word(which: u32) -> u32 {
@@ -171,6 +183,7 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
     };
     // Kept for the vectors, in the kernel's own register.
     core.write(Sys::Tpidr, kept(conduit, 0));
+    core.write(Sys::Tpidrro, 0);
     if !el2::conduit_reaches(level, conduit) {
         stop(
             &mut core,
@@ -293,6 +306,10 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         root.address()
     );
 
+    // The kernel's memory as `columen_hal::ram` reaches it, and each
+    // `Order` kept once, under the boot's tables.
+    words(&mut core, conduit);
+
     // To EL0, by the same cleaning every thread's registers get.
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let program = Registers {
@@ -315,6 +332,55 @@ extern "C" fn columen_aarch64_main(device_tree: u64, entered: u64) -> ! {
         program.registers().state
     );
     core.to_el0(&program)
+}
+
+/// `Direct` over the boot's identity map: a word written and read back
+/// in the last frame set aside (the tables take the others), and every
+/// `Order` done once, the instructions each takes run under Vaahana.
+fn words(core: &mut Core, conduit: Conduit) {
+    use columen_core::{Order, Phys};
+    use columen_hal::ram::Words;
+    let (base, end) = tables::frames();
+    // SAFETY: the boot's tables map every address of the image, the
+    // frames' among them, to itself as normal memory, readable and
+    // writable; the last frame holds no table and no Rust object.
+    let mut direct = unsafe { Direct::mapped(0, end) };
+    let spare = end.saturating_sub(8);
+    direct.store(spare, 0x00c0_1a3e_4a7c_a64e);
+    let read = direct.load(spare);
+    let beyond = direct.load(end);
+    let (Some(at), Some(user)) = (Phys::new(base), Phys::new(tables::layout().user)) else {
+        stop(core, conduit, format_args!("the frames are at no address"));
+    };
+    for what in [
+        Order::BeforeEntries,
+        Order::Stored { at, count: 1 },
+        Order::InTurn,
+        Order::Cleared {
+            at,
+            count: 1,
+            range: Some((0x7000_0000, 12)),
+        },
+        Order::Cleared {
+            at,
+            count: 1,
+            range: None,
+        },
+        Order::Code {
+            at: user,
+            bytes: 4096,
+        },
+    ] {
+        direct.order(what);
+    }
+    if read != 0x00c0_1a3e_4a7c_a64e || beyond != u64::MAX {
+        stop(
+            core,
+            conduit,
+            format_args!("Direct read {read:#x} back, and {beyond:#x} beyond it"),
+        );
+    }
+    say!("columen: Words: a word through Direct, and each Order kept");
 }
 
 /// Stop loudly: say why, and end the run with a failure.
@@ -391,6 +457,13 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
     // made the entry is not running, and no other `Core` is in use.
     let mut core = unsafe { Core::take() };
     let word = core.read(Sys::Tpidr);
+    if !frame.at_top(tables::stack_top()) {
+        stop(
+            &mut core,
+            conduit_of(word),
+            format_args!("an entry's frame is not at the kernel stack's top"),
+        );
+    }
     let conduit = conduit_of(word);
     let features = registers::Features::from_ids(core.id(Id::Pfr0), core.id(Id::Pfr1));
     let mut saved = frame.saved();
@@ -421,7 +494,9 @@ extern "C" fn columen_aarch64_trap(frame: &mut Frame, syndrome: u64, address: u6
                     core.write(Sys::Tpidr, kept(conduit, reg(&saved.general, 0)));
                     0
                 }
+                YIELD => 0,
                 WAIT => {
+                    say!("columen: every entry's frame was at the kernel stack's top");
                     say!("columen: the program waits, and nothing else is to run");
                     say!("columen: trap path done");
                     end(&mut core, conduit, 0)

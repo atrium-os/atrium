@@ -32,4 +32,5 @@ unimplemented = "deny"
 arithmetic_side_effects = "deny"
 
 [dependencies]
+columen-abi = { path = "../abi" }
 columen-hal = { path = "../hal" }

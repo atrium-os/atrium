@@ -17,8 +17,10 @@
 
 use columen_hal::aarch64::control::Sctlr;
 use columen_hal::aarch64::el2::Conduit;
+use columen_hal::aarch64::order::{self, Forget, Plan};
 use columen_hal::aarch64::registers::{Clean, Registers, WORDS};
 use columen_hal::aarch64::tables::{Mair, Memory, Root, Tcr};
+use columen_hal::ram::{Order, Words};
 use core::arch::asm;
 
 #[cfg(feature = "entry")]
@@ -47,6 +49,10 @@ pub enum Sys {
     /// `TPIDR_EL1`: a word of the kernel's for this core, which EL0
     /// cannot read.
     Tpidr,
+    /// `TPIDRRO_EL0`: EL0 reads it and cannot write it. Not one of a
+    /// thread's words, so written 0 at boot: its reset value is
+    /// unknown (review of 23e455d41).
+    Tpidrro,
 }
 
 /// A register this crate only reads.
@@ -123,6 +129,10 @@ impl Core {
             Sys::Tpidr => unsafe {
                 asm!("msr tpidr_el1, {}", "isb", in(reg) value, options(nostack))
             },
+            // SAFETY: a word EL0 may read; nothing of the kernel's.
+            Sys::Tpidrro => unsafe {
+                asm!("msr tpidrro_el0, {}", "isb", in(reg) value, options(nostack))
+            },
         }
     }
 
@@ -158,6 +168,10 @@ impl Core {
             // SAFETY: as above.
             Sys::Tpidr => unsafe {
                 asm!("mrs {}, tpidr_el1", out(reg) value, options(nomem, nostack))
+            },
+            // SAFETY: as above.
+            Sys::Tpidrro => unsafe {
+                asm!("mrs {}, tpidrro_el0", out(reg) value, options(nomem, nostack))
             },
         }
         value
@@ -400,7 +414,28 @@ pub struct Frame {
     rest: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<Frame>() == 288);
+// The vector's offsets are the ABI's: x0 to x30 by number, then its
+// four words (`start.rs` takes their places from `columen_abi`).
+const _: () = assert!(
+    core::mem::size_of::<Frame>() == 288
+        && WORDS == 35
+        && columen_abi::aarch64::STACK_WORD == 31
+        && columen_abi::aarch64::THREAD_WORD == 34
+        && core::mem::offset_of!(Frame, words) == 0
+);
+
+impl Frame {
+    /// Where the frame of an entry from EL0 always is: the stack's top
+    /// less one frame, as `to_el0` and every way to EL0 start it there.
+    #[must_use]
+    pub fn at_top(&self, stack_top: u64) -> bool {
+        let here: *const Frame = self;
+        u64::try_from(here.addr())
+            .ok()
+            .and_then(|a| a.checked_add(288))
+            .is_some_and(|end| end == stack_top)
+    }
+}
 
 impl Frame {
     /// What was saved.
@@ -527,5 +562,142 @@ impl Frames {
 impl Memory for Frames {
     fn write(&mut self, at: u64, word: u64) -> bool {
         Frames::write(self, at, word)
+    }
+}
+
+/// Physical memory by its address, through a mapping that puts each
+/// physical address `at` below `end` at `at + offset`: the kernel's
+/// direct map (identity, `offset` 0, while the boot's tables are the
+/// ones loaded). What `columen_hal::ram::Ram` reaches memory with.
+#[derive(Debug)]
+pub struct Direct {
+    offset: u64,
+    end: u64,
+}
+
+impl Direct {
+    /// The mapping.
+    ///
+    /// # Safety
+    /// Every physical address below `end` is mapped at it plus
+    /// `offset`, readable and writable as normal memory, for as long as
+    /// this value is used; the words the kernel writes through it hold
+    /// no Rust object (as for x86-64's `Direct`).
+    #[must_use]
+    pub const unsafe fn mapped(offset: u64, end: u64) -> Direct {
+        Direct { offset, end }
+    }
+
+    fn place(&self, at: u64) -> Option<*mut u64> {
+        let last = at.checked_add(8)?;
+        if !at.is_multiple_of(8) || last > self.end {
+            return None;
+        }
+        let address = usize::try_from(at.checked_add(self.offset)?).ok()?;
+        Some(core::ptr::with_exposed_provenance_mut(address))
+    }
+}
+
+impl Words for Direct {
+    type Arch = columen_hal::ram::Aarch64;
+
+    /// As `columen_hal::aarch64::order::plan` decides.
+    fn order(&mut self, what: Order) {
+        match order::plan(what) {
+            // SAFETY: a barrier; nothing in memory changes.
+            Plan::Stores => unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) },
+            // SAFETY: as above.
+            Plan::Entries => unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) },
+            // SAFETY: forgetting a translation every core keeps only
+            // makes them walk the tables again; nothing in memory changes.
+            Plan::Forget(Forget::Page(operand)) => unsafe {
+                asm!(
+                    "dsb ishst",
+                    "tlbi vaae1is, {}",
+                    "dsb ish",
+                    "isb",
+                    in(reg) operand,
+                    options(nostack, preserves_flags)
+                )
+            },
+            // SAFETY: as above.
+            Plan::Forget(Forget::All) => unsafe {
+                asm!(
+                    "dsb ishst",
+                    "tlbi vmalle1is",
+                    "dsb ish",
+                    "isb",
+                    options(nostack, preserves_flags)
+                )
+            },
+            // SAFETY: a barrier; nothing in memory changes.
+            Plan::InTurn => unsafe { asm!("dmb ish", options(nostack, preserves_flags)) },
+            Plan::Code { at, bytes } => {
+                // Where the bytes are through the mapping, if all of
+                // them are; otherwise only the instruction caches forget.
+                let from = at
+                    .checked_add(bytes)
+                    .filter(|&end| end <= self.end)
+                    .and(at.checked_add(self.offset));
+                let to = from.and_then(|f| f.checked_add(bytes));
+                if let (Some(from), Some(to)) = (from, to) {
+                    // SAFETY: cleaning lines to the point of unification
+                    // writes back what is already there and changes no
+                    // value; the addresses are mapped (`mapped`).
+                    unsafe {
+                        asm!(
+                            "mrs {step}, ctr_el0",
+                            "ubfx {step}, {step}, #16, #4",
+                            "mov {mask}, #4",
+                            "lsl {step}, {mask}, {step}",
+                            "sub {mask}, {step}, #1",
+                            "bic {at}, {at}, {mask}",
+                            "2:",
+                            "dc cvau, {at}",
+                            "add {at}, {at}, {step}",
+                            "cmp {at}, {to}",
+                            "b.lo 2b",
+                            at = inout(reg) from => _,
+                            to = in(reg) to,
+                            step = out(reg) _,
+                            mask = out(reg) _,
+                            options(nostack)
+                        )
+                    }
+                }
+                // SAFETY: every core's instruction caches forget all they
+                // hold, which only makes them read again.
+                unsafe {
+                    asm!(
+                        "dsb ish",
+                        "ic ialluis",
+                        "dsb ish",
+                        "isb",
+                        options(nostack, preserves_flags)
+                    )
+                }
+            }
+        }
+    }
+
+    /// A word that is not under the mapping reads as all ones, as
+    /// memory that is not there does.
+    fn load(&self, at: u64) -> u64 {
+        let Some(place) = self.place(at) else {
+            return u64::MAX;
+        };
+        // SAFETY: aligned and mapped readable (`mapped`); volatile, as
+        // another core or a device may change it.
+        unsafe { place.read_volatile() }
+    }
+
+    /// A word that is not under the mapping is not written.
+    fn store(&mut self, at: u64, word: u64) {
+        let Some(place) = self.place(at) else {
+            return;
+        };
+        // SAFETY: aligned and mapped writable, and no Rust object lives
+        // there (`mapped`).
+        unsafe { place.write_volatile(word) }
     }
 }

@@ -14,6 +14,9 @@ pub const INSTRUCTION_ABORT: u64 = 0x20;
 /// Of a data abort from a lower level.
 pub const DATA_ABORT: u64 = 0x24;
 
+/// `ISS.FnV` of an abort: the fault address is not valid.
+pub const FNV: u64 = 1 << 10;
+
 /// An entry from EL0 at its synchronous vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -53,6 +56,13 @@ pub const fn entry(syndrome: u64, at: u64, address: u64, trap_page: u64) -> Entr
         };
     }
     let abort = class == INSTRUCTION_ABORT || class == DATA_ABORT;
+    // `ISS.FnV`: `FAR_EL1` is not valid, and may hold an address of an
+    // earlier fault, even a kernel's: none is said.
+    let address = if abort && syndrome & FNV != 0 {
+        0
+    } else {
+        address
+    };
     let error = if abort && address >= USER_END {
         OUTSIDE_ERROR
     } else {
@@ -120,6 +130,17 @@ mod tests {
                 cause: 0x40,
                 error: 0,
                 address: 0x8000_0010
+            }
+        );
+        // FAR not valid (an external abort): no address, whatever FAR
+        // still held.
+        let esr = DATA_ABORT << 26 | FNV | 0b01_0000;
+        assert_eq!(
+            entry(esr, 0x8000_0010, 0xffff_0000_4008_0000, PAGE),
+            Entry::Fault {
+                cause: 0x64,
+                error: esr & ERROR_MASK,
+                address: 0
             }
         );
         // BRK: where the instruction is.
