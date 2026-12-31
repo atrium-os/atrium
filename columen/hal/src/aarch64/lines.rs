@@ -126,6 +126,11 @@ pub enum Refused {
     Given,
     /// The description never gave it.
     NotGiven,
+    /// An arrival's off ([`Lines::off`] with `taking`) for a line that
+    /// is not on: held already, or off. The kernel signals a line once
+    /// for each `Ack`, so this is its memory gone wrong, never an
+    /// unbinding (review C-LN-8).
+    NotOn,
 }
 
 /// One shared interrupt's place.
@@ -133,6 +138,9 @@ pub enum Refused {
 struct Slot {
     kind: Option<Kind>,
     state: State,
+    /// Whether a handler was ever made for it: then `core` and
+    /// `vector` are the last one's, until the next is.
+    bound: bool,
     core: u8,
     vector: u8,
 }
@@ -140,6 +148,7 @@ struct Slot {
 const EMPTY: Slot = Slot {
     kind: None,
     state: State::Off,
+    bound: false,
     core: 0,
     vector: 0,
 };
@@ -295,6 +304,7 @@ impl Lines {
                     Some(Step::Write(bit(GICD_ISENABLER, number))),
                 ];
                 let [d, e, f] = tail;
+                slot.bound = true;
                 slot.core = core;
                 slot.vector = vector;
                 [Some(a), Some(b), Some(c), d, e, f]
@@ -311,17 +321,20 @@ impl Lines {
     /// that took it meanwhile finds that the vector names nobody.
     ///
     /// # Errors
-    /// [`Refused::NotShared`], [`Refused::NotGiven`].
+    /// [`Refused::NotShared`], [`Refused::NotGiven`]; [`Refused::NotOn`]
+    /// for `taking` and a line that is held or off, which is left as it
+    /// is.
     pub fn off(&mut self, number: u32, taking: bool) -> Result<Steps, Refused> {
         let slot = self.slot_mut(number)?;
         slot.kind.ok_or(Refused::NotGiven)?;
         match (slot.state, taking) {
-            (State::Off, _) => Ok([None; 6]),
             (State::On, true) => {
                 slot.state = State::Held;
                 Ok([None; 6])
             }
-            (State::On | State::Held, _) => {
+            (State::Held | State::Off, true) => Err(Refused::NotOn),
+            (State::Off, false) => Ok([None; 6]),
+            (State::On | State::Held, false) => {
                 slot.state = State::Off;
                 let [a, b, c] = quieted(number);
                 Ok([Some(a), Some(b), Some(c), None, None, None])
@@ -329,23 +342,38 @@ impl Lines {
         }
     }
 
-    /// Whose interrupt `number` is: the core and vector of the handler
-    /// of a line that is on or held; none for anything else, which the
-    /// kernel gave to nobody, or which was unbound since it came.
+    /// Whose interrupt `number` is: the core and vector of the last
+    /// handler made for the line, whether it is still bound or not;
+    /// none for anything else, which the kernel gave to nobody.
+    ///
+    /// A core that took the line before another unbound it (review
+    /// C-LN-7) is told the vector it was taken for, which the kernel
+    /// then finds names nobody (`Kernel::arrive`, `Arrived::Unbound`).
+    /// It is never the next handler's: the kernel refuses a handler for
+    /// a group while a record that unbound one of that group's is not
+    /// retired (`Kernel::irq_kept`, `Busy`), a core answers that record
+    /// only under the lock in the entry where it takes its interrupt,
+    /// and its end is told in that same entry (`Enters::handled`). So
+    /// no new handler is made between a take and its end.
     #[must_use]
     pub fn taken(&self, number: u32) -> Option<(u8, u8)> {
         let slot = self.slot(number).ok()?;
-        (slot.kind.is_some() && slot.state != State::Off).then_some((slot.core, slot.vector))
+        (slot.kind.is_some() && slot.bound).then_some((slot.core, slot.vector))
     }
 
     /// What ends interrupt `number`, which this core took: the drop of
-    /// its priority, then its deactivation, but for a line that is held.
+    /// its priority, then its deactivation; for a line, deactivation
+    /// only while it is on. A held one stays active until `Ack`. One
+    /// that is off was taken before an unbinding that deactivated it
+    /// (`GICD_ICACTIVER`, after it was disabled and settled, so it was
+    /// not taken again since): it is not deactivated a second time,
+    /// since what `ICC_DIR_EL1` does to an interrupt that is not
+    /// active is not cited here (review C-LN-9).
     #[must_use]
     pub fn end(&self, number: u32) -> [Option<End>; 2] {
-        let held = self
-            .slot(number)
-            .is_ok_and(|s| s.kind.is_some() && s.state == State::Held);
-        [Some(End::Drop), (!held).then_some(End::Deactivate)]
+        let slot = self.slot(number).ok().filter(|s| s.kind.is_some());
+        let deactivate = slot.is_none_or(|s| s.state == State::On);
+        [Some(End::Drop), deactivate.then_some(End::Deactivate)]
     }
 }
 
@@ -481,6 +509,9 @@ mod tests {
         fn end(&mut self, n: u32, ends: [Option<End>; 2]) {
             for end in ends.into_iter().flatten() {
                 if end == End::Deactivate {
+                    // What DIR does to one that is not active is not
+                    // cited (C-LN-9): never asked of the model.
+                    assert!(has(&self.active, n), "DIR of {n}, which is not active");
                     set(&mut self.active, n, false);
                 }
             }
@@ -628,7 +659,7 @@ mod tests {
         // while nobody has it; the next handler is made.
         gic.apply_all(lines.off(EDGE, false).unwrap());
         assert!(gic.settled, "off holds once RWP says so");
-        assert_eq!(lines.taken(EDGE), None);
+        assert_eq!(lines.taken(EDGE), Some((0, 3)), "the last handler's, which is unbound");
         gic.raise(EDGE);
         gic.apply_all(lines.on(EDGE, (1, 4), CORE).unwrap());
         let told = gic.take(EDGE);
@@ -645,12 +676,17 @@ mod tests {
         gic.apply_all(lines.on(LEVEL, (0, 3), CORE).unwrap());
         gic.raise(LEVEL);
         // Taken on its core; unbound from another before the kernel
-        // there saw it: the vector names nobody, and its end
-        // deactivates it, so it is left not active (§4).
+        // there saw it: the unbinding deactivated it, and the vector
+        // the core is told names nobody (§4); its end drops the
+        // priority and deactivates nothing.
         assert!(gic.take(LEVEL));
         gic.apply_all(lines.off(LEVEL, false).unwrap());
-        assert_eq!(lines.taken(LEVEL), None);
-        assert_eq!(lines.end(LEVEL), [Some(End::Drop), Some(End::Deactivate)]);
+        assert_eq!(
+            lines.taken(LEVEL),
+            Some((0, 3)),
+            "the vector it was taken for"
+        );
+        assert_eq!(lines.end(LEVEL), [Some(End::Drop), None]);
         gic.end(LEVEL, lines.end(LEVEL));
         assert!(!has(&gic.active, LEVEL) && !has(&gic.enabled, LEVEL));
         assert!(!gic.take(LEVEL), "off: the level is up and nobody gets it");
@@ -662,6 +698,50 @@ mod tests {
         gic.apply_all(lines.off(LEVEL, false).unwrap());
         assert!(!has(&gic.active, LEVEL) && !has(&gic.enabled, LEVEL));
         assert_eq!(lines.off(LEVEL, false).unwrap(), [None; 6], "off already");
+    }
+
+    #[test]
+    fn a_take_from_before_an_unbinding_ends_before_the_next_handler() {
+        // C-LN-7: core A takes the line (IAR) and waits for the lock;
+        // core B unbinds it. A new handler for the group is Busy in the
+        // kernel until A has answered B's record, which A does under
+        // the lock in the same entry that tells its end: so the stale
+        // end comes before the rebind, and the next owner's take is its
+        // own.
+        let (mut gic, mut lines) = machine();
+        gic.apply_all(lines.on(LEVEL, (0, 3), CORE).unwrap());
+        gic.raise(LEVEL);
+        assert!(gic.take(LEVEL), "A's take");
+        gic.apply_all(lines.off(LEVEL, false).unwrap());
+        assert_eq!(lines.taken(LEVEL), Some((0, 3)), "A is told its old vector");
+        gic.end(LEVEL, lines.end(LEVEL));
+        assert!(!gic.take(LEVEL));
+        gic.apply_all(lines.on(LEVEL, (2, 9), CORE).unwrap());
+        assert!(gic.arrive(&mut lines, LEVEL, ARRIVAL), "C's take, its own");
+        assert_eq!(lines.taken(LEVEL), Some((2, 9)));
+        assert_eq!(lines.state(LEVEL), Some(State::Held));
+        assert_eq!(gic.times[LEVEL as usize], 2);
+        // An edge the same way: unbound while A holds its take.
+        gic.apply_all(lines.on(EDGE, (0, 4), CORE).unwrap());
+        gic.raise(EDGE);
+        assert!(gic.take(EDGE));
+        gic.apply_all(lines.off(EDGE, false).unwrap());
+        gic.end(EDGE, lines.end(EDGE));
+        gic.apply_all(lines.on(EDGE, (1, 4), CORE).unwrap());
+        assert!(!gic.take(EDGE), "nothing of A's for the next owner");
+    }
+
+    #[test]
+    fn an_arrival_off_for_a_line_that_is_not_on_is_refused_loudly() {
+        // C-LN-8: never a silent unbinding.
+        let (mut gic, mut lines) = machine();
+        assert_eq!(lines.off(LEVEL, true), Err(Refused::NotOn), "off");
+        gic.apply_all(lines.on(LEVEL, (0, 3), CORE).unwrap());
+        gic.raise(LEVEL);
+        assert!(gic.arrive(&mut lines, LEVEL, ARRIVAL));
+        assert_eq!(lines.off(LEVEL, true), Err(Refused::NotOn), "held");
+        assert_eq!(lines.state(LEVEL), Some(State::Held), "left as it is");
+        assert!(has(&gic.enabled, LEVEL) && has(&gic.active, LEVEL));
     }
 
     #[test]
@@ -679,6 +759,8 @@ mod tests {
         );
         lines.off(LEVEL, true).unwrap();
         assert_eq!(lines.end(LEVEL), [Some(End::Drop), None]);
-        assert_eq!(lines.end(EDGE), [Some(End::Drop), Some(End::Deactivate)]);
+        // A line that is off: whatever took it, its unbinding
+        // deactivated it.
+        assert_eq!(lines.end(EDGE), [Some(End::Drop), None]);
     }
 }
