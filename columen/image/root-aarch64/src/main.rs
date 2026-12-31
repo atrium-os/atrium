@@ -302,6 +302,10 @@ mod second {
     /// table would find them. HVF hides such a walk; the window is for
     /// the first KVM host or board.
     const REUSED: u64 = 5;
+    /// How many times that window is run in one boot: once alone it
+    /// held under `no-forget` in one boot of four, a weak control
+    /// (review of 81eb174ae). It fails if any round does.
+    const ROUNDS: u64 = 8;
     /// Where the page is mapped for that window, below a table made of
     /// memory of its own.
     const AGAIN: u64 = 0x4040_0000;
@@ -377,7 +381,7 @@ mod second {
                 kernel.say("its page went at once when it was unmapped");
                 kernel.say("after a wake, a start, a move, on an idle");
                 kernel.say("core, and with its table taken: each heard");
-                kernel.say("and its table's memory used again: no walk");
+                kernel.say("and its table reused, eight times: no walk");
             }
             n if n >= 100 => {
                 let mut line = *b"the unmap windows that failed: 000000";
@@ -617,7 +621,8 @@ mod second {
         // fails is told in the mask and the next goes on, so that a
         // plant shows that each can fail.
         let mut failed = 0u64;
-        for window in 0..WINDOWS {
+        for run in 0..WINDOWS + ROUNDS - 1 {
+            let window = run.min(REUSED);
             let base = 30 + window * 10;
             let there = match window {
                 TABLE => TABLED,
@@ -637,6 +642,14 @@ mod second {
                     if !ok(level) {
                         return base + 1;
                     }
+                }
+                if run > REUSED {
+                    // The last round's frame of the table's memory goes,
+                    // so that the block is empty and made from again.
+                    if !ok(kernel.call(root, Method::CNodeDelete, &[u64::from(again)])) {
+                        return base + 7;
+                    }
+                    word(THIRD, COUNT).store(0, Ordering::Relaxed);
                 }
                 if window == REUSED {
                     let made = loop {
