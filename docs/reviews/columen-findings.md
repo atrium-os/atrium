@@ -7739,5 +7739,7 @@ The cells that do as they like (core spec §4z) had only run on the software mac
   - **A64-9 and C-SF-1, the kernel's call:** built, under the lock, with the machine's count.
   - **No right widens in place (Low, the reviewer's), built:** `set_entry` refuses to make an entry in use another one.
   - **The least lead of a timer** is worked out once (`rest::least_ahead`).
-  - **The stack a call takes on x86-64:** the check of the frames measures it at every build: 7,992 bytes of the 8,192 allowed, half of the core's stack; 9,872 with a fault of the kernel's own inside it.
-  - **Open (Low, the reviewer's):** the frame of `rest::rest`, 48 KiB on arm64.
+  - **The stack a call takes on x86-64 (Low, the reviewer's), made less:** the check of the frames measures it at every build, and it had come to 7,992 bytes of the 8,192 allowed. The largest frame on that path, 2,760 bytes, was a test image's: the numbers it says when the first program has gone, under everything the core did afterwards. They are said by a function of their own now: 7,448 bytes, and 9,328 with a fault of the kernel's own inside.
+    8 KiB is half of the core's stack. The other half is for that fault, which saves and says on the same stack, and for what the reading of the disassembly cannot see.
+  - **The frame of `rest::rest` on arm64 (Low, the reviewer's), made less:** 42 KiB from 48, and the boot's deepest path 79.6 KB from 85.6 of the 98.3 allowed, which are three quarters of the stack. What is left is what a boot makes and hands on by value, once: the kernel with its record of the free memory, the list of what the root task is told, and the free memory while it is given out. Nobody but the boot has it on a stack, and each build measures it.
+  - **Trap dispatch on arm64 (Low, the reviewer's), tested:** registering an entry is answered `Unsupported` and registers nothing, and a trap from outside the trap page stays the program's fault, told at its `SVC` and never answered.

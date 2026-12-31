@@ -426,6 +426,153 @@ pub struct Made<W: Words> {
     pub sweeps_from: SweepsFrom,
 }
 
+/// A record that says nothing yet: a constant, so that it is written
+/// where it is wanted and nowhere before.
+const NOTHING_TOLD: Told = Told {
+    memory: [Memory {
+        base: 0,
+        bits: 0,
+        slot: 0,
+    }; MOST_BLOCKS],
+    memory_count: 0,
+    taken: Notes::none().taken,
+    taken_count: 0,
+    processors: [Processor {
+        apic: 0,
+        boot: false,
+        left: left::NOT_STARTED,
+    }; acpi::MAX_PROCESSORS],
+    processor_count: 0,
+    time_hz: 0,
+    lost: 0,
+    task: None,
+    free_slots: (0, 0),
+    rate: None,
+    io_ports: 0,
+    controls: [0; 4],
+    devices: [told::Device {
+        base: 0,
+        bits: 0,
+        slot: 0,
+        of: told::Identity::Platform,
+    }; handed::MOST_RANGES],
+    device_count: 0,
+    config: [told::Config {
+        base: 0,
+        bits: 12,
+        slot: 0,
+        segment: 0,
+        first: 0,
+    }; handed::MOST_RANGES],
+    config_count: 0,
+    functions: [told::Function {
+        segment: 0,
+        number: 0,
+        group: None,
+    }; handed::MOST_LISTED],
+    function_count: 0,
+};
+
+/// What the root task is told of what the kernel is about to be made
+/// with, but for what was taken. A function of its own, with nothing of
+/// the kernel's on its stack.
+#[inline(never)]
+fn tell(
+    told: &mut Told,
+    (processors, boot_core): (&[u32], u8),
+    handed: &handed::Handed,
+    (time_hz, task): (Option<u64>, Option<(u64, u64)>),
+    boot: &Boot<'_>,
+    blocks: &[Block],
+    lost: u64,
+) -> Result<(), Refused> {
+    told.memory_count = blocks.len();
+    told.processor_count = processors.len();
+    told.time_hz = time_hz.unwrap_or(0);
+    told.lost = lost;
+    told.task = task;
+    // The ranges of device memory after the first take the slots
+    // downwards from the one before the SchedControl's, and the
+    // IrqControl the one below them, then the published page and
+    // the I/O ports.
+    told.free_slots = (
+        boot.memory_index_of(u32::try_from(boot.more.len()).map_err(|_| Refused::NoMemory)?),
+        boot.io_ports_index(),
+    );
+    told.rate = boot.published.map(|_| boot.published_index());
+    told.io_ports = boot.io_ports_index();
+    told.controls = [
+        boot.sched_control_index(),
+        boot.iommu_control_index(),
+        boot.exec_grant_index(),
+        boot.irq_control_index(),
+    ];
+    told.function_count = handed.functions().len();
+    for (to, from) in told.functions.iter_mut().zip(handed.functions()) {
+        *to = *from;
+    }
+    for (n, range) in (0u32..).zip(handed.ranges()) {
+        let slot = boot.device_index_of(n);
+        match range.of {
+            handed::Of::Registers {
+                segment,
+                number,
+                bar,
+            } => {
+                let [bus, low] = number.to_be_bytes();
+                if let Some(place) = told.devices.get_mut(told.device_count) {
+                    *place = told::Device {
+                        base: range.base,
+                        bits: range.bits,
+                        slot,
+                        of: told::Identity::Pci {
+                            segment,
+                            bus,
+                            device: low >> 3,
+                            function: low & 7,
+                            bar,
+                        },
+                    };
+                    told.device_count = told.device_count.saturating_add(1);
+                }
+            }
+            handed::Of::Config { segment, first } => {
+                if let Some(place) = told.config.get_mut(told.config_count) {
+                    *place = told::Config {
+                        base: range.base,
+                        bits: range.bits,
+                        slot,
+                        segment,
+                        first,
+                    };
+                    told.config_count = told.config_count.saturating_add(1);
+                }
+            }
+        }
+    }
+    for (slot, (to, from)) in (BOOT_UNTYPED_INDEX..).zip(told.memory.iter_mut().zip(blocks)) {
+        *to = Memory {
+            base: from.base,
+            bits: from.bits,
+            slot,
+        };
+    }
+    for (n, (to, from)) in told.processors.iter_mut().zip(processors).enumerate() {
+        *to = Processor {
+            apic: *from,
+            boot: n == usize::from(boot_core),
+            // The image starts the others, and says here how that
+            // went before the first cell is told.
+            left: if n == usize::from(boot_core) {
+                left::RUNS
+            } else {
+                left::NOT_STARTED
+            },
+        };
+    }
+    Ok(())
+}
+
 /// Make the kernel proper on the machine that was `found`, with its
 /// first objects, and start the core that boots.
 ///
@@ -445,7 +592,6 @@ pub fn rest<P: Platform, L: Write>(
     macro_rules! say {
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
     }
-    let (mut free, mut notes) = (found.free.clone(), found.notes);
     let cores = u8::try_from(found.processors.len()).map_err(|_| Refused::NoMemory)?;
     let halved = <<P::Words as Words>::Arch as Architecture>::KERNEL_HALF;
     if let Err(why) = found.check() {
@@ -458,8 +604,11 @@ pub fn rest<P: Platform, L: Write>(
         return Err(Refused::NoRandom);
     }
 
-    // The kernel proper's memory, taken once.
-    let reach = free.clone();
+    // The kernel proper's memory, taken once. What was free is what it
+    // reaches from then on; what is left of it is counted in the same
+    // record, so that there are two on the stack and no third.
+    let mut notes = found.notes;
+    let mut free = found.free.clone();
     let mut take = |bytes: u64| -> Result<Phys, Refused> {
         free.take(bytes, PAGE)
             .and_then(Phys::new)
@@ -665,7 +814,7 @@ pub fn rest<P: Platform, L: Write>(
     // half, its words are copied to a page of that memory first: the
     // tables themselves stay out of its reach. Written once; every
     // top table made later is copied from it.
-    let mut mem = Ram::new(found.words.clone(), reach);
+    let mut mem = Ram::new(found.words, found.free);
     if let Some(template) = template {
         half(&mut mem, template, log)?;
         mem.seal(template.raw(), PAGE);
@@ -703,128 +852,21 @@ pub fn rest<P: Platform, L: Write>(
         }),
         owned: found.fenced,
     };
-    let mut told = Told {
-        memory: [Memory {
-            base: 0,
-            bits: 0,
-            slot: 0,
-        }; MOST_BLOCKS],
-        memory_count: count,
-        taken: notes.taken,
-        taken_count: notes.count,
-        processors: [Processor {
-            apic: 0,
-            boot: false,
-            left: left::NOT_STARTED,
-        }; acpi::MAX_PROCESSORS],
-        processor_count: found.processors.len(),
-        time_hz: found.time_hz.unwrap_or(0),
+    let mut told = NOTHING_TOLD;
+    tell(
+        &mut told,
+        (found.processors, found.boot_core),
+        found.handed,
+        (found.time_hz, found.task),
+        &boot,
+        blocks,
         lost,
-        task: found.task,
-        // The ranges of device memory after the first take the slots
-        // downwards from the one before the SchedControl's, and the
-        // IrqControl the one below them, then the published page and
-        // the I/O ports.
-        free_slots: (
-            boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Refused::NoMemory)?),
-            boot.io_ports_index(),
-        ),
-        rate: boot.published.map(|_| boot.published_index()),
-        io_ports: boot.io_ports_index(),
-        controls: [
-            boot.sched_control_index(),
-            boot.iommu_control_index(),
-            boot.exec_grant_index(),
-            boot.irq_control_index(),
-        ],
-        devices: [told::Device {
-            base: 0,
-            bits: 0,
-            slot: 0,
-            of: told::Identity::Platform,
-        }; handed::MOST_RANGES],
-        device_count: 0,
-        config: [told::Config {
-            base: 0,
-            bits: 12,
-            slot: 0,
-            segment: 0,
-            first: 0,
-        }; handed::MOST_RANGES],
-        config_count: 0,
-        functions: [told::Function {
-            segment: 0,
-            number: 0,
-            group: None,
-        }; handed::MOST_LISTED],
-        function_count: found.handed.functions().len(),
-    };
+    )?;
     if told.free_slots.0 >= told.free_slots.1 {
         say!("columen: STOP the root task's first table has no room for the devices' ranges");
         return Err(Refused::NoMemory);
     }
-    for (to, from) in told.functions.iter_mut().zip(found.handed.functions()) {
-        *to = *from;
-    }
-    for (n, range) in (0u32..).zip(found.handed.ranges()) {
-        let slot = boot.device_index_of(n);
-        match range.of {
-            handed::Of::Registers {
-                segment,
-                number,
-                bar,
-            } => {
-                let [bus, low] = number.to_be_bytes();
-                if let Some(place) = told.devices.get_mut(told.device_count) {
-                    *place = told::Device {
-                        base: range.base,
-                        bits: range.bits,
-                        slot,
-                        of: told::Identity::Pci {
-                            segment,
-                            bus,
-                            device: low >> 3,
-                            function: low & 7,
-                            bar,
-                        },
-                    };
-                    told.device_count = told.device_count.saturating_add(1);
-                }
-            }
-            handed::Of::Config { segment, first } => {
-                if let Some(place) = told.config.get_mut(told.config_count) {
-                    *place = told::Config {
-                        base: range.base,
-                        bits: range.bits,
-                        slot,
-                        segment,
-                        first,
-                    };
-                    told.config_count = told.config_count.saturating_add(1);
-                }
-            }
-        }
-    }
-    for (slot, (to, from)) in (BOOT_UNTYPED_INDEX..).zip(told.memory.iter_mut().zip(blocks)) {
-        *to = Memory {
-            base: from.base,
-            bits: from.bits,
-            slot,
-        };
-    }
-    for (n, (to, from)) in told.processors.iter_mut().zip(found.processors).enumerate() {
-        *to = Processor {
-            apic: *from,
-            boot: n == usize::from(found.boot_core),
-            // The image starts the others, and says here how that
-            // went before the first cell is told.
-            left: if n == usize::from(found.boot_core) {
-                left::RUNS
-            } else {
-                left::NOT_STARTED
-            },
-        };
-    }
+    (told.taken, told.taken_count) = (notes.taken, notes.count);
     const _: () = assert!(BOOT_UNTYPED_INDEX == 2);
     // What a run past a budget costs its thread at most: no less than
     // what the kernel's own longest step can add to one here.
