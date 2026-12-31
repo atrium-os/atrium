@@ -1,0 +1,26 @@
+04:16:38.127 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+04:16:38.136 guest 0: gap: start
+04:17:04.750 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+04:17:05.507 guest 0: reboot into the atrium kernel
+04:17:33.813 guest 0: the run
+REPORT arm on: gfxjob 0 of 3; first jobs came after 1109799:0xc0037 308:0xc001a 151:0xc001a 1111807:0xc0016 162:0xc001a 127:0xc001a 1102305:0xc0017 157:0xc001a 152:0xc001a 
+REPORT arm ph: gfxjob 3 of 3; first jobs came after 1111249:0x140016 209:0xc001a 263:0xc001a 280:0xc001a 188:0xc0017 1111275:0x140016 220:0xc001a 249:0xc001a 185:0xc001a 190:0xc001a 1102244:0x140016 182:0xc001a 164:0xc001a 187:0xc001a 271:0xc001a 
+REPORT arm a1: gfxjob 0 of 3; first jobs came after 1110708:0xc0016 135:0x160017 138:0xc0017 1110521:0xc0037 149:0xc001a 145:0xc001a 1110167:0xc0037 180:0xc001a 178:0xc001b 
+REPORT arm a2: gfxjob 3 of 3; first jobs came after 1112960:0x40000 1370:0x40000 1252:0x40000 1119:0x40000 1157:0x40000 1113083:0x40000 1191:0x40000 1231:0x40000 1161:0x40000 1175:0x40000 1112470:0x40000 1171:0x40000 1201:0x40000 1189:0x40000 1193:0x40000 
+REPORT arm w1: gfxjob 0 of 3; first jobs came after 1111254:0xc001a 325:0xc001a 257:0xc001a 1111739:0xc001a 291:0xc001b 281:0xc001a 1112144:0xc001a 296:0xc001a 235:0xc001a 
+REPORT arm w3: gfxjob 3 of 3; first jobs came after 1111999:0x40000 484:0x40001 550:0x40000 431:0x40000 452:0x40000 1103324:0x40001 529:0x40000 551:0x40000 435:0x40000 444:0x40000 1112292:0x40000 571:0x40000 551:0x40000 453:0x40000 464:0x40000 
+REPORT arm w5: gfxjob 3 of 3; first jobs came after 1112020:0x40001 736:0x40000 758:0x40000 671:0x40000 642:0x40000 1112138:0x40000 734:0x40000 741:0x40000 643:0x40000 630:0x40000 1112569:0x40000 813:0x40000 751:0x40000 647:0x40000 653:0x40000 
+REPORT arm hy: gfxjob 0 of 3; first jobs came after 1111306:0xc0016 165:0xc001a 141:0xc0017 1111931:0xc0017 212:0xc001a 231:0xc001a 1112014:0xc0016 197:0xc001a 153:0xc001a 
+REPORT arm h3: gfxjob 0 of 3; first jobs came after 1102549:0xc001a 566:0xc001b 521:0xc001a 1112940:0xc001a 529:0xc001a 473:0xc001b 1112308:0xc001a 506:0xc001b 471:0xc001a 
+REPORT arm h6: gfxjob 0 of 3; first jobs came after 1111765:0xc001a 842:0xc001a 793:0xc001a 1112019:0xc001a 791:0xc001a 836:0xc001b 1102826:0xc001a 769:0xc001a 873:0xc001a 
+REPORT gap k0, lost of all 3 runs: 0us 0/300 50us 0/300 100us 0/300 130us 0/300 160us 0/300 180us 0/300 200us 0/300 220us 0/300 250us 0/300 300us 0/300 400us 0/300 600us 0/300 1000us 0/300 3000us 0/300
+REPORT gap k1, lost of all 3 runs: 0us 0/300 50us 0/300 100us 0/300 130us 0/300 160us 0/300 180us 0/300 200us 0/300 220us 0/300 250us 0/300 300us 0/300 400us 0/300 600us 0/300 1000us 0/300 3000us 0/300
+REPORT gap p0, lost of all 3 runs: 0us 0/300 50us 0/300 100us 0/300 130us 0/300 160us 0/300 180us 0/300 200us 0/300 220us 0/300 250us 0/300 300us 0/300 400us 0/300 600us 0/300 1000us 0/300 3000us 0/300
+REPORT gap p1, lost of all 3 runs: 0us 0/300 50us 0/300 100us 0/300 130us 0/300 160us 0/300 180us 0/300 200us 0/300 220us 0/300 250us 0/300 300us 0/300 400us 0/300 600us 0/300 1000us 0/300 3000us 0/300
+VGQ gap: PASS, 7 of 7 checks ran, 0 failed
+04:26:59.212 guest 0: gap: rc 0
+04:26:59.222 guest 0: its results are on disk (276 files)
+04:27:06.391 down; iGPU driver: vfio-pci
+04:27:06.407 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+04:27:06.420 host healthy after guest 0
+04:27:06.424 finished and the host did not freeze; every part passed
