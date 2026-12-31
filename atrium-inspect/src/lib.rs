@@ -41,6 +41,10 @@ pub enum Ask {
     /// To a game: tell where its things are ([`Tell::Places`]), all of them
     /// now and then those that move, until `false`.
     Follow(bool),
+    /// To a game: play this one of its levels, named as [`Tell::Game`] names
+    /// them. The first thing asked, it is the one the game begins with. One
+    /// the game has not is answered with [`Tell::Kept`].
+    Level(String),
 }
 
 /// A value a level gives a game's code by name.

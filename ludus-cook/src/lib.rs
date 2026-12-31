@@ -16,6 +16,9 @@
 //! fronts, UV (0,0) at the top left. A directional light's lux become
 //! irradiance at 683 lumens a watt.
 
+mod art;
+pub use art::{art, Art, Node, Size};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;

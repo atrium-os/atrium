@@ -186,7 +186,7 @@ pub fn serve() {
             Ask::Highlight(id) => st.link.highlight = id,
             Ask::Bounds(on) => st.link.bounds = on,
             // For a game, which this app never said it is.
-            Ask::Value { .. } | Ask::Follow(_) => {}
+            Ask::Value { .. } | Ask::Follow(_) | Ask::Level(_) => {}
         }
     }
 }

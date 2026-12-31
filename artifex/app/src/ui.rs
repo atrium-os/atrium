@@ -201,6 +201,19 @@ pub enum Act {
     PackageTry,
     /// The Level view: choose a piece or a light by name, or nothing.
     LevelChoose(Option<String>),
+    /// Choose this one with the others, or let go of it.
+    LevelAlso(String),
+    /// Choose everything in the level.
+    LevelAll,
+    /// Ask for a new level's name, or leave that; have it begin as a copy
+    /// of the one on show, or not; make it.
+    LevelNew,
+    LevelNewCopy(bool),
+    LevelMake(String),
+    /// Show what of the project's art can be placed, or the list again;
+    /// place a file of it, or a node in one.
+    LevelArt,
+    LevelPiece(String, Option<String>),
     /// Look at the whole of what is chosen, or back from the level's view.
     LevelFrame,
     LevelHome,
@@ -524,7 +537,7 @@ pub fn handle_window_key(
     let Some((_, rows)) = state.get_cloned().palette else {
         // The Level view's own steps, wherever its keys go.
         if state.read(|s| s.view == Main::Level) {
-            if let Some(act) = level_key(ev, state.read(|s| s.level.as_ref().is_some_and(|v| v.editing.is_some()))) {
+            if let Some(act) = level_key(ev, state.read(|s| s.level.as_ref().is_some_and(|v| v.editing.is_some() || v.naming.is_some()))) {
                 push(queue, act);
                 return true;
             }
@@ -593,10 +606,11 @@ fn level_key(ev: &Event, typing: bool) -> Option<Act> {
         _ => return None,
     }
     match chars.to_lowercase().as_str() {
-        "s" | "r" | "d" if again => None,
+        "s" | "r" | "d" | "a" if again => None,
         "s" => Some(Act::LevelSave),
         "r" => Some(Act::Run),
         "d" if !typing => Some(Act::LevelAsk(ludus_edit::Ask::Copy)),
+        "a" if !typing => Some(Act::LevelAll),
         "z" if !typing && modifiers.shift => Some(Act::LevelRedo),
         "z" if !typing => Some(Act::LevelUndo),
         "y" if !typing => Some(Act::LevelRedo),
@@ -2200,7 +2214,7 @@ mod tests {
         let thing = |name: &str, light| Thing { name: name.into(), light, line: 0 };
         let mut v = LevelView { project: "game".into(), picture: Picture::Shown, ..Default::default() };
         v.things = (0..60).map(|i| thing(&format!("crate-{i}"), false)).chain([thing("lamp", true)]).collect();
-        v.choose(Some("crate-40".into()));
+        v.choose(vec!["crate-40".into()]);
         let mut s = sample_state();
         s.view = Main::Level;
         s.panel_open = false;
@@ -2220,7 +2234,7 @@ mod tests {
         }
         // With its game running, the picture can show that instead, and the
         // values are said to be live.
-        s.level.as_mut().unwrap().choose(None);
+        s.level.as_mut().unwrap().choose(vec![]);
         s.level.as_mut().unwrap().panel = vec![crate::properties::Entry::Head(crate::properties::VALUES.into())];
         let follow = |app: &pergola::App<ArtifexView>| app.tree().iter().find_map(|(_, n)| match n {
             Node::Text { content, rect, .. } if content == "Follow the game" => Some(*rect),
@@ -2288,8 +2302,8 @@ mod tests {
         let ball = things.iter().find(|t| t.name == "ball").unwrap().name.clone();
         let surfaces = ludus_level::Surfaces { all: vec![ludus_level::Surface { piece: ball.clone(), material: "paint".into(), at: 0, file }] };
         let mut v = LevelView { project: "game".into(), picture: Picture::Shown, things, ..Default::default() };
-        v.choose(Some(ball));
-        v.panel = crate::properties::entries(&level, v.chosen.as_deref(), &crate::properties::Cooked::new(surfaces, level.pieces.clone()));
+        v.choose(vec![ball]);
+        v.panel = crate::properties::entries(&level, v.leads(), &crate::properties::Cooked::new(surfaces, level.pieces.clone()));
         let mut s = sample_state();
         (s.view, s.panel_open, s.level) = (Main::Level, false, Some(v));
         let size = (1280.0, 720.0);
@@ -2344,7 +2358,7 @@ mod tests {
         assert!(handle_window_key(&ctrl("z"), &state, &none, &queue) && handle_window_key(&ctrl("y"), &state, &none, &queue));
         assert_eq!(asked(), [Act::LevelSave, Act::Run, Act::LevelUndo, Act::LevelRedo]);
         use ludus_edit::Ask;
-        for (event, act) in [(ctrl("d"), Act::LevelAsk(Ask::Copy)), (key(Key::Delete, ""), Act::LevelRemove), (key(Key::End, ""), Act::LevelAsk(Ask::Down))] {
+        for (event, act) in [(ctrl("d"), Act::LevelAsk(Ask::Copy)), (ctrl("a"), Act::LevelAll), (key(Key::Delete, ""), Act::LevelRemove), (key(Key::End, ""), Act::LevelAsk(Ask::Down))] {
             assert!(handle_window_key(&event, &state, &none, &queue));
             assert_eq!(asked(), [act]);
         }
@@ -2363,7 +2377,7 @@ mod tests {
         // Of the level, a light is added by its row's button.
         let mut bare = s.clone();
         let v = bare.level.as_mut().unwrap();
-        v.choose(None);
+        v.choose(vec![]);
         v.panel = crate::properties::entries(&level, None, &Default::default());
         let (_, r) = place(v, "Lights");
         let (mut other, _, _, queue, _) = make_headless(bare, size, pergola::theme::Semantic::LIGHT);
@@ -2380,6 +2394,103 @@ mod tests {
         let (all, rows) = crate::views::level_panel(v, area);
         assert_eq!(rows.last().unwrap().0, 39);
         assert!(rows.len() > 5 && rows.iter().all(|(_, r)| r.y() > all.y() && r.y() + r.h() < all.y() + all.h() - 40.0));
+    }
+
+    /// The Level view's own buttons, in a window of 1280 by 720, where
+    /// scripts/ludus-jail-gate.sh presses them: a new level, its name's
+    /// Make, a piece from the art, and the art's second row.
+    const NEW_LEVEL: (f32, f32) = (318.0, 70.0);
+    const MAKE_LEVEL: (f32, f32) = (298.0, 112.0);
+    const ADD_PIECE: (f32, f32) = (200.0, 112.0);
+    const SECOND_ART: (f32, f32) = (150.0, 177.0);
+    /// The same with other levels: the one before, a new one, and the
+    /// form's Copy of this one.
+    const LEVEL_BEFORE: (f32, f32) = (286.0, 70.0);
+    const ONE_MORE_LEVEL: (f32, f32) = (254.0, 70.0);
+    const COPY_LEVEL: (f32, f32) = (267.0, 152.0);
+
+    #[test]
+    fn a_new_level_is_named_and_a_piece_is_picked_from_the_art_in_the_level_view() {
+        use crate::level::{Art, LevelView, Offer, Thing};
+        let thing = |name: &str| Thing { name: name.into(), light: false, line: 0 };
+        let mut s = sample_state();
+        s.view = Main::Level;
+        s.panel_open = false;
+        s.level = Some(LevelView { project: "game".into(), things: vec![thing("crate"), thing("post"), thing("yard")], ..Default::default() });
+        let (mut app, state, _, queue, _) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        let shows = |app: &pergola::App<ArtifexView>, what: &str| app.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == what => Some(*rect),
+            _ => None,
+        });
+        let press = |app: &mut pergola::App<ArtifexView>, (x, y): (f32, f32)| {
+            let at = pergola::geom::Point::new(x, y);
+            app.handle_event(Event::PointerDown { at });
+            app.handle_event(Event::PointerUp { at });
+            app.tick();
+            queue.lock().unwrap().drain(..).collect::<Vec<_>>()
+        };
+        assert_eq!(press(&mut app, NEW_LEVEL), [Act::LevelNew]);
+        assert_eq!(press(&mut app, ADD_PIECE), [Act::LevelArt]);
+        // Nothing is chosen: a row chooses, and has no way to join others.
+        let row = |app: &pergola::App<ArtifexView>, name: &str| shows(app, name).map(|r| r.y() + r.h() / 2.0).unwrap();
+        let y = row(&app, "post");
+        assert_eq!(press(&mut app, (320.0, y)), [Act::LevelChoose(Some("post".into()))]);
+
+        let v = s.level.as_mut().unwrap();
+        v.choose(vec!["crate".into(), "post".into()]);
+        state.set(s.clone());
+        app.tick();
+        assert!(shows(&app, "2 chosen; the rows are of post").is_some());
+        let y = ["crate", "yard"].map(|name| row(&app, name));
+        assert_eq!(press(&mut app, (320.0, y[1])), [Act::LevelAlso("yard".into())]);
+        assert_eq!(press(&mut app, (320.0, y[0])), [Act::LevelAlso("crate".into())]);
+        // One of several is chosen alone; alone, it is let go.
+        assert_eq!(press(&mut app, (150.0, y[0])), [Act::LevelChoose(Some("crate".into()))]);
+
+        // The name is typed over what is offered, and its keys are its own.
+        let v = s.level.as_mut().unwrap();
+        v.choose(vec![]);
+        v.naming = Some(false);
+        state.set(s.clone());
+        app.tick();
+        let key = |key: Key| Event::Key { kind: KeyEventKind::Down, key, modifiers: Default::default(), chars: String::new() };
+        assert!(!handle_window_key(&key(Key::Delete), &state, &Mutable::with_dirty(0, Default::default()), &queue));
+        assert!(matches!(&press(&mut app, MAKE_LEVEL)[..], [Act::LevelMake(_)]));
+        assert!(shows(&app, "Copy of this one").is_some() && shows(&app, "crate").is_some());
+
+        assert_eq!(press(&mut app, COPY_LEVEL), [Act::LevelNewCopy(true)]);
+        let v = s.level.as_mut().unwrap();
+        (v.further, v.at, v.naming) = (vec!["2-new".into()], "2-new".into(), None);
+        state.set(s.clone());
+        app.tick();
+        assert_eq!(press(&mut app, LEVEL_BEFORE), [Act::LevelOpen(String::new())]);
+        assert_eq!(press(&mut app, ONE_MORE_LEVEL), [Act::LevelNew]);
+
+        // The art in the list's place, a file and what is in it.
+        let v = s.level.as_mut().unwrap();
+        v.naming = None;
+        v.art = Some(Art { asking: true, ..Default::default() });
+        state.set(s.clone());
+        app.tick();
+        assert!(shows(&app, "Looking for glTF files\u{2026}").is_some() && shows(&app, "crate").is_none());
+        let offer = |node: Option<&str>, depth| Offer { file: "art/yard.glb".into(), node: node.map(Into::into), depth, problem: None };
+        let bad = Offer { file: "bad.gltf".into(), node: None, depth: 0, problem: Some("no JSON".into()) };
+        s.level.as_mut().unwrap().art = Some(Art { rows: vec![offer(None, 0), offer(Some("lid"), 1), bad], ..Default::default() });
+        state.set(s.clone());
+        app.tick();
+        // Placing one leaves the level unsaved, and the rows where they are.
+        for unsaved in [false, true] {
+            s.level.as_mut().unwrap().unsaved = unsaved;
+            state.set(s.clone());
+            app.tick();
+            assert_eq!(press(&mut app, SECOND_ART), [Act::LevelPiece("art/yard.glb".into(), Some("lid".into()))]);
+        }
+        assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content.contains("changes that"))));
+        let y = row(&app, "art/yard.glb");
+        assert_eq!(press(&mut app, (150.0, y)), [Act::LevelPiece("art/yard.glb".into(), None)]);
+        let y = row(&app, "bad.gltf: no JSON");
+        assert_eq!(press(&mut app, (150.0, y)), []);
+        assert_eq!(press(&mut app, ADD_PIECE), [Act::LevelArt]);
     }
 
     #[test]
