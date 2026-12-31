@@ -1179,7 +1179,7 @@ A longer look alone was no better: with *half* of the fault put back (a stop, or
 | half of the fault | 279, 272, 288, 265, 283, 279 |
 
 So the check looks that long now at this one way, with the limits of the others, 220 to 280. It is a smoke check: it catches the whole fault and mostly not half of it. A limit between the two rows would be fitted to these twelve boots and too near to both (four more sound boots had 237 to 264).
-The net for this is the kernel's own search for the worst moment, in the lockstep suite. Owed: a pair in one boot, the caller with a helper that resets beside one with a helper that only yields, and a limit from 20 boots of each kind.
+The net for this is the kernel's own search for the worst moment, in the lockstep suite. With the same half of the fault in the kernel alone, all three of its tests of owed turns fail at the first stop of a caller that owes one. Owed: a pair in one boot, the caller with a helper that resets beside one with a helper that only yields, and a limit from 20 boots of each kind.
 In the forty seconds, with this task awake every 100 ms, the resets cost their app 23 of 1000 against a helper that only yields (238 against 261). Why is read from the kernel and not measured: who is stopped or has no time leaves the queue and joins it again at the tail. Only who holds the thread or its time with the write right can do that to it.
 Not in the boot check: a helper that waits a fixed time after a signal before each call, to meet the caller while it waits with a debt. The kernel's model covers when the reset comes instead (at 2, 20 and 100 % of the steps at which the caller is queued, calls of one to four slices: it never gains).
 
