@@ -11,6 +11,7 @@ use columen_core::{Answered, GroupSet, Hardware, Header, Irq, Mem, Phys, THREAD_
 use columen_hal::aarch64::el2::Conduit;
 use columen_hal::aarch64::gic;
 use columen_hal::aarch64::registers::{self, Features, Registers, USER_END, WORDS};
+use columen_hal::aarch64::timer::{self, Timer, Write as TimerWrite};
 use columen_hal::aarch64::trap::{self, Again};
 use columen_hal::ram::Words;
 use columen_kernel::aarch64::boot::{Booted, Stopped};
@@ -44,20 +45,15 @@ struct Held {
     registers: Option<Registers>,
     /// A top table of zeros, for a core that runs no program.
     empty: u64,
-    /// The least time ahead the timer is set for.
-    least: u64,
     /// The interrupt taken and not yet ended.
     taken: Option<u32>,
     /// The fault last run again (C-SF-1).
     retry: trap::Retry,
-    /// What the kernel last asked of the timer, not yet written: it is
-    /// written as the last thing before the core leaves for a program
-    /// or waits, so that the least lead is not spent on the kernel's
-    /// own way out (review finding C-B-16, `Machine::leaves` on
-    /// x86-64).
-    timer: Option<Option<u64>>,
-    /// Whether the timer is set now.
-    armed: bool,
+    /// The core's timer: what the kernel last asked is written as the
+    /// last thing before the core leaves for a program or waits, so
+    /// that the least lead is not spent on the kernel's own way out
+    /// (review finding C-B-16, `Machine::leaves` on x86-64).
+    timer: Timer,
     /// How the firmware is called, to end the run.
     conduit: Conduit,
 }
@@ -66,21 +62,13 @@ struct Held {
 /// timer written as the kernel last asked, at least the least lead
 /// ahead of now.
 fn leaves(core: &mut Core, held: &mut Held) {
-    match held.timer.take() {
+    let now = core.id(Id::Cntvct);
+    match held.timer.leaves(now) {
         None => {}
-        Some(None) => {
-            core.write(Sys::CntvCtl, 0);
-            held.armed = false;
-        }
-        Some(Some(at)) => {
-            let now = core.id(Id::Cntvct);
-            let ahead = at
-                .saturating_sub(now)
-                .max(held.least)
-                .min(i32::MAX.unsigned_abs().into());
+        Some(TimerWrite::Off) => core.write(Sys::CntvCtl, 0),
+        Some(TimerWrite::In(ahead)) => {
             core.write(Sys::CntvTval, ahead);
-            core.write(Sys::CntvCtl, 1);
-            held.armed = true;
+            core.write(Sys::CntvCtl, timer::ENABLE);
         }
     }
 }
@@ -183,7 +171,7 @@ impl Hardware for On<'_> {
     }
     // Noted; written by `leaves`.
     fn timer(&mut self, _: u32, at: Option<u64>) {
-        self.held.timer = Some(at);
+        self.held.timer.ask(at);
     }
     fn retime(&mut self, _: u64) {}
     // The stack and the instruction are a program's addresses. The
@@ -333,11 +321,9 @@ pub fn begin(
         able,
         registers: None,
         empty,
-        least,
         taken: None,
         retry: trap::Retry::default(),
-        timer: None,
-        armed: false,
+        timer: Timer::new(least),
         conduit,
     };
     // SAFETY: as for `keep`: only the field's place is taken.
@@ -423,7 +409,7 @@ pub fn entered(core: &mut Core, frame: &mut Frame, syndrome: u64, address: u64) 
                 // The timer's condition cleared first, then the end
                 // told as the kernel handled it (`gic::TIMER_END`).
                 core.write(Sys::CntvCtl, 0);
-                kept.held.armed = false;
+                kept.held.timer.fired();
                 kept.held.taken = Some(gic::VIRTUAL_TIMER);
                 Entry::Interrupt(Interrupt::Timer)
             }
@@ -517,12 +503,12 @@ fn waits(core: &mut Core) -> ! {
     loop {
         // Asked before the time is read: one that fires between the
         // two is not early.
-        let fired = kept.held.armed && core.read(Sys::CntvCtl) & 0b100 != 0;
+        let fired = kept.held.timer.set() && core.read(Sys::CntvCtl) & timer::ISTATUS != 0;
         if fired {
             // The condition cleared, then the interrupt taken from the
             // controller so that its end can be told.
             core.write(Sys::CntvCtl, 0);
-            kept.held.armed = false;
+            kept.held.timer.fired();
             kept.held.taken = core.take_interrupt();
         }
         let now = core.id(Id::Cntvct);
@@ -565,9 +551,24 @@ fn waits(core: &mut Core) -> ! {
             Ok(Some(false)) => {}
             Ok(None) => {
                 leaves(core, &mut kept.held);
-                if !kept.held.armed {
-                    // Nothing will wake the core: one core, no device.
+                if !kept.held.timer.set() {
+                    // Nothing will wake the core: one core, and no
+                    // device's interrupt is handed out yet. Once the
+                    // GIC hands out SPIs, such a core waits too.
                     say!("columen: no thread runs on the core, and nothing is to wake it");
+                    // Off, and nothing left asserted (review of
+                    // 04bfe1a43, Low): a WFI here would not spin.
+                    if core.read(Sys::CntvCtl) & timer::ENABLE != 0 || core.interrupt_pending() {
+                        stop(
+                            core,
+                            conduit,
+                            format_args!("the timer is not off, or an interrupt is pending"),
+                        );
+                    }
+                    say!(
+                        "columen: the timer is off and no interrupt is pending; it was raised to its least lead {} times",
+                        kept.held.timer.raised()
+                    );
                     if cfg!(feature = "test") {
                         say!("columen: first program done");
                     }

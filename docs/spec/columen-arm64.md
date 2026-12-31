@@ -199,4 +199,9 @@ The timer is noted by `On::timer` and written by `leaves`, the last thing before
 
 The first program now also makes a notification from its largest block and `Wait`s on it until 10 ms from now. The core waits for its timer, the wait ends `TimedOut`, the program says so and stops itself. The smoke requires each of those lines.
 
+Review of 04bfe1a43 (no High):
+1. **A timer that is not wanted is written off**, with `CNTV_CTL.ENABLE` clear, never only forgotten. Left on, its level interrupt would stay asserted after it fired: `WFI` would end at once and spin, and a later acknowledge would find a 27 nobody expects. The rule is `hal::aarch64::timer::Timer`, under host tests: asked, noted, written as the core leaves, off written once, a fired timer off. The image checks, where nothing is to wake the core, that the timer is off and `ISR_EL1` shows nothing pending, and the smoke requires the line that says so.
+2. **A deadline nearer than the least lead** when the core leaves is set for the least lead and fires right after the program's first instruction. That is right, and `Timer::raised` counts it: arm64's counterpart of x86-64's `taken_back` (C-B-16), so that C-B-16's measures have the same word on both. The test image says the count.
+3. **"Idle with no timer: the image ends"** holds only while no device's interrupt is handed out. Once the GIC hands out SPIs, such a core waits with `WFI` too.
+
 For a second core, per the kernel thread: `interrupt`, `wake` and `retime` become SGIs; `forget` is broadcast inner shareable; `kept()` is one per core, with the kernel itself behind the lock; the one mutable reference to everything holds only while there is one core.
