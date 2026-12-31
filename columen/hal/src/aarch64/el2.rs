@@ -13,7 +13,14 @@ pub const HCR_RW: u64 = 1 << 31;
 /// cores, where it cannot be cleared.
 pub const HCR_E2H: u64 = 1 << 34;
 /// `HCR_EL2.HCD`: `HVC` is undefined at EL1, so nothing calls into
-/// the EL2 the kernel leaves behind (review of 624a26ea).
+/// the EL2 the kernel leaves behind (review of 624a26ea). Only where
+/// there is no EL3: with EL3 the bit is RES0 (`SCR_EL3.HCE` decides),
+/// and an `HVC` from EL1 lands in the EL2 vectors the step left. So
+/// those vectors, and the code they call, stay valid memory for as
+/// long as the machine runs, on every core: they are in the image's
+/// code, run with EL2's MMU off at their physical address, and the
+/// kernel never gives those frames back (the kernel's thread,
+/// 2026-12-31).
 pub const HCR_HCD: u64 = 1 << 29;
 /// `HCR_EL2.API` and `APK`: pointer authentication at EL1 and EL0 is
 /// not trapped to EL2 (EL1's own `SCTLR_EL1` decides).
@@ -36,10 +43,11 @@ pub const CNTHCTL: u64 = 0b11;
 pub const CNTHCTL_E2H: u64 = 0b11 << 10;
 /// `CNTVOFF_EL2`: the virtual counter is the physical one.
 pub const CNTVOFF: u64 = 0;
-/// `CPTR_EL2` without VHE: RES1 bits 13, 12, 9 and 0 to 7, no trap of
-/// vector registers (`TFP = 0`), SVE and SME left trapped by EL1's own
-/// `CPACR_EL1` (`TZ = 0`, `TSM = 0`; EL1 decides), trace trapped
-/// (`TTA`, bit 20).
+/// `CPTR_EL2` without VHE: RES1 bits 13, 9 and 0 to 7, no trap of
+/// vector registers (`TFP = 0`), trace trapped (`TTA`, bit 20). SVE and
+/// SME are trapped to EL2 as well (`TZ`, bit 8, and `TSM`, bit 12, at
+/// 1, which is also their RES1 where the processor lacks them): Columen
+/// uses neither, and EL2's vectors stop the machine at one.
 pub const CPTR: u64 = 0x33ff | 1 << 20;
 /// `CPTR_EL2` with `E2H = 1`: the `CPACR`-like layout, `FPEN = 11`,
 /// `ZEN` and `SMEN` open to EL1 (whose `CPACR_EL1` closes them), and
@@ -54,6 +62,10 @@ pub const ICC_SRE: u64 = 1 << 0 | 1 << 3;
 pub const MDCR_TRAPS: u64 = 0;
 /// `VTTBR_EL2`: no stage-2 table.
 pub const VTTBR: u64 = 0;
+/// `SCTLR_EL1` as the step leaves it, for EL1 to start from: its RES1
+/// bits (29, 28, 23, 22, 20, 11), the MMU, caches and alignment check
+/// off, little-endian. The firmware leaves it UNKNOWN.
+pub const SCTLR_EL1: u64 = 0x30d0_0800;
 /// `SPSR_EL2` for the `ERET`: EL1h with `D`, `A`, `I` and `F` masked.
 pub const SPSR: u64 = 0b0101 | 0xf << 6;
 

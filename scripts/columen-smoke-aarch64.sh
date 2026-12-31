@@ -1,0 +1,62 @@
+#!/bin/sh
+# Columen on arm64, first steps (docs/spec/columen-arm64.md, §7 step 4):
+# build the test image and boot it under Vaahana's arm64 board, once
+# entered at EL1 and once at EL2 (`--el2`, nested virtualisation: an M3
+# or later Mac on macOS 15 or later; skipped where the Mac has none).
+# Each run must say every step and end through the test exit with 0.
+#
+#   sh scripts/columen-smoke-aarch64.sh [path/to/vaahana]
+#
+# Needs an Apple silicon Mac with Vaahana built and signed for the
+# hypervisor (the argument, or VAAHANA, or `vaahana` on the PATH), and
+# the Rust target aarch64-unknown-none for the toolchain the tree pins.
+# Builds from a clean directory, as columen-image.sh does, so the tree's
+# Cargo configuration does not apply.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")
+VAAHANA=${1:-${VAAHANA:-vaahana}}
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+TARGET=${COLUMEN_TARGET_DIR:-$WORK/target}
+
+cd "$WORK"
+RUSTFLAGS="-D warnings -C relocation-model=static" CARGO_TARGET_DIR="$TARGET" \
+    cargo "+$TOOLCHAIN" build --quiet --release \
+    --manifest-path "$ROOT/columen/image/Cargo.toml" \
+    -p columen-image-kernel-aarch64 --target aarch64-unknown-none --features test
+ELF="$TARGET/aarch64-unknown-none/release/columen-kernel-aarch64"
+OBJCOPY=$(ls "$(rustc "+$TOOLCHAIN" --print sysroot)"/lib/rustlib/*/bin/rust-objcopy 2>/dev/null | head -1)
+[ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
+"$OBJCOPY" -O binary "$ELF" "$WORK/columen.img"
+
+failed=0
+run() {
+    name=$1
+    shift
+    status=0
+    "$VAAHANA" run --test-exit --timeout 30 --no-net --mem 1G "$@" \
+        --kernel "$WORK/columen.img" >"$WORK/$name.log" 2>&1 || status=$?
+    missing=""
+    for line in "entered at $name" "control registers as decided" "PSCI 1." \
+        "the virtual timer fired" "MMU on" "SVC from EL0 at 0x80000008, call 42" \
+        "first steps done" "guest stopped: TestExit(0)"; do
+        grep -q "$line" "$WORK/$name.log" || missing="$missing [$line]"
+    done
+    if [ "$status" = 0 ] && [ -z "$missing" ] && ! grep -q "STOP" "$WORK/$name.log"; then
+        echo "  ok entered at $name"
+    else
+        cat "$WORK/$name.log"
+        echo "  FAIL entered at $name (status $status, missing$missing)"
+        failed=1
+    fi
+}
+
+run EL1
+if "$VAAHANA" run --help 2>/dev/null | grep -q -- '--el2'; then
+    run EL2 --el2
+else
+    echo "  skipped entered at EL2: this vaahana has no --el2"
+fi
+exit $failed

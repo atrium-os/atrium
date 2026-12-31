@@ -13,6 +13,13 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-arch-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-hal",
+]
+
+[[package]]
 name = "columen-arch-x86_64"
 version = "0.0.1"
 dependencies = [
@@ -47,6 +54,14 @@ dependencies = [
  "columen-arch-x86_64",
  "columen-hal",
  "uefi-raw",
+]
+
+[[package]]
+name = "columen-image-kernel-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-arch-aarch64",
+ "columen-hal",
 ]
 
 [[package]]

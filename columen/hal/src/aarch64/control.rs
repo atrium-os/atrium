@@ -14,8 +14,8 @@
 //! | `MDSCR_EL1` | nothing | debug events into the kernel (`KDE`, `MDE`), single step (`SS`), the debug channel (`TDCC`) |
 //! | `CPACR_EL1` | NEON | SVE (`ZEN`), SME (`SMEN`), trace (`TTA`); the kernel itself has no NEON (`FPEN = 01`) |
 //!
-//! `SCTLR_EL1` holds more than what EL0 may: only [`SCTLR_DECIDED`]
-//! is written from here, the rest is the boot's.
+//! `SCTLR_EL1` holds more than what EL0 may: [`sctlr`] decides all of
+//! it, the MMU's bits as the boot asks.
 
 /// One bit of `SCTLR_EL1`.
 const fn bit(n: u32) -> u64 {
@@ -53,30 +53,34 @@ pub const EN_IB: u64 = bit(30);
 /// `EnIA`.
 pub const EN_IA: u64 = bit(31);
 
-/// Every bit of `SCTLR_EL1` decided here.
-pub const SCTLR_DECIDED: u64 = SA0
-    | UMA
-    | EN_DB
-    | DZE
-    | UCT
-    | N_TWI
-    | N_TWE
-    | WXN
-    | TSCXT
-    | SPAN
-    | E0E
-    | UCI
-    | EN_DA
-    | EN_IB
-    | EN_IA;
-/// Of those, the ones that are on.
-pub const SCTLR_ON: u64 = SA0 | DZE | UCT | WXN | TSCXT;
+/// `SCTLR_EL1.M`, `C` and `I`: the MMU and the caches, on once the
+/// boot's first tables are loaded.
+pub const MMU: u64 = bit(0) | bit(2) | bit(12);
+/// `SA`: the kernel's stack pointer is checked for alignment.
+pub const SA: u64 = bit(3);
+/// `ITD` and `SED`: RES1 where EL0 has no AArch32, as on every core
+/// Columen runs on.
+pub const ITD_SED: u64 = bit(7) | bit(8);
+/// `EOS` and `EIS`: exception return and entry are context
+/// synchronising (RES1 before they had names).
+pub const EOS_EIS: u64 = bit(11) | bit(22);
+/// `nTLSMD` and `LSMAOE`: RES1 where EL0 has no AArch32.
+pub const LSM: u64 = bit(28) | bit(29);
 
-/// `SCTLR_EL1` with this layer's bits as decided and every other bit
-/// as `current` has it.
+/// The whole of `SCTLR_EL1`, decided here and compared whole after it is
+/// written (review of the kernel's thread, 2026-12-31): nothing is
+/// taken from what the firmware left. On: the bits above, `DZE`, `UCT`,
+/// `WXN`, `TSCXT`, `SA0`, and the MMU and caches if `mmu`. Off,
+/// among the rest: `A` (no alignment faults), `UMA`, `UCI`, `nTWI`,
+/// `nTWE`, `SPAN` (so `PAN` is set on every entry), `EE` and `E0E`
+/// (little-endian), pointer authentication (`EnIA`, `EnIB`, `EnDA`,
+/// `EnDB`: off until its keys are the thread's), and every bit above
+/// 31 (no `BT0` or `BT1` until code pages carry `GP`, no tags
+/// (`ATA`, `ATA0`, `TCF`, `TCF0`), no `EnTP2`, `EPAN`, `MSCEn`).
 #[must_use]
-pub const fn sctlr(current: u64) -> u64 {
-    current & !SCTLR_DECIDED | SCTLR_ON
+pub const fn sctlr(mmu: bool) -> u64 {
+    let on = if mmu { MMU } else { 0 };
+    LSM | EOS_EIS | ITD_SED | SA | SA0 | DZE | UCT | WXN | TSCXT | on
 }
 
 /// `CNTKCTL_EL1`: `EL0VCTEN` alone. `EL0PCTEN`, `EVNTEN`, `EL0VTEN`
@@ -84,6 +88,17 @@ pub const fn sctlr(current: u64) -> u64 {
 pub const CNTKCTL: u64 = 1 << 1;
 /// `PMUSERENR_EL0`: nothing.
 pub const PMUSERENR: u64 = 0;
+
+/// Whether the processor has the performance monitors
+/// (`ID_AA64DFR0_EL1.PMUVer`, bits 11:8, neither 0 nor the
+/// implementation's own 0xf). Without them `PMUSERENR_EL0` and
+/// `PMCR_EL0` are undefined instructions (Vaahana's HVF guest has none),
+/// and EL0 has no monitors to reach.
+#[must_use]
+pub const fn has_pmu(dfr0: u64) -> bool {
+    let version = (dfr0 >> 8) & 0xf;
+    version != 0 && version != 0xf
+}
 /// `MDSCR_EL1`: `TDCC` on (EL0's debug channel traps); `SS`, `KDE`
 /// and `MDE` off.
 pub const MDSCR: u64 = 1 << 12;
@@ -93,6 +108,18 @@ pub const MDSCR: u64 = 1 << 12;
 /// `FPEN` to `11` around themselves and close it again, with an `ISB`
 /// each way.
 pub const CPACR: u64 = 0b01 << 20 | 1 << 28;
+/// `CPACR_EL1.TTA`, which is RES0 where the processor has no trace
+/// unit reached by system registers (`ID_AA64DFR0_EL1.TraceVer`, bits
+/// 7:4, is 0; so on Vaahana's HVF guest): there it reads back 0, and
+/// there is nothing for EL0 to reach.
+pub const CPACR_TTA: u64 = 1 << 28;
+
+/// Whether the processor has a trace unit reached by system registers.
+#[must_use]
+pub const fn has_trace(dfr0: u64) -> bool {
+    (dfr0 >> 4) & 0xf != 0
+}
+
 /// `CPACR_EL1` while the kernel saves or loads a thread's vector
 /// registers.
 pub const CPACR_SAVING: u64 = 0b11 << 20 | 1 << 28;
@@ -104,8 +131,9 @@ pub struct Control {
     pub sctlr: u64,
     /// `CNTKCTL_EL1`.
     pub cntkctl: u64,
-    /// `PMUSERENR_EL0`.
-    pub pmuserenr: u64,
+    /// `PMUSERENR_EL0`, where the processor has the performance
+    /// monitors ([`has_pmu`]).
+    pub pmuserenr: Option<u64>,
     /// `MDSCR_EL1`.
     pub mdscr: u64,
     /// `CPACR_EL1`.
@@ -131,22 +159,26 @@ pub enum Wrong {
 /// none. `PMUSERENR_EL0` and `MDSCR_EL1` are compared whole, since
 /// every bit of them is EL0's or the debugger's; `CNTKCTL_EL1` and
 /// `CPACR_EL1` whole too, since a bit this layer does not know is one
-/// it did not mean to set.
+/// it did not mean to set, but for `TTA` where there is no trace unit
+/// ([`has_trace`]).
 #[must_use]
-pub const fn wrong(read: &Control) -> Option<Wrong> {
-    if read.sctlr & SCTLR_DECIDED != SCTLR_ON {
+pub const fn wrong(read: &Control, trace: bool, mmu: bool) -> Option<Wrong> {
+    let cpacr = if trace { CPACR } else { CPACR & !CPACR_TTA };
+    if read.sctlr != sctlr(mmu) {
         return Some(Wrong::Sctlr(read.sctlr));
     }
     if read.cntkctl != CNTKCTL {
         return Some(Wrong::Cntkctl(read.cntkctl));
     }
-    if read.pmuserenr != PMUSERENR {
-        return Some(Wrong::Pmuserenr(read.pmuserenr));
+    if let Some(pmuserenr) = read.pmuserenr {
+        if pmuserenr != PMUSERENR {
+            return Some(Wrong::Pmuserenr(pmuserenr));
+        }
     }
     if read.mdscr != MDSCR {
         return Some(Wrong::Mdscr(read.mdscr));
     }
-    if read.cpacr != CPACR {
+    if read.cpacr != cpacr {
         return Some(Wrong::Cpacr(read.cpacr));
     }
     None
@@ -156,39 +188,51 @@ pub const fn wrong(read: &Control) -> Option<Wrong> {
 mod tests {
     use super::*;
 
-    fn written(sctlr_before: u64) -> Control {
+    fn written() -> Control {
         Control {
-            sctlr: sctlr(sctlr_before),
+            sctlr: sctlr(false),
             cntkctl: CNTKCTL,
-            pmuserenr: PMUSERENR,
+            pmuserenr: Some(PMUSERENR),
             mdscr: MDSCR,
             cpacr: CPACR,
         }
     }
 
     #[test]
-    fn what_is_written_reads_back_as_right_from_any_start() {
-        // The probe's SCTLR on the Mac, all ones, and all zeroes.
-        for before in [0x30d0_1985, u64::MAX, 0] {
-            assert_eq!(wrong(&written(before)), None, "{before:#x}");
-        }
+    fn what_is_written_reads_back_as_right() {
+        assert_eq!(wrong(&written(), true, false), None);
+        let on = Control {
+            sctlr: sctlr(true),
+            ..written()
+        };
+        assert_eq!(wrong(&on, true, true), None);
+        // Each compared whole: the MMU's bits are the boot's to ask for.
+        assert!(wrong(&on, true, false).is_some());
+        // What the kernel's Mac run read back with the MMU off.
+        assert_eq!(sctlr(false), 0x3058_c998);
     }
 
     #[test]
     fn el0_cannot_mask_interrupts_or_maintain_caches() {
-        let s = sctlr(u64::MAX);
-        assert_eq!(s & (UMA | UCI | N_TWI | N_TWE | SPAN | E0E), 0);
-        assert_eq!(s & (EN_IA | EN_IB | EN_DA | EN_DB), 0);
-        // Bits this layer does not decide are the boot's.
-        assert_eq!(s & !SCTLR_DECIDED, !SCTLR_DECIDED);
+        for s in [sctlr(false), sctlr(true)] {
+            assert_eq!(s & (UMA | UCI | N_TWI | N_TWE | SPAN | E0E), 0);
+            assert_eq!(s & (EN_IA | EN_IB | EN_DA | EN_DB), 0);
+            assert_eq!(s >> 32, 0, "nothing above bit 31");
+            assert_eq!(s & bit(1), 0, "no alignment faults");
+            assert_eq!(s & bit(25), 0, "little-endian");
+        }
     }
 
     #[test]
     fn each_register_left_as_reset_is_found() {
-        let good = written(0);
+        let good = written();
         let cases = [
             Control {
                 sctlr: good.sctlr | UMA,
+                ..good
+            },
+            Control {
+                sctlr: good.sctlr | 1 << 43,
                 ..good
             },
             Control {
@@ -204,7 +248,7 @@ mod tests {
                 ..good
             },
             Control {
-                pmuserenr: 1,
+                pmuserenr: Some(1),
                 ..good
             },
             Control {
@@ -221,7 +265,7 @@ mod tests {
             },
         ];
         for c in cases {
-            assert!(wrong(&c).is_some(), "{c:x?}");
+            assert!(wrong(&c, true, false).is_some(), "{c:x?}");
         }
     }
 
@@ -232,5 +276,37 @@ mod tests {
         assert_eq!(CPACR >> 24 & 0b11, 0);
         assert_eq!(CPACR_SAVING >> 16 & 0b11, 0);
         assert_eq!(CPACR_SAVING >> 24 & 0b11, 0);
+    }
+
+    #[test]
+    fn performance_monitors_are_read_from_bits_11_to_8() {
+        // What Vaahana's HVF guest reports: none.
+        assert!(!has_pmu(0x1030_5006));
+        assert!(has_pmu(0x0000_0100));
+        assert!(!has_pmu(0x0000_0f00));
+    }
+
+    #[test]
+    fn no_monitors_is_nothing_to_check() {
+        let mut read = written();
+        read.pmuserenr = None;
+        assert_eq!(wrong(&read, true, false), None);
+    }
+
+    #[test]
+    fn tta_reads_back_0_without_a_trace_unit() {
+        // What Vaahana's HVF guest reports: no trace unit.
+        assert!(!has_trace(0x1030_5006));
+        assert!(has_trace(0x10));
+        let mut read = written();
+        read.cpacr = CPACR & !CPACR_TTA;
+        assert_eq!(wrong(&read, false, false), None);
+        assert_eq!(
+            wrong(&read, true, false),
+            Some(Wrong::Cpacr(CPACR & !CPACR_TTA))
+        );
+        // Without one, every other bit still counts.
+        read.cpacr = CPACR_SAVING & !CPACR_TTA;
+        assert!(wrong(&read, false, false).is_some());
     }
 }
