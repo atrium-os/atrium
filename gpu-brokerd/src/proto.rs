@@ -268,6 +268,14 @@ impl MemPressureReq {
     }
 }
 
+/// Reply payload on `OP_OK` for `OP_MEM_PRESSURE` reporting actual freed VRAM bytes
+/// and whether VRAM eviction is supported on the attached GPU(s) (Finding 8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemPressureReply {
+    pub freed_bytes: u64,
+    pub unsupported: bool,
+}
+
 /// Coarse 2-bit thermal headroom tier (side-channel safe, <= 1 Hz; spec §6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]

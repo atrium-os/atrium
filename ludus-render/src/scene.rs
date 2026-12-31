@@ -1287,6 +1287,12 @@ impl<D: Device> Renderer<D> {
         self.quality.set_target_budget(budget);
     }
 
+    /// Update the display refresh rate in Hz used when `TargetBudget::target_frame_us == 0`
+    /// (`MatchDisplay`). Clamped to `24..=480` Hz.
+    pub fn set_display_refresh_hz(&mut self, hz: u32) {
+        self.quality.set_display_refresh_hz(hz);
+    }
+
     /// Poll [`Device::target_budget`] and apply it to this renderer's
     /// [`QualityController`] when supported by the backend.
     pub fn sync_device_target_budget(&mut self) -> Option<TargetBudget> {
@@ -2085,6 +2091,7 @@ impl<D: Device> Renderer<D> {
     }
 
     fn draw(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        let frame_t0 = std::time::Instant::now();
         self.frame += 1;
         let clip = clip_from_world(&snapshot.camera)?;
         let eye = snapshot.camera.origin;
@@ -2796,7 +2803,6 @@ impl<D: Device> Renderer<D> {
                     .set_render_scale(render_extent.0, render_extent.1)?;
                 self.last_applied_render_extent = render_extent;
             }
-            let pass_t0 = std::time::Instant::now();
             let res = self.device.render(&Pass {
                 pipeline: scene_pipeline,
                 shadow: self.shadow,
@@ -2815,10 +2821,14 @@ impl<D: Device> Renderer<D> {
                 depth_prepass: &depth_draws,
             });
             if res.is_ok() && self.quality.target_budget().quality_bias != QualityBias::Fixed {
+                // Compare full-frame work (CPU prep + uploads + shadows + scene + show + IPC)
+                // against the full-frame budget, floored by `device.last_scene()` so
+                // shadow-heavy or CPU-heavy frames are never under-reported to DRS.
+                let frame_us = u64::try_from(frame_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let sample_us = self
                     .device
                     .last_scene()
-                    .unwrap_or_else(|| u64::try_from(pass_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    .map_or(frame_us, |scene_us| frame_us.max(scene_us));
                 let _ = self.quality.observe_frame(sample_us);
             }
             res

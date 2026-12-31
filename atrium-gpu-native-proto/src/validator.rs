@@ -289,6 +289,19 @@ impl SessionValidator {
                 Ok(())
             }
             Request::SetVisbuf { .. } => Ok(()),
+            Request::LookupShader {
+                stage,
+                mrt_remap,
+                compiler_version,
+                ..
+            } => {
+                if *compiler_version == 0 {
+                    return Err(ProtoError::InvalidShader(
+                        "LookupShader compiler_version must be non-zero",
+                    ));
+                }
+                crate::shader::validate_mrt_remap(*mrt_remap, *stage)
+            }
             Request::Shutdown => {
                 self.closed = true;
                 Ok(())
@@ -814,6 +827,24 @@ impl SessionValidator {
                     ));
                 }
             }
+            ShaderRef::CachedSource {
+                vertex_layout_hash: vhash,
+                mrt_remap,
+                compiler_version,
+                ..
+            } => {
+                if *compiler_version == 0 {
+                    return Err(ProtoError::InvalidShader(
+                        "CachedSource compiler_version must be non-zero",
+                    ));
+                }
+                crate::shader::validate_mrt_remap(*mrt_remap, ShaderStage::Vertex)?;
+                if *vhash != expected_layout_hash {
+                    return Err(ProtoError::InvalidShader(
+                        "cached vertex shader layout hash mismatch",
+                    ));
+                }
+            }
         }
 
         // Validate optional fragment shader reference.
@@ -839,13 +870,25 @@ impl SessionValidator {
                         ));
                     }
                 }
+                ShaderRef::CachedSource {
+                    mrt_remap,
+                    compiler_version,
+                    ..
+                } => {
+                    if *compiler_version == 0 {
+                        return Err(ProtoError::InvalidShader(
+                            "CachedSource compiler_version must be non-zero",
+                        ));
+                    }
+                    crate::shader::validate_mrt_remap(*mrt_remap, ShaderStage::Fragment)?;
+                }
             }
         }
 
         // When both stages are inline CompiledShader, verify VS->FS varying compatibility.
         let inline_vs = match &desc.vertex {
             ShaderRef::Compiled(vs) | ShaderRef::CompiledGen { shader: vs, .. } => Some(vs),
-            ShaderRef::SystemAot(_) => None,
+            ShaderRef::SystemAot(_) | ShaderRef::CachedSource { .. } => None,
         };
         let inline_fs = match &desc.fragment {
             Some(ShaderRef::Compiled(fs) | ShaderRef::CompiledGen { shader: fs, .. }) => Some(fs),

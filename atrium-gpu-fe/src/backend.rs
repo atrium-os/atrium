@@ -190,6 +190,9 @@ pub trait GpuHwBackend: Send + Sync + 'static {
     fn check_broker_lease(&self, cred: &CallerCred) -> Result<(), Errno>;
     fn check_compositor_lease(&self, cred: &CallerCred) -> Result<(), Errno>;
     fn verify_compositor_jail(&self, jail_id: i32, owner_uid: u32) -> Result<(), Errno>;
+    /// Returns true if `jail_id` matches the kernel's active compositor lease
+    /// (even before `frescod` has minted a client via `CLIENT_OPEN`).
+    fn is_compositor_jail(&self, jail_id: i32) -> bool;
 
     /// VM & page-table operations (`fe` validates VA bounds, alignment, and W^X first).
     fn vm_create(&self, account_blame: i32) -> Result<Self::HwVm, Errno>;

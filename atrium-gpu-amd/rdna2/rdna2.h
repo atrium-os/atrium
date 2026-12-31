@@ -378,6 +378,13 @@ struct rdna2_softc {
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
+	/*
+	 * RLC power gating only while GFX may go off: set just before each
+	 * AllowGfxOff, cleared after each wake's ping (rdna2_gfx_get). gfx_sx.
+	 */
+	bool			pg_hold;	/* kenv pg_hold, default 1 */
+	bool			gating_on;	/* rdna2_gfxoff_rlc put it on */
+	u_int			pg_ons, pg_offs;
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
@@ -419,6 +426,13 @@ struct rdna2_softc {
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
 	uint64_t		vmid_last[16];	/* each VMID's last page number */
+	/*
+	 * VMIDs of destroyed VMs whose last flush failed: they and their tables
+	 * stay taken until a GPU reset completes. vm_sx.
+	 */
+	uint32_t		vmids_dead;
+	struct rdna2_cq		*cq_parked;	/* the same for IB windows; sdma_mtx */
+	u_int			cq_nparked;
 	bitstr_t		*pt_used;
 	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
@@ -461,7 +475,7 @@ struct rdna2_softc {
 	u_int			ih_fault_quiet;	/* fault lines not printed */
 	u_int			ih_overflows;
 	/* kenv hw.atrium_rdna2.inject: RDNA2_INJECT_* (positive controls). */
-	u_int			inject;
+	u_int			inject;		/* atomic_set/clear_int after attach */
 	/* The cleaner (rdna2_clean.c): its code pages, and the runs that landed. */
 	void			*clean_page[3];
 	u_int			cleans;
