@@ -10,7 +10,6 @@ use crate::slots::Slots;
 use crate::window::Window;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
-use columen_abi::x86_64::Register;
 use columen_abi::{Access, SlotAddr, Taking, PAGE_SIZE};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -170,35 +169,17 @@ pub struct Begin {
 }
 
 impl Begin {
-    /// The thread's registers, for `Thread.WriteRegisters`
-    /// (`columen_abi::x86_64::REGISTER_IMAGE`: the general registers
-    /// by number, the instruction, the flags, two bases). Nothing for
-    /// a stack that does not end at a multiple of 16.
+    /// The thread's registers, for `Thread.WriteRegisters`, as this
+    /// processor's are written (`arch::own::begin`). Nothing for a
+    /// stack that does not end at a multiple of 16.
     #[must_use]
     pub fn registers(&self) -> Option<[u64; IMAGE]> {
-        if self.stack_end & 15 != 0 {
-            return None;
-        }
-        let mut image = [0u64; IMAGE];
-        let [first, second] = self.with;
-        for (register, value) in [
-            // As a function that was called finds it: a return
-            // address, here nought, on a stack that was a multiple
-            // of 16.
-            (Register::Rsp, self.stack_end.checked_sub(8)?),
-            (Register::Rdi, first),
-            (Register::Rsi, second),
-        ] {
-            *image.get_mut(usize::from(register.raw()))? = value;
-        }
-        *image.get_mut(INSTRUCTION)? = self.entry;
-        Some(image)
+        arch::begin(self.entry, self.stack_end, self.with)
     }
 }
 
-/// Where a thread runs next, in its registers: after the sixteen
-/// general ones.
-pub const INSTRUCTION: usize = 16;
+/// Where a thread runs next, in its registers (`arch::own::INSTRUCTION`).
+pub const INSTRUCTION: usize = arch::INSTRUCTION;
 
 /// What a cell has when it begins, from its start record.
 pub struct Started {

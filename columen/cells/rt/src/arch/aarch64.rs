@@ -416,6 +416,9 @@ pub use columen_abi::aarch64 as abi;
 
 /// How many words a thread's registers are (`Thread.WriteRegisters`).
 pub const IMAGE: usize = 35;
+
+/// The word of a thread's registers that is where it runs next.
+pub const INSTRUCTION: usize = abi::INSTRUCTION_WORD;
 const _: () = assert!(abi::REGISTER_IMAGE == 35);
 
 /// The registers a thread begins with at `entry`, of [`Entry`]'s form,
