@@ -41,6 +41,7 @@ LIMIT=${LIMIT:-10200}; FAILED=
 clk() { local a=$EPOCHREALTIME g; g=$($G run 'date +%s'); echo "$a $g $EPOCHREALTIME" >> $R/clock; }
 owe() { [ "${DRY:-}" != 1 ] || return 0; local b; b=$(cat /proc/sys/kernel/random/boot_id); [ "$(head -1 $OWED 2>/dev/null)" != "$b" ] || return 0
   printf '%s\n%s\n' "$b" "next75 guest ${n:-}, $(date): full power-off before any iGPU guest" > $OWED; sync $OWED
+  status "A FULL POWER-OFF IS OWED before any iGPU guest. The kit cannot tell a warm reboot from a power-off: only Shankar's word that the machine was powered off releases the guard (../POWER-CYCLE-OWED and the GPU bookings)"
   local t0 i; t0=$(date +%s); for i in 0 1 2 3 4 5 6; do	# a booking is 24 h at most: seven in a row
     ${BOOK:-/data/booking/book} add atrium-igpu gpu "@$((t0 + i * 86400))" "@$((t0 + (i + 1) * 86400))" 'iGPU: FULL POWER-OFF OWED (next75). Released by atrium-igpu after it' 2>&1 | tee -a $D/steps.log; done; }
 power() { owe; say "THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)"; }
