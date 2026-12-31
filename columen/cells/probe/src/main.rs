@@ -60,6 +60,9 @@ mod program {
 
     fn main(started: Started) -> ! {
         let k = Kernel::new(&started.gate).with(started.buffer);
+        if let Some((_, milli)) = started.record.given(Given::Patience) {
+            MILLI.store(milli, Ordering::Relaxed);
+        }
         let read = READ.iter().enumerate().fold(0u64, |sum, (n, word)| {
             let turn = u32::try_from(n).unwrap_or(0) & 63;
             sum.wrapping_add(word.rotate_left(turn))
@@ -140,6 +143,17 @@ mod program {
         stop()
     }
 
+    /// How many counts of the time counter a millisecond has, as whoever
+    /// started this says it: it has no clock. As many as the software
+    /// machine's where nobody does.
+    static MILLI: AtomicU64 = AtomicU64::new(1_000_000);
+
+    /// So many nanoseconds in counts.
+    fn nanos(nanoseconds: u64) -> u64 {
+        let milli = MILLI.load(Ordering::Relaxed);
+        nanoseconds.saturating_mul(milli) / 1_000_000
+    }
+
     /// Work until this thread ran so many counts itself: a step of `long`
     /// or more from one look at the counter to the next is somebody
     /// else's.
@@ -178,7 +192,8 @@ mod program {
             stop()
         };
         let mine = (1, Class::Shared);
-        let time = way.time(k, mine, (1 << 20, 1 << 20), None, free, FOREVER);
+        let slice = nanos(1 << 20);
+        let time = way.time(k, mine, (slice, slice), None, free, FOREVER);
         let refused = u64::from(time == Err(No::Refused));
         let mut done = 0u64;
         loop {
@@ -378,7 +393,7 @@ mod program {
                 stop()
             }
             if works {
-                run(1 << 18, 1 << 17);
+                run(nanos(1 << 18), nanos(1 << 17));
             }
         }
     }
@@ -416,7 +431,7 @@ mod program {
     /// The same call by call, each when its parent lets it: in turn one
     /// for which the loader does nothing and one that is long work.
     const CUTS_IN_TURN: u64 = 13;
-    /// How long it waits, in counts.
+    /// How long it waits, in nanoseconds.
     const WAITS: u64 = 5_000_000;
     /// After so many calls that were cut short, and one of each kind
     /// that was not, it says how it went.
@@ -486,7 +501,7 @@ mod program {
             let answer = ipc::call(k, loader, &say, until);
             if how == CUTS_OFF {
                 // Its parent does not listen: it is a wait.
-                let until = counter().saturating_add(WAITS);
+                let until = counter().saturating_add(nanos(WAITS));
                 let _ = ipc::call(k, parent, &Message::empty(9), until);
             }
             match answer {

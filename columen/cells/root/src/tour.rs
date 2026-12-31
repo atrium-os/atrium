@@ -9,7 +9,7 @@ use crate::grants::{remove, What};
 use crate::loader::{Loader, ASKER, LOADER};
 use crate::memory::{Memory, MANAGER, RESERVE};
 use crate::scheduler::{Scheduler, SCHEDULER};
-use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
+use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, LATE_NANOS, NUMBER, SUM, WORDS};
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
@@ -249,7 +249,7 @@ fn exchange<G: Gate>(
         for (n, word) in answer.iter_mut().enumerate().take(WORDS) {
             *word = call.word(&root.k, n).unwrap_or(0);
         }
-        whole = whole && answer == [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+        whole = whole && answer == [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0];
         let holds = root.reply.meeting(&root.k);
         said.check("second-held", holds.is_ok_and(|n| n != 0));
     }
@@ -258,8 +258,8 @@ fn exchange<G: Gate>(
     if let Some(first) = answer.first_mut() {
         *first = sum;
     }
-    if let Some(last) = answer.last_mut() {
-        *last = touched;
+    if let Some(more) = answer.get_mut(WORDS..) {
+        more.copy_from_slice(&[touched, root.nanos(LATE_NANOS)]);
     }
     let message = Message {
         label: SUM,
@@ -447,7 +447,7 @@ fn own_program<G: Gate>(
         memory_bits: 20,
         stack_bits: 14,
         slot_bits: 3,
-        time: Time::Own(1 << 20, 1 << 21),
+        time: root.own_time((1 << 20, 1 << 21)),
         given: &[],
     };
     let clock = root.clock;
@@ -850,7 +850,7 @@ fn hogged<G: Gate>(
                     slot_bits: 3,
                     // All of the core when nobody else runs: its time never
                     // runs out in the middle of a call.
-                    time: Time::Own(1 << 26, 1 << 26),
+                    time: root.own_time((1 << 26, 1 << 26)),
                     given: &[(Given::Service, WAY, HOG)],
                 };
                 root.fill(new, &plan)
@@ -1180,7 +1180,7 @@ fn taken_from<G: Gate>(
             memory_bits: 20,
             stack_bits: 14,
             slot_bits: 3,
-            time: Time::Own(1 << 20, 1 << 21),
+            time: root.own_time((1 << 20, 1 << 21)),
             given: &[(Given::Account, OWN, account)],
         };
         root.fill(new, &plan)
@@ -1243,7 +1243,7 @@ impl Bench {
             .memory
             .make_at(&root.k, self.time, 0)
             .map_err(NoCell::Call)?;
-        root.give_time(time, (1 << 20, 1 << 21))
+        root.give_time(time, root.pair((1 << 20, 1 << 21)))
             .map_err(NoCell::Call)?;
         self.start_on(root, account, soon)
     }
@@ -1290,6 +1290,11 @@ impl Bench {
         asker.begin(&k, cell, &PROBE_FILE_NAMED, &NEW, soon())?;
         asker.file(&k, cell, PROBE_FILE, &soon)?;
         asker.give(&k, cell, (what, number), (slot, rights), soon())?;
+        if !serves {
+            // What a millisecond is there, by a way it has already.
+            let milli = (Given::Patience, root.nanos(1_000_000));
+            asker.give(&k, cell, milli, (slot, rights), soon())?;
+        }
         if serves {
             asker.memory(&k, cell, soon())?;
         }
@@ -2468,22 +2473,24 @@ fn cheat<G: Gate>(root: &mut Root<'_, Noted<G>>, bench: &Bench, badge: u64) -> R
     let k = root.k;
     let loader = bench.loader.endpoint;
     let ask = Rights::WRITE.union(Rights::GRANT);
-    fn plan(number: u64, given: &[(Given, u32, u64)]) -> Plan<'_> {
+    let own = root.pair((1 << 24, 1 << 25));
+    fn plan(number: u64, given: &[(Given, u32, u64)], time: Time) -> Plan<'_> {
         Plan {
             number,
             image: &PROBE,
             memory_bits: 20,
             stack_bits: 14,
             slot_bits: 3,
-            time: Time::Own(1 << 24, 1 << 25),
+            time,
             given,
         }
     }
+    let time = || Time::Own(own.0, own.1);
     root.make_cell(PESTERER, 20, 3, |root, new| {
         let way = root.grants.give(&k, PESTERER, loader, ask)?;
         new.cnode.mint(&k, way.slot(), FIRST, ask, badge)?;
         let given = [(Given::Service, FIRST, PESTERS_ON)];
-        root.fill(new, &plan(PESTERER, &given))
+        root.fill(new, &plan(PESTERER, &given, time()))
     })?;
     let thread = root.cell(PESTERER).ok_or(Error::NoSlot)?.thread;
     root.make_cell(CHEATS, 20, 3, |root, new| {
@@ -2494,7 +2501,7 @@ fn cheat<G: Gate>(root: &mut Root<'_, Noted<G>>, bench: &Bench, badge: u64) -> R
             (Given::Service, FIRST, STARTS_AGAIN),
             (Given::Service, ITS_TIME, TIME),
         ];
-        root.fill(new, &plan(CHEATS, &given))
+        root.fill(new, &plan(CHEATS, &given, time()))
     })?;
     for number in [PESTERER, CHEATS] {
         let time = root.cell(number).ok_or(Error::NoSlot)?.sched;
@@ -2778,7 +2785,7 @@ fn pestered<G: Gate>(
             memory_bits: 20,
             stack_bits: 14,
             slot_bits: 3,
-            time: Time::Own(1 << 24, 1 << 25),
+            time: root.own_time((1 << 24, 1 << 25)),
             given: given.get(..count).ok_or(Error::NoSlot)?,
         };
         root.fill(new, &plan)
@@ -2868,7 +2875,7 @@ fn retimed_short<G: Gate>(
     let k = root.k;
     let time: Cap<Sched> = root.memory.make(&k, &mut root.slots, 0)?;
     // A quarter of the core; what it starts with is a half.
-    root.give_time(time, (1 << 20, 1 << 22))?;
+    root.give_time(time, root.pair((1 << 20, 1 << 22)))?;
     bench.start(root, false, &soon).map_err(not)?;
     let heard = root.next(None, soon());
     let whole = whole_probe(root, &heard, LOADED, 0b1110);
@@ -2885,7 +2892,7 @@ fn retimed_short<G: Gate>(
     let (mut whole_quarter, mut over) = (false, false);
     for _ in 0..3 {
         let (began, before) = (counter(), time.consumed(&k)?);
-        let seen = away(&k, 1 << 27, 1 << 19);
+        let seen = away(&k, root.nanos(1 << 27), root.nanos(1 << 19));
         let ran = time.consumed(&k)?.since(before);
         let all = counter().saturating_sub(began);
         let charged = ran.saturating_mul(1000).checked_div(all).unwrap_or(0);
@@ -3087,16 +3094,17 @@ fn tour<G: Gate>(
         "reserve-needs-time",
         refused(&thread.set_reserve(&k, reserve), Status::NotConfigured),
     );
+    let words = root.pair((1 << 20, 1 << 21));
     said.done(
         "thread-reserve",
-        root.give_time(reserve, (1 << 20, 1 << 21))
+        root.give_time(reserve, words)
             .and_then(|()| thread.set_reserve(&k, reserve)),
     );
     // It has all of that left.
     let consumed = reserve.consumed(&k);
     said.check(
         "nobody-ran-on-it",
-        consumed.is_ok_and(|c| (c.ran, c.left, c.emptied) == (0, 1 << 20, 0)),
+        consumed.is_ok_and(|c| (c.ran, c.left, c.emptied) == (0, words.0, 0)),
     );
     // Its level goes with that time, and it sets its own up to the
     // most the time gives.
@@ -3116,7 +3124,7 @@ fn tour<G: Gate>(
     let share: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
     let over: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
     for sched in [share, over] {
-        root.give_time(sched, (1 << 20, 1 << 21))?;
+        root.give_time(sched, words)?;
     }
     let second = |to| {
         let control = root.control.as_ref().ok_or(Error::NoSlot)?;
