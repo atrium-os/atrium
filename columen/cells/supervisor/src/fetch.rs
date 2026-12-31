@@ -7,12 +7,12 @@ use crate::calls::{NONE, PART, WANTED};
 use crate::events::{What, Wrong};
 use crate::manage::Told;
 use crate::{Do, No, Part, Said, Stage, Supervisor, Then, Why};
-use columen_abi::{SlotAddr, FOREVER};
+use columen_abi::{Error as Status, SlotAddr, FOREVER};
 use columen_loader::calls::MOST_PART;
 use columen_loader::client::No as NotStarted;
 use columen_rt::cap::{Cap, Reply};
 use columen_rt::ipc::{self, Message};
-use columen_rt::Gate;
+use columen_rt::{Error, Gate};
 
 /// How long whoever fetches may take from one part to the next, in
 /// milliseconds: longer than it tries to have an answer of the store.
@@ -331,6 +331,7 @@ impl<G: Gate> Supervisor<'_, G> {
                     n,
                     match not {
                         NotStarted::NotAllowed => Wrong::File(NoFile::Changed),
+                        NotStarted::Call(Error::Kernel(Status::TimedOut)) => Wrong::Unanswered,
                         _ => Wrong::Start,
                     },
                     now,

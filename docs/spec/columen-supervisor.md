@@ -244,3 +244,5 @@ An entry may drive one device, or manage them all (`Devices`). The plan is refus
 **Each answer is given before the next step.** Until now the answer to what the supervisor had heard went out with its next receive, and it did a step of its work in between. With the device manager that step may be a call to the very cell that waits for the answer. `serve` now takes turns: one step, one receive, the answer (`ipc::hand_over`).
 
 It calls the device manager on its own time and with a second's patience. One that gives no answer is ended for it, so the supervisor waits for each instance at most once.
+The loader and the scheduler have ten (2026-12-31; it was one). Nothing ends them for it, but the start that was asked for is lost, since nobody knows what was done, and counts as a failure of the entry. In the software machine, two boots at once on one computer, a call took up to 4.6 s, and healthy cells failed to start again and again; one boot of five showed it by itself.
+Such a start is told as an event of its own, `Unanswered`, and no longer as one that "could not be started".

@@ -325,7 +325,12 @@ impl Gate for World {
             return self.small.enter(r);
         };
         let now = self.now.get();
-        assert!(r.timeout > now && r.timeout <= now + HZ, "no deadline");
+        // Whoever starts cells has longer than one of them: a start is
+        // lost when that is over.
+        let theirs = to.object == self.to_loader || to.object == self.to_scheduler;
+        let most = if theirs { 10 * HZ } else { HZ };
+        assert!(r.timeout > now && r.timeout <= now + most, "no deadline");
+        assert!(!theirs || r.timeout > now + 5 * HZ, "no time to answer");
         if trouble == Some(Trouble::Not) {
             Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
             return;
@@ -1651,6 +1656,33 @@ fn who_could_not_be_asked_is_told() {
     }
 }
 
+/// A start that is lost since the loader or the scheduler gave no answer
+/// says so, and the next one goes well.
+#[test]
+fn a_start_without_an_answer_is_told_as_that() {
+    let mut told = 0;
+    for n in (0..200).step_by(3) {
+        let mut b = Bench::new(68);
+        b.world.trouble.set(Some((n, Trouble::Lost)));
+        b.all_up();
+        for entry in 0..4 {
+            assert_eq!(b.supervisor.rows[entry].stage, Stage::Ready);
+            for (_, what) in story(&mut b, entry) {
+                match what {
+                    What::Wrong(wrong) => {
+                        assert_eq!(wrong, Wrong::Unanswered);
+                        told += 1;
+                    }
+                    What::Runs(_) => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        b.down();
+    }
+    assert!(told > 10, "{told}");
+}
+
 /// What a service does after it has answered is its own doing, and
 /// neither its last caller's nor anybody's that one worked for.
 #[test]
@@ -2067,6 +2099,7 @@ fn only_the_last_events_of_each_are_kept() {
         What::Wrong(Wrong::Late),
         What::Wrong(Wrong::Said(u16::MAX)),
         What::Wrong(Wrong::Silent),
+        What::Wrong(Wrong::Unanswered),
         What::CutOff(3, u32::MAX),
         What::Down(Why::Done),
         What::Down(Why::Failed),

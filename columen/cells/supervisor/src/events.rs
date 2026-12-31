@@ -21,6 +21,9 @@ pub enum Wrong {
     Silent,
     /// Its program could not be had from the store.
     File(NoFile),
+    /// The loader or the scheduler gave no answer in time while it was
+    /// started.
+    Unanswered,
 }
 
 /// What happened to an instance.
@@ -64,6 +67,7 @@ impl What {
             What::Wrong(Wrong::Said(label)) => [3, 3, label.into()],
             What::Wrong(Wrong::Silent) => [3, 4, 0],
             What::Wrong(Wrong::File(not)) => [3, 5, not.raw()],
+            What::Wrong(Wrong::Unanswered) => [3, 6, 0],
             What::CutOff(server, ways) => [4, server, ways.into()],
             What::Down(Why::Done) => [5, 1, 0],
             What::Down(Why::Failed) => [5, 2, 0],
@@ -88,6 +92,7 @@ impl What {
             [3, 3, label] => What::Wrong(Wrong::Said(u16::try_from(label).ok()?)),
             [3, 4, 0] => What::Wrong(Wrong::Silent),
             [3, 5, not] => What::Wrong(Wrong::File(NoFile::from_raw(not)?)),
+            [3, 6, 0] => What::Wrong(Wrong::Unanswered),
             [4, server, ways] => What::CutOff(server, u32::try_from(ways).ok()?),
             [5, 1, 0] => What::Down(Why::Done),
             [5, 2, 0] => What::Down(Why::Failed),

@@ -80,8 +80,14 @@ const PATIENCE: u64 = 5_000;
 const NO_ROOM: u64 = 100;
 /// When a step of an end that failed is made again.
 const ONCE_MORE: u64 = 10;
-/// How long a call to the loader or the scheduler can take.
-const CALL: u64 = 1_000;
+/// How long a call to the loader or the scheduler can take: longer than
+/// either takes on the slowest machine seen (4.6 s, two software machines
+/// on one), since a start is lost when it is over. Without the two nothing
+/// is started anyway.
+const CALL: u64 = 10_000;
+/// How long the one who manages the devices has for an answer. It is ended
+/// when it gives none. Whoever started this has as long, and is asked again.
+const ASK: u64 = 1_000;
 /// How often a call to the kernel is made again within one step.
 const TRIES: u32 = 4;
 /// The bits of an instance's number that say its entry.
@@ -485,6 +491,9 @@ enum No {
     Room,
     /// The kernel was not ready. The step can be made again as it was.
     Again,
+    /// The loader or the scheduler gave no answer in time. Whether it did
+    /// what it was asked is not known.
+    Unanswered,
     /// All else.
     Failed,
 }
@@ -499,8 +508,11 @@ impl From<Error> for No {
 }
 
 impl From<NotStarted> for No {
-    fn from(_: NotStarted) -> No {
-        No::Failed
+    fn from(e: NotStarted) -> No {
+        match e {
+            NotStarted::Call(Error::Kernel(Status::TimedOut)) => No::Unanswered,
+            _ => No::Failed,
+        }
     }
 }
 
@@ -563,9 +575,16 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         self.own.hz.checked_div(1000).unwrap_or(0).saturating_mul(n)
     }
 
-    /// The deadline of a call that is made now.
+    /// The deadline of a call to the loader or the scheduler that is made
+    /// now.
     fn soon(&self) -> u64 {
         (self.own.now)().saturating_add(self.millis(CALL))
+    }
+
+    /// The same of one to whoever manages the devices, or to whoever
+    /// started this.
+    fn sooner(&self) -> u64 {
+        (self.own.now)().saturating_add(self.millis(ASK))
     }
 
     /// Do the one thing that is due first, if it is due. When the next
@@ -602,6 +621,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 Ok(next) => (next, 0),
                 Err(No::Room) => (row.stage, NO_ROOM),
                 Err(No::Again) => (row.stage, 0),
+                Err(No::Unanswered) => return self.wrong(n, Wrong::Unanswered, now),
                 Err(No::Failed) => return self.wrong(n, Wrong::Start, now),
             },
             Stage::Ending(left, then) => match self.end(n, &row, left, then) {
@@ -616,7 +636,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     row.cut &= !bit(usize::try_from(way).unwrap_or(MOST_USES));
                 }
                 let wait = match done {
-                    Err(No::Failed | No::Room) => ONCE_MORE,
+                    Err(No::Unanswered | No::Failed | No::Room) => ONCE_MORE,
                     _ => 0,
                 };
                 (row.stage, wait)
@@ -949,7 +969,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             Part::Box => {
                 let what = (name, row.account);
-                match self.own.above.give_box(&k, what, self.soon()) {
+                match self.own.above.give_box(&k, what, self.sooner()) {
                     // It is at something else. Asked again it gives the
                     // same.
                     Err(Error::Kernel(Status::TimedOut)) => return Err(No::Room),
@@ -1017,7 +1037,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             &self.k,
             row.number,
             (device, before | stops | most),
-            self.soon(),
+            self.sooner(),
         );
         if let (Ok(Expected::Done(_) | Expected::Absent), Some(row)) =
             (&answer, self.rows.get_mut(n))
@@ -1057,7 +1077,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// The first step of an end: whether nothing is left to the instance
     /// `number` of what the box is for.
     fn leaves(&mut self, entry: &Entry, number: u64) -> bool {
-        let (k, soon) = (self.k, self.soon());
+        let (k, soon) = (self.k, self.sooner());
         match entry.devices {
             plan::Devices::None => true,
             plan::Devices::Manages => self.own.above.take_box(&k, soon).is_ok(),
@@ -1123,6 +1143,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let own = Way(Cap::at(self.way(n, SCHEDULER)));
         let no = |answer| match answer {
             NoTime::Limit => No::Room,
+            NoTime::Call(Error::Kernel(Status::TimedOut)) => No::Unanswered,
             _ => No::Failed,
         };
         if entry.time.class != Class::Reserve {
