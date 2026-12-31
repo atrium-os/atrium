@@ -1,0 +1,32 @@
+[package]
+name = "columen-image-kernel-aarch64"
+description = "Columen's kernel image for arm64, first steps: the entry, the step from EL2, the control registers the review made rules of (A64-1), PSCI checked by calling it, the counter and timer checked. The kernel proper comes in once its Platform is made of the architecture crate's primitives."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-kernel-aarch64"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# A test image: it ends the run through Vaahana's test exit with the
+# status of what it found. It says what it is, and the image script
+# refuses it as a kernel.
+test = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }
+columen-arch-aarch64 = { path = "../../arch-aarch64", features = ["entry"] }
+columen-hal = { path = "../../hal" }
