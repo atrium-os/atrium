@@ -514,6 +514,19 @@ fn a_trap_is_one_of_four_bytes_in_the_trap_page() {
         w.call(space, Method::AddressSpaceSetTrapPage, &[root(frame), 0x40]),
         error(Error::Unsupported)
     );
+    // Nothing was registered by that: a trap of another system's program
+    // is the program's fault to hear of, told at the `SVC`, whatever its
+    // number says, and it is not answered.
+    let set = [(abi::TRAP, 4)];
+    let before = w.hw.registers.unwrap().general;
+    let why = Why::TrapOutsideTrapPage;
+    assert_eq!(w.enter(Entry::Call, ENTRY + 4, &set), Went::Fault(why));
+    let mut left = w.hw.registers.unwrap();
+    assert_eq!((left.instruction, left.general[7]), (ENTRY + 4, 4));
+    left.general[7] = before[7];
+    assert_eq!(left.general, before);
+    let told = call::faulted(&mut w.b.kernel, &mut w.hw, 0, why).unwrap();
+    assert!(told.unheard.is_some(), "it stops, and somebody hears of it");
 }
 
 /// What the entry says of an abort is told in the ABI's words, at the

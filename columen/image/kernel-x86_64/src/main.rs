@@ -2868,15 +2868,25 @@ fn finish(local: &mut Local) -> ! {
             stopped(local.hw.cpu_mut(), &mut serial)
         }
     }
+    #[cfg(feature = "test")]
+    counted(local, &mut serial);
+    serial.text("columen: the first program left the core\n");
+    idle(local, &mut serial)
+}
+
+/// What a test image counted, said when the first program has left the
+/// core. A function of its own: what it holds is on the stack while it
+/// speaks, and not under everything the core does afterwards.
+#[cfg(feature = "test")]
+#[inline(never)]
+fn counted(local: &mut Local, serial: &mut Serial<Io>) {
     // What the other cores did for this one's calls, read before the
     // line's turn is taken: no lock is waited for with the turn. No
     // call of the program is under way, so nothing is asked of them
     // now.
-    #[cfg(feature = "test")]
     let answered = local.lock().ok().map(|shared| shared.answered);
     // How many SchedContexts have time without an end on each core:
     // each is a core that can be kept for good.
-    #[cfg(feature = "test")]
     let endless = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
@@ -2892,19 +2902,16 @@ fn finish(local: &mut Local) -> ! {
     // since they started: every count is read under the kernel's
     // lock, so none lies below an earlier one on a machine whose
     // counters are in step.
-    #[cfg(feature = "test")]
     let back = local
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
-    #[cfg(feature = "test")]
     let kinds = local
         .lock()
         .ok()
         .map(|shared| (shared.kinds, shared.traps, shared.ways));
     // What was run past budgets and is owed by nobody, on all cores,
     // and the most of one such run that is owed.
-    #[cfg(feature = "test")]
     let forgiven = local.lock().ok().map(|shared| {
         let k = &shared.booted.kernel;
         let cores = u32::try_from(local.facts.processors).unwrap_or(0);
@@ -2914,23 +2921,18 @@ fn finish(local: &mut Local) -> ! {
         (sum, k.most_owed())
     });
     // How many calls met a server of a lower level than their own.
-    #[cfg(feature = "test")]
     let below = local
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.met_below());
     // How many interrupts of a timer a host took back.
-    #[cfg(feature = "test")]
     let taken_back = local.lock().ok().map(|shared| shared.taken_back);
     // And how often a program asked for a port the kernel keeps.
-    #[cfg(feature = "test")]
     let kept_asked = local.lock().ok().map(|shared| shared.kept_asked);
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
-    #[cfg(feature = "test")]
     let hasty = local.lock().ok().and_then(|shared| shared.hasty);
-    #[cfg(feature = "test")]
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
@@ -2951,7 +2953,6 @@ fn finish(local: &mut Local) -> ! {
             )
         })
     };
-    #[cfg(feature = "test")]
     {
         use columen_hal::x86_64::paging::{CALL_PAGES, PAGE, STACK_FILL};
         let facts = local.facts;
@@ -3011,7 +3012,7 @@ fn finish(local: &mut Local) -> ! {
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
         serial.text("columen: TEST that entry was ");
-        local.held_by.say(&mut serial);
+        local.held_by.say(serial);
         serial.text("\n");
         serial.text("columen: TEST for that entry the kernel had zeroed ");
         serial.decimal(local.held_work.0.saturating_mul(8));
@@ -3050,7 +3051,7 @@ fn finish(local: &mut Local) -> ! {
             serial.text("columen: TEST ");
             serial.text(what);
             serial.text(": ");
-            by.say(&mut serial);
+            by.say(serial);
             serial.text(", ");
             serial.decimal(*touched);
             serial.text(" accesses in ");
@@ -3060,7 +3061,7 @@ fn finish(local: &mut Local) -> ! {
             serial.text("\n");
         }
         serial.text("columen: TEST the one that zeroed nothing was ");
-        local.held_idle_by.say(&mut serial);
+        local.held_idle_by.say(serial);
         serial.text("\n");
         serial.text("columen: TEST no entry from the program had the kernel zero more than ");
         serial.decimal(local.most_zeroed.saturating_mul(8));
@@ -3175,7 +3176,7 @@ fn finish(local: &mut Local) -> ! {
                 serial.decimal(far);
                 serial.text(" counts, more than a 1024th of its wait\n");
                 if let Some(hasty) = hasty {
-                    hasty.say(&mut serial);
+                    hasty.say(serial);
                 }
             } else {
                 serial.text(
@@ -3191,8 +3192,6 @@ fn finish(local: &mut Local) -> ! {
         serial.decimal(waited);
         serial.text(" looks\n");
     }
-    serial.text("columen: the first program left the core\n");
-    idle(local, &mut serial)
 }
 
 /// The extended registers, as a thread's are loaded and saved: the
