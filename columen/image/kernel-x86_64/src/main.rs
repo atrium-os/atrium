@@ -2832,13 +2832,10 @@ impl Hasty {
             serial.decimal(register);
         }
         serial.text("\n");
-        let room = self.doings.last.len();
-        let oldest =
-            usize::try_from(self.doings.count).map_or(0, |n| n.checked_rem(room).unwrap_or(0));
         let (newer, older) = self
             .doings
             .last
-            .split_at_checked(oldest)
+            .split_at_checked(self.doings.next)
             .unwrap_or_default();
         for &(now, at) in older.iter().chain(newer).filter(|(now, _)| *now != 0) {
             let handled = at == columen_hal::x86_64::Doings::HANDLED;

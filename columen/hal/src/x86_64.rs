@@ -397,10 +397,10 @@ pub struct Machine<C> {
 #[cfg(feature = "measure")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Doings {
-    /// The oldest is at `count`, cut to the room.
+    /// The oldest is at `next`, or at the beginning.
     pub last: [(u64, u64); 14],
-    /// How many there were.
-    pub count: u64,
+    /// Where the next goes.
+    pub next: usize,
 }
 
 #[cfg(feature = "measure")]
@@ -409,12 +409,15 @@ impl Doings {
     pub const HANDLED: u64 = u64::MAX;
 
     fn add(&mut self, now: u64, at: u64) {
-        let room = u64::try_from(self.last.len()).unwrap_or(1);
-        let place = usize::try_from(self.count.checked_rem(room).unwrap_or(0)).unwrap_or(0);
+        let place = if self.next < self.last.len() {
+            self.next
+        } else {
+            0
+        };
         if let Some(to) = self.last.get_mut(place) {
             *to = (now, at);
         }
-        self.count = self.count.wrapping_add(1);
+        self.next = place.wrapping_add(1);
     }
 }
 
@@ -650,11 +653,18 @@ impl<C: Cpu> Machine<C> {
         let Some(asked) = asked else {
             self.timer = Timer::Off;
             self.write_timer(None);
+            #[cfg(feature = "measure")]
+            self.doings.add(self.time(), 0);
             return;
         };
         let soonest = self.time().saturating_add(self.least);
         self.timer = Timer::Set(asked, asked.max(soonest));
         self.write_timer(Some(asked.max(soonest)));
+        // After the write, and without a look at the time of its own:
+        // what comes between the two is taken from the program.
+        #[cfg(feature = "measure")]
+        self.doings
+            .add(soonest.saturating_sub(self.least), asked.max(soonest));
         // An interrupt of the setting before may wait by now. The one
         // that is set here would come a moment after it, when the
         // kernel has asked for another count, and look early.
@@ -674,11 +684,6 @@ impl<C: Cpu> Machine<C> {
     /// Write the timer: to interrupt when the kernel's count is `at`,
     /// or not at all.
     fn write_timer(&mut self, at: Option<u64>) {
-        #[cfg(feature = "measure")]
-        {
-            let now = self.time();
-            self.doings.add(now, at.unwrap_or(0));
-        }
         let Some(rate) = self.once else {
             // The processor compares its own counter: the kernel's
             // count less what the kernel adds. One that lies behind
