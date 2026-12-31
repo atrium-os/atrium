@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "capsa-fat"
+version = "0.1.0"
+
+[[package]]
 name = "columen-abi"
 version = "0.0.1"
 
@@ -37,6 +41,15 @@ name = "columen-elf"
 version = "0.0.1"
 
 [[package]]
+name = "columen-fat"
+version = "0.0.1"
+dependencies = [
+ "capsa-fat",
+ "columen-files",
+ "columen-rt",
+]
+
+[[package]]
 name = "columen-fetch"
 version = "0.0.1"
 dependencies = [
@@ -53,7 +66,10 @@ name = "columen-files"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-disk",
+ "columen-log",
  "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -93,6 +109,17 @@ dependencies = [
  "columen-abi",
  "columen-rt",
  "columen-small",
+]
+
+[[package]]
+name = "columen-parts"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-disk",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -184,14 +211,10 @@ dependencies = [
 name = "columen-tessera"
 version = "0.0.1"
 dependencies = [
- "columen-abi",
  "columen-blake3",
- "columen-disk",
  "columen-files",
- "columen-log",
  "columen-rt",
  "columen-sha256",
- "columen-supervisor",
  "tessera-decode",
 ]
 

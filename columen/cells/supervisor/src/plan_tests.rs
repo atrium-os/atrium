@@ -27,7 +27,7 @@ const fn serves(name: &'static str) -> Option<Serves> {
         name,
         takes: TAKES,
         patience: 500,
-        alone: false,
+        most: EVERYBODY,
     })
 }
 
@@ -216,9 +216,9 @@ fn a_plan_with_a_fault_is_none() {
 }
 
 #[test]
-fn who_serves_one_alone_has_one_client() {
-    let alone = |alone| Entry {
-        serves: SERVER.serves.map(|s| Serves { alone, ..s }),
+fn who_serves_so_many_has_no_more_clients() {
+    let most = |most| Entry {
+        serves: SERVER.serves.map(|s| Serves { most, ..s }),
         ..SERVER
     };
     // By two names of one entry it is still one.
@@ -229,16 +229,24 @@ fn who_serves_one_alone_has_one_client() {
     };
     let uses = Box::leak(Box::new([first, twice]));
     let app = Entry { uses, ..APP };
-    assert_eq!(wrong(vec![alone(true), app]), None);
-    assert_eq!(wrong(vec![app, alone(true)]), None);
+    assert_eq!(wrong(vec![most(1), app]), None);
+    assert_eq!(wrong(vec![app, most(1)]), None);
+    assert_eq!(wrong(vec![most(0), app]), Some(Wrong::Most(1)));
     let other = Entry {
         name: "other",
         ..APP
     };
-    assert_eq!(wrong(vec![alone(false), app, other]), None);
-    let is = Some(Wrong::Alone(2));
-    assert_eq!(wrong(vec![alone(true), app, other]), is);
-    assert_eq!(wrong(vec![other, app, alone(true)]), Some(Wrong::Alone(1)));
+    let third = Entry {
+        name: "third",
+        ..APP
+    };
+    assert_eq!(wrong(vec![most(EVERYBODY), app, other, third]), None);
+    assert_eq!(wrong(vec![most(1), app, other]), Some(Wrong::Most(2)));
+    assert_eq!(wrong(vec![other, app, most(1)]), Some(Wrong::Most(1)));
+    assert_eq!(wrong(vec![most(2), app, other]), None);
+    assert_eq!(wrong(vec![other, most(3), app, third]), None);
+    let is = Some(Wrong::Most(3));
+    assert_eq!(wrong(vec![most(2), app, other, third]), is);
 }
 
 #[test]

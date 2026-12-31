@@ -109,6 +109,8 @@ pub struct Blocks<'m, D> {
     allowed: Allowed,
     reads: u32,
     steps: u32,
+    /// For so many steps more the call has no limit.
+    granted: u32,
     /// Something was written, or is to be, since the last flush.
     open: bool,
     /// Something of that was perhaps not written, or is gone.
@@ -131,6 +133,7 @@ impl<'m, D: Disk> Blocks<'m, D> {
             allowed: Allowed { reads: 0, until: 0 },
             reads: 0,
             steps: 0,
+            granted: 0,
             open: false,
             lost: false,
             refused: false,
@@ -179,6 +182,19 @@ impl<'m, D: Disk> Blocks<'m, D> {
         self.allowed = allowed;
         self.reads = 0;
         self.steps = 0;
+        self.granted = 0;
+    }
+
+    /// What this call has begun has to be finished: for so many steps it has
+    /// no limit.
+    pub fn grants(&mut self, steps: u32) {
+        self.granted = self.granted.max(steps);
+    }
+
+    /// Whether the time of the call is over.
+    #[must_use]
+    pub fn is_late(&self) -> bool {
+        self.disk.now() >= self.allowed.until
     }
 
     /// How often the disk was read or written since then.
@@ -202,6 +218,10 @@ impl<'m, D: Disk> Blocks<'m, D> {
     pub fn step(&mut self) -> Result<(), Wrong> {
         self.steps = self.steps.saturating_add(1);
         self.clock = self.clock.saturating_add(1);
+        if let Some(left) = self.granted.checked_sub(1) {
+            self.granted = left;
+            return Ok(());
+        }
         let late = self.disk.now() >= self.allowed.until;
         if late || self.steps > MOST_STEPS {
             return Err(Wrong::TooMuch);
@@ -228,7 +248,16 @@ impl<'m, D: Disk> Blocks<'m, D> {
         Err(Wrong::Failed)
     }
 
-    /// The block of this number.
+    /// How many of these sectors the disk has: a disk's last block may be
+    /// one of fewer. If it has not even the first, that is for whoever
+    /// reads them to say.
+    fn inside(&mut self, first: u64, count: u64) -> Result<u64, Wrong> {
+        let left = self.is()?.sectors.saturating_sub(first);
+        Ok(if left == 0 { count } else { count.min(left) })
+    }
+
+    /// The block of this number. What of it the disk doesn't have, being at
+    /// an end, is nought.
     ///
     /// # Errors
     /// [`Wrong`].
@@ -237,12 +266,16 @@ impl<'m, D: Disk> Blocks<'m, D> {
         self.is()?;
         if !self.held.iter().any(|held| held.number == Some(number)) {
             let row = self.empties()?;
-            let first = number.checked_mul(SECTORS);
-            self.fetch(first.unwrap_or(u64::MAX), SECTORS)?;
+            let first = number.saturating_mul(SECTORS);
+            let count = self.inside(first, SECTORS)?;
+            self.fetch(first, count)?;
             let row = self.held.get_mut(row).ok_or(Wrong::Failed)?;
-            if !self.disk.copy(0, &mut row.bytes) {
+            let bytes = usize::try_from(count).map_or(0, |count| count.saturating_mul(SECTOR));
+            let (there, beyond) = row.bytes.split_at_mut_checked(bytes).ok_or(Wrong::Failed)?;
+            if !self.disk.copy(0, there) {
                 return Err(Wrong::Failed);
             }
+            beyond.fill(0);
             row.number = Some(number);
         }
         Ok(&self.row(number)?.bytes)
@@ -354,7 +387,7 @@ impl<'m, D: Disk> Blocks<'m, D> {
 
     /// Whether the call may use the disk once more, which it does.
     fn allows(&mut self) -> Result<(), Wrong> {
-        if self.reads >= self.allowed.reads {
+        if self.reads >= self.allowed.reads && self.granted == 0 {
             return Err(Wrong::TooMuch);
         }
         self.reads = self.reads.saturating_add(1);
@@ -371,6 +404,17 @@ impl<'m, D: Disk> Blocks<'m, D> {
         }
         let first = first.checked_mul(SECTORS);
         let count = blocks.checked_mul(SECTORS);
+        // The last block of a disk may have fewer: of that it has all that
+        // was ever read.
+        let left = first.and_then(|first| is.sectors.checked_sub(first));
+        let short = |count: &u64| {
+            left.is_some_and(|left| (1..SECTORS).contains(&count.saturating_sub(left)))
+        };
+        let count = if count.as_ref().is_some_and(short) {
+            left
+        } else {
+            count
+        };
         let end = first
             .zip(count)
             .and_then(|(first, count)| first.checked_add(count));

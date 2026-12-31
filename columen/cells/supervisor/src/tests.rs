@@ -17,7 +17,7 @@ use super::*;
 use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, START, STATE, STOP};
 use crate::events::Event;
 use crate::manage::{How, Request, MOST_NAME, RATE};
-use crate::plan::{Machine, Program, Serves, Time, Uses, MOST_USES};
+use crate::plan::{Machine, Program, Serves, Time, Uses, EVERYBODY, MOST_USES};
 use columen_abi::boot::{Info, Memory};
 use columen_abi::{buffer as at, MessageInfo, ObjectType, Taking, Transfer, Trap, REPLIED};
 use columen_loader as loader;
@@ -471,7 +471,7 @@ fn plan() -> &'static Plan {
             name,
             takes: Taking::new(1, false, false, 1 << ObjectType::Frame.raw()).unwrap(),
             patience: 700,
-            alone: false,
+            most: EVERYBODY,
         })
     };
     let shared = Time {

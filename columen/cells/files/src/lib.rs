@@ -8,6 +8,8 @@ pub mod blocks;
 pub mod calls;
 pub mod client;
 pub mod names;
+#[cfg(target_os = "none")]
+pub mod program;
 pub mod service;
 pub mod words;
 
@@ -200,6 +202,17 @@ pub trait Volume {
     /// Whether both are the same directory, though perhaps found at
     /// different times.
     fn is_same(&self, one: &Self::Node, other: &Self::Node) -> bool;
+
+    /// Whether these are one name in this file system.
+    fn is_like(&self, one: &[u8], other: &[u8]) -> bool {
+        one == other
+    }
+
+    /// Something about the volume that is to be said in the log and wasn't
+    /// yet: each is given once.
+    fn notes(&mut self) -> Option<&'static str> {
+        None
+    }
 
     /// How many drafts can be written at a time. Each has a pen, by its
     /// number below this, with what was written of it last; a pen has

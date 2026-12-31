@@ -35,8 +35,4 @@ tessera-decode = { path = "../../../atrium-tessera/rs/tessera-decode" }
 
 # It is an empty program anywhere else.
 [target.'cfg(target_os = "none")'.dependencies]
-columen-abi = { path = "../../abi" }
-columen-disk = { path = "../disk" }
-columen-log = { path = "../log" }
 columen-rt = { path = "../rt" }
-columen-supervisor = { path = "../supervisor" }

@@ -1,6 +1,6 @@
 # Columen: FAT and exFAT
 
-*Design, 2026-12-31, reviewed; not built.* A cell `fat` that serves the files of one FAT12, FAT16, FAT32 or exFAT volume with the calls that the store has ([columen-store.md](columen-store.md) §4, [columen-store-writing.md](columen-store-writing.md) §2). It is for sticks, cards, cameras, and the partition that firmware starts from. It is another `Volume` of the shared library `files`, with a disk's place ([columen-partitions.md](columen-partitions.md)) under it. Nothing here is meant for a system's own data.
+*Design reviewed, and built, 2026-12-31 (`columen/cells/fat`); what became other than designed is in §10.* A cell `fat` that serves the files of one FAT12, FAT16, FAT32 or exFAT volume with the calls that the store has ([columen-store.md](columen-store.md) §4, [columen-store-writing.md](columen-store-writing.md) §2). It is for sticks, cards, cameras, and the partition that firmware starts from. It is another `Volume` of the shared library `files`, with a disk's place ([columen-partitions.md](columen-partitions.md)) under it. Nothing here is meant for a system's own data.
 
 ## 1. Whose code
 
@@ -55,19 +55,29 @@ A draft is a chain of its own from its first cluster on, marked as used in the t
 
 **The order**, with `|` for a flush:
 
-- *Keep, new name:* content and its chain `|` the entries of the directory, all in one sector if there is one with room for them `|`. If they need two sectors (the second is the one that comes later *in the directory*, wherever its cluster lies): the later sector first, `|`, then the one that makes them count. A piece of a long name without its short entry is skipped by every reader.
+- *Keep, new name:* content and its chain `|` the entries of the directory, all in one sector if there is one with room for them `|`. If they need two sectors: the other sector first, `|`, then the one that makes them count: in FAT the one with the short entry, which is the last, in exFAT the one with the first entry of the set. A piece of a long name without its short entry is skipped by every reader, and so is what in exFAT follows no first entry.
 - *Keep, in place of a file:* content and chain `|` the short entry alone, in its sector: first cluster, size, time `|`, and the old chain is owed.
 - *exFAT:* an entry set has a checksum over all of it, so it counts only as a whole. If it lies in one sector it is changed there in one write. Else a new set is written to a place where it lies in one sector, if there is one for its length (names to 210 characters), `|`, and then the old set is struck out. Between the two both names are there; that is the case in the table of §2. Names of more than 210 characters take two sectors: the second sector first, `|`, then the first.
-- *Remove:* the first entry of the set struck out, then the rest `|`. The chain is owed.
-- *Move:* a directory never goes into itself or anything below it: the way up from the new parent is followed first, through its `..` (exFAT has none: there the way down that the call came by is compared), at most 128 steps. In one sector if both sets are in it. Else the new set `|` the old one struck out `|`. A directory that gets another parent has its `..` written before that.
+- *Remove:* the entry that makes them count struck out, and what else is in its sector, `|`, then the rest `|`. The chain is owed.
+- *Move:* a directory never goes into itself or anything below it: that is decided by the way that the call came, from the volume's root down to the new parent, by the first clusters that were met on it, or else by a walk down from the directory that moves; never by `..`, which is what the disk says and may be wrong (exFAT has none anyway). The walk is bounded in its steps and its depth, and a cluster that it meets twice is damage: if it does not come to its end, the move is refused. In one sector if both sets are in it. Else the new set `|` the old one struck out `|`. A directory that gets another parent has its `..` written before that.
 - *A directory that grows* gets a cluster of noughts `|` and then the link to it in the table. exFAT: the cluster of noughts, the bitmap and the link, then the length in the parent's entry set, `|` after each, and then what is new in it.
-- The second copy of the table is written with the first. exFAT's bitmap is written with the chain. The count of free clusters in FAT32's information sector is written when the volume is closed (§2), and never believed when it is read, but as a place to begin.
+- *What lies behind the end:* the first entry that is nought ends a directory, and what follows it can be anything. If something new reaches up to there, the entry behind it is made nought `|` before.
+- *A set never begins behind a gap that ends the directory.* If the room is too small in the sector where the directory ends, the set goes whole into the next one, `|`, and then the entries of the gap, which are all in one sector, are marked as struck out: that one write makes the new set visible. Where the set itself lies over the directory's old end in two sectors, the sector with that end is written last in the older formats, so that what was garbage behind it never becomes a name. In exFAT the first entry's sector is the last one anyway.
+- The second copy of the table is written with the first. exFAT's bitmap is written with the chain. The count of free clusters in FAT32's information sector, and how full an exFAT volume is, are set to *not known* when the volume is opened for writing, which both formats allow.
 
 If a write fails or had no answer: `Unsure`, all that is kept in memory is thrown away and read again, and drafts are lost (`Later` in their next call, then `Stale`), as with the store.
 
-**The short name** beside a long one has to be new in its directory. It is made with a number behind it, and tried with at most sixteen numbers, the later ones from a hash of the long name; each try reads the directory once. If all are taken: `TooMuch`.
+**Who has a directory open** may see it grow, or get another name or place. What they hold says where its entries were; each use looks there, and if something else is there, in a list of the 16 directories whose entries moved last. If it is in neither, what they have can be read, and changing it is answered `Nothing`: they look for it again by its path. A directory is not moved to a place that was found before another one was moved (`Changed`), since the way to it may be another now.
 
-**Limits:** a file larger than the free space can't be changed at all, since it is copied first. A file on FAT has at most 4 GiB less one byte, and a name 255 units of UTF-16. Beyond that `NoRoom` and `Refused`.
+**A directory of exFAT that grows** says so in its set of entries. If that is in two sectors, the set moves within the directory above, which has to have room for it: else `NoRoom`.
+
+**A cluster for a directory** is filled with noughts before it is used, some of it with each call (`Later`), and kept for the next one that needs it if this one gave up.
+
+**The short name** beside a long one has to be new in its directory. It is made with a number behind it, and sixteen are tried, the later ones from a hash of the long name, with one look through the directory. If all are taken: `TooMuch`.
+
+**Limits:** a file larger than the free space can't be changed at all, since it is copied first. A file on FAT has at most 4 GiB less one byte, and a name 255 units of UTF-16. Beyond that `NoRoom`. A name with one of `" * / : < > ? \ |`, or with a dot or a space at its end, is not made (`Fixed`): other systems can't have it.
+
+**On a volume that wasn't closed** (§2) a name may lead to clusters that its table says are free. What is new may get them, and is then under that name too. No writer without a checker can tell; it is one more reason to say in the log that the volume wasn't closed.
 
 ## 6. Which volumes are written
 
@@ -77,7 +87,7 @@ A damaged part is a fault of that file or directory. When a change meets one it 
 
 ## 7. Memory
 
-The blocks of `files`, two pens of 64 KiB, one table of case (128 KiB, for exFAT), a name (510 bytes) or two, 64 places, 64 owed chains. Under 1 MiB, and no heap.
+The blocks of `files`, 64 KiB of the file that is read, 32 drafts, one table of case (128 KiB, for exFAT), a name (510 bytes) or two, 64 places, 64 owed chains. No pens: what is written goes into the blocks of `files`, which are written sixteen at a time where they follow each other. Under 1 MiB, and no heap.
 
 ## 8. How it is checked
 
@@ -91,8 +101,14 @@ The blocks of `files`, two pens of 64 KiB, one table of case (128 KiB, for exFAT
 ## 9. Steps
 
 1. Reading, both formats, on the host.
-2. The cell with partitions, and the boot, read only. *Then main, if Shankar says so.*
-3. Writing, on the host, with the power cuts.
-4. The boot with writing.
+2. Writing, on the host, with the power cuts.
+3. The cell with partitions, and the boot, reading and writing.
 
 Not in this step: making a volume (format), mending one (a checker), changing files where they are, volume names, attributes other than *read only*, which makes a file `Fixed`.
+
+## 10. As built
+
+- **A step in a chain** goes through all that a block of the table has of it, up to 2048 clusters, so that a file of 200,000 clusters that lie anyhow is reached with about 200 reads and as many steps. FAT12 goes one cluster at a time: it has at most 4084.
+- **Room for a set is searched within one sector.** A run of free entries that would reach into a third sector begins anew at the sector's edge. So no set is ever in more than two sectors.
+- **Two warnings in the log**, each once for as long as the cell runs: *the volume was not closed: nothing on it is freed*, with the first change, and *some names on the volume can't be used here*, when a list left one out.
+- **In the boot** there is one cell `fat` for each of two partitions, from the same file. The same client changes files on both, goes on after the driver was ended twice, tidies, and a program on the host then reads both volumes with a reader of its own.

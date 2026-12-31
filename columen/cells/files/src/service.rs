@@ -692,7 +692,7 @@ impl<V: Volume> One<'_, V> {
         for place in self.places.iter().filter(|place| !place.is_empty()) {
             let mut node = self.volume.root()?;
             for has in names(place).ok_or(No::Refused)? {
-                if has == name && self.volume.is_same(&node, directory) {
+                if self.volume.is_like(has, name) && self.volume.is_same(&node, directory) {
                     return Ok(true);
                 }
                 if self.volume.facts(&node).kind != Kind::Directory {

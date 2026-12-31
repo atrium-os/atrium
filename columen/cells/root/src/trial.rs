@@ -25,9 +25,9 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::fetch::NoFile;
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
-    ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES,
-    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED, STRAYS_TO, TIDIES,
-    WIDE, WRITES,
+    parted, ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS,
+    LINES, LOOK, LOOKS, LOUD, NEVER, PLACED, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED,
+    STRAYS_TO, TIDIES, WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -40,8 +40,10 @@ const WITNESS: usize = 3;
 /// of the one that asks, of the driver, of whoever uses the disk, and of
 /// those who read files, change them and tidy up, of whoever brings programs
 /// from the store and of the one it brought, and the reserves of the store, the witness, the
-/// log, the files, their disk, the other disk and the device manager.
-const TIMES: u64 = 16;
+/// log, the files, their disk, the other disk and the device manager; and of
+/// the disk with partitions, whoever reads its table, whoever has places
+/// there, and the two volumes in others.
+const TIMES: u64 = 21;
 /// How long all of them may take, in nanoseconds: some two times what it
 /// takes on a slow machine, which is up to two and a half minutes.
 const PATIENCE: u64 = 300_000_000_000;
@@ -74,9 +76,10 @@ impl Seen {
         let ([_, drives, ..], [_, looked, ..]) = (self.of(DRIVES), self.of(LOOKS));
         let ([_, blocks, ..], [_, reads, ..]) = (self.of(BLOCKS), self.of(READS));
         let ([_, changes, ..], [_, tidies, ..]) = (self.of(CHANGES), self.of(TIDIES));
-        let [_, stored, ..] = self.of(STORED);
+        let ([_, stored, ..], [_, placed, ..]) = (self.of(STORED), self.of(PLACED));
         last == BROKEN.saturating_add(1)
             && stored != 0
+            && placed != 0
             && changes != 0
             && tidies != 0
             && drives != 0
@@ -203,8 +206,9 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 10], new: bool) {
-    let [served, broken, given_up, loud, times, devices, disk, files, changes, stored] = names;
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 11], new: bool) {
+    let [served, broken, given_up, loud, times, devices, disk, placed, files, changes, stored] =
+        names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
     // calls that stood in the queue are answered by the next.
@@ -246,6 +250,14 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 10], new: 
     // anew.
     let [_, shares, before, ..] = seen.of(WIDE);
     said.check(disk, told != 0 && is && shares != 0 && before == 0);
+    // Whoever has places on the disk with partitions found its own, as the
+    // script made them, though the first table is damaged; was refused what
+    // is beside them; and knows a partition that is not there from one that
+    // nobody has spoken of. On the two volumes there it has gone on with
+    // what the script began.
+    let [_, told, epoch, _, wrong, rounds] = seen.of(PLACED);
+    let went_on = rounds > parted::ROUNDS;
+    said.check(placed, told != 0 && (epoch, wrong) == (1, 0) && went_on);
     // Whoever reads files found all of them as the script made them, and
     // the one it spoiled to be damaged.
     let [_, told, rounds, _, wrong, _] = seen.of(READS);
@@ -518,6 +530,15 @@ fn devices<G: Gate>(
     let disk = by.state(&k, entry(b"disk"), until);
     let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
     said.check("a-disk-goes-on-in-another-epoch", goes_on && disk);
+    // So did the other disk's, and whoever reads the table there said the
+    // places once more.
+    let placed = becomes(root, until, || {
+        let [_, _, epoch, _, wrong, rounds] = look(&k, witness, PLACED, until);
+        (epoch, wrong) == (3, 0) && rounds > parted::ROUNDS.saturating_add(3)
+    });
+    let parts = by.state(&k, entry(b"parts"), until);
+    let parts = parts.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 1, 0));
+    said.check("places-are-said-to-each-driver", placed && parts);
     // Whoever uses it is another now, and the driver the same: what they
     // share is there as the last one left it, and is written and read again.
     let ended = (
@@ -946,6 +967,7 @@ pub(crate) fn run<G: Gate>(
             "its-times-end-with-a-cell",
             "a-driver-has-its-device",
             "a-disk-is-read-and-written",
+            "partitions-are-reached-and-nothing-else",
             "files-are-read",
             "files-are-changed",
             "a-program-comes-from-the-store",
@@ -1006,6 +1028,7 @@ pub(crate) fn run<G: Gate>(
             "times-end-again",
             "device-again",
             "disk-again",
+            "partitions-again",
             "files-again",
             "changes-again",
             "program-again",
@@ -1036,7 +1059,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 27 && down == Ok(()) && after == before && before.is_some(),
+        entries == 32 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

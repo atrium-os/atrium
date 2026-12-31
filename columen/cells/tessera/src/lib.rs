@@ -3,11 +3,6 @@
 //! (docs/spec/columen-store.md §5).
 #![cfg_attr(not(test), no_std)]
 
-/// The number by which it knows the disk that the volume is on.
-pub const TO_DISK: u32 = 1;
-/// And the log.
-pub const TO_LOG: u32 = 2;
-
 pub mod change;
 pub(crate) mod collector;
 pub mod commit;

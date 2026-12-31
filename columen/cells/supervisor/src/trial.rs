@@ -55,8 +55,11 @@ pub const STORED: u32 = 17;
 /// The program of this one is in the store with one byte changed, which
 /// would do no harm; and of another one it is not there. Neither ever runs.
 pub const SPOILED: u32 = 18;
+/// Has two places on the disk with partitions, and looks at both for ever;
+/// and changes files on the two volumes that are in others there.
+pub const PLACED: u32 = 19;
 /// How many there are.
-pub const ROLES: usize = 19;
+pub const ROLES: usize = 20;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -69,7 +72,7 @@ pub const DEVICE: Description = Description::Pci {
 };
 /// The places it is at in the machines this is tried on: what says so is
 /// the same device to everybody but the plan.
-pub const PLACES: [Description; 2] = [at(0x28), at(0x30)];
+pub const PLACES: [Description; 2] = [at(0x38), at(0x40)];
 
 const fn at(number: u16) -> Description {
     Description::PciAt {
@@ -112,6 +115,38 @@ pub const FILES_DISK: Description = Description::Pci {
     device: 0x1042,
     which: 2,
 };
+/// The disk after that, which has partitions ([`parted`]).
+pub const PARTED_DISK: Description = Description::Pci {
+    vendor: 0x1af4,
+    device: 0x1042,
+    which: 3,
+};
+/// What is on that one. The script that makes it knows it too
+/// (`scripts/columen-cells-parts.py`), and damages its first table.
+pub mod parted {
+    /// The first sector and how many, of the partition for the firmware and
+    /// of the other one, which begins where that ends. Some of their
+    /// sectors, the first and the last of each among them, have the words
+    /// of [`super::sector_word`] by their numbers on the disk.
+    pub const PARTS: [(u64, u64); 2] = [(2048, 69632), (71680, 16384)];
+    /// From here on in each, whoever has them writes the one of each epoch
+    /// of the driver.
+    pub const WRITTEN: u64 = 200;
+    /// Which places the two volumes with files are in: FAT32 and exFAT, on
+    /// both of which the script has made what [`super::changes`] says after
+    /// so many rounds.
+    pub const VOLUMES: [u8; 2] = [5, 6];
+    /// See [`VOLUMES`].
+    pub const ROUNDS: u64 = 2;
+    /// What it shares with the driver: bytes as a power of two.
+    pub const SHARES: u8 = 12;
+    /// Its rights by the place that it has: 1 and 2 are those above, 3 is
+    /// not on the disk, and nobody says anything of 4.
+    #[must_use]
+    pub const fn rights(place: u8) -> u32 {
+        super::DISK_READS | super::DISK_WRITES | super::place(place)
+    }
+}
 /// The names there in the reader's own directory, and in which it may not
 /// look.
 pub mod volume {
@@ -180,6 +215,8 @@ pub const FILES_READS: u32 = 1;
 pub const FILES_CHANGES: u32 = 1 << PLACE | 3;
 /// To have what nobody needs freed, and nothing else.
 pub const FILES_TIDIES: u32 = 4;
+/// Both, on a volume that one client alone has.
+pub const FILES_ALL: u32 = FILES_CHANGES | FILES_TIDIES;
 /// To read in that of [`crate::places::PROGRAMS`], for whoever brings
 /// programs from there.
 pub const FILES_PROGRAMS: u32 = 2 << PLACE | 1;
@@ -200,6 +237,21 @@ pub const DISKS_LOG: u32 = 2;
 pub const DISK_READS: u32 = 1;
 /// See [`DISKS_DEVICES`].
 pub const DISK_WRITES: u32 = 2;
+/// See [`DISKS_DEVICES`]. To say where places are.
+pub const DISK_PLACES: u32 = 4;
+/// See [`DISKS_DEVICES`]. The part of the rights that names a place.
+#[must_use]
+pub const fn place(number: u8) -> u32 {
+    // Widening: there is no `From` in a `const`.
+    #[allow(clippy::as_conversions)]
+    let number = number as u32;
+    number << 8
+}
+/// The numbers by which whoever reads the table of partitions knows that
+/// disk and the log (`columen_parts::plan`).
+pub const PARTS_TO_DISK: u32 = 16;
+/// See [`PARTS_TO_DISK`].
+pub const PARTS_LOG: u32 = 1;
 /// How many sectors the disk has. Those from [`WRITTEN`] on, three of
 /// them, and the last one are written once, and of those from [`EPOCHS`]
 /// on the one of each epoch. Nobody writes any other, and when the machine
@@ -271,6 +323,12 @@ pub const TO_DISK_FOR_NOTHING: u32 = 7;
 
 /// See [`TO_STORE`]. The files.
 pub const TO_FILES: u32 = 8;
+
+/// See [`TO_STORE`]. The four places on the disk with partitions, from this
+/// number on.
+pub const TO_PLACES: u32 = 9;
+/// See [`TO_STORE`]. The files on the FAT volume and on the exFAT one.
+pub const TO_VOLUMES: [u32; 2] = [13, 14];
 
 /// To a service. The answer: its epoch.
 pub const ASK: u16 = 1;

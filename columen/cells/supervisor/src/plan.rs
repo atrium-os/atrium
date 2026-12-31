@@ -55,6 +55,9 @@ pub struct Time {
     pub period: u32,
 }
 
+/// For [`Serves::most`]: as many as there are.
+pub const EVERYBODY: u32 = u32::MAX;
+
 /// The name a cell receives on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Serves {
@@ -66,9 +69,9 @@ pub struct Serves {
     /// How long its clients wait for an answer at most, in
     /// milliseconds: they stand in its queue while it is started again.
     pub patience: u32,
-    /// Only one entry may call it: it does one thing at a time, and that
-    /// may take so long that another one is not to wait for it.
-    pub alone: bool,
+    /// How many entries may call it, or [`EVERYBODY`]: it does one thing at
+    /// a time, and where that takes long, each waits for all the others.
+    pub most: u32,
 }
 
 /// A name a cell may call.
@@ -224,8 +227,8 @@ pub enum Wrong {
     Circle(usize),
     /// It is to receive, and has no memory for what that takes.
     Memory(usize),
-    /// It would call whoever serves one entry alone, which another does.
-    Alone(usize),
+    /// It would call whoever serves so many entries at most, and as many do.
+    Most(usize),
     /// Its clients would not wait for an answer.
     Patience(usize),
     /// No core has room for its time.
@@ -547,13 +550,19 @@ impl Plan {
             let Some(to) = server(self.entries, name) else {
                 return Err(Wrong::Nobody(n));
             };
-            let alone = matches!(&self.entries[to].serves, Some(serves) if serves.alone);
+            let most = match &self.entries[to].serves {
+                Some(serves) => serves.most,
+                None => 0,
+            };
+            // With this one, and each entry once.
+            let mut clients = 1;
             let mut other = 0;
-            while alone && other < n {
-                if self.leads[other] >> to & 1 == 1 {
-                    return Err(Wrong::Alone(n));
-                }
+            while other < n {
+                clients += self.leads[other] >> to & 1;
                 other += 1;
+            }
+            if clients > most {
+                return Err(Wrong::Most(n));
             }
             self.servers[n][i] = to as u8;
             self.leads[n] |= 1 << to;

@@ -125,6 +125,12 @@ impl<'a, G: Gate> Changes<'a, G> {
         Ok(round)
     }
 
+    /// One step of tidying up, for one that is alone on its volume. Whether
+    /// there is more to do.
+    pub fn tidies(&self) -> Is<bool> {
+        done(self.files.tend(&self.k, counter()), 60).map(|tended| tended.more)
+    }
+
     /// Make the new file of this round.
     fn makes(&self, round: u64) -> Is<()> {
         let size = size(round);
