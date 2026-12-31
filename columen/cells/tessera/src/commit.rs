@@ -33,7 +33,7 @@ const BACKUP: u32 = 1 << 4;
 /// What a blob is made of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
-    /// The manifest in [`Desk::press`].
+    /// The manifest in `Desk::press`.
     Press,
     /// The piece of a file that this pen has.
     Pen(usize),
