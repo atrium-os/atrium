@@ -1547,6 +1547,7 @@ pub fn boot<P: Platform>(
         vectors,
         groups: started.as_ref().map_or(0, |s| s.places),
         handed: &found,
+        ports: true,
         fenced,
         task,
         seeds: Seeds {

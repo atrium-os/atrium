@@ -3308,7 +3308,7 @@ mod first_cell {
         use columen_abi::x86_64::WORDS;
         use columen_abi::Rights;
         let mut w = runs();
-        let every = w.b.told.io_ports;
+        let every = w.b.told.io_ports.unwrap();
         let [owner, driver, reads, other] = w.free(4)[..] else {
             panic!()
         };
@@ -10176,10 +10176,11 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
     // machine says no rate of its time counter, so there is no rate
     // page after it), then the IrqControl's, then the last range's.
     assert_eq!(t.rate, None);
-    assert_eq!(t.free_slots.1, t.io_ports);
-    assert_eq!(t.io_ports + 1, t.controls[3]);
+    let io_ports = t.io_ports.unwrap();
+    assert_eq!(t.free_slots.1, io_ports);
+    assert_eq!(io_ports + 1, t.controls[3]);
     assert_eq!(
-        slot_of(t.io_ports).unwrap().kind,
+        slot_of(io_ports).unwrap().kind,
         columen_abi::ObjectType::IoPorts
     );
     assert_eq!(

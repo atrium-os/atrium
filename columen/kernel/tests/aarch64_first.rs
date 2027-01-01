@@ -13,6 +13,7 @@
 )]
 
 use columen_abi::aarch64 as abi;
+use columen_abi::boot::{Info, Object, What};
 use columen_abi::ports::Width;
 use columen_abi::{Error, MessageInfo, Method, ObjectType, SlotAddr, Trap};
 use columen_core::{
@@ -441,6 +442,29 @@ fn the_first_program_of_arm64_begins_as_a_function_that_was_called() {
         assert_eq!(entry >> 54 & 1 == 0, runs, "{at:#x} is run");
         assert_eq!(entry >> 53 & 1, 1, "{at:#x} is never the kernel's to run");
     }
+}
+
+/// A machine without I/O ports gives its first program no capability
+/// to them, and the boot information names none: the slot they have
+/// elsewhere is empty. The objects beside them are all there.
+#[test]
+fn the_first_program_of_arm64_is_given_no_ports() {
+    let w = runs();
+    let word = |n: u64| w.word(first::INFO + n * 8);
+    let header: Vec<u64> = (0..16).map(word).collect();
+    let words: Vec<u64> = (0..Info::length(&header).unwrap() as u64)
+        .map(word)
+        .collect();
+    let info = Info::read(&words).unwrap();
+    let named: Vec<What> = info.entries::<Object>().filter_map(|o| o.what()).collect();
+    assert!(!named.contains(&What::IoPorts));
+    for there in [What::IrqControl, What::IommuControl, What::SchedControl] {
+        assert!(named.contains(&there), "{there:?}");
+    }
+    assert_eq!(w.b.told.io_ports, None);
+    let held = |kind| (0..4096).any(|i| w.cap(i) == Some(kind));
+    assert!(!held(ObjectType::IoPorts));
+    assert!(held(ObjectType::IrqControl));
 }
 
 /// An image for the other architecture is none.
