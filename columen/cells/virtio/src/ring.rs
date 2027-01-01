@@ -175,7 +175,9 @@ impl<const MOST: usize, const PARTS: usize> Ring<MOST, PARTS> {
         }
         // Two entries are in a word. The device reads the other one at most.
         let entry = usize::from(self.offered.checked_rem(self.size)?);
-        let at = Self::OFFERS.checked_add(4)?.checked_add((entry / 2).checked_mul(4)?)?;
+        let at = Self::OFFERS
+            .checked_add(4)?
+            .checked_add((entry / 2).checked_mul(4)?)?;
         let [low, high] = shorts(of_device(orders.read(at)?));
         let [low, high] = match entry % 2 {
             0 => [first, high],
