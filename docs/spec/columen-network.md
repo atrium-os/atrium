@@ -1,6 +1,6 @@
 # Columen: the network driver
 
-Design, 2027-01-01, before any code. It is the next driver after the [disk](columen-disk.md), on the same footing: [columen-devices.md](columen-devices.md) §11 to §14 for the device, [columen-shared-memory.md](columen-shared-memory.md) for the frames. What the whole network is to be is in the [system's spec](atrium-microkernel-system.md) §7.
+Design, 2027-01-01, before any code, with the review of the same day worked in (§11). It is the next driver after the [disk](columen-disk.md), on the same footing: [columen-devices.md](columen-devices.md) §11 to §14 for the device, [columen-shared-memory.md](columen-shared-memory.md) for the frames. What the whole network is to be is in the [system's spec](atrium-microkernel-system.md) §7.
 
 ## 1. What it is, and what not
 
@@ -48,21 +48,25 @@ It is the third. A flood costs the client's reserve and nobody else's, and with 
 
 **What the client holds can't harm the driver.** It can take the bits, which are only for it. It can't ring the notification nor hand on what the driver has: the copy has the right to read alone. When the driver ends the notification goes with it, and a client that waits gets an error, not a fault. When the client ends its copy goes, and the next one gets another with `Begin`. The handler takes a notification only once (`SetNotification`), and that is why it is the driver's.
 
-**No wake-up is lost.** In `Exchange` the driver first answers the interrupt (`Ack`), then tells the rings what it wants to be woken for, `order()`, and then looks at what is done. What comes later rings.
+**The driver uses it for nothing of its own,** since its client can take the bits at any time: it never waits there, and no answer of its depends on one.
+
+**No wake-up is lost.** In `Exchange` the driver first answers the interrupt (`Ack`). Then it takes all that is done, tells the ring from which one on it wants to hear, `order()`, and looks again. If there is more it takes that, tells the ring again and looks again, until there is nothing. That ends, as nothing new is given to the card meanwhile. To tell the ring before taking, or to look once only, would lose one: a card that rings once per wish doesn't ring for what it did before it saw the wish.
 
 **How many interrupts.** The kernel turns an entry off after the fourth that nobody answered, and on again with `Ack`; since the ring is looked at after that, nothing is lost by it, but each time costs. So the driver takes virtio's feature for it (`EVENT_IDX`) if there is one: the card rings once, and not again before the next `Exchange`. Without it the card can at most ring once for each slot it has. For frames that were sent it doesn't ring at all unless the client asks, which it does when it has no slot left.
 
 ## 5. What the card reaches, and what it is believed
 
-Reads: a page for each ring with the descriptors and the offers, and a page of headers to send, which are nought for ever. Writes: a page for each ring with what is done, and the page of headers received, which nobody reads. Reads and writes: the region. Nothing else is in its domain; a card without `ACCESS_PLATFORM` is refused.
+Reads: a page for each ring with the descriptors and the offers, and a page of headers to send, which are nought for ever. Writes: a page for each ring with what is done, and the page of headers received. Reads and writes: the region. Nothing else is in its domain; a card without `ACCESS_PLATFORM` is refused.
 
 **The rings.** A request has a fixed place in the descriptors, so what a card says is done must be one of the places that are under way, each once, and no more of them than there are. The word is read once, after `order()`. Anything else is a broken card.
 
 **The length** of a frame received is what the card says, less its header. More than the slot has is a broken card. Fewer than 14 bytes of frame, or nothing at all, comes back empty and is counted: devices give a slot back like that when a frame didn't fit.
 
+**The header** of a frame received says nothing but noughts where a card could ask for checksums or segments, as neither was agreed on (§6). One that says something there is a broken card. How many buffers it says is not looked at: older ones leave that out.
+
 **The slots may change at any time.** The card can write to the whole region whenever it likes, also to a frame that it gave back or that is to be sent. So what a client decides by a frame, it must decide by its own copy: read once, out of the slot, then judge, then hand on that copy and never the slot. This is the rule for the switch, and it means one copy of each frame there. To do without, the card's reach would have to be taken back for each frame, which costs more than the copy.
 
-**Old bytes in a slot.** A card that says 1500 and wrote 100 shows the client what another frame left there. It is not made nought before, unlike with the disk: each frame went through the card in the first place, and it could have sent them again itself. The same for frames to be sent.
+**Old bytes in a slot.** A card that says 1500 and wrote 100 shows the client what another frame left there. It is not made nought before, unlike with the disk: each frame went through the card in the first place, and it could have sent them again itself. The same for frames to be sent. That holds as long as the region is never another plan entry's, and it never is (shared memory §2).
 
 **The client** is held to §3. It can send what it likes under any address: to stop that is the filter's work, and is why nobody else gets this name.
 
@@ -75,19 +79,20 @@ Needed: `VERSION_1`, `ACCESS_PLATFORM`, `MAC`. Taken if offered: `STATUS`, `EVEN
 ## 7. When something goes wrong
 
 - *The card is broken or asks to be reset:* a line in the log, and the driver ends.
-- *A frame to be sent isn't sent in time* (the plan's patience, as for the disk): the same. That a slot to be filled isn't, is no fault: nobody sent us anything.
-- **Here the driver answers first and then ends,** unlike the disk. The disk leaves its caller waiting so that one of several clients that makes it fail is found and cut off. This one has a single client, and whoever sends us frames may be able to make a card fail; to cut the switch off would finish their work for them. The failure is the driver's own, and if it fails too often it is given up as any cell is (supervisor §15).
+- *A frame to be sent isn't sent in time* (the plan's patience, as for the disk, and only as long as the cable is in): the same. With the cable out the time begins anew when it is in again, so a loose one is no failure. That a slot to be filled isn't, is no fault: nobody sent us anything.
+- **Here the driver answers first and then ends,** unlike the disk. The disk leaves its caller waiting so that one of several clients that makes it fail is found and cut off. This one has a single client, and whoever sends us frames may be able to make a card fail; to cut the switch off would finish their work for them. The failure is the driver's own.
+- **The driver is never given up.** A cell that fails five times in a minute of its running is, and whoever can make a card fail from outside would have the machine off the network for good. So a plan entry can say that it is always started again: after the fifth time it waits a minute, and then the counting begins anew. Only a person stops it, and the log says each time. That is a small change to the supervisor.
 - *The driver was started again:* another epoch. The manager brought the card to rest and its domain is gone before the next one begins, so no old write arrives. All slots are the client's, and frames under way are lost, as frames may be.
-- *The client was started again:* it asks `Begin`, learns which slots the driver still has, and goes on. What was received for the one before it gets; it is the same plan entry.
+- *The client was started again:* the region is the supervisor's and not its own, so it stays where it is, for the card too, and frames that come in the meantime find their slots. The new one asks `Begin`, learns which slots the driver still has, and goes on. What was received for the one before it gets; it is the same plan entry.
 - *There is a lack:* a line that says what, and the driver says that it is done.
 
 `Link` counts since the start: frames and bytes each way, slots that came back empty. The client asks as often as it wants to know of the cable; the driver takes no interrupt for it.
 
 ## 8. How it is checked
 
-*Host.* The ring with a card in software that follows the specification and gives back in any order, and with one that writes at random: never a panic, never a slot that is two parties', never a place twice. The disk's tests over the moved ring, all of them unchanged. The service against a plain model that keeps who has each slot, with random calls, good and bad, restarts of either side in between. A wake-up that would be lost: the card finishes something between each two steps of `Exchange`, and the client must be rung or told. Planted faults for each rule of §3 to §5, each of which has to fail.
+*Host.* The ring with a card in software that follows the specification and gives back in any order, and with one that writes at random: never a panic, never a slot that is two parties', never a place twice. The disk's tests over the moved ring, all of them unchanged. The service against a plain model that keeps who has each slot, with random calls, good and bad, restarts of either side in between. A wake-up that would be lost: the card finishes something between each two steps of `Exchange`, and the client must be rung or told. The cable out for longer than the patience, with frames under way: no failure. Planted faults for each rule of §3 to §5, each of which has to fail.
 
-*On a boot.* Vaahana gives the card a cable to a UDP port (`--nic socket:`), and a small program in Python is at the other end, so nothing of ours judges itself. It sends back each frame with its bytes changed in a way that both know, and by itself sends the shortest, the longest, one too long, one of 13 bytes and a flood. Checked: each frame once and right, in both directions; frames after the flood still come; driver and client each started again in the middle; the counts of both ends against each other; that a store at work beside a flood keeps its time.
+*On a boot.* Vaahana gives the card a cable to a UDP port (`--nic socket:`), and a small program in Python is at the other end, so nothing of ours judges itself. It sends back each frame with its bytes changed in a way that both know, and by itself sends the shortest, the longest, one too long, one of 13 bytes and a flood. Checked: each frame once and right, in both directions; frames after the flood still come; driver and client each started again under the flood, with the card never found broken by it; the counts of both ends against each other; that a store at work beside a flood keeps its time.
 
 It is one more PCI device, which moves the number of the test device (`PLACES` in the trial). On arm64 in Vaahana there is no IOMMU yet, so there the driver is refused, and the check is left out by name.
 
@@ -97,9 +102,13 @@ Under KVM, each at least three times: from a frame's arrival to the client havin
 
 ## 10. Steps
 
-1. `columen/cells/virtio` out of the disk: many requests under way, several rings, features as the driver says. The disk's behaviour unchanged.
+1. `columen/cells/virtio` out of the disk: many requests under way, several rings, features as the driver says. The disk's behaviour unchanged, its tests and the faults planted in what has moved.
 2. The card and the service, on the host.
-3. The program, its entry in the trial, the boot check.
+3. Always started again, in the supervisor. The program, its entry in the trial, the boot check.
 4. The numbers under KVM.
 
 Then the switch and the first stack, which are notes of their own. No new `unsafe` and nothing asked of the kernel.
+
+## 11. What the review said
+
+2027-01-01, no High. *C-NW-1 (Medium):* a loose cable or a peer could have the driver given up for good: the patience stops with the cable out, and the driver is never given up (§7). *C-NW-2 (Medium):* whose the region is when the client is started again: the supervisor's, so the card never loses it (§7). Small: the notification is for the client alone (§4), a header that says what was not agreed on is refused (§5), and the disk's planted faults run over the code that has moved (§10).
