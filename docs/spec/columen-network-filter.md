@@ -58,7 +58,7 @@ What is behind the headers may change while it is copied. Nothing here depends o
 | IPv4 with options, or an IPv6 header before TCP, UDP or ICMPv6 | the same |
 | a fragment | the same |
 | a source that is not the lane's own address, or not its port | a source that is the machine's own, a group, this host (127/8, `::1`) or nought |
-| to the machine's own address | to an address that isn't ours; a frame not sent to our hardware address, or to a group |
+| to the machine's own address, or to a group | to an address that isn't ours; a frame not sent to our hardware address, or to a group |
 | DHCP, router and neighbour messages: these are the uplink's | these go to the uplink and to nobody else |
 
 Fragments: stacks find out how long a packet may be and don't make any. What is lost by it are answers over UDP beyond some 1400 bytes, which DNS servers have avoided since 2020. Our resolver asks again over TCP.
@@ -70,6 +70,8 @@ Fragments: stacks find out how long a packet may be and don't make any. What is 
 
 With the names an app with "may use the internet" doesn't reach the router's settings page or the printer, which has to be said on its own. They are numbers of a typed message, checked where they are read, and never text. Until there is a cell that has the personas' rights, the plan says them.
 
+**Groups** (multicast) go neither out nor in for a stack. Atrium's names that end in `.local` need them, and they will be a lane with rights of its own, as today one service asks for all.
+
 **From lane to lane** there is no way in this version. Both have the same address, so a stack never puts such a packet on a lane. If two personas are ever to reach each other, that is a grant between two cells and not a matter of the network.
 
 ## 5. What it remembers
@@ -78,7 +80,7 @@ An *out* rule lets answers back in, so it has to be known what was asked. A **fl
 
 - **Only a packet that goes out makes one.** Nothing that a stranger sends takes up a place. For an *in* rule no flow is kept at all: the rule itself allows the way there and the way back. So a flood against a server port fills no table here.
 - **Each lane has its own,** 2048 of 32 bytes, found by a bounded search of 8 places. Since only the lane itself makes flows, a table that is full, or made to collide, is full for that lane alone. If all 8 are in use the oldest one of them goes, the first choice being one that is over or never had an answer.
-- **They end** by time: UDP after 2 minutes, TCP after 2 hours, 4 minutes once it is over, 30 seconds if no answer came. RFC 4787 and RFC 5382 want at least that of whoever stands in the way. Only what goes out begins the time anew, or a stranger could keep one alive.
+- **They end** by time: UDP after 2 minutes, TCP after 2 hours and 4 minutes, 4 minutes once it is over, 30 seconds if no answer came. RFC 4787 and RFC 5382 want at least that of whoever stands in the way. Only what goes out begins the time anew, or a stranger could keep one alive.
 - **A reset that comes in ends nothing here at once.** It only makes the time shorter. Whether it is genuine the stack judges, which knows the sequence numbers.
 - **ICMP errors** come in if what they quote is a flow of ours: that the packet was too long, that nobody is there, that it was on its way for too long. They never end a flow. Others are refused.
 
@@ -92,7 +94,7 @@ Somebody has to ask for an address, answer who has it, and find the router. All 
 - **It tells this cell what it found,** by a typed call that only its badge allows: our addresses with their prefixes, the router, which hardware address a neighbour has. Checked: none is a group, nought or this host, and there are at most 8 addresses, 2 routers and 64 neighbours.
 - **This cell asks it** for a neighbour that it doesn't know. The packet waits in its own lane's slot, for a second at most, and comes back as `Refused` after that. So it costs the lane its slot and us nothing. A lane can have four such questions open.
 
-**What a uplink that was taken over can do:** send our packets to the wrong machine, or none. Whoever sits in the same network can do that by ARP today, and TLS is there for it. It can't read or write a packet of any lane, can't send in the name of one, and gives nobody a right.
+**What an uplink that was taken over can do:** send our packets to the wrong machine, or none. Whoever sits in the same network can do that by ARP today, and TLS is there for it. It can't read or write a packet of any lane, can't send in the name of one, and gives nobody a right.
 
 Until it exists, the trial's uplink says fixed numbers.
 
@@ -146,4 +148,4 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. No new `un
 
 1. Is anything lost by sharing out the ports that a persona needs, other than two servers on the same port?
 2. Is the neighbour table safe enough if only the uplink writes it, or is a packet to the router to be held to the address the plan allows?
-3. Are 2 hours right for a TCP connection that is silent, when the next packet out makes the flow anew in any case? A shorter time would leave less open, and would only hurt where the other side speaks first after a long silence.
+3. Are 2 hours and 4 minutes right for a TCP connection that is silent, when the next packet out makes the flow anew in any case? A shorter time would leave less open, and would only hurt where the other side speaks first after a long silence.
