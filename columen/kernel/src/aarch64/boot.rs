@@ -335,6 +335,7 @@ pub fn boot<P: Platform>(
         vectors: given.devices.vectors,
         groups: given.devices.groups,
         handed: given.devices.handed,
+        ports: false,
         fenced: given.fenced,
         task: given.tree.file,
         seeds: seeds(&given.tree.seed),

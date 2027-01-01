@@ -75,8 +75,9 @@ pub struct Told {
     pub controls: [u32; 4],
     /// The slot of the rate page's capability, where there is one.
     pub rate: Option<u32>,
-    /// The slot of the capability to the I/O ports.
-    pub io_ports: u32,
+    /// The slot of the capability to the I/O ports, on a machine that
+    /// has them.
+    pub io_ports: Option<u32>,
     /// The ranges of registers of devices, each with the slot of its
     /// untyped object.
     pub devices: [told::Device; handed::MOST_RANGES],
@@ -268,6 +269,8 @@ pub struct Found<'a, W: Words> {
     /// How many groups of devices there are behind the IOMMUs that
     /// were started: 0 where no device is given out.
     pub groups: u16,
+    /// Whether the machine has I/O ports.
+    pub ports: bool,
     /// The ranges of device memory for the root task.
     pub handed: &'a handed::Handed,
     /// The registers no object may ever lie over.
@@ -453,7 +456,7 @@ const NOTHING_TOLD: Told = Told {
     task: None,
     free_slots: (0, 0),
     rate: None,
-    io_ports: 0,
+    io_ports: None,
     controls: [0; 4],
     devices: [told::Device {
         base: 0,
@@ -500,13 +503,13 @@ fn tell(
     // The ranges of device memory after the first take the slots
     // downwards from the one before the SchedControl's, and the
     // IrqControl the one below them, then the published page and
-    // the I/O ports.
+    // the I/O ports, whose slot stays empty where there are none.
     told.free_slots = (
         boot.memory_index_of(u32::try_from(boot.more.len()).map_err(|_| Refused::NoMemory)?),
         boot.io_ports_index(),
     );
     told.rate = boot.published.map(|_| boot.published_index());
-    told.io_ports = boot.io_ports_index();
+    told.io_ports = boot.io_ports.map(|_| boot.io_ports_index());
     told.controls = [
         boot.sched_control_index(),
         boot.iommu_control_index(),
@@ -851,8 +854,13 @@ pub fn rest<P: Platform, L: Write>(
                 page,
             }),
         },
-        // And the last of those.
-        io_ports: Some(header(MOST_BLOCKS.saturating_add(7))?),
+        // And the last of those, for a machine with I/O ports: a
+        // capability to what is not there would only fail at its first
+        // use.
+        io_ports: match found.ports {
+            true => Some(header(MOST_BLOCKS.saturating_add(7))?),
+            false => None,
+        },
         groups: group_base.map(|base| Groups {
             base,
             count: places,
