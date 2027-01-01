@@ -1,5 +1,5 @@
 //! The way of whoever may manage to the supervisor.
-use crate::calls::{self, CUT_OFFS, EVENTS, LIST, START, STATE, STOP};
+use crate::calls::{self, CUT_OFFS, EVENTS, LIST, RESTART, START, STATE, STOP};
 use crate::events::{Event, What};
 use crate::manage::{How, MOST_NAME};
 use columen_abi::Taking;
@@ -167,6 +167,17 @@ impl Manager {
     /// [`No::Refused`] if there is none.
     pub fn start<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<u64, No> {
         let [without, ..] = self.ask(k, START, n, deadline)?;
+        Ok(without)
+    }
+
+    /// End it and start it again, whose users keep their ways to it: by
+    /// [`Manager::stop`] and then [`Manager::start`] it can be down in
+    /// between, and they lose them. Answer as to `start`.
+    ///
+    /// # Errors
+    /// [`No::Refused`] if there is none.
+    pub fn restart<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<u64, No> {
+        let [without, ..] = self.ask(k, RESTART, n, deadline)?;
         Ok(without)
     }
 }

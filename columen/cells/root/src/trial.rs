@@ -561,24 +561,23 @@ fn devices<G: Gate>(
     };
     // The device was given back, or it could not be given to the next.
     let first = by.state(&k, drives, until).map_or(u64::MAX, |s| s.number);
-    let ended = (by.stop(&k, drives, until), by.start(&k, drives, until));
+    let ended = by.restart(&k, drives, until);
     let again = later(root, first);
     let same = by.state(&k, manages, until);
     said.check(
         "a-device-goes-to-the-next-driver",
-        ended.0 == Ok(()) && ended.1.is_ok() && again && same.is_ok_and(|s| s.epoch == 1),
+        ended.is_ok() && again && same.is_ok_and(|s| s.epoch == 1),
     );
     // Whoever manages comes again: it finds the box whole, and the driver
     // is started again without a failure of its own.
     let second = by.state(&k, drives, until).map_or(u64::MAX, |s| s.number);
-    let ended = (by.stop(&k, manages, until), by.start(&k, manages, until));
+    let ended = by.restart(&k, manages, until);
     let again = later(root, second);
     let next = by.state(&k, manages, until);
     let driver = by.state(&k, drives, until);
     said.check(
         "drivers-start-again-with-who-manages",
-        ended.0 == Ok(())
-            && ended.1.is_ok()
+        ended.is_ok()
             && again
             && next.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 2, 0))
             && driver.is_ok_and(|s| (s.how, s.failures_by_run_time) == (How::Runs, 0)),
@@ -587,7 +586,7 @@ fn devices<G: Gate>(
     // no other entry has it: the supervisor knows whose it was.
     let third = driver.map_or(u64::MAX, |s| s.number);
     let mut good = by.stop(&k, drives, until) == Ok(());
-    good &= by.stop(&k, manages, until) == Ok(()) && by.start(&k, manages, until).is_ok();
+    good &= by.restart(&k, manages, until).is_ok();
     good &= comes_to(root, (by, manages), |s| s.how == How::Runs).is_some();
     for name in [b"place-a", b"place-b"] {
         let other = entry(name);
@@ -620,10 +619,7 @@ fn devices<G: Gate>(
     said.check("places-are-said-to-each-driver", placed && parts);
     // Whoever uses it is another now, and the driver the same: what they
     // share is there as the last one left it, and is written and read again.
-    let ended = (
-        by.stop(&k, entry(b"blocks"), until),
-        by.start(&k, entry(b"blocks"), until),
-    );
+    let ended = by.restart(&k, entry(b"blocks"), until);
     let finds = becomes(root, until, || {
         let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
         let [other, _, before, ..] = look(&k, witness, WIDE, until);
@@ -631,8 +627,10 @@ fn devices<G: Gate>(
     });
     let other = by.state(&k, entry(b"disk"), until);
     let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 3, 0));
-    let ended = ended.0 == Ok(()) && ended.1.is_ok();
-    said.check("what-two-share-outlives-both", ended && finds && stays);
+    said.check(
+        "what-two-share-outlives-both",
+        ended.is_ok() && finds && stays,
+    );
     files(root, said, (by, witness), until);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
@@ -820,8 +818,8 @@ fn files<G: Gate>(
         let it = entry(name);
         // Each only if what is before it was so: they can wait long.
         let good = goes_on(root)
-            && by.stop(&k, it, until) == Ok(())
-            && by.start(&k, it, until).is_ok()
+            // Nobody runs who lost its way to it.
+            && by.restart(&k, it, until) == Ok(0)
             && goes_on(root);
         let is = by.state(&k, it, until);
         let is =
@@ -939,8 +937,7 @@ impl Lines {
         // Another comes in its place. What it kept is gone, as is said by
         // the numbers, and who says lines goes on.
         let before = self.by.state(&k, log, self.until);
-        let stop = self.by.stop(&k, log, self.until);
-        let start = self.by.start(&k, log, self.until);
+        let again = self.by.restart(&k, log, self.until);
         let next = comes_to(root, (self.by, log), |s| s.how == How::Runs && s.epoch == 2);
         let newer = before.is_ok_and(|b| next.is_some_and(|n| b.epoch == 1 && n.number > b.number));
         let mut goes_on = false;
@@ -955,12 +952,18 @@ impl Lines {
             }
         }
         let gone = self.log.bounds(&k, store, self.until);
+        let gone = gone.is_ok_and(|b| (b.oldest, b.next) == (2 << EPOCH_AT, 2 << EPOCH_AT));
+        // Which of them it was, and who lost their way.
+        let line = Line::new()
+            .text("root log again")
+            .hex(again.unwrap_or(u64::MAX));
+        let line = [newer, goes_on, gone]
+            .iter()
+            .fold(line, |line, so| line.hex(u64::from(*so)));
+        line.say(k.gate);
         said.check(
             "log-starts-again",
-            (stop, start) == (Ok(()), Ok(0))
-                && newer
-                && goes_on
-                && gone.is_ok_and(|b| (b.oldest, b.next) == (2 << EPOCH_AT, 2 << EPOCH_AT)),
+            again == Ok(0) && newer && goes_on && gone,
         );
     }
 }

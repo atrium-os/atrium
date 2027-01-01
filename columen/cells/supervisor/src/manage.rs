@@ -5,7 +5,7 @@
 //! like all else. A second has room for [`RATE`] of them: one more waits
 //! for its answer, so that whoever asks without a pause can't use up the
 //! time that new starts need.
-use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, REFUSED, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, REFUSED, RESTART, START, STATE, STOP};
 use crate::events::What;
 use crate::{
     bit, Do, Failures, Part, Row, Stage, Supervisor, Then, Through, Times, Why, MINUTE,
@@ -170,6 +170,7 @@ impl<G: Gate> Supervisor<'_, G> {
             CUT_OFFS => self.told_cut_off(n),
             STOP => self.say_stop(n, now),
             START => self.say_start(n, now),
+            RESTART => self.say_restart(n, now),
             EVENTS => self.told_event(from),
             _ => None,
         };
@@ -266,6 +267,13 @@ impl<G: Gate> Supervisor<'_, G> {
         row.forget();
         self.note(n, What::ToStart);
         Some(self.without(n))
+    }
+
+    /// Both at once, so that it is never down in between: whoever uses its
+    /// name keeps its way.
+    fn say_restart(&mut self, n: usize, now: u64) -> Option<[u64; 6]> {
+        self.say_stop(n, now)?;
+        self.say_start(n, now)
     }
 
     /// Who runs and has lost its way to entry `n`: a bit for each entry.

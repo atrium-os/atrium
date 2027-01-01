@@ -14,7 +14,7 @@
 extern crate std;
 
 use super::*;
-use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, RESTART, START, STATE, STOP};
 use crate::events::Event;
 use crate::manage::{How, Request, MOST_NAME, RATE};
 use crate::plan::{Machine, Program, Serves, Time, Uses, EVERYBODY, MOST_USES};
@@ -2062,7 +2062,7 @@ fn whoever_manages_is_told_what_there_is() {
     let state = b.managed(STATE, STORE).unwrap();
     assert_eq!(state[..5], [How::Runs.raw(), 2, number, 1, 0]);
     // Nothing that is not there, and nothing that is no request.
-    for label in [LIST, STATE, STOP, START] {
+    for label in [LIST, STATE, STOP, START, RESTART] {
         assert_eq!(b.managed(label, entries), None);
         assert_eq!(b.managed(label, usize::MAX), None);
         for (words, caps) in [(0, 0), (2, 0), (1, 1)] {
@@ -2077,7 +2077,7 @@ fn whoever_manages_is_told_what_there_is() {
             assert!(matches!(told, Do::Tell(told) if told.label == REFUSED));
         }
     }
-    for label in [0, 7, 8, u16::MAX] {
+    for label in [0, 8, 9, u16::MAX] {
         assert_eq!(b.managed(label, 0), None);
     }
     b.down();
@@ -2107,6 +2107,43 @@ fn whoever_manages_is_told_who_was_cut_off() {
     b.managed(STOP, 1).unwrap();
     b.managed(START, 1).unwrap();
     assert_eq!(b.managed(START, STORE).unwrap()[0], 0);
+    b.down();
+}
+
+/// Who uses a service keeps its way to it over a restart. With a stop and
+/// then a start it is down in between if the second comes late, as it does
+/// when it is the twentieth request of a second, and they lose it.
+#[test]
+fn a_restart_takes_nobodys_way() {
+    let mut b = Bench::new(62);
+    b.all_up();
+    let users: u64 = (0..b.plan.entries().len())
+        .filter(|n| b.plan.ways(*n, STORE) != 0)
+        .filter(|n| matches!(b.supervisor.rows[*n].stage, Stage::Ready))
+        .fold(0, |bits, n| bits | 1 << n);
+    assert_ne!(users, 0);
+    let first = b.cell(STORE).unwrap().number;
+    assert_eq!(b.managed(RESTART, STORE).unwrap()[0], 0);
+    b.all_up();
+    let next = b.cell(STORE).unwrap().number;
+    assert!(next > first);
+    assert_eq!(b.managed(START, STORE).unwrap()[0], 0);
+    let state = b.managed(STATE, STORE).unwrap();
+    assert_eq!(state[..4], [How::Runs.raw(), 2, next, 0]);
+    let story: Vec<What> = story(&mut b, STORE).into_iter().map(|(_, w)| w).collect();
+    let told = [What::ToStop, What::ToStart];
+    assert!(story.windows(2).any(|two| two == told));
+
+    // As two requests, with what is due between them done.
+    b.managed(STOP, STORE).unwrap();
+    b.all_up();
+    assert_eq!(b.managed(START, STORE).unwrap()[0], users);
+    // One that is down is started.
+    b.managed(STOP, STORE).unwrap();
+    b.all_up();
+    b.managed(RESTART, STORE).unwrap();
+    b.all_up();
+    assert!(b.cell(STORE).unwrap().number > next);
     b.down();
 }
 

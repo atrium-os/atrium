@@ -709,7 +709,7 @@ fn anything_at_any_time_with_files() {
                     }
                 }
                 94 => {
-                    let label = [STOP, START, START, START][small.random(4) as usize];
+                    let label = [STOP, RESTART, START, START][small.random(4) as usize];
                     shop.b.managed(label, small.random(5) as usize);
                 }
                 95 => {
