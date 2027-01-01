@@ -1212,6 +1212,14 @@ the reserves' own size, 125 of 1000 of a core for each of the two servers, on wh
 
 **On a real processor that check had nothing to judge** (2026-12-30, nine KVM boots, it failed in each): what was left of a call when it was broken off was so little work there that the reserves had 0.14 % of the time, and its own part was four times that. A run of a second also can't tell the two kernels apart on every machine: two other forms of it, tried in the cloud against a kernel without the charge, were too noisy. Since then the calls are looked at one by one. The caller is alone on the core, the root task holds it between any two calls until the reserves are whole, and reads what the kernel counted for the caller and what the reserves had. Every second call is one for which the loader does nothing, the others are the beginning and the end of a cell. Of 24 calls the third for which the reserves had the most is held against the third for which they had the least: what is counted more for the caller is what they had more. In the cloud that was 0.89 to 1.48 times with the charge (fifteen boots) and 0.06 to 0.41 times without it (four): the second is what a longer call costs the caller itself, and is in the first as well. So a kernel that charged twice would come to 2 and more; the lines are at 0.65 and 1.7. If the two thirds are too close together the check fails, since it could not tell. Under KVM it is 1.34, 1.39 and 1.42 (three boots, 2026-12-30).
 
-**The upper line was too low** (2027-01-01). Over some sixty boots the figure is 0.88 to 1.78 in the cloud, 1.28 in the middle, with 1.60 to 1.65 several times, and 1.85 once under HVF on arm64: what a longer call costs the caller itself is between nothing and as much again. A kernel that charged twice adds the reserves' part once more, so it would come to one more than the same boot says, 2.28 in the middle. The line is at 1.9 now, where the two part.
+**A better measure** (2027-01-01). One cloud boot had 1.78 and failed, and one under HVF on arm64 1.85; sixty old boots lay between 0.88 and 1.78, so no line parted them from a kernel that charges twice. What a longer call costs the caller itself was in the figure. Now the caller says how long each call was under way, and that is taken off what it is charged; so is what the kernel counts besides, by the calls for which the reserves had nothing. Of each other call it is what remains in parts of what the reserves had, and the middle one counts. In the software machine, over the same images but for the kernel:
+
+| the kernel charges it | the middle one | boots |
+|---|---|---|
+| once | 0.59 to 0.83 | 7 |
+| never (planted) | below 0 | 3 |
+| twice (planted) | 1.58 to 1.84 | 5 |
+
+It is less than 1 because the time a call is under way has some in it in which the caller waits. The lines are at 0.25 and 1.2.
 
 Owed under KVM: how long other askers wait while a reserve is drained so.

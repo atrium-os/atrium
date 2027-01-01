@@ -2623,8 +2623,8 @@ fn paced<G: Gate>(
 const CUTS: usize = 24;
 
 /// What one call that was broken off came to, in counts: what the kernel
-/// counts for the time of the one that made it, and what the reserves of
-/// the loader and the memory manager had.
+/// counts for the time of the one that made it beyond what that one says
+/// it took, and what the reserves of the loader and the memory manager had.
 type Cut = (u64, u64);
 
 /// One that breaks its calls to the loader off, alone on the core, and
@@ -2682,10 +2682,15 @@ fn cut_in_turn<G: Gate>(
         // Less than a period: no more than one budget is owed for a call.
         rest(10);
         let after = look(root)?;
-        *cut = (
-            after.0.saturating_sub(before.0),
-            after.1.saturating_sub(before.1),
-        );
+        let took = match &heard {
+            Ok(Event::Called(m)) => m.first[0],
+            _ => 0,
+        };
+        let charged = after.0.saturating_sub(before.0);
+        let spent = after.1.saturating_sub(before.1);
+        let line = Line::new().text("root cut").hex(charged);
+        line.hex(took).hex(spent).say(k.gate);
+        *cut = (charged.saturating_sub(took), spent);
     }
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     it.way.end(&k, LOADED, &soon).map_err(no_time)?;
@@ -2702,39 +2707,35 @@ fn cut_in_turn<G: Gate>(
     Ok(cuts)
 }
 
-/// Whether what the reserves had is charged to who broke the calls off:
-/// the third of the calls for which they had the most against the third
-/// for which they had the least. What the caller runs itself is broken off
-/// as soon in all of them. So what it is charged more is what they had
-/// more and what a longer call costs it itself. A kernel that charged it
-/// twice would come to one more than this, and one that did not to one less:
-/// the lines are where the three part (scheduler's note §27 has what was
-/// seen). The two have to be far enough apart, else
-/// there is nothing to judge.
+/// Whether what the reserves had is charged to who broke the calls off.
+/// A third of the calls is one for which they have nothing: the middle one
+/// of those says what the kernel counts besides. Of each other call it is
+/// how much more than that the caller was charged, in parts of a hundred of
+/// what the reserves had for it, and the middle one of these counts: what
+/// else a machine does now and then is in a few calls and not in half of
+/// them. That is nothing where the kernel doesn't charge it, and a whole
+/// more where it does so twice (scheduler's note §27 has what was seen).
 fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
-    for two in cuts.chunks(2) {
-        let line = Line::new().text("root cut");
-        let line = two
-            .iter()
-            .fold(line, |line, cut| line.hex(cut.0).hex(cut.1));
-        line.say(k.gate);
-    }
     cuts.sort_unstable_by_key(|cut| cut.1);
-    let sum = |cuts: &mut dyn Iterator<Item = &Cut>| {
-        cuts.take(CUTS / 3).fold((0u64, 0u64), |sum, cut| {
-            (sum.0.saturating_add(cut.0), sum.1.saturating_add(cut.1))
-        })
-    };
-    let (least, most) = (sum(&mut cuts.iter()), sum(&mut cuts.iter().rev()));
-    let spent = most.1.saturating_sub(least.1);
-    let charged = most.0.saturating_sub(least.0);
-    let part = charged.saturating_mul(100).checked_div(spent).unwrap_or(0);
-    let line = Line::new()
-        .text("root cut pays")
-        .hex(part)
-        .text(" of 64 for");
-    line.hex(spent).text(" beside").hex(least.0).say(k.gate);
-    spent > least.0 / 4 && (65..190).contains(&part)
+    let (idle, rest) = cuts.split_at_mut(CUTS / 3);
+    idle.sort_unstable();
+    let besides = idle.get(idle.len() / 2).map_or(0, |cut| cut.0);
+    let mut parts = [0u64; CUTS];
+    let mut count = 0usize;
+    for (cut, part) in rest.iter().filter(|cut| cut.1 != 0).zip(&mut parts) {
+        let more = cut.0.saturating_sub(besides).saturating_mul(100);
+        *part = more.checked_div(cut.1).unwrap_or(0);
+        count = count.saturating_add(1);
+    }
+    let parts = parts.get_mut(..count).unwrap_or(&mut []);
+    parts.sort_unstable();
+    let middle = parts.get(count / 2).copied().unwrap_or(0);
+    let line = Line::new().text("root cut pays").hex(middle);
+    let line = line
+        .text(" of 64 in")
+        .hex(u64::try_from(count).unwrap_or(0));
+    line.text(" beside").hex(besides).say(k.gate);
+    count >= CUTS / 3 && (25..120).contains(&middle)
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run

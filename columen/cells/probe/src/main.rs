@@ -487,6 +487,9 @@ mod program {
         let (mut done, mut cut, mut odd) = (0u64, 0u64, 0u64);
         // A bit for each label that was done once.
         let mut labels = 0u64;
+        // How long the last call was under way: alone on its core, what
+        // this cell ran for it.
+        let mut took = 0u64;
         let all: u64 = if other.is_some() {
             1 << RETIME
         } else {
@@ -495,14 +498,21 @@ mod program {
         let mut ask = |label: u16, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
             let say = Message { label, words, caps };
             if how == CUTS_IN_TURN {
-                let _ = ipc::call(k, parent, &Message::empty(9), FOREVER);
+                let waits = Message {
+                    label: 9,
+                    words: &[took],
+                    caps: &[],
+                };
+                let _ = ipc::call(k, parent, &waits, FOREVER);
             }
+            let from = counter();
             let until = if cuts {
-                counter().saturating_add(after)
+                from.saturating_add(after)
             } else {
                 FOREVER
             };
             let answer = ipc::call(k, loader, &say, until);
+            took = counter().saturating_sub(from);
             if how == CUTS_OFF {
                 // Its parent does not listen: it is a wait.
                 let until = counter().saturating_add(nanos(WAITS));
