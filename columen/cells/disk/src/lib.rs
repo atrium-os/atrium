@@ -7,6 +7,7 @@
 //! None of them knows a machine: each asks through a trait.
 #![no_std]
 
+pub mod areas;
 pub mod block;
 pub mod calls;
 pub mod client;
@@ -24,6 +25,7 @@ const _: () = {
     use columen_supervisor::trial;
     assert!(trial::DISKS_DEVICES == calls::TO_DEVICES && trial::DISKS_LOG == calls::TO_LOG);
     assert!(trial::DISK_READS == calls::MAY_READ && trial::DISK_WRITES == calls::MAY_WRITE);
+    assert!(trial::DISK_PLACES == calls::MAY_PLACE && trial::place(31) == calls::place(31));
 };
 
 /// The bytes of a sector.
@@ -47,8 +49,10 @@ pub enum Do {
 pub enum Data<'a> {
     /// In these words, as many as they are.
     Here(&'a mut [u64]),
-    /// In the memory that is shared with the client.
+    /// In memory that is shared with a client.
     Shared {
+        /// Which one of those, in the order in which the driver has them.
+        with: usize,
         /// How many bytes after its beginning.
         at: u64,
         /// How many they are. All of them lie in that memory.

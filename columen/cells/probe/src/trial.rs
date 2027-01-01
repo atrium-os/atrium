@@ -10,11 +10,14 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod changes;
 #[cfg(target_os = "none")]
+mod placed;
+#[cfg(target_os = "none")]
 mod reads;
 
 #[cfg(target_os = "none")]
 mod program {
     use crate::changes::{tidies, Changes};
+    use crate::placed::Placed;
     use crate::reads::Reads as ReadsFiles;
     use columen_abi::{Access, Error as Status, FOREVER};
     use columen_devices::calls::WROTE;
@@ -312,6 +315,45 @@ mod program {
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
                 }
             }
+            PLACED => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                let shared = Shared::of_record(record, With::Service(TO_PLACES))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let mut volumes = [(); 2].map(|()| None);
+                for (to_it, number) in volumes.iter_mut().zip(TO_VOLUMES) {
+                    let shared = Shared::of_record(record, With::Service(number))?;
+                    let (frame, bits) = (shared.frame, shared.bits);
+                    let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                    *to_it = Some(Changes::new(k, to(number)?, mapped.ok()?));
+                }
+                let [Some(fat), Some(exfat)] = volumes else {
+                    return None;
+                };
+                let way = |n| to(TO_PLACES.saturating_add(n));
+                let ways = [way(0)?, way(1)?, way(2)?, way(3)?];
+                let mut placed = Placed::new(k, ways, mapped.ok()?, [fat, exfat]);
+                let (mut at, mut lost, mut wrong) = (0, 0u64, 0);
+                loop {
+                    if wrong == 0 {
+                        match placed.round() {
+                            Ok(epoch) => at = epoch,
+                            // Somebody ended under way, or the places are
+                            // not known yet.
+                            Err(0) => lost = lost.saturating_add(1),
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    if at != 0 || wrong != 0 {
+                        tell([at, lost, wrong, placed.rounds()])?;
+                    }
+                    let pause = witness.patience.checked_div(100)?;
+                    let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
+                }
+            }
             READS => {
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
@@ -373,12 +415,16 @@ mod program {
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
                 quiet(&k, witness, (nobody, reply));
                 let (mut rounds, mut lost, mut wrong) = (0u64, 0u64, 0);
+                let mut least = u64::MAX;
                 loop {
                     let mut more = false;
                     if wrong == 0 {
                         match tidies(&k, to(TO_FILES)?) {
-                            Ok(true) => more = true,
-                            Ok(false) => rounds = rounds.saturating_add(1),
+                            Ok(tended) => {
+                                least = least.min(tended.room.unwrap_or(u64::MAX));
+                                more = tended.more;
+                                rounds = rounds.saturating_add(u64::from(!more));
+                            }
                             Err(0) => lost = lost.saturating_add(1),
                             Err(is) => wrong = is,
                         }
@@ -386,7 +432,7 @@ mod program {
                     if more {
                         continue;
                     }
-                    tell([rounds, lost, wrong, 0])?;
+                    tell([rounds, lost, wrong, least])?;
                     let pause = witness.patience.checked_div(50)?;
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
                 }

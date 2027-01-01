@@ -191,6 +191,37 @@ impl Desk {
         self.stage == Stage::Nothing || self.generation() == generation
     }
 
+    /// Whether the next commit makes blocks free that the last one gave up.
+    pub(crate) fn gave_up(&self) -> bool {
+        self.older.blocks() != 0
+    }
+
+    /// Whether blobs of so many bytes together find room without anything
+    /// being freed before, whatever becomes of the pack at hand.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        let data = u64::try_from(bytes.div_ceil(BLOCK)).unwrap_or(u64::MAX);
+        // In two packs at most, and a bit is lost behind each blob.
+        let need = data.saturating_add(2 * PACK_MORE);
+        let used = self.making.blocks();
+        let kept = self.runs.blocks().saturating_sub(KEPT);
+        if kept.saturating_sub(used) < need {
+            return false;
+        }
+        let of = self.making.run().map(|run| run.start);
+        let left = |run: &Run| match of == Some(run.start) {
+            true => run.length.saturating_sub(used),
+            false => run.length,
+        };
+        self.runs.all().iter().any(|run| left(run) >= need)
+    }
+
+    /// How many bytes of packs can be written now, if nothing is freed
+    /// before.
+    pub(crate) fn room(&self) -> u64 {
+        let blocks = self.runs.blocks().saturating_sub(KEPT);
+        blocks.saturating_mul(u64::try_from(BLOCK).unwrap_or(0))
+    }
+
     /// The volume is not as it is known here: all of that is forgotten.
     pub(crate) fn forgets(&mut self) {
         self.stage = Stage::Nothing;
@@ -524,6 +555,7 @@ impl<D: Disk> Tessera<'_, D> {
         if let Some(desk) = self.desk.as_mut() {
             desk.full = false;
             desk.within = true;
+            desk.making.marks();
         }
         let done = change(self).and_then(|done| self.gathers().map(|()| done));
         if let Some(desk) = self.desk.as_mut() {
@@ -535,6 +567,11 @@ impl<D: Disk> Tessera<'_, D> {
                 // The next state's own nodes are no damage of the volume if
                 // they are gone with the disk's driver.
                 let lost = self.blocks.lost();
+                if let Some(desk) = self.desk.as_mut().filter(|_| !lost) {
+                    // Whoever asks again and again is not to fill the pack
+                    // with what nobody has.
+                    desk.making.goes_back();
+                }
                 self.undoes();
                 Err(if lost { Wrong::Failed } else { wrong })
             }
@@ -589,7 +626,7 @@ impl<D: Disk> Tessera<'_, D> {
         mut change: impl FnMut(&mut Self) -> Result<T, Wrong>,
     ) -> Result<T, Wrong> {
         match self.commits(deletes, &mut change) {
-            Err(Wrong::NoRoom) if self.is_full() => {
+            Err(Wrong::NoBlocks) if self.is_full() => {
                 self.commits(true, |_| Ok(())).map_err(certain)?;
                 self.commits(deletes, change)
             }
@@ -613,7 +650,7 @@ impl<D: Disk> Tessera<'_, D> {
         self.prepares()?;
         self.deletes = false;
         match self.puts_blob(what, bytes) {
-            Err(Wrong::NoRoom) if self.is_full() => {
+            Err(Wrong::NoBlocks) if self.is_full() => {
                 self.commits(true, |_| Ok(())).map_err(certain)?;
                 self.deletes = false;
                 self.puts_blob(what, bytes)
@@ -640,13 +677,13 @@ impl<D: Disk> Tessera<'_, D> {
         if !desk.making.has_room(bytes.len(), most) {
             if !desk.making.is_empty() {
                 desk.full = true;
-                return Err(Wrong::NoRoom);
+                return Err(Wrong::NoBlocks);
             }
-            let run = desk.runs.best(MOST_BLOCKS).ok_or(Wrong::NoRoom)?;
+            let run = desk.runs.best(MOST_BLOCKS).ok_or(Wrong::NoBlocks)?;
             desk.making.begins(run);
             if !desk.making.has_room(bytes.len(), most) {
                 desk.making.gives_up();
-                return Err(Wrong::NoRoom);
+                return Err(Wrong::NoBlocks);
             }
         }
         let name = roots.hash(bytes);
@@ -830,6 +867,9 @@ impl<D: Disk> Tessera<'_, D> {
         self.trees(|trees, next| trees.removes(PACKS, &mut next.packs, name).map(drop))
     }
 }
+
+/// More than a pack has besides its blobs.
+const PACK_MORE: u64 = 8;
 
 /// What is left of the free run that a pack was put into.
 fn rest(made: &Made) -> Run {

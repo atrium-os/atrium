@@ -18,6 +18,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         files += &file("TRIAL", "COLUMEN_CELL_TRIAL", machine)?;
         files += &file("STORE", "COLUMEN_CELL_STORE", machine)?;
         files += &file("DISK", "COLUMEN_CELL_DISK", machine)?;
+        files += &file("PARTS", "COLUMEN_CELL_PARTS", machine)?;
+        files += &file("FAT", "COLUMEN_CELL_FAT", machine)?;
         files += &file("DEVICES", "COLUMEN_CELL_DEVICES", machine)?;
         files += &file("FETCH", "COLUMEN_CELL_FETCH", machine)?;
         files += &stored("STORED", "COLUMEN_CELL_STORED", machine)?;

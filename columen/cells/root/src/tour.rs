@@ -2365,10 +2365,13 @@ fn by_app<G: Gate>(
         all.iter().fold(0u64, |sum, n| sum.saturating_add(*n))
     };
     // Three looks, and then what they are worth.
-    rest(400);
+    // The share of one that starts again all the time swings: it takes a
+    // long look (scheduler's note §26).
+    let (settle, look) = if cheats { (3200, 6400) } else { (400, 800) };
+    rest(settle);
     let (spent_before, from) = (spent(root), counter());
     let (before, helped) = ran()?;
-    rest(800);
+    rest(look);
     let (after, still) = ran()?;
     let long = counter().saturating_sub(from);
     let reserves = spent(root).saturating_sub(spent_before);
@@ -2396,6 +2399,7 @@ fn by_app<G: Gate>(
     let line = Line::new().text("root by reserve").hex(reserves);
     line.text(" all").hex(all).say(k.gate);
     let line = Line::new().text("root by reserve in").hex(long);
+    let line = line.text(" its helper").hex(still.saturating_sub(helped));
     line.say(k.gate);
     for (cell, way) in CELLS.into_iter().zip(ways) {
         if cheats && cell == CELLS[0] {

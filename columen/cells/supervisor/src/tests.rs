@@ -14,10 +14,10 @@
 extern crate std;
 
 use super::*;
-use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, RESTART, START, STATE, STOP};
 use crate::events::Event;
 use crate::manage::{How, Request, MOST_NAME, RATE};
-use crate::plan::{Machine, Program, Serves, Time, Uses, MOST_USES};
+use crate::plan::{Machine, Program, Serves, Time, Uses, EVERYBODY, MOST_USES};
 use columen_abi::boot::{Info, Memory};
 use columen_abi::{buffer as at, MessageInfo, ObjectType, Taking, Transfer, Trap, REPLIED};
 use columen_loader as loader;
@@ -147,6 +147,8 @@ struct World {
     now: &'static Cell<u64>,
     /// After so many traps, this.
     trouble: Cell<Option<(u32, Trouble)>>,
+    /// Whether a lost answer is waited for until the deadline.
+    waits_out: Cell<bool>,
     /// How many there were, and whether that came to pass.
     traps: Cell<u32>,
     /// Who is held by which Reply object: a thread, or somebody else.
@@ -325,7 +327,12 @@ impl Gate for World {
             return self.small.enter(r);
         };
         let now = self.now.get();
-        assert!(r.timeout > now && r.timeout <= now + HZ, "no deadline");
+        // Whoever starts cells has longer than one of them: a start is
+        // lost when that is over.
+        let theirs = to.object == self.to_loader || to.object == self.to_scheduler;
+        let most = if theirs { 10 * HZ } else { HZ };
+        assert!(r.timeout > now && r.timeout <= now + most, "no deadline");
+        assert!(!theirs || r.timeout > now + 5 * HZ, "no time to answer");
         if trouble == Some(Trouble::Not) {
             Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
             return;
@@ -346,6 +353,9 @@ impl Gate for World {
             }
         }
         if trouble == Some(Trouble::Lost) {
+            if self.waits_out.get() {
+                self.now.set(r.timeout);
+            }
             Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
         }
     }
@@ -471,7 +481,7 @@ fn plan() -> &'static Plan {
             name,
             takes: Taking::new(1, false, false, 1 << ObjectType::Frame.raw()).unwrap(),
             patience: 700,
-            alone: false,
+            most: EVERYBODY,
         })
     };
     let shared = Time {
@@ -637,6 +647,11 @@ impl Bench {
     }
 
     fn with(seed: u64, plan: &'static Plan) -> Bench {
+        Bench::at(seed, plan, Bounds::of(HZ))
+    }
+
+    /// With a scheduler that gives what is within these bounds.
+    fn at(seed: u64, plan: &'static Plan, bounds: Bounds) -> Bench {
         let small: &'static Small = leak(Small::new(seed));
         let words: &'static [AtomicU64; BUFFER_WORDS] =
             leak([const { AtomicU64::new(0) }; BUFFER_WORDS]);
@@ -696,7 +711,7 @@ impl Bench {
             first: 10,
             spoken: &[13, 7],
             front: &[10, 10],
-            bounds: Bounds::of(HZ),
+            bounds,
             now: leak(|| now.get()),
         };
         let scheduler = scheduler::Scheduler::over(
@@ -744,6 +759,7 @@ impl Bench {
             buffer: [const { AtomicU64::new(0) }; BUFFER_WORDS],
             now,
             trouble: Cell::new(None),
+            waits_out: Cell::new(false),
             traps: Cell::new(0),
             held: RefCell::default(),
             says: Cell::new(None),
@@ -1381,11 +1397,31 @@ fn an_old_failure_is_forgotten() {
         let at = b.now();
         b.fault(STORE, None);
         b.all_up();
-        // Five within any minute.
+        // Five within any minute that it runs.
         assert!(b.now() - at < LEFT + 900 * MILLI);
-        b.world.now.set(at + 12_001 * MILLI);
+        b.world.now.set(b.now() + 12_001 * MILLI);
     }
     assert_eq!(b.supervisor.rows[STORE].epoch, 21);
+    b.down();
+}
+
+/// However long a start takes: that is not the time in which one that
+/// fails each time fails.
+#[test]
+fn who_fails_each_time_is_given_up_on_a_slow_machine() {
+    let mut b = Bench::new(70);
+    b.all_up();
+    for _ in 0..5 {
+        b.fault(STORE, None);
+        b.world.now.set(b.now() + 30 * HZ);
+        b.all_up();
+        assert_eq!(b.supervisor.rows[STORE].stage, Stage::Ready);
+    }
+    let [.., failures, _, _] = b.managed(STATE, STORE).unwrap();
+    assert_eq!(failures, 5);
+    b.fault(STORE, None);
+    b.all_up();
+    assert_eq!(b.supervisor.rows[STORE].stage, Stage::Down(Why::Failed));
     b.down();
 }
 
@@ -1408,7 +1444,8 @@ fn who_is_never_ready_has_failed() {
     b.world.now.set(until);
     b.settle();
     assert_ne!(b.cell(0), Some(first));
-    assert_eq!(b.supervisor.rows[0].failures.0.since(b.now(), HZ), 1);
+    let row = &b.supervisor.rows[0];
+    assert_eq!(row.failures.0.since(row.ran.until(b.now()), HZ), 1);
     b.all_up();
     b.down();
 }
@@ -1651,6 +1688,83 @@ fn who_could_not_be_asked_is_told() {
     }
 }
 
+/// A start that is lost since the loader or the scheduler gave no answer
+/// says so, and the next one goes well.
+#[test]
+fn a_start_without_an_answer_is_told_as_that() {
+    let mut told = 0;
+    for n in (0..200).step_by(3) {
+        let mut b = Bench::new(68);
+        b.world.trouble.set(Some((n, Trouble::Lost)));
+        b.world.waits_out.set(true);
+        b.all_up();
+        for entry in 0..4 {
+            assert_eq!(b.supervisor.rows[entry].stage, Stage::Ready);
+            for (_, what) in story(&mut b, entry) {
+                match what {
+                    What::Wrong(wrong) => {
+                        assert_eq!(wrong, Wrong::Unanswered);
+                        told += 1;
+                        // How long that held it up is told with any state.
+                        let [.., longest] = b.managed(STATE, 0).unwrap();
+                        assert!((10 * HZ..11 * HZ).contains(&longest), "{longest}");
+                    }
+                    What::Runs(_) => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        b.down();
+    }
+    assert!(told > 10, "{told}");
+}
+
+/// Others say that they are ready while the supervisor waits for an answer
+/// longer than they have: each is heard, one after each step, also behind
+/// what somebody else said. One that says nothing is late all the same.
+#[test]
+fn who_is_ready_during_a_long_step_is_heard() {
+    let mut b = Bench::new(69);
+    b.settle();
+    let waits = |b: &Bench, n: usize| matches!(b.supervisor.rows[n].stage, Stage::Waiting(_));
+    assert!((0..4).all(|n| waits(&b, n)));
+    b.world.now.set(b.now() + HZ);
+    b.world.trouble.set(Some((0, Trouble::Lost)));
+    b.world.waits_out.set(true);
+    let before = b.now();
+    b.fault(NAMER, None);
+    for _ in 0..20 {
+        if b.world.trouble.get().is_none() {
+            break;
+        }
+        b.supervisor.step();
+    }
+    assert!(b.now() >= before + 10 * HZ, "nothing took long");
+    let others: Vec<usize> = (0..4).filter(|n| *n != NAMER).collect();
+    let [quiet, ready @ ..] = &others[..] else {
+        panic!()
+    };
+    // Behind what others said, who are nobody.
+    for _ in 0..4 {
+        b.supervisor.step();
+        let said = b.supervisor.hear(0, Said::Call(READY, 0, 0));
+        assert_eq!(said, Do::Answer(REFUSED, 0));
+    }
+    for n in ready {
+        b.supervisor.step();
+        let epoch = b.supervisor.rows[*n].epoch;
+        let said = b.says(*n, Said::Call(READY, 0, 0));
+        assert_eq!(said, Do::Answer(HEARD, epoch));
+        b.world.now.set(b.now() + HZ / 2);
+    }
+    b.world.now.set(b.now() + 5 * HZ);
+    b.settle();
+    let late = |(_, what): &(u64, What)| *what == What::Wrong(Wrong::Late);
+    assert!(story(&mut b, *quiet).iter().any(late));
+    b.all_up();
+    b.down();
+}
+
 /// What a service does after it has answered is its own doing, and
 /// neither its last caller's nor anybody's that one worked for.
 #[test]
@@ -1703,6 +1817,37 @@ fn harms_are_counted_within_a_minute() {
     assert_eq!(b.supervisor.cut_off().count(), 0);
     assert_eq!(b.cell(0), Some(app));
     b.down();
+}
+
+/// Whoever stops a service each time is cut off however long the service
+/// takes to come back, itself or in others' names.
+#[test]
+fn who_harms_is_cut_off_on_a_slow_machine() {
+    for through in [false, true] {
+        let mut b = Bench::new(71);
+        b.all_up();
+        let app = b.cell(0).unwrap();
+        for n in 1..=3 {
+            assert_eq!(b.supervisor.cut_off().count(), 0, "before the {n}. time");
+            if through {
+                // For the app, through another at each time.
+                let by = b.cell([1, NAMER, 1][n - 1]).unwrap().number;
+                b.fault_by(STORE, app.number, by);
+            } else {
+                b.fault(STORE, Some(app.number));
+            }
+            b.world.now.set(b.now() + 30 * HZ);
+            b.all_up();
+            if b.supervisor.cut_off().count() == 1 {
+                assert_eq!(n, if through { 2 } else { 3 });
+                break;
+            }
+        }
+        let cut: Vec<u64> = b.supervisor.cut_off().map(|cut| cut.client).collect();
+        assert_eq!(cut, [app.number]);
+        assert_eq!(b.supervisor.rows[STORE].failures, Failures::NONE);
+        b.down();
+    }
 }
 
 #[test]
@@ -1915,9 +2060,9 @@ fn whoever_manages_is_told_what_there_is() {
     b.all_up();
     let number = b.cell(STORE).unwrap().number;
     let state = b.managed(STATE, STORE).unwrap();
-    assert_eq!(state, [How::Runs.raw(), 2, number, 1, 0, 0]);
+    assert_eq!(state[..5], [How::Runs.raw(), 2, number, 1, 0]);
     // Nothing that is not there, and nothing that is no request.
-    for label in [LIST, STATE, STOP, START] {
+    for label in [LIST, STATE, STOP, START, RESTART] {
         assert_eq!(b.managed(label, entries), None);
         assert_eq!(b.managed(label, usize::MAX), None);
         for (words, caps) in [(0, 0), (2, 0), (1, 1)] {
@@ -1932,7 +2077,7 @@ fn whoever_manages_is_told_what_there_is() {
             assert!(matches!(told, Do::Tell(told) if told.label == REFUSED));
         }
     }
-    for label in [0, 7, 8, u16::MAX] {
+    for label in [0, 8, 9, u16::MAX] {
         assert_eq!(b.managed(label, 0), None);
     }
     b.down();
@@ -1962,6 +2107,89 @@ fn whoever_manages_is_told_who_was_cut_off() {
     b.managed(STOP, 1).unwrap();
     b.managed(START, 1).unwrap();
     assert_eq!(b.managed(START, STORE).unwrap()[0], 0);
+    b.down();
+}
+
+/// Who uses a service keeps its way to it over a restart. With a stop and
+/// then a start it is down in between if the second comes late, as it does
+/// when it is the twentieth request of a second, and they lose it.
+#[test]
+fn a_restart_takes_nobodys_way() {
+    let mut b = Bench::new(62);
+    b.all_up();
+    let users: u64 = (0..b.plan.entries().len())
+        .filter(|n| b.plan.ways(*n, STORE) != 0)
+        .filter(|n| matches!(b.supervisor.rows[*n].stage, Stage::Ready))
+        .fold(0, |bits, n| bits | 1 << n);
+    assert_ne!(users, 0);
+    let first = b.cell(STORE).unwrap().number;
+    assert_eq!(b.managed(RESTART, STORE).unwrap()[0], 0);
+    b.all_up();
+    let next = b.cell(STORE).unwrap().number;
+    assert!(next > first);
+    assert_eq!(b.managed(START, STORE).unwrap()[0], 0);
+    let state = b.managed(STATE, STORE).unwrap();
+    assert_eq!(state[..4], [How::Runs.raw(), 2, next, 0]);
+    let story: Vec<What> = story(&mut b, STORE).into_iter().map(|(_, w)| w).collect();
+    let told = [What::ToStop, What::ToStart];
+    assert!(story.windows(2).any(|two| two == told));
+
+    // As two requests, with what is due between them done.
+    b.managed(STOP, STORE).unwrap();
+    b.all_up();
+    assert_eq!(b.managed(START, STORE).unwrap()[0], users);
+    // One that is down is started.
+    b.managed(STOP, STORE).unwrap();
+    b.all_up();
+    b.managed(RESTART, STORE).unwrap();
+    b.all_up();
+    assert!(b.cell(STORE).unwrap().number > next);
+    b.down();
+}
+
+/// A restart costs the clients nothing, so it forgives nothing: one that
+/// failed and is being started again goes on as it was.
+#[test]
+fn a_restart_does_not_hide_a_failure() {
+    let mut b = Bench::new(63);
+    b.all_up();
+    // Once at the call of a client, which is held against that one.
+    let client = b.cell(1).unwrap().number;
+    b.fault(STORE, Some(client));
+    b.all_up();
+    let harms = b.supervisor.rows[1].harms;
+    assert!(harms != [Times::NONE; MOST_ENTRIES]);
+    let mut waited = 0u32;
+    // Fewer than it is given up after.
+    for failed in 1..=4 {
+        b.fault(STORE, None);
+        // At each step of its end and its start, the wait among them.
+        for _ in 0..200 {
+            let row = |b: &Bench| {
+                let row = &b.supervisor.rows[STORE];
+                (row.stage, row.due, row.failures, row.ran)
+            };
+            let before = row(&b);
+            waited += u32::from(before.1 > b.now());
+            // A request takes a second here: every other time the end goes
+            // by without one, so that there is a wait left to keep.
+            if failed % 2 == 0 && matches!(before.0, Stage::Ending(..)) {
+                b.supervisor.step();
+                continue;
+            }
+            b.managed(RESTART, STORE).unwrap();
+            assert!(row(&b) == before, "{failed}: {:?}", before.0);
+            assert!(b.supervisor.rows[1].harms == harms);
+            if matches!(before.0, Stage::Waiting(_)) {
+                break;
+            }
+            b.supervisor.step();
+        }
+        b.all_up();
+        let state = b.managed(STATE, STORE).unwrap();
+        assert_eq!(state[3], failed);
+    }
+    assert_ne!(waited, 0);
     b.down();
 }
 
@@ -2031,6 +2259,34 @@ fn whoever_manages_is_told_what_happened() {
     b.down();
 }
 
+/// The least reserve of a plan is given whatever the counter's rate is, and
+/// one the scheduler does not give is told as that.
+#[test]
+fn a_time_that_is_not_given_is_told_as_that() {
+    let mut entries = plan().entries().to_vec();
+    entries[STORE].time.budget = 380;
+    let machine = Machine { spoken: &[23, 17] };
+    let plan = leak(Plan::new(leak(entries), &machine).unwrap());
+    // 380 microseconds are 378.9 counts there, and 190 are 189.4.
+    let hz = 997_000;
+    let mut b = Bench::at(68, plan, Bounds::of(hz));
+    b.supervisor.own.hz = hz;
+    b.all_up();
+    assert!(b.cell(STORE).is_some());
+    b.down();
+    // Of a counter twice as fast: a reserve is half the least one.
+    let mut b = Bench::at(69, plan, Bounds::of(2 * HZ));
+    b.settle();
+    let its = story(&mut b, STORE);
+    assert!(!its.is_empty());
+    for (_, what) in its {
+        assert!(
+            matches!(what, What::Wrong(Wrong::Time) | What::Down(Why::Failed)),
+            "{what:?}"
+        );
+    }
+}
+
 /// What each did last is there, whatever another does.
 #[test]
 fn only_the_last_events_of_each_are_kept() {
@@ -2067,6 +2323,8 @@ fn only_the_last_events_of_each_are_kept() {
         What::Wrong(Wrong::Late),
         What::Wrong(Wrong::Said(u16::MAX)),
         What::Wrong(Wrong::Silent),
+        What::Wrong(Wrong::Unanswered),
+        What::Wrong(Wrong::Time),
         What::CutOff(3, u32::MAX),
         What::Down(Why::Done),
         What::Down(Why::Failed),
@@ -2107,7 +2365,7 @@ fn who_is_stopped_stays_down_until_it_is_started() {
     assert_eq!(b.managed(STOP, STORE), Some([0; 6]));
     b.all_up();
     let state = b.managed(STATE, STORE).unwrap();
-    assert_eq!(state, [How::Stopped.raw(), 1, cell.number, 0, 0, 0]);
+    assert_eq!(state[..5], [How::Stopped.raw(), 1, cell.number, 0, 0]);
     assert_eq!((b.settle(), b.cell(STORE)), (FOREVER, None));
     // Once more is nothing more.
     b.managed(STOP, STORE).unwrap();
@@ -2117,7 +2375,7 @@ fn who_is_stopped_stays_down_until_it_is_started() {
     let next = b.cell(STORE).unwrap().number;
     assert!(next > cell.number);
     let state = b.managed(STATE, STORE).unwrap();
-    assert_eq!(state, [How::Runs.raw(), 2, next, 0, 0, 0]);
+    assert_eq!(state[..5], [How::Runs.raw(), 2, next, 0, 0]);
     // One that runs goes on.
     b.managed(START, STORE).unwrap();
     b.all_up();

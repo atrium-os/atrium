@@ -297,6 +297,26 @@ fn everybodys_turn_comes() {
     shop.b.down();
 }
 
+/// What holds the supervisor up is not on whoever fetches either: it has
+/// all but a second of that longer, and is silent after it.
+#[test]
+fn a_long_step_is_not_on_whoever_fetches() {
+    let mut shop = Shop::new(5);
+    shop.until(|shop| shop.wants().is_some());
+    let until = shop.b.supervisor.fetch.until();
+    let from = shop.b.now();
+    shop.b.world.now.set(from + 10_000 * MILLI);
+    shop.b.supervisor.was_held_up(from);
+    let longer = until + 9_000 * MILLI;
+    assert_eq!(shop.b.supervisor.fetch.until(), longer);
+    shop.b.world.now.set(longer - 1);
+    let now = shop.b.now();
+    shop.b.supervisor.is_silent(now);
+    assert_eq!(shop.stage(FETCHES), Stage::Ready);
+    shop.b.supervisor.is_silent(longer);
+    assert_ne!(shop.stage(FETCHES), Stage::Ready);
+}
+
 /// Whoever fetches stops at any part, or says nothing any more, or what it
 /// has not to: the next one is told the byte where that was.
 #[test]
@@ -689,7 +709,7 @@ fn anything_at_any_time_with_files() {
                     }
                 }
                 94 => {
-                    let label = [STOP, START, START, START][small.random(4) as usize];
+                    let label = [STOP, RESTART, START, START][small.random(4) as usize];
                     shop.b.managed(label, small.random(5) as usize);
                 }
                 95 => {

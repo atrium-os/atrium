@@ -54,17 +54,17 @@ use columen_rt::record::Given;
 use columen_rt::start::{service_number, shared_number, With};
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
-use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
+use columen_scheduler::{words as scheduler_words, Asker, Class, Manifest, LAST_NUMBER};
 use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
 use fetch::{Fetch, NoFile, Waits};
 use plan::{bit, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
-/// How many failures there can be within a minute, of which each is
-/// followed by another start.
+/// How many failures there can be within a minute that the cell ran, of
+/// which each is followed by another start.
 const FREE: usize = 5;
 /// How often a service can stop for one entry's calls within a minute
-/// before that is cut off from it.
+/// that the service ran before that is cut off from it.
 const HARMS: usize = 3;
 /// Through how many callers it can stop at work for another within that
 /// time before that one is cut off as well.
@@ -80,8 +80,14 @@ const PATIENCE: u64 = 5_000;
 const NO_ROOM: u64 = 100;
 /// When a step of an end that failed is made again.
 const ONCE_MORE: u64 = 10;
-/// How long a call to the loader or the scheduler can take.
-const CALL: u64 = 1_000;
+/// How long a call to the loader or the scheduler can take: longer than
+/// either takes on the slowest machine seen (4.6 s, two software machines
+/// on one), since a start is lost when it is over. Without the two nothing
+/// is started anyway.
+const CALL: u64 = 10_000;
+/// How long the one who manages the devices has for an answer. It is ended
+/// when it gives none. Whoever started this has as long, and is asked again.
+const ASK: u64 = 1_000;
 /// How often a call to the kernel is made again within one step.
 const TRIES: u32 = 4;
 /// The bits of an instance's number that say its entry.
@@ -301,17 +307,57 @@ impl Failures {
     /// None yet.
     pub const NONE: Failures = Failures(Times::NONE);
 
-    /// One more, now: how long to wait, or nothing if it is to stay
-    /// down. All in counts of the time counter, of which there are
-    /// `hz` in a second.
-    pub fn one_more(&mut self, now: u64, hz: u64) -> Option<u64> {
+    /// One more, after it `ran` so long since the first start ([`Ran`]):
+    /// how long to wait, or nothing if it is to stay down. All in counts
+    /// of the time counter, of which there are `hz` in a second.
+    pub fn one_more(&mut self, ran: u64, hz: u64) -> Option<u64> {
         let millis = |n: u64| hz.checked_div(1000).unwrap_or(0).saturating_mul(n);
         let step = millis(BACK_OFF);
-        let before = self.0.since(now, millis(MINUTE));
-        self.0.add(now);
+        let before = self.0.since(ran, millis(MINUTE));
+        self.0.add(ran);
         let twice = |n: u32| step.saturating_mul(1u64.checked_shl(n).unwrap_or(u64::MAX));
         let wait = u32::try_from(before).ok()?.checked_sub(1).map_or(0, twice);
         (before < FREE).then_some(wait)
+    }
+}
+
+/// How long something ran, all its instances together, each from where it
+/// said that it is ready to its end, by the time counter: not what it had
+/// of a core. Failures and harms are counted by that clock and not by
+/// the time of day: what a start takes is the supervisor's and the
+/// loader's, and where it takes ten seconds or more there are never six
+/// failures within a minute, and one that fails each time would be
+/// started for ever.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ran {
+    before: u64,
+    since: Option<u64>,
+}
+
+impl Ran {
+    /// Not at all yet.
+    pub const NEVER: Ran = Ran {
+        before: 0,
+        since: None,
+    };
+
+    /// It is ready now.
+    pub fn starts(&mut self, now: u64) {
+        self.ends(now);
+        self.since = Some(now);
+    }
+
+    /// It is stopped now, if it ran.
+    pub fn ends(&mut self, now: u64) {
+        self.before = self.until(now);
+        self.since = None;
+    }
+
+    /// How long until now.
+    #[must_use]
+    pub fn until(&self, now: u64) -> u64 {
+        let this = self.since.map_or(0, |since| now.saturating_sub(since));
+        self.before.saturating_add(this)
     }
 }
 
@@ -369,10 +415,12 @@ pub struct Row {
     early: bool,
     /// How it waits for its file.
     waits: Waits,
+    ran: Ran,
+    /// By how long it ran.
     failures: Failures,
-    /// When one stopped at a call of this one's.
+    /// When one stopped at a call of this one's, by how long that ran.
     harms: [Times<HARMS>; MOST_ENTRIES],
-    /// Through whom one stopped at work that was for this one.
+    /// Through whom one stopped at work that was for this one, the same.
     through: [Through; MOST_ENTRIES],
 }
 
@@ -393,6 +441,7 @@ impl Row {
         lost: 0,
         early: false,
         waits: Waits::NOT,
+        ran: Ran::NEVER,
         failures: Failures::NONE,
         harms: [Times::NONE; MOST_ENTRIES],
         through: [Through::NONE; MOST_ENTRIES],
@@ -485,6 +534,11 @@ enum No {
     Room,
     /// The kernel was not ready. The step can be made again as it was.
     Again,
+    /// The loader or the scheduler gave no answer in time. Whether it did
+    /// what it was asked is not known.
+    Unanswered,
+    /// The scheduler gives no such time.
+    Refused,
     /// All else.
     Failed,
 }
@@ -499,8 +553,11 @@ impl From<Error> for No {
 }
 
 impl From<NotStarted> for No {
-    fn from(_: NotStarted) -> No {
-        No::Failed
+    fn from(e: NotStarted) -> No {
+        match e {
+            NotStarted::Call(Error::Kernel(Status::TimedOut)) => No::Unanswered,
+            _ => No::Failed,
+        }
     }
 }
 
@@ -517,6 +574,8 @@ pub struct Supervisor<'a, G: Gate> {
     events: Events<'a>,
     /// When the last requests to manage were done, and one that waits.
     managed: Times<{ manage::RATE }>,
+    /// The longest one step took, with what it called and waited for.
+    longest: u64,
     waits: Option<manage::Waits>,
     fetch: Fetch,
 }
@@ -542,6 +601,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             cut_off: [None; KEPT],
             events: Events::after(own.starts, events),
             managed: Times::NONE,
+            longest: 0,
             waits: None,
             fetch: Fetch::NEW,
         })
@@ -563,9 +623,44 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         self.own.hz.checked_div(1000).unwrap_or(0).saturating_mul(n)
     }
 
-    /// The deadline of a call that is made now.
+    /// The deadline of a call to the loader or the scheduler that is made
+    /// now.
     fn soon(&self) -> u64 {
         (self.own.now)().saturating_add(self.millis(CALL))
+    }
+
+    /// The same of one to whoever manages the devices, or to whoever
+    /// started this.
+    fn sooner(&self) -> u64 {
+        (self.own.now)().saturating_add(self.millis(ASK))
+    }
+
+    /// It was at one thing since `from`. Whoever said meanwhile that it is
+    /// ready, or what it fetched, was not heard: what that took longer than
+    /// a second is not on them.
+    ///
+    /// They are ended in the end all the same: time went on by all it took,
+    /// and their deadlines by a second less, so each is nearer by a second
+    /// for each long thing, and by all it took for a short one. One who
+    /// keeps this busy only slows that down, by its own requests.
+    ///
+    /// One message is heard after each step, so one that was sent in the
+    /// meantime is heard before its sender is late, unless that had less
+    /// than a second left for each message before its own.
+    ///
+    /// No other deadline here ends a cell. `due` says when this looks at an
+    /// entry next, and what a cell starts on is taken back late rather than
+    /// early.
+    fn was_held_up(&mut self, from: u64) {
+        let took = (self.own.now)().saturating_sub(from);
+        self.longest = self.longest.max(took);
+        let more = took.saturating_sub(self.millis(ASK));
+        for row in &mut *self.rows {
+            if let Stage::Waiting(until) = &mut row.stage {
+                *until = until.saturating_add(more);
+            }
+        }
+        self.fetch.more_time(more);
     }
 
     /// Do the one thing that is due first, if it is due. When the next
@@ -581,6 +676,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let is_due = |(due, _): &(u64, usize)| *due <= now && *due != FOREVER;
         if let Some((_, n)) = first(self.rows).filter(is_due) {
             self.work(n, now);
+            self.was_held_up(now);
         }
         let due = first(self.rows).map_or(FOREVER, |(due, _)| due);
         let due = due.min(self.waits.map_or(FOREVER, |waits| waits.until));
@@ -602,6 +698,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 Ok(next) => (next, 0),
                 Err(No::Room) => (row.stage, NO_ROOM),
                 Err(No::Again) => (row.stage, 0),
+                Err(No::Unanswered) => return self.wrong(n, Wrong::Unanswered, now),
+                Err(No::Refused) => return self.wrong(n, Wrong::Time, now),
                 Err(No::Failed) => return self.wrong(n, Wrong::Start, now),
             },
             Stage::Ending(left, then) => match self.end(n, &row, left, then) {
@@ -616,7 +714,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     row.cut &= !bit(usize::try_from(way).unwrap_or(MOST_USES));
                 }
                 let wait = match done {
-                    Err(No::Failed | No::Room) => ONCE_MORE,
+                    Err(No::Unanswered | No::Refused | No::Failed | No::Room) => ONCE_MORE,
                     _ => 0,
                 };
                 (row.stage, wait)
@@ -949,7 +1047,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             Part::Box => {
                 let what = (name, row.account);
-                match self.own.above.give_box(&k, what, self.soon()) {
+                match self.own.above.give_box(&k, what, self.sooner()) {
                     // It is at something else. Asked again it gives the
                     // same.
                     Err(Error::Kernel(Status::TimedOut)) => return Err(No::Room),
@@ -1017,7 +1115,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             &self.k,
             row.number,
             (device, before | stops | most),
-            self.soon(),
+            self.sooner(),
         );
         if let (Ok(Expected::Done(_) | Expected::Absent), Some(row)) =
             (&answer, self.rows.get_mut(n))
@@ -1057,7 +1155,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// The first step of an end: whether nothing is left to the instance
     /// `number` of what the box is for.
     fn leaves(&mut self, entry: &Entry, number: u64) -> bool {
-        let (k, soon) = (self.k, self.soon());
+        let (k, soon) = (self.k, self.sooner());
         match entry.devices {
             plan::Devices::None => true,
             plan::Devices::Manages => self.own.above.take_box(&k, soon).is_ok(),
@@ -1113,16 +1211,15 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     fn time(&mut self, n: usize, row: &Row, entry: &Entry) -> Result<(), No> {
         let k = self.k;
         let hz = self.own.hz;
-        let micros = |n: u32| {
-            let counts = u128::from(hz).saturating_mul(u128::from(n));
-            u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
-        };
-        let words = (micros(entry.time.budget), micros(entry.time.period));
+        let of = |budget: u32, period: u32| scheduler_words(hz, (budget.into(), period.into()));
+        let words = of(entry.time.budget, entry.time.period);
         let into = [TIME, EARLY].map(|slot| SlotAddr::root(self.slot(n, slot)));
         let [into, early] = into;
         let own = Way(Cap::at(self.way(n, SCHEDULER)));
         let no = |answer| match answer {
             NoTime::Limit => No::Room,
+            NoTime::Refused => No::Refused,
+            NoTime::Call(Error::Kernel(Status::TimedOut)) => No::Unanswered,
             _ => No::Failed,
         };
         if entry.time.class != Class::Reserve {
@@ -1146,8 +1243,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             // An end makes it sure.
             Reserve::Unsure => return Err(No::Failed),
         }
-        let (what, slice) = ((FIRST_TIME, Class::Shared), micros(EARLY_SLICE));
-        let answer = own.time(&k, what, (slice, slice), None, early, self.soon());
+        let (what, words) = ((FIRST_TIME, Class::Shared), of(EARLY_SLICE, EARLY_SLICE));
+        let answer = own.time(&k, what, words, None, early, self.soon());
         answer.map(|_| ()).map_err(no)
     }
 
@@ -1266,6 +1363,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         }
         if let Some(row) = self.rows.get_mut(n) {
             row.waits = Waits::NOT;
+            row.ran.ends(now);
             row.stage = Stage::Ending(Left::Device, then);
             row.due = now;
             row.cut = 0;
@@ -1306,7 +1404,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let Some(row) = self.rows.get_mut(n) else {
             return;
         };
-        let then = match row.failures.one_more(now, hz) {
+        let then = match row.failures.one_more(row.ran.until(now), hz) {
             Some(wait) if again => Then::Again(now.saturating_add(wait)),
             _ => Then::Down(Why::Failed),
         };
@@ -1348,14 +1446,17 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// all have to lie.
     fn blame(&mut self, n: usize, fault: &Fault, now: u64) -> bool {
         let minute = self.millis(MINUTE);
+        // By how long the service ran: while it is down nobody harms it,
+        // and a slow machine's starts would hide who does each time.
+        let ran = self.rows.get(n).map_or(0, |row| row.ran.until(now));
         let Some(caller) = self.asked(fault.caller, n) else {
             return false;
         };
         let row = self.rows.get_mut(caller);
         let harms = row.and_then(|row| row.harms.get_mut(n));
         let often = harms.is_some_and(|harms| {
-            harms.add(now);
-            harms.since(now, minute) >= HARMS
+            harms.add(ran);
+            harms.since(ran, minute) >= HARMS
         });
         if often {
             self.cut_off_from(caller, n, fault, now);
@@ -1365,8 +1466,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             let row = self.rows.get_mut(whom);
             let through = row.and_then(|row| row.through.get_mut(n));
             let several = through.is_some_and(|through| {
-                through.add(caller, now);
-                through.since(now, minute) >= CALLERS
+                through.add(caller, ran);
+                through.since(ran, minute) >= CALLERS
             });
             if several {
                 self.cut_off_from(whom, n, fault, now);
@@ -1450,6 +1551,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// Something was heard, by the badge it came with.
     pub fn hear(&mut self, badge: u64, said: Said<'_>) -> Do {
         let now = (self.own.now)();
+        let done = self.heard(badge, said, now);
+        self.was_held_up(now);
+        done
+    }
+
+    fn heard(&mut self, badge: u64, said: Said<'_>, now: u64) -> Do {
         let n = usize::try_from(badge & bit_mask(ENTRY_BITS)).unwrap_or(usize::MAX);
         let Some(row) = self.rows.get_mut(n) else {
             return Do::Answer(REFUSED, 0);
@@ -1521,6 +1628,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let left = now.saturating_add(self.millis(EARLY_LEFT));
         if let Some(row) = self.rows.get_mut(n) {
             row.stage = Stage::Ready;
+            row.ran.starts(now);
             if passive {
                 row.early = true;
                 row.due = left;

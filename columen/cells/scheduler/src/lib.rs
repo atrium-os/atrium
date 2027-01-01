@@ -390,13 +390,16 @@ impl Bounds {
     /// a budget costs its thread a period.
     #[must_use]
     pub fn of(counts_in_a_second: u64) -> Bounds {
-        let micros = |n: u64| {
-            let counts = u128::from(counts_in_a_second).saturating_mul(u128::from(n));
-            u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
-        };
-        let late = micros(LATE_MICROS);
+        // What must be no more than something is rounded down, and what
+        // must be no less up, as `words` does it: else a time that is just
+        // at a bound is one at some rates of the counter and none at others.
+        let (down, micros) = (
+            |n| counts(counts_in_a_second, n).0,
+            |n| counts(counts_in_a_second, n).1,
+        );
+        let late = down(LATE_MICROS);
         Bounds {
-            least: late.saturating_mul(2),
+            least: down(LATE_MICROS.saturating_mul(2)).max(1),
             deadline: micros(100_000),
             shared: micros(4_000),
             background: micros(2_000),
@@ -475,6 +478,30 @@ fn quarters(n: u64) -> u32 {
     doublings
         .saturating_mul(4)
         .saturating_add(u32::try_from(next).unwrap_or(0))
+}
+
+/// So many microseconds in counts of a time counter with so many a
+/// second, rounded down and rounded up.
+fn counts(counts_in_a_second: u64, micros: u64) -> (u64, u64) {
+    let counts = u128::from(counts_in_a_second).saturating_mul(u128::from(micros));
+    let of = |counts| u64::try_from(counts).unwrap_or(u64::MAX);
+    (of(counts / 1_000_000), of(counts.div_ceil(1_000_000)))
+}
+
+/// The words to ask for a time with, from its budget and its period in
+/// microseconds. Whoever asks makes them with this and in no other way.
+///
+/// The budget is rounded down and the period up, so a time is no more of
+/// a core in counts than in microseconds, and one that is within the
+/// [`Bounds`] in microseconds is within them at every rate of the counter.
+/// Where the two are the same, they stay so.
+#[must_use]
+pub fn words(counts_in_a_second: u64, (budget, period): (u64, u64)) -> (u64, u64) {
+    let down = counts(counts_in_a_second, budget).0;
+    if budget == period {
+        return (down, down);
+    }
+    (down, counts(counts_in_a_second, period).1)
 }
 
 /// The parts of a core that `budget` counts of every `period` are,

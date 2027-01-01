@@ -169,12 +169,7 @@ impl<G: Gate> Root<'_, G> {
     /// A budget and a period in counts of the time counter, from
     /// microseconds.
     pub(crate) fn counts(&self, (budget, period): (u64, u64)) -> (u64, u64) {
-        let rate = self.hz();
-        let of = |micros: u64| {
-            let counts = u128::from(rate).saturating_mul(u128::from(micros));
-            u64::try_from(counts / 1_000_000).unwrap_or(u64::MAX)
-        };
-        (of(budget), of(period))
+        columen_scheduler::words(self.hz(), (budget, period))
     }
 
     /// The same as a reserve.

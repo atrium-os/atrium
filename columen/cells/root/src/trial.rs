@@ -21,16 +21,16 @@ use columen_scheduler::client::Way;
 use columen_scheduler::LAST_NUMBER;
 use columen_supervisor::calls::{MANAGER, READY};
 use columen_supervisor::client::{Manager, No, State};
-use columen_supervisor::events::{Event as Happened, What, Wrong};
+use columen_supervisor::events::{Event as Happened, What, Wrong, EVENTS};
 use columen_supervisor::fetch::NoFile;
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
-    ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES,
-    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED, STRAYS_TO, TIDIES,
-    WIDE, WRITES,
+    parted, ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS,
+    LINES, LOOK, LOOKS, LOUD, NEVER, PLACED, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED,
+    STRAYS_TO, TIDIES, WIDE, WRITES,
 };
-use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
+use columen_supervisor::{Failures, Ran, Why};
 
 /// The log is the first of the trial's entries that serve.
 const LOG: usize = 0;
@@ -40,8 +40,10 @@ const WITNESS: usize = 3;
 /// of the one that asks, of the driver, of whoever uses the disk, and of
 /// those who read files, change them and tidy up, of whoever brings programs
 /// from the store and of the one it brought, and the reserves of the store, the witness, the
-/// log, the files, their disk, the other disk and the device manager.
-const TIMES: u64 = 16;
+/// log, the files, their disk, the other disk and the device manager; and of
+/// the disk with partitions, whoever reads its table, whoever has places
+/// there, and the two volumes in others.
+const TIMES: u64 = 21;
 /// How long all of them may take, in nanoseconds: some two times what it
 /// takes on a slow machine, which is up to two and a half minutes.
 const PATIENCE: u64 = 300_000_000_000;
@@ -74,9 +76,10 @@ impl Seen {
         let ([_, drives, ..], [_, looked, ..]) = (self.of(DRIVES), self.of(LOOKS));
         let ([_, blocks, ..], [_, reads, ..]) = (self.of(BLOCKS), self.of(READS));
         let ([_, changes, ..], [_, tidies, ..]) = (self.of(CHANGES), self.of(TIDIES));
-        let [_, stored, ..] = self.of(STORED);
+        let ([_, stored, ..], [_, placed, ..]) = (self.of(STORED), self.of(PLACED));
         last == BROKEN.saturating_add(1)
             && stored != 0
+            && placed != 0
             && changes != 0
             && tidies != 0
             && drives != 0
@@ -91,11 +94,13 @@ impl Seen {
     }
 }
 
-/// Whether that is how often one is started that fails each time: six times,
-/// and once or more again on a slow machine, for only those of the last
-/// minute count. The supervisor's own tests hold it to the number.
+/// Whether one that fails each time can be given up after so many starts:
+/// not before the sixth. There is no most to ask for on a boot: only those
+/// of the last minute count, so the slower the machine is, the more there
+/// are (15 were seen). That it is given up is asked of the supervisor, and
+/// its own tests hold it to the number.
 fn tried(times: u64) -> bool {
-    (STARTS..=2 * STARTS).contains(&times)
+    times >= STARTS
 }
 
 /// How often it is looked, a tenth of a second apart, whether something
@@ -150,6 +155,17 @@ fn settled<G: Gate>(
         if seen.is_settled() && are_down() || counter() >= end {
             let line = Line::new().text("root trial times");
             line.hex(seen.times).say(k.gate);
+            // If this is late, whether the supervisor had no time left, or
+            // was held up by one call.
+            let its = root.cell(SUPERVISOR).map(|cell| cell.sched.consumed(&k));
+            let longest = by.state(&k, 0, after(10_000_000_000)).map(|s| s.longest);
+            if let (Some(Ok(its)), Ok(longest)) = (its, longest) {
+                let line = Line::new().text("root supervisor ran").hex(its.ran);
+                line.text(" dry").hex(its.emptied).say(k.gate);
+                // On its own: a line that is too long loses its end.
+                let line = Line::new().text("root supervisor longest step");
+                line.hex(longest).say(k.gate);
+            }
             for (role, told) in (0u64..).zip(&seen.told) {
                 // Two to a line: more would be cut off at its end.
                 for (part, some) in (0u64..).zip(told.chunks(2)) {
@@ -203,8 +219,9 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 10], new: bool) {
-    let [served, broken, given_up, loud, times, devices, disk, files, changes, stored] = names;
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 11], new: bool) {
+    let [served, broken, given_up, loud, times, devices, disk, placed, files, changes, stored] =
+        names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
     // calls that stood in the queue are answered by the next.
@@ -246,6 +263,14 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 10], new: 
     // anew.
     let [_, shares, before, ..] = seen.of(WIDE);
     said.check(disk, told != 0 && is && shares != 0 && before == 0);
+    // Whoever has places on the disk with partitions found its own, as the
+    // script made them, though the first table is damaged; was refused what
+    // is beside them; and knows a partition that is not there from one that
+    // nobody has spoken of. On the two volumes there it has gone on with
+    // what the script began.
+    let [_, told, epoch, _, wrong, rounds] = seen.of(PLACED);
+    let went_on = rounds > parted::ROUNDS;
+    said.check(placed, told != 0 && (epoch, wrong) == (1, 0) && went_on);
     // Whoever reads files found all of them as the script made them, and
     // the one it spoiled to be damaged.
     let [_, told, rounds, _, wrong, _] = seen.of(READS);
@@ -294,6 +319,24 @@ fn comes_to<G: Gate>(
     None
 }
 
+/// Whether so many failures are told of an entry that was started so many
+/// times: all, or as many as are left when others of its [`EVENTS`] have
+/// pushed them out.
+fn all_told(starts: u64, told: u64) -> bool {
+    let full = u64::try_from(EVENTS).is_ok_and(|most| starts >= most);
+    told == starts || full && told < starts
+}
+
+/// Of so many starts of one that says each time what it had not to say
+/// and is given up, how many of those words the supervisor still tells.
+/// Each start is two events, that it runs and what it said, and the end is
+/// one more; of more than [`EVENTS`] the oldest are gone.
+fn still_told(starts: u64) -> u64 {
+    let all = starts.saturating_mul(2).saturating_add(1);
+    let gone = all.saturating_sub(u64::try_from(EVENTS).unwrap_or(0));
+    starts.saturating_sub(gone / 2)
+}
+
 /// What the supervisor says that happened to the store and the loud one.
 #[derive(Default, PartialEq, Eq)]
 struct Happens {
@@ -307,6 +350,44 @@ struct Happens {
     given_up: u64,
     /// All else but that they were ready.
     odd: u64,
+}
+
+/// What is told of an entry that fails each time, held against the rule by
+/// which it is started again ([`Failures`]).
+#[derive(Clone, Copy)]
+struct Rules {
+    ran: Ran,
+    failures: Failures,
+    /// By the rule it is not to be started any more.
+    given_up: bool,
+    /// It was, or it was given up before.
+    odd: bool,
+}
+
+impl Rules {
+    const NEW: Rules = Rules {
+        ran: Ran::NEVER,
+        failures: Failures::NONE,
+        given_up: false,
+        odd: false,
+    };
+
+    fn add(&mut self, event: &Happened, hz: u64) {
+        match event.what {
+            What::Fault(..) | What::Wrong(_) => {
+                self.odd |= self.given_up;
+                self.ran.ends(event.at);
+                let ran = self.ran.until(event.at);
+                self.given_up = self.failures.one_more(ran, hz).is_none();
+            }
+            What::Runs(_) => {
+                self.odd |= self.given_up;
+                self.ran.starts(event.at);
+            }
+            What::Down(_) => self.odd |= !self.given_up,
+            _ => {}
+        }
+    }
 }
 
 impl Happens {
@@ -369,6 +450,8 @@ fn manages<G: Gate>(
         entry_of(&k, by, b"store", until),
         entry_of(&k, by, b"loud", until),
     );
+    let hz = root.clock.as_ref().and_then(|c| c.after(0, 1_000_000_000));
+    let mut rules = [Rules::NEW; 2];
     let mut happened = Happens::default();
     let mut from = 0;
     // There are 16 at most of each.
@@ -384,15 +467,23 @@ fn manages<G: Gate>(
         let entry = InstanceBadge::from_raw(event.instance).entry();
         let entry = u64::try_from(entry).ok();
         happened.add(&event, (entry == store, entry == loud), breaks);
+        for (rules, whose) in rules.iter_mut().zip([loud, Some(never)]) {
+            if entry == whose {
+                rules.add(&event, hz.unwrap_or(0));
+            }
+        }
     }
     let all = Happens {
         stopped: BROKEN,
         cut: 1,
-        spoke,
+        spoke: still_told(spoke),
         given_up: 1,
         odd: 0,
     };
-    said.check("a-manager-is-told-what-happened", happened == all);
+    // Each start of the two that fail was one that the supervisor's rule
+    // allows, and there was none after the last.
+    let kept = rules.iter().all(|rules| rules.given_up && !rules.odd);
+    said.check("a-manager-is-told-what-happened", happened == all && kept);
 
     let stop = by.stop(&k, asks, until);
     let down = comes_to(root, (by, asks), |s| s.how == How::Stopped);
@@ -453,7 +544,7 @@ fn devices<G: Gate>(
     let lacks = by.state(&k, entry(b"lacks"), until);
     said.check(
         "a-device-that-is-not-there-is-said",
-        lacks.is_ok_and(|s| (s.how, s.failures) == (How::Absent, 0)),
+        lacks.is_ok_and(|s| (s.how, s.failures_by_run_time) == (How::Absent, 0)),
     );
     // Every driver writes a word into its device, and tells what was there
     // before: to each it is as it was to the first one.
@@ -470,33 +561,32 @@ fn devices<G: Gate>(
     };
     // The device was given back, or it could not be given to the next.
     let first = by.state(&k, drives, until).map_or(u64::MAX, |s| s.number);
-    let ended = (by.stop(&k, drives, until), by.start(&k, drives, until));
+    let ended = by.restart(&k, drives, until);
     let again = later(root, first);
     let same = by.state(&k, manages, until);
     said.check(
         "a-device-goes-to-the-next-driver",
-        ended.0 == Ok(()) && ended.1.is_ok() && again && same.is_ok_and(|s| s.epoch == 1),
+        ended.is_ok() && again && same.is_ok_and(|s| s.epoch == 1),
     );
     // Whoever manages comes again: it finds the box whole, and the driver
     // is started again without a failure of its own.
     let second = by.state(&k, drives, until).map_or(u64::MAX, |s| s.number);
-    let ended = (by.stop(&k, manages, until), by.start(&k, manages, until));
+    let ended = by.restart(&k, manages, until);
     let again = later(root, second);
     let next = by.state(&k, manages, until);
     let driver = by.state(&k, drives, until);
     said.check(
         "drivers-start-again-with-who-manages",
-        ended.0 == Ok(())
-            && ended.1.is_ok()
+        ended.is_ok()
             && again
-            && next.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 2, 0))
-            && driver.is_ok_and(|s| (s.how, s.failures) == (How::Runs, 0)),
+            && next.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 2, 0))
+            && driver.is_ok_and(|s| (s.how, s.failures_by_run_time) == (How::Runs, 0)),
     );
     // To whoever manages after that one the device is nobody's, and still
     // no other entry has it: the supervisor knows whose it was.
     let third = driver.map_or(u64::MAX, |s| s.number);
     let mut good = by.stop(&k, drives, until) == Ok(());
-    good &= by.stop(&k, manages, until) == Ok(()) && by.start(&k, manages, until).is_ok();
+    good &= by.restart(&k, manages, until).is_ok();
     good &= comes_to(root, (by, manages), |s| s.how == How::Runs).is_some();
     for name in [b"place-a", b"place-b"] {
         let other = entry(name);
@@ -516,29 +606,37 @@ fn devices<G: Gate>(
         (who, epoch, wrong) == (user, 3, 0)
     });
     let disk = by.state(&k, entry(b"disk"), until);
-    let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
+    let disk = disk.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 3, 0));
     said.check("a-disk-goes-on-in-another-epoch", goes_on && disk);
+    // So did the other disk's, and whoever reads the table there said the
+    // places once more.
+    let placed = becomes(root, until, || {
+        let [_, _, epoch, _, wrong, rounds] = look(&k, witness, PLACED, until);
+        (epoch, wrong) == (3, 0) && rounds > parted::ROUNDS.saturating_add(3)
+    });
+    let parts = by.state(&k, entry(b"parts"), until);
+    let parts = parts.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 1, 0));
+    said.check("places-are-said-to-each-driver", placed && parts);
     // Whoever uses it is another now, and the driver the same: what they
     // share is there as the last one left it, and is written and read again.
-    let ended = (
-        by.stop(&k, entry(b"blocks"), until),
-        by.start(&k, entry(b"blocks"), until),
-    );
+    let ended = by.restart(&k, entry(b"blocks"), until);
     let finds = becomes(root, until, || {
         let [who, _, epoch, _, wrong, new] = look(&k, witness, BLOCKS, until);
         let [other, _, before, ..] = look(&k, witness, WIDE, until);
         who > user && other == who && (epoch, wrong, new, before) == (3, 0, 0, 1)
     });
     let other = by.state(&k, entry(b"disk"), until);
-    let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 3, 0));
-    let ended = ended.0 == Ok(()) && ended.1.is_ok();
-    said.check("what-two-share-outlives-both", ended && finds && stays);
+    let stays = other.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, 3, 0));
+    said.check(
+        "what-two-share-outlives-both",
+        ended.is_ok() && finds && stays,
+    );
     files(root, said, (by, witness), until);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
         let line = Line::new().text("root device state").hex(n);
         match state {
-            Ok(s) => line.hex(s.epoch).hex(s.number).hex(s.failures),
+            Ok(s) => line.hex(s.epoch).hex(s.number).hex(s.failures_by_run_time),
             Err(_) => line.text("none"),
         }
         .say(k.gate);
@@ -640,7 +738,7 @@ fn programs<G: Gate>(
         line.hex(count).hex(all.into()).say(k.gate);
         said.check(
             check,
-            failed.is_some_and(|s| s.epoch == count) && tried(count) && all,
+            failed.is_some_and(|s| all_told(s.epoch, count)) && tried(count) && all,
         );
     }
     // Whoever runs needs neither the store nor who brought it any more. When
@@ -664,7 +762,9 @@ fn programs<G: Gate>(
     );
     said.check(
         "a-program-comes-again-from-the-store",
-        goes_on.is_ok() && tells && runs.is_some_and(|s| (s.epoch, s.failures) == (2, 0)),
+        goes_on.is_ok()
+            && tells
+            && runs.is_some_and(|s| (s.epoch, s.failures_by_run_time) == (2, 0)),
     );
     own.delete(&k, index)?;
     root.slots.give_back(index);
@@ -718,11 +818,12 @@ fn files<G: Gate>(
         let it = entry(name);
         // Each only if what is before it was so: they can wait long.
         let good = goes_on(root)
-            && by.stop(&k, it, until) == Ok(())
-            && by.start(&k, it, until).is_ok()
+            // Nobody runs who lost its way to it.
+            && by.restart(&k, it, until) == Ok(0)
             && goes_on(root);
         let is = by.state(&k, it, until);
-        let is = is.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, epoch, 0));
+        let is =
+            is.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, epoch, 0));
         said.check(check, good && is);
     }
     for role in [READS, CHANGES, TIDIES] {
@@ -836,8 +937,7 @@ impl Lines {
         // Another comes in its place. What it kept is gone, as is said by
         // the numbers, and who says lines goes on.
         let before = self.by.state(&k, log, self.until);
-        let stop = self.by.stop(&k, log, self.until);
-        let start = self.by.start(&k, log, self.until);
+        let again = self.by.restart(&k, log, self.until);
         let next = comes_to(root, (self.by, log), |s| s.how == How::Runs && s.epoch == 2);
         let newer = before.is_ok_and(|b| next.is_some_and(|n| b.epoch == 1 && n.number > b.number));
         let mut goes_on = false;
@@ -852,12 +952,18 @@ impl Lines {
             }
         }
         let gone = self.log.bounds(&k, store, self.until);
+        let gone = gone.is_ok_and(|b| (b.oldest, b.next) == (2 << EPOCH_AT, 2 << EPOCH_AT));
+        // Which of them it was, and who lost their way.
+        let line = Line::new()
+            .text("root log again")
+            .hex(again.unwrap_or(u64::MAX));
+        let line = [newer, goes_on, gone]
+            .iter()
+            .fold(line, |line, so| line.hex(u64::from(*so)));
+        line.say(k.gate);
         said.check(
             "log-starts-again",
-            (stop, start) == (Ok(()), Ok(0))
-                && newer
-                && goes_on
-                && gone.is_ok_and(|b| (b.oldest, b.next) == (2 << EPOCH_AT, 2 << EPOCH_AT)),
+            again == Ok(0) && newer && goes_on && gone,
         );
     }
 }
@@ -946,6 +1052,7 @@ pub(crate) fn run<G: Gate>(
             "its-times-end-with-a-cell",
             "a-driver-has-its-device",
             "a-disk-is-read-and-written",
+            "partitions-are-reached-and-nothing-else",
             "files-are-read",
             "files-are-changed",
             "a-program-comes-from-the-store",
@@ -1006,6 +1113,7 @@ pub(crate) fn run<G: Gate>(
             "times-end-again",
             "device-again",
             "disk-again",
+            "partitions-again",
             "files-again",
             "changes-again",
             "program-again",
@@ -1036,7 +1144,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 27 && down == Ok(()) && after == before && before.is_some(),
+        entries == 32 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

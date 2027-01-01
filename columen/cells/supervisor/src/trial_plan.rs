@@ -8,10 +8,10 @@ use columen_abi::Taking;
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest};
 use columen_supervisor::devices::{self, MAY_CLAIM};
-use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
-use columen_supervisor::trial as cell;
+use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses, EVERYBODY};
+use columen_supervisor::trial::{self as cell, parted};
 
-use crate::files::{ABSENT, DEVICES, DISK, FETCH, LOG, SPOILED, STORE, STORED, TRIAL};
+use crate::files::{ABSENT, DEVICES, DISK, FAT, FETCH, LOG, PARTS, SPOILED, STORE, STORED, TRIAL};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -22,6 +22,12 @@ const RESERVE: Time = Time {
     class: Class::Reserve,
     budget: 380,
     period: 20_000,
+};
+/// Half of that, for those that have next to nothing to do on their own time:
+/// one core has room for no more of the others.
+const SMALLER: Time = Time {
+    period: 40_000,
+    ..RESERVE
 };
 
 /// Nothing is taken with a message.
@@ -99,18 +105,18 @@ const fn serves(name: &'static str) -> Option<Serves> {
         name,
         takes: NOTHING,
         patience: cell::PATIENCE,
-        alone: false,
+        most: EVERYBODY,
     })
 }
 
-/// The driver of a disk, for one client.
-const fn disk_as(name: &'static str) -> Option<Serves> {
+/// The driver of a disk, for so many clients.
+const fn disk_as(name: &'static str, most: u32) -> Option<Serves> {
     Some(Serves {
         name,
         takes: NOTHING,
         // Longer than it waits itself for its device.
         patience: 2 * cell::PATIENCE,
-        alone: true,
+        most,
     })
 }
 
@@ -122,7 +128,7 @@ const THE_DISK: Entry = Entry {
     asks: NO_TIMES,
     memory: true,
     limit: 3,
-    serves: disk_as("disk"),
+    serves: disk_as("disk", 1),
     uses: &[
         Uses {
             number: cell::DISKS_DEVICES,
@@ -138,6 +144,75 @@ const THE_DISK: Entry = Entry {
     transfers: true,
     ..APP
 };
+
+/// One of the places on the disk with partitions.
+const fn to_place(place: u8, shares: u8) -> Uses {
+    // Widening: there is no `From` in a `const`.
+    #[allow(clippy::as_conversions)]
+    let after = (place as u32).saturating_sub(1);
+    Uses {
+        name: "disk-with-parts",
+        number: cell::TO_PLACES.saturating_add(after),
+        rights: parted::rights(place),
+        shares,
+    }
+}
+
+/// The files on the volume in one of those.
+const fn to_volume(name: &'static str, number: u32) -> Uses {
+    Uses {
+        name,
+        number,
+        rights: cell::FILES_ALL,
+        shares: cell::FILES_SHARE,
+    }
+}
+
+const THE_FILES: Entry = Entry {
+    name: "files",
+    file: STORE,
+    stack_bits: 16,
+    time: RESERVE,
+    asks: NO_TIMES,
+    memory: true,
+    limit: 7,
+    // Longer than it waits itself for its disk, twice.
+    serves: files_as("files", EVERYBODY),
+    uses: &[
+        Uses {
+            name: "disk-of-files",
+            number: cell::FILES_TO_DISK,
+            rights: cell::DISK_READS | cell::DISK_WRITES,
+            shares: cell::FILES_DISK_SHARES,
+        },
+        FILES_TO_LOG,
+    ],
+    ..APP
+};
+
+const FILES_TO_LOG: Uses = Uses {
+    number: cell::FILES_LOG,
+    ..TO_LOG
+};
+
+const fn files_as(name: &'static str, most: u32) -> Option<Serves> {
+    Some(Serves {
+        name,
+        takes: NOTHING,
+        patience: 5 * cell::PATIENCE,
+        most,
+    })
+}
+
+/// The disk of a volume that is in this place.
+const fn disk_in(place: u8) -> Uses {
+    Uses {
+        name: "disk-with-parts",
+        number: cell::FILES_TO_DISK,
+        rights: parted::rights(place),
+        shares: cell::FILES_DISK_SHARES,
+    }
+}
 
 /// A cell whose program is brought from the store.
 const FROM_STORE: Entry = Entry {
@@ -163,7 +238,7 @@ const ENTRIES: &[Entry] = &[
             name: "log",
             takes: NOTHING,
             patience: cell::TO_LOG_PATIENCE,
-            alone: false,
+            most: EVERYBODY,
         }),
         uses: &[],
         ..APP
@@ -367,7 +442,7 @@ const ENTRIES: &[Entry] = &[
             name: "store",
             takes: NOTHING,
             patience: 4 * cell::PATIENCE,
-            alone: false,
+            most: EVERYBODY,
         }),
         uses: &[TO_LOG, witness(cell::STORE)],
         ..APP
@@ -394,42 +469,70 @@ const ENTRIES: &[Entry] = &[
     },
     // Its tables take four chunks, and more than others use of
     // their stacks.
+    THE_FILES,
     Entry {
-        name: "files",
-        file: STORE,
-        stack_bits: 16,
-        time: RESERVE,
-        asks: NO_TIMES,
+        name: "disk-of-files",
+        devices: Devices::Drives(cell::FILES_DISK),
+        serves: disk_as("disk-of-files", 1),
+        ..THE_DISK
+    },
+    THE_DISK,
+    Entry {
+        name: "placed",
         memory: true,
-        limit: 7,
-        // Longer than it waits itself for its disk, twice.
-        serves: Some(Serves {
-            name: "files",
-            takes: NOTHING,
-            patience: 5 * cell::PATIENCE,
-            alone: false,
-        }),
+        limit: 3,
+        uses: &[
+            to_place(1, parted::SHARES),
+            to_place(2, 0),
+            to_place(3, 0),
+            to_place(4, 0),
+            to_volume("fat", cell::TO_VOLUMES[0]),
+            to_volume("exfat", cell::TO_VOLUMES[1]),
+            witness(cell::PLACED),
+        ],
+        ..APP
+    },
+    Entry {
+        name: "fat",
+        file: FAT,
+        time: SMALLER,
+        serves: files_as("fat", 1),
+        uses: &[disk_in(parted::VOLUMES[0]), FILES_TO_LOG],
+        ..THE_FILES
+    },
+    Entry {
+        name: "exfat",
+        file: FAT,
+        time: SMALLER,
+        serves: files_as("exfat", 1),
+        uses: &[disk_in(parted::VOLUMES[1]), FILES_TO_LOG],
+        ..THE_FILES
+    },
+    Entry {
+        name: "parts",
+        file: PARTS,
+        memory: true,
+        limit: 3,
         uses: &[
             Uses {
-                name: "disk-of-files",
-                number: cell::FILES_TO_DISK,
-                rights: cell::DISK_READS | cell::DISK_WRITES,
-                shares: cell::FILES_DISK_SHARES,
+                name: "disk-with-parts",
+                number: cell::PARTS_TO_DISK,
+                rights: cell::DISK_READS | cell::DISK_PLACES,
+                shares: 0,
             },
             Uses {
-                number: cell::FILES_LOG,
+                number: cell::PARTS_LOG,
                 ..TO_LOG
             },
         ],
         ..APP
     },
     Entry {
-        name: "disk-of-files",
-        devices: Devices::Drives(cell::FILES_DISK),
-        serves: disk_as("disk-of-files"),
+        name: "disk-with-parts",
+        devices: Devices::Drives(cell::PARTED_DISK),
+        serves: disk_as("disk-with-parts", 4),
         ..THE_DISK
     },
-    THE_DISK,
     // Whoever manages the devices comes after whoever drives them: they
     // wait for it.
     Entry {
