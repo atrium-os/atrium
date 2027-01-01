@@ -10,3 +10,4 @@ Kit 9c9241e1c, manifest 13b290c81089935009db22185a8d56b3. Host kernel Linux 7.3.
   (next74's good runs have the same line), so the check could not pass. Nothing it looked at was wrong. Put right in next77; over these results the corrected check passes, the old one fails.
 - Wakes on the shipping code so far: 6072 + 1329 = 7401, none lost.
 - Host: healthy by the 10 s check throughout; no AER or vfio error line.
+- replay-use-check.txt: both checks over this run's own files (next77-kit/replay-use.sh).

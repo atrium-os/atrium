@@ -1,0 +1,23 @@
+== next76, soak.sh md5 a480971f49e29f2c41cbdf95426137bc
+us_() { clean td $1 0 && g td $1 PASS turndraw-exact turndraw-order turndraw-switches && z_ td$1 && clean ts $1 0 && ! grep -a -q "^GATE .* FAIL$" /root/out/ts$1.txt && z_ ts$1 &&
+  clean tc $1 0 && ! grep -a -q "^GATE .* FAIL$" /root/out/tc$1.txt && z_ tc$1; }
+run 1: FAIL
+run 2: FAIL
+run 3: FAIL
+use by turns, 3 of 3: FAIL
+== next77, soak.sh md5 de8e41f5209cc2500913127c44f03ffe
+us_() { clean td $1 0 && g td $1 PASS turndraw-exact turndraw-order turndraw-switches && z_ td$1 && p1 ts turnshare $1 && z_ ts$1 && p1 tc turncomporder $1 && z_ tc$1; }
+run 1: PASS
+run 2: PASS
+run 3: PASS
+use by turns, 3 of 3: PASS
+== the lines it reads
+td1: GATE turndraw-exact PASS GATE turndraw-order PASS GATE turndraw-switches PASS exit 0  RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0 pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+td2: GATE turndraw-exact PASS GATE turndraw-order PASS GATE turndraw-switches PASS exit 0  RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0 pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+td3: GATE turndraw-exact PASS GATE turndraw-order PASS GATE turndraw-switches PASS exit 0  RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0 pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+ts1: GATE turnshare PASS GATE turnshare-wrong FAIL exit 0  pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+ts2: GATE turnshare PASS GATE turnshare-wrong FAIL exit 0  pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+ts3: GATE turnshare PASS GATE turnshare-wrong FAIL exit 0  pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+tc1: GATE turncomporder PASS GATE turncomporder-wrong FAIL exit 0  pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+tc2: GATE turncomporder PASS GATE turncomporder-wrong FAIL exit 0  pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
+tc3: GATE turncomporder PASS GATE turncomporder-wrong FAIL exit 0  pg_found: 0 allow_ping_fails: 0 gpu_resets: 0 gpu_dead: 0 
