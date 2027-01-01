@@ -1175,10 +1175,13 @@ fn logged<G: Gate>(
 }
 
 /// Whether the machine has any of the devices that the plan's drivers are
-/// for. If not, each of those says so soon.
+/// for. If not, each of those says so when its turn came to be started. That
+/// is a minute after the first under a hypervisor that stops for every byte
+/// of what this image's kernel says, so it is waited for as long as for
+/// the trial to settle.
 fn has_devices<G: Gate>(root: &mut Root<'_, Noted<G>>, by: Manager) -> bool {
     let k = root.k;
-    let until = root.within(60_000_000_000);
+    let end = root.within(PATIENCE);
     let names = [
         &b"drives"[..],
         b"disk",
@@ -1187,9 +1190,21 @@ fn has_devices<G: Gate>(root: &mut Root<'_, Noted<G>>, by: Manager) -> bool {
         b"network",
     ];
     names.iter().any(|name| {
-        let entry = entry_of(&k, by, name, until).unwrap_or(u64::MAX);
-        let is = |s: &State| matches!(s.how, How::Runs | How::Absent);
-        comes_to(root, (by, entry), is).is_none_or(|s| s.how != How::Absent)
+        let Some(entry) = entry_of(&k, by, name, end) else {
+            return true;
+        };
+        while counter() < end {
+            let state = by.state(&k, entry, root.within(3_000_000_000));
+            match state.map(|s| s.how) {
+                Ok(How::Absent) => return false,
+                Ok(How::Runs) => return true,
+                // It was not its turn yet.
+                _ => {}
+            }
+            let moment = root.within(100_000_000);
+            let _ = root.pause(moment);
+        }
+        true
     })
 }
 
