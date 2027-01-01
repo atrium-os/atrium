@@ -1,0 +1,113 @@
+15:29:31.492 no app open
+15:29:31.532 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+15:30:31.562 quiet: 0.02 cores in use over 60 s: hostrec[66643] 0.02, python3[66157] 0.00, localsearch-3[6035] 0.00, gnome-shell[5719] 0.00
+15:30:31.579 guest 1: power: start
+15:30:58.847 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+15:30:59.637 guest 1: reboot into the atrium kernel
+15:31:25.510 guest 1: the run
+VGQ power: PASS, 3 of 3 checks ran, 0 failed
+16:22:25.208 guest 1: power: rc 0
+the guest's clock less the host's: +0.5, -0.2 s
+arm x0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm a1: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b1: gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+arm a2: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b2: gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+arm a3: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b3: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a4: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b4: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a5: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b5: gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+arm a6: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b6: gfxoff_ms 150905 allows 1 wakes 1 pg_found 0
+arm a7: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm b7: gfxoff_ms 150905 allows 1 wakes 1 pg_found 0
+arm x8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm x9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+arm y9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+busiest programs, mean cores: hostrec 0.02, localsearch-3 0.00, gnome-shell 0.00, python3 0.00, localsearch-ext 0.00, gjs 0.00
+round 0: x 20.30 W (11 of 11 windows, cores 0.06), y 20.23 W (11 of 11 windows, cores 0.05); -4.0 W a W of cores; x less y +0.08
+round 8: y 19.93 W (11 of 11 windows, cores 0.05), x 20.11 W (11 of 11 windows, cores 0.05); 6.5 W a W of cores; x less y +0.19
+round 9: x 20.03 W (11 of 11 windows, cores 0.06), y 20.35 W (11 of 11 windows, cores 0.05); 2.1 W a W of cores; x less y -0.31
+round 1: a 20.16 W (11 of 11 windows, cores 0.06), b 18.49 W (11 of 11 windows, cores 0.05); 2.8 W a W of cores; a less b +1.67
+round 2: b 18.51 W (11 of 11 windows, cores 0.06), a 20.06 W (11 of 11 windows, cores 0.05); -3.3 W a W of cores; a less b +1.55
+round 3: a 20.03 W (11 of 11 windows, cores 0.05), b 18.61 W (11 of 11 windows, cores 0.05); 0.8 W a W of cores; a less b +1.43
+round 4: b 18.44 W (11 of 11 windows, cores 0.06), a 20.32 W (11 of 11 windows, cores 0.09); 5.0 W a W of cores; a less b +1.88
+round 5: a 20.38 W (11 of 11 windows, cores 0.05), b 18.92 W (11 of 11 windows, cores 0.06); 28.6 W a W of cores; a less b +1.46
+round 6: b 18.69 W (11 of 11 windows, cores 0.06), a 20.18 W (11 of 11 windows, cores 0.05); 0.3 W a W of cores; a less b +1.49
+round 7: a 20.18 W (11 of 11 windows, cores 0.05), b 18.70 W (11 of 11 windows, cores 0.05); 2.7 W a W of cores; a less b +1.48
+off less on: median +1.49 W over 7 rounds (+1.43 to +1.88), 0 under 0.5 W
+A/A pairs, off less off: +0.08, +0.19, -0.31 W
+POWER: SAVES
+16:22:25.252 guest 1: its results are on disk (170 files)
+16:22:32.424 down; iGPU driver: vfio-pci
+16:22:32.445 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:22:32.459 host healthy after guest 1
+16:22:32.464 guest 2: soak: start
+16:23:00.249 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:23:00.936 guest 2: reboot into the atrium kernel
+16:23:27.324 guest 2: the run
+REPORT wakes of this module: 1702 in        2 runs, slowest ping 38 us, slowest map 4836 us
+REPORT soak ws1: RESULT: wakesoak: from 100 us after the allow: 0 of 70 lost
+REPORT soak ws1: RESULT: wakesoak: from 300 us after the allow: 0 of 59 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000 us after the allow: 0 of 72 lost
+REPORT soak ws1: RESULT: wakesoak: from 3000 us after the allow: 0 of 63 lost
+REPORT soak ws1: RESULT: wakesoak: from 10000 us after the allow: 0 of 76 lost
+REPORT soak ws1: RESULT: wakesoak: from 30000 us after the allow: 0 of 133 lost
+REPORT soak ws1: RESULT: wakesoak: from 100000 us after the allow: 0 of 228 lost
+REPORT soak ws1: RESULT: wakesoak: from 300000 us after the allow: 0 of 74 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000000 us after the allow: 0 of 75 lost
+REPORT soak ws1: RESULT: wakesoak: SMU's OK after 201 us (26 to 806), ping 13 us (12 to 20)
+REPORT soak ws1: RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+REPORT soak ws2: RESULT: wakesoak: from 100 us after the allow: 0 of 73 lost
+REPORT soak ws2: RESULT: wakesoak: from 300 us after the allow: 0 of 65 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000 us after the allow: 0 of 65 lost
+REPORT soak ws2: RESULT: wakesoak: from 3000 us after the allow: 0 of 74 lost
+REPORT soak ws2: RESULT: wakesoak: from 10000 us after the allow: 0 of 72 lost
+REPORT soak ws2: RESULT: wakesoak: from 30000 us after the allow: 0 of 155 lost
+REPORT soak ws2: RESULT: wakesoak: from 100000 us after the allow: 0 of 203 lost
+REPORT soak ws2: RESULT: wakesoak: from 300000 us after the allow: 0 of 72 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000000 us after the allow: 0 of 71 lost
+REPORT soak ws2: RESULT: wakesoak: SMU's OK after 210 us (25 to 871), ping 13 us (11 to 38)
+REPORT soak ws2: RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+REPORT soak ac1: wakesoak: lost (5): wake 132, 7451 us after the allow, SMU 6847 us, ping 53 us, wakes 1
+REPORT soak ac1: RESULT: wakesoak: from 100 us after the allow: 0 of 38 lost
+REPORT soak ac1: RESULT: wakesoak: from 300 us after the allow: 0 of 46 lost
+REPORT soak ac1: RESULT: wakesoak: from 1000 us after the allow: 1 of 49 lost
+REPORT soak ac1: RESULT: wakesoak: SMU's OK after 9159 us (6789 to 10306), ping 10 us (10 to 53)
+REPORT soak ac1: RESULT: wakesoak: 1 lost, 133 wakes of ours, 0 left out, setup 0
+VGQ soak: PASS, 5 of 5 checks ran, 0 failed
+16:35:08.261 guest 2: soak: rc 0
+16:35:08.273 guest 2: its results are on disk (22 files)
+16:35:15.439 down; iGPU driver: vfio-pci
+16:35:15.457 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:35:15.471 host healthy after guest 2
+16:35:15.476 guest 3: lost: start
+16:35:44.185 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:35:44.936 guest 3: reboot into the atrium kernel
+34
+booked #34: atrium-igpu gpu Fri 22:06 IST - 22:06 IST
+35
+booked #35: atrium-igpu gpu Sat 22:06 IST - 22:06 IST
+36
+booked #36: atrium-igpu gpu Sun 22:06 IST - 22:06 IST
+37
+booked #37: atrium-igpu gpu Mon 22:06 IST - 22:06 IST
+38
+booked #38: atrium-igpu gpu Tue 22:06 IST - 22:06 IST
+39
+booked #39: atrium-igpu gpu Wed 22:06 IST - 22:06 IST
+40
+booked #40: atrium-igpu gpu Thu 22:06 IST - 22:06 IST
+16:36:11.517 guest 3: the run
+VGQ lost: PASS, 3 of 3 checks ran, 0 failed
+16:36:20.713 guest 3: lost: rc 0
+16:36:20.726 guest 3: its results are on disk (8 files)
+16:36:27.892 down; iGPU driver: vfio-pci
+16:36:27.903 THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)
+16:36:27.914 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+16:36:27.928 host healthy after guest 3
+16:36:27.932 finished and the host did not freeze; every part passed

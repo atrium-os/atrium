@@ -1,0 +1,8 @@
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.pings: 0
+dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes: 1
+dev.atrium_gpu_amd_rdna2.0.gfx_refused: 0
+dev.atrium_gpu_amd_rdna2.0.pg_found: 0
+dev.atrium_gpu_amd_rdna2.0.allow_pings: 1
+dev.atrium_gpu_amd_rdna2.0.allow_ping_fails: 0

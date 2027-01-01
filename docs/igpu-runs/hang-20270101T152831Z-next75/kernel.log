@@ -1,0 +1,15 @@
+Jan 01 21:00:02.986382 girivs-ubuntu kernel: audit: type=1400 audit(1798817402.984:293): apparmor="DENIED" operation="mount" class="mount" profile="/usr/lib/snapd/snap-confine" pid=66847 comm="snap-confine" flags="rw, rbind"
+Jan 01 21:00:03.166407 girivs-ubuntu kernel: audit: type=1400 audit(1798817403.164:294): apparmor="DENIED" operation="open" class="file" profile="snap.firmware-updater.firmware-notifier" name="/proc/sys/vm/max_map_count" pid=66847 comm="firmware-notifi" requested_mask="r" denied_mask="r" fsuid=1000 ouid=0
+Jan 01 21:00:34.662389 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: enabling device (0002 -> 0003)
+Jan 01 21:00:34.663233 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 21:00:34.663413 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done
+Jan 01 21:01:02.191391 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 21:01:02.192170 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done
+Jan 01 21:52:35.116393 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 21:52:35.141900 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done
+Jan 01 21:53:03.494404 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 21:53:03.495256 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done
+Jan 01 22:05:18.062386 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 22:05:18.065364 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done
+Jan 01 22:05:47.491433 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 22:05:47.492083 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done

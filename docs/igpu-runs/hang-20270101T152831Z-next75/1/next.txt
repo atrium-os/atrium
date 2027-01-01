@@ -1,0 +1,207 @@
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- ix0
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i x 0 1798817486 1798817636 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- iy0
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i y 0 1798817639 1798817789 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ia1
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 1 1798817792 1798817942 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ib1
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 1 1798817945 1798818095 gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+-- ib2
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 2 1798818098 1798818248 gfxoff_ms 150907 allows 1 wakes 1 pg_found 0
+-- ia2
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 2 1798818251 1798818401 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ia3
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 3 1798818403 1798818553 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ib3
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 3 1798818556 1798818706 gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+-- iy8
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i y 8 1798818709 1798818859 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ix8
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i x 8 1798818862 1798819012 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ib4
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 4 1798819015 1798819165 gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+-- ia4
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 4 1798819168 1798819318 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ia5
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 5 1798819321 1798819471 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ib5
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 5 1798819474 1798819624 gfxoff_ms 150906 allows 1 wakes 1 pg_found 0
+-- ib6
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 6 1798819627 1798819777 gfxoff_ms 150905 allows 1 wakes 1 pg_found 0
+-- ia6
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 6 1798819780 1798819930 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ia7
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i a 7 1798819933 1798820083 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- ib7
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i b 7 1798820086 1798820236 gfxoff_ms 150905 allows 1 wakes 1 pg_found 0
+-- ix9
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i x 9 1798820239 1798820389 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+-- iy9
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM i y 9 1798820392 1798820542 gfxoff_ms 0 allows 0 wakes 0 pg_found 0
+gate ok: every arm what it says: off for 90 % of the time in b, never in the others, gating never found on; all 12 places run after
+gate ok: witness: no reversal, sleep under a mutex, assert or panic
+gate ok: all 20 runs finished
+VGQ power: PASS, 3 of 3 checks ran, 0 failed
+next.sh done

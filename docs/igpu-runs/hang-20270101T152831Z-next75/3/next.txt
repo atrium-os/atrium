@@ -1,0 +1,20 @@
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.pings: 0
+dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes: 1
+dev.atrium_gpu_amd_rdna2.0.gfx_refused: 0
+dev.atrium_gpu_amd_rdna2.0.pg_found: 0
+dev.atrium_gpu_amd_rdna2.0.allow_pings: 1
+dev.atrium_gpu_amd_rdna2.0.allow_ping_fails: 0
+atrium_gpu_amd_rdna20: gfxoff: attach: the last driver detached; GFX is as its reset left it
+atrium_gpu_amd_rdna20: gfxoff: SMU features 0x0006ff37a15fefbf (0); GFXOFF enabled; RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3
+atrium_gpu_amd_rdna20: gfxoff: on; RLC power gating off (RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3); clock gating on (RLC_CGTT_MGCG_OVERRIDE 0xfffefe01 RLC_CGCG_CGLS_CTRL 0x363f)
+atrium_gpu_amd_rdna20: gfxoff: PING LOST: no answer from the KIQ after a wake (60, 106606 us)
+atrium_gpu_amd_rdna20: gfxoff: the device is given up: client work fails until detach
+gate ok: the lost ping was seen: one wake, no answer, the device given up
+gate ok: it was the ping after a wake: the one before the allow was answered
+gate ok: and no GPU reset was tried
+VGQ lost: PASS, 3 of 3 checks ran, 0 failed
+next.sh done

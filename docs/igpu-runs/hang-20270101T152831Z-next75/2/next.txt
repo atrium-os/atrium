@@ -1,0 +1,91 @@
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- ws1
+RESULT: wakesoak: from 100 us after the allow: 0 of 70 lost
+RESULT: wakesoak: from 300 us after the allow: 0 of 59 lost
+RESULT: wakesoak: from 1000 us after the allow: 0 of 72 lost
+RESULT: wakesoak: from 3000 us after the allow: 0 of 63 lost
+RESULT: wakesoak: from 10000 us after the allow: 0 of 76 lost
+RESULT: wakesoak: from 30000 us after the allow: 0 of 133 lost
+RESULT: wakesoak: from 100000 us after the allow: 0 of 228 lost
+RESULT: wakesoak: from 300000 us after the allow: 0 of 74 lost
+RESULT: wakesoak: from 1000000 us after the allow: 0 of 75 lost
+RESULT: wakesoak: SMU's OK after 201 us (26 to 806), ping 13 us (12 to 20)
+RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+GATE wakesoak-ran PASS
+GATE wakesoak PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ws2
+RESULT: wakesoak: from 100 us after the allow: 0 of 73 lost
+RESULT: wakesoak: from 300 us after the allow: 0 of 65 lost
+RESULT: wakesoak: from 1000 us after the allow: 0 of 65 lost
+RESULT: wakesoak: from 3000 us after the allow: 0 of 74 lost
+RESULT: wakesoak: from 10000 us after the allow: 0 of 72 lost
+RESULT: wakesoak: from 30000 us after the allow: 0 of 155 lost
+RESULT: wakesoak: from 100000 us after the allow: 0 of 203 lost
+RESULT: wakesoak: from 300000 us after the allow: 0 of 72 lost
+RESULT: wakesoak: from 1000000 us after the allow: 0 of 71 lost
+RESULT: wakesoak: SMU's OK after 210 us (25 to 871), ping 13 us (11 to 38)
+RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+GATE wakesoak-ran PASS
+GATE wakesoak PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 285
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+REPORT wakes of this module: 1702 in        2 runs, slowest ping 38 us, slowest map 4836 us
+module: mod-armed.ko 90d7ca08ee8d8edb3d6291b15cd4bf04
+-- ac1
+RESULT: wakesoak: from 100 us after the allow: 0 of 38 lost
+RESULT: wakesoak: from 300 us after the allow: 0 of 46 lost
+RESULT: wakesoak: from 1000 us after the allow: 1 of 49 lost
+RESULT: wakesoak: SMU's OK after 9159 us (6789 to 10306), ping 10 us (10 to 53)
+RESULT: wakesoak: 1 lost, 133 wakes of ours, 0 left out, setup 0
+GATE wakesoak-ran PASS
+GATE wakesoak FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+REPORT soak ws1: RESULT: wakesoak: from 100 us after the allow: 0 of 70 lost
+REPORT soak ws1: RESULT: wakesoak: from 300 us after the allow: 0 of 59 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000 us after the allow: 0 of 72 lost
+REPORT soak ws1: RESULT: wakesoak: from 3000 us after the allow: 0 of 63 lost
+REPORT soak ws1: RESULT: wakesoak: from 10000 us after the allow: 0 of 76 lost
+REPORT soak ws1: RESULT: wakesoak: from 30000 us after the allow: 0 of 133 lost
+REPORT soak ws1: RESULT: wakesoak: from 100000 us after the allow: 0 of 228 lost
+REPORT soak ws1: RESULT: wakesoak: from 300000 us after the allow: 0 of 74 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000000 us after the allow: 0 of 75 lost
+REPORT soak ws1: RESULT: wakesoak: SMU's OK after 201 us (26 to 806), ping 13 us (12 to 20)
+REPORT soak ws1: RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+REPORT soak ws2: RESULT: wakesoak: from 100 us after the allow: 0 of 73 lost
+REPORT soak ws2: RESULT: wakesoak: from 300 us after the allow: 0 of 65 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000 us after the allow: 0 of 65 lost
+REPORT soak ws2: RESULT: wakesoak: from 3000 us after the allow: 0 of 74 lost
+REPORT soak ws2: RESULT: wakesoak: from 10000 us after the allow: 0 of 72 lost
+REPORT soak ws2: RESULT: wakesoak: from 30000 us after the allow: 0 of 155 lost
+REPORT soak ws2: RESULT: wakesoak: from 100000 us after the allow: 0 of 203 lost
+REPORT soak ws2: RESULT: wakesoak: from 300000 us after the allow: 0 of 72 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000000 us after the allow: 0 of 71 lost
+REPORT soak ws2: RESULT: wakesoak: SMU's OK after 210 us (25 to 871), ping 13 us (11 to 38)
+REPORT soak ws2: RESULT: wakesoak: 0 lost, 850 wakes of ours, 0 left out, setup 0
+REPORT soak ac1: wakesoak: lost (5): wake 132, 7451 us after the allow, SMU 6847 us, ping 53 us, wakes 1
+REPORT soak ac1: RESULT: wakesoak: from 100 us after the allow: 0 of 38 lost
+REPORT soak ac1: RESULT: wakesoak: from 300 us after the allow: 0 of 46 lost
+REPORT soak ac1: RESULT: wakesoak: from 1000 us after the allow: 1 of 49 lost
+REPORT soak ac1: RESULT: wakesoak: SMU's OK after 9159 us (6789 to 10306), ping 10 us (10 to 53)
+REPORT soak ac1: RESULT: wakesoak: 1 lost, 133 wakes of ours, 0 left out, setup 0
+gate ok: the soak: 1700 wakes, none lost, no give-up, no reset, every ping before an allow answered, gating never found on, turns off and on
+gate ok: power saving was on in both: GFX let off and woken, every wake answered
+gate ok: the control: with gating set for each allow a first job is lost
+gate ok: all 3 runs finished, none refused by its guard, each after 12 slots took a queue
+gate ok: witness: no reversal, sleep under a mutex, assert or panic
+VGQ soak: PASS, 5 of 5 checks ran, 0 failed
+next.sh done
