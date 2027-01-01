@@ -1,0 +1,13 @@
+next76 (cold boots 2 and 3 of 3, one kit for both): run.sh 2 | 3. The driver, the control and the tool are next75's, byte for byte: mod-vgq.ko = rdna2-gfxoff-default 39ea88a8f,
+mod-armed.ko = 97f075343, si-leftover = 2ecbfa010. Kernel ATRIUM. Nothing in this folder may change between the two runs, or it needs a new look.
+ - soak, both boots, about 15 min: 600 wakes with turns off and 600 on, none lost (seeds 5, 6 in boot 2 and 7, 8 in boot 3); then use on the same driver: two apps drawing by
+   turns (150 draws, each exact), three clients sharing, graphics and compute, 3 times each, and an app that draws twice a second for a minute; then the control, which must lose one.
+ - light, boot 2 only, about 45 min: what GFXOFF costs an app that draws each 500 ms. 5 rounds and 3 A/A pairs of 150 s arms; the rule is at the top of light.py.
+   PASSES: at most 0.5 W more than off. COSTS: more, and the owner decides. NO RESULT: too noisy or cut short. None of the three fails the run.
+Before either: a FULL POWER-OFF, the owner's word for it in ../POWERED-OFF (this boot's id, then their words; atrium-igpu writes it), and crash recording on. run.sh refuses
+without that word, when the boot before did not end at the power-off target, and when the iGPU was already reset for a guest in this boot. STATUS gets the boot id, the host's kernel and the word.
+Boot 2 also needs the power logger (sudo bash powerlog.sh > power.log, here) and every app closed (claude-desktop, Antigravity, browsers, Unreal, Steam, Heroic), as in next75:
+../start76.sh does all of it, run by the owner in a terminal. Boot 3 measures no watts, so neither is needed, and box submit ... run.sh 3 starts it.
+Ends at the first of: a lost first job, a wrong draw, a wake or its ping unanswered, the device given up, any GPU reset, pg_found or allow_ping_fails above 0, a GC access refused, a
+witness, assert or panic line in the guest (all looked at after each client run), an AER, vfio, MCE, IOMMU, lockup or CPU stall line on the host (each 10 s). No retries. LIMIT 170 min.
+No guest loses a ping on purpose, so no power-off is owed after a good run. If GFX is taken as lost, or the SMU falls silent, run.sh writes ../POWER-CYCLE-OWED and books the GPU for a week.
