@@ -76,6 +76,9 @@ dependencies = [
 [[package]]
 name = "columen-filter"
 version = "0.0.1"
+dependencies = [
+ "columen-net",
+]
 
 [[package]]
 name = "columen-loader"

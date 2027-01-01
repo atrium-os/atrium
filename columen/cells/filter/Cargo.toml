@@ -22,3 +22,4 @@ arithmetic_side_effects = "deny"
 as_conversions = "deny"
 
 [dependencies]
+columen-net = { path = "../net", default-features = false }

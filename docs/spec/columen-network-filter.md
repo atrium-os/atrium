@@ -72,7 +72,7 @@ What is behind the headers may change while it is copied. Nothing here depends o
 
 Fragments: stacks find out how long a packet may be and don't make any. What is lost by it are answers over UDP beyond some 1400 bytes, which DNS servers have avoided since 2020. Our resolver asks again over TCP.
 
-**Then the lane's rules.** There are up to 32 for each, and they only ever allow; what none allows is refused. So their order means nothing, and adding one can never forbid what another allows. One has: *out* or *in*; TCP, UDP or ICMP echo; a remote place; a range of remote ports; and for *in* the lane's own ports. The remote place is a prefix, or one of two names:
+**Then the lane's rules.** There are up to 32 for each, and they only ever allow; what none allows is refused. So their order means nothing, and adding one can never forbid what another allows. One has: *out* or *in*; TCP, UDP or ICMP echo; a remote place; a range of remote ports; and for *in* the lane's own ports. An *in* rule is for the way there and the way back: over UDP, which has no beginning, the lane may also send from that port to that place first. The remote place is a prefix, or one of two names:
 
 - **the internet**: everything but the next one;
 - **around here**: the network that the machine is in, and what is private by its nature (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, `fc00::/7`, `fe80::/10`). For IPv6 that is every prefix that is reached without the router, since there each printer has an address of the whole internet. An IPv6 address that has an IPv4 address in it (`64:ff9b::/96`, `2002::/16`) is judged by that one too, and is only *the internet* if both are.
@@ -90,6 +90,7 @@ An *out* rule lets answers back in, so it has to be known what was asked. A **fl
 - **Only a packet that goes out makes one.** Nothing that a stranger sends takes up a place. For an *in* rule no flow is kept at all: the rule itself allows the way there and the way back. So a flood against a server port fills no table here.
 - **Each lane has its own,** 2048 of 32 bytes, found by a bounded search of 8 places, which begins where a hash with a secret of this start says. Since only the lane itself makes flows, a table that is full, or made to collide, is full for that lane alone. If all 8 are in use the one goes that was quiet for the longest, the first choice being one that is over or never had an answer.
 - **They end** by time: UDP after 2 minutes, TCP after 2 hours and 4 minutes, 4 minutes once it is over, 30 seconds if no answer came. RFC 4787 and RFC 5382 want at least that of whoever stands in the way. Only what goes out begins the time anew, or a stranger could keep one alive.
+- **The first answer makes a connection's time the long one,** and anybody who guesses both ports can forge that one. The flags don't help, since a forger sets them freely. What it costs is places in this lane's own table (C-NF-6).
 - **A reset that comes in ends nothing here at once.** It makes the time 4 minutes, never less, and the next packet out makes it the full one again. Whether it is genuine the stack judges, which knows the sequence numbers.
 - **ICMP errors** come in if what they quote is a flow of ours: that the packet was too long, that nobody is there, that it was on its way for too long. They never end a flow. One is also let in if what it quotes was sent from the lane's own port under one of its *in* rules, for which there is no flow: else a server would never hear that its packets are too long. Others are refused.
 
@@ -168,3 +169,12 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 - Also refused are 0/8 and 240/4 as a source, `::/96` both ways, the network's own first address, our own addresses within a `64:ff9b::/96` or `2002::/16` one, and `64:ff9b:1::/48` is *around here*: who made it knows alone where it goes.
 - Where a lane may both ask and serve, what it sends from its server's port makes no flow, or strangers' questions would fill them with answers. An *in* rule has no echo: nobody here answers one. That is for the uplink, if it is wanted.
 - A flow whose first packet is not a connection's first is taken to be answered: this cell was started again in its middle.
+
+*Step 2, in the same crate:* `rounds` (who has which slot, and whose turn it is), `uplink` (what is believed of the network), `queue`. The cell around them will hear who calls between two steps, and give the card what there is after each round. How it is, where the sections above leave it open:
+
+- The card's slots are two halves, the first to be filled and the second to be sent.
+- **When the card has no free slot** whoever's turn it is keeps it, with what is left of its share and no new one. Else whoever comes first after each slot that gets free would have them all. Who calls is answered all the same.
+- A lane has at most 64 slots. It gets its packet with nought before it, and is never told of the router's hardware address.
+- A lane that begins has all its slots at once: nothing of its memory is ever half used between two steps.
+- Who is next on the way is not asked for yet: if nobody knows, the packet comes back as `Refused` at once. Waiting a second for the uplink's answer comes with the uplink.
+- There are up to 16 addresses in place of 8, as each lane has its own of IPv6 and a local one.

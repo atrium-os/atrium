@@ -123,6 +123,11 @@ impl<'a> Flows<'a> {
         Flows { rows, times }
     }
 
+    /// Those that are there already.
+    pub fn again(rows: &'a mut [Option<Flow>], times: Times) -> Flows<'a> {
+        Flows { rows, times }
+    }
+
     /// Forget all.
     pub fn forget(&mut self) {
         self.rows.fill(None);

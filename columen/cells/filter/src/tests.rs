@@ -23,30 +23,30 @@ use crate::secret::Secret;
 use crate::MOST_LANES;
 
 /// Numbers by chance, the same ones each time.
-struct Chance(u64);
+pub(crate) struct Chance(pub(crate) u64);
 
 impl Chance {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
-    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+    pub(crate) fn one<T: Copy>(&mut self, of: &[T]) -> T {
         of[self.below(of.len())]
     }
 }
 
-fn at(text: &str) -> IpAddr {
+pub(crate) fn at(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
-fn address(of: IpAddr) -> Address {
+pub(crate) fn address(of: IpAddr) -> Address {
     match of {
         IpAddr::V4(a) => Address::four(a.octets()),
         IpAddr::V6(a) => Address::six(a.octets()),
@@ -58,11 +58,11 @@ fn prefix(text: &str) -> Prefix {
     Prefix::of(address(at(first)), bits.parse().unwrap()).unwrap()
 }
 
-const SECRET: Secret = Secret([7, 9]);
+pub(crate) const SECRET: Secret = Secret([7, 9]);
 const TCP: u8 = 6;
 const UDP: u8 = 17;
-const SYN: u8 = 2;
-const ACK: u8 = 16;
+pub(crate) const SYN: u8 = 2;
+pub(crate) const ACK: u8 = 16;
 
 /// What the sum of the header lacks.
 fn lacks(head: &[u8]) -> u16 {
@@ -106,20 +106,20 @@ fn two(a: u16, b: u16) -> Vec<u8> {
     [a.to_be_bytes(), b.to_be_bytes()].concat()
 }
 
-fn tcp(from: (&str, u16), to: (&str, u16), flags: u8) -> Vec<u8> {
+pub(crate) fn tcp(from: (&str, u16), to: (&str, u16), flags: u8) -> Vec<u8> {
     let mut what = two(from.1, to.1);
     what.extend([0, 0, 0, 1, 0, 0, 0, 2, 0x50, flags, 1, 0, 0, 0, 0, 0]);
     ip(at(from.0), at(to.0), TCP, &what)
 }
 
-fn udp(from: (&str, u16), to: (&str, u16)) -> Vec<u8> {
+pub(crate) fn udp(from: (&str, u16), to: (&str, u16)) -> Vec<u8> {
     let mut what = two(from.1, to.1);
     what.extend([0, 12, 0, 0, 1, 2, 3, 4]);
     ip(at(from.0), at(to.0), UDP, &what)
 }
 
 /// ICMP of either kind. After its first two bytes come the rest.
-fn icmp(from: &str, to: &str, what: (u8, u8), rest: [u8; 4], more: &[u8]) -> Vec<u8> {
+pub(crate) fn icmp(from: &str, to: &str, what: (u8, u8), rest: [u8; 4], more: &[u8]) -> Vec<u8> {
     let next = if at(from).is_ipv4() { 1 } else { 58 };
     let mut all = vec![what.0, what.1, 0, 0];
     all.extend(rest);
@@ -127,16 +127,16 @@ fn icmp(from: &str, to: &str, what: (u8, u8), rest: [u8; 4], more: &[u8]) -> Vec
     ip(at(from), at(to), next, &all)
 }
 
-fn echo(from: &str, to: &str, what: u8, number: u16) -> Vec<u8> {
+pub(crate) fn echo(from: &str, to: &str, what: u8, number: u16) -> Vec<u8> {
     let [a, b] = number.to_be_bytes();
     icmp(from, to, (what, 0), [a, b, 0, 1], &[])
 }
 
-const FOUR: &str = "192.168.7.20";
-const SIX: [&str; 2] = ["2001:db8:7::a", "2001:db8:7::b"];
+pub(crate) const FOUR: &str = "192.168.7.20";
+pub(crate) const SIX: [&str; 2] = ["2001:db8:7::a", "2001:db8:7::b"];
 const LINK: [&str; 2] = ["fe80::a", "fe80::b"];
-const FAR: &str = "93.184.215.14";
-const FAR_SIX: &str = "2606:2800:21f::1";
+pub(crate) const FAR: &str = "93.184.215.14";
+pub(crate) const FAR_SIX: &str = "2606:2800:21f::1";
 
 const fn rule(way: Way, kind: Kind, remote: Remote, ports: (u16, u16)) -> Option<Rule> {
     Some(Rule {
@@ -150,7 +150,7 @@ const fn rule(way: Way, kind: Kind, remote: Remote, ports: (u16, u16)) -> Option
 const ALL: (u16, u16) = (0, u16::MAX);
 
 /// Two lanes. The first has the internet and a server, the second less.
-fn world() -> World {
+pub(crate) fn world() -> World {
     let mut world = World::NONE;
     let own = |address_: &str, near: &str, lane| {
         Some(Own {
@@ -185,7 +185,7 @@ fn world() -> World {
 }
 
 /// A port of this lane.
-fn port(world: &World, lane: u8) -> u16 {
+pub(crate) fn port(world: &World, lane: u8) -> u16 {
     let first = world.ports.blocks_of(lane).trailing_zeros() as u16;
     first * 1024 + 77
 }
@@ -200,7 +200,7 @@ fn back(world: &World, packet: &[u8]) -> Result<(u8, Comes), Why> {
 }
 
 /// A header of IPv4 with a changed byte, and its sum right again.
-fn with(mut packet: Vec<u8>, at: usize, is: u8) -> Vec<u8> {
+pub(crate) fn with(mut packet: Vec<u8>, at: usize, is: u8) -> Vec<u8> {
     packet[at] = is;
     packet[10..12].fill(0);
     let sum = lacks(&packet[..20]);
@@ -424,7 +424,7 @@ fn second_serves(lane: u8, kind: Kind, own: u16, there: IpAddr, port: u16) -> bo
 }
 
 /// Nothing is allowed, or: whether it makes a flow.
-fn second_out(world: &World, lane: u8, p: &[u8]) -> Option<bool> {
+pub(crate) fn second_out(world: &World, lane: u8, p: &[u8]) -> Option<bool> {
     let (What::Carries(s), says) = second_read(p, true)? else {
         return None;
     };
@@ -459,7 +459,7 @@ fn second_back(world: &World, p: &[u8]) -> Option<(u8, bool, usize)> {
 }
 
 /// One that is mostly right.
-fn by_chance(world: &World, chance: &mut Chance) -> Vec<u8> {
+pub(crate) fn by_chance(world: &World, chance: &mut Chance) -> Vec<u8> {
     let four = chance.below(5) < 3;
     let ours: &[&str] = if four {
         &[FOUR]

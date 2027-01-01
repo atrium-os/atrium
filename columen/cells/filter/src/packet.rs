@@ -30,6 +30,32 @@ pub enum Why {
     NoRule,
     /// Nobody asked for it.
     Unasked,
+    /// Nobody knows who is next on the way there.
+    NoWay,
+}
+
+impl Why {
+    /// All of them, in the order of their numbers.
+    pub const ALL: [Why; 11] = [
+        Why::Broken,
+        Why::Options,
+        Why::Fragment,
+        Why::Kind,
+        Why::Uplinks,
+        Why::Source,
+        Why::Port,
+        Why::Place,
+        Why::NoRule,
+        Why::Unasked,
+        Why::NoWay,
+    ];
+
+    /// Its number, by which it is counted and told.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        let mut all = (0u8..).zip(Why::ALL);
+        all.find(|(_, why)| *why == self).map_or(0, |(n, _)| n)
+    }
 }
 
 /// What can be allowed.
