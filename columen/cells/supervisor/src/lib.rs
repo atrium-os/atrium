@@ -58,7 +58,7 @@ use columen_scheduler::{words as scheduler_words, Asker, Class, Manifest, LAST_N
 use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
 use fetch::{Fetch, NoFile, Waits};
-use plan::{bit, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
+use plan::{bit, Again, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
 /// How many failures there can be within a minute that the cell ran, of
 /// which each is followed by another start.
@@ -1397,15 +1397,25 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         self.failed(n, now);
     }
 
+    fn again(&self, n: usize) -> Again {
+        let entry = self.plan.entries().get(n);
+        entry.map_or(Again::Never, |entry| entry.again)
+    }
+
     /// It stopped, and it was nobody else's doing.
     fn failed(&mut self, n: usize, now: u64) {
-        let again = self.plan.entries().get(n).is_some_and(|e| e.again);
+        let again = self.again(n);
         let hz = self.own.hz;
         let Some(row) = self.rows.get_mut(n) else {
             return;
         };
         let then = match row.failures.one_more(row.ran.until(now), hz) {
-            Some(wait) if again => Then::Again(now.saturating_add(wait)),
+            Some(wait) if again != Again::Never => Then::Again(now.saturating_add(wait)),
+            None if again == Again::Always => {
+                row.failures = Failures::NONE;
+                let minute = hz.checked_div(1000).unwrap_or(0).saturating_mul(MINUTE);
+                Then::Again(now.saturating_add(minute))
+            }
             _ => Then::Down(Why::Failed),
         };
         self.stop(n, then, now);
@@ -1575,7 +1585,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             (Stage::Waiting(_) | Stage::Ready, Said::Call(DONE, 0, 0)) => {
                 // Whoever is to be there always has not done with it.
-                if self.plan.entries().get(n).is_some_and(|e| e.again) {
+                if self.again(n) != Again::Never {
                     self.wrong(n, Wrong::Said(DONE), now);
                 } else {
                     self.stop(n, Then::Down(Why::Done), now);

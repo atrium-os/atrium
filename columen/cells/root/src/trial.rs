@@ -25,9 +25,9 @@ use columen_supervisor::events::{Event as Happened, What, Wrong, EVENTS};
 use columen_supervisor::fetch::NoFile;
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
-    parted, ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS,
-    LINES, LOOK, LOOKS, LOUD, NEVER, PLACED, PRODUCT_OF, READS, ROLES, SPOILED, STARTS, STORED,
-    STRAYS_TO, TIDIES, WIDE, WRITES,
+    parted, ASKS, BLOCKS, BREAKS, BROKEN, CARRIES, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS,
+    LAST_WORDS, LINES, LOOK, LOOKS, LOUD, NEVER, PLACED, PRODUCT_OF, READS, ROLES, SPOILED, STARTS,
+    STORED, STRAYS_TO, TIDIES, WIDE, WRITES,
 };
 use columen_supervisor::FIRST_NUMBER;
 use columen_supervisor::{Failures, Ran, Why};
@@ -42,8 +42,23 @@ const WITNESS: usize = 3;
 /// from the store and of the one it brought, and the reserves of the store, the witness, the
 /// log, the files, their disk, the other disk and the device manager; and of
 /// the disk with partitions, whoever reads its table, whoever has places
-/// there, and the two volumes in others.
-const TIMES: u64 = 21;
+/// there, and the two volumes in others; and of the network card, and whoever
+/// has that.
+const TIMES: u64 = 23;
+/// How many fewer there are on a machine without devices: the five drivers
+/// have none, nor whoever uses a disk, which fails without one; but the two
+/// have whose programs the store says are no good, as it says nothing.
+const TIMES_OF_DEVICES: u64 = 5 + 1 - 2;
+
+/// How many times there are to be.
+const fn times(devices: bool) -> u64 {
+    if devices {
+        TIMES
+    } else {
+        TIMES - TIMES_OF_DEVICES
+    }
+}
+
 /// How long all of them may take, in nanoseconds: some two times what it
 /// takes on a slow machine, which is up to two and a half minutes.
 const PATIENCE: u64 = 300_000_000_000;
@@ -66,8 +81,9 @@ impl Seen {
         self.told.get(role).copied().unwrap_or([0; 6])
     }
 
-    /// Whether everything has come to where it stays.
-    fn is_settled(&self) -> bool {
+    /// Whether everything has come to where it stays, on a machine with
+    /// devices or without.
+    fn is_settled(&self, devices: bool) -> bool {
         let [_, _, _, _, last, _] = self.of(ASKS);
         let [_, hoped, ..] = self.of(HOPES);
         let [_, _, loud, ..] = self.of(LOUD);
@@ -77,20 +93,18 @@ impl Seen {
         let ([_, blocks, ..], [_, reads, ..]) = (self.of(BLOCKS), self.of(READS));
         let ([_, changes, ..], [_, tidies, ..]) = (self.of(CHANGES), self.of(TIDIES));
         let ([_, stored, ..], [_, placed, ..]) = (self.of(STORED), self.of(PLACED));
+        let [_, carries, ..] = self.of(CARRIES);
+        let on_devices = [
+            carries, stored, placed, changes, tidies, drives, blocks, reads,
+        ];
         last == BROKEN.saturating_add(1)
-            && stored != 0
-            && placed != 0
-            && changes != 0
-            && tidies != 0
-            && drives != 0
-            && blocks != 0
-            && reads != 0
+            && (!devices || on_devices.iter().all(|told| *told != 0))
             && looked != 0
             && hoped != 0
             && wrote != 0
             && tried(loud)
             && tried(never)
-            && self.times == TIMES
+            && self.times == times(devices)
     }
 }
 
@@ -122,7 +136,7 @@ fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -
 fn settled<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     (way, scheduler, free): (Cap<Endpoint>, &Scheduler, u64),
-    by: Manager,
+    (by, devices): (Manager, bool),
 ) -> Seen {
     let k = root.k;
     let (core, clock) = (root.own.core, root.clock);
@@ -134,7 +148,12 @@ fn settled<G: Gate>(
     // Those that fail each time are not to be started once more.
     let are_down = || {
         let until = after(10_000_000_000);
-        let names = [&b"loud"[..], b"never", b"spoiled", b"absent"];
+        // Of the last two it is the store that tells, which has to have a
+        // disk; and one fails without that.
+        let names = match devices {
+            true => [&b"loud"[..], b"never", b"spoiled", b"absent"],
+            false => [&b"loud"[..], b"never", b"blocks", b"blocks"],
+        };
         names.iter().all(|name| {
             let n = entry_of(&k, by, name, until).unwrap_or(u64::MAX);
             let state = by.state(&k, n, until);
@@ -152,7 +171,11 @@ fn settled<G: Gate>(
         }
         let state = scheduler.way.state(&k, core, soon);
         seen.times = state.map_or(0, |state| free.saturating_sub(state.more));
-        if seen.is_settled() && are_down() || counter() >= end {
+        let late = counter() >= end;
+        if late {
+            who_is_late(&k, by, after(10_000_000_000));
+        }
+        if late || seen.is_settled(devices) && are_down() {
             let line = Line::new().text("root trial times");
             line.hex(seen.times).say(k.gate);
             // If this is late, whether the supervisor had no time left, or
@@ -188,6 +211,28 @@ fn settled<G: Gate>(
     }
 }
 
+/// It did not settle: say how each entry is, and what went wrong with any.
+fn who_is_late<G: Gate>(k: &Kernel<'_, G>, by: Manager, until: u64) {
+    for n in 0..32 {
+        if let Ok(s) = by.state(k, n, until) {
+            let line = Line::new().text("root late").hex(n).hex(s.how.raw());
+            line.hex(s.epoch).hex(s.failures_by_run_time).say(k.gate);
+        }
+    }
+    let mut from = 0;
+    for _ in 0..600u32 {
+        let Ok(event) = by.event(k, from, until) else {
+            break;
+        };
+        from = event.number.saturating_add(1);
+        if matches!(event.what, What::Wrong(_) | What::Fault(..) | What::Runs(_)) {
+            let line = Line::new().text("root late event").hex(event.instance);
+            let what = event.what.raw();
+            what.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+        }
+    }
+}
+
 /// How many times there can be more, once those that ended have rested:
 /// what one had of its core is taken until its period is over, which is
 /// a tenth of a second at most.
@@ -219,8 +264,8 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 11], new: bool) {
-    let [served, broken, given_up, loud, times, devices, disk, placed, files, changes, stored] =
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 12], new: bool) {
+    let [served, broken, given_up, loud, ended, devices, disk, placed, files, changes, stored, frames] =
         names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
@@ -248,7 +293,13 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 11], new: 
     said.check(loud, tried(starts) && answered == 0);
     // One got a second time and no third, and none is left of it.
     let [_, held, given, more, ..] = seen.of(HOLDS);
-    said.check(times, (held, given, more, seen.times) == (1, 1, 0, TIMES));
+    said.check(
+        ended,
+        (held, given, more, seen.times) == (1, 1, 0, times(said.devices)),
+    );
+    if !said.devices {
+        return said.left_out(&[devices, disk, placed, files, changes, stored, frames]);
+    }
     // The driver read of its own device what that is, whoever is no driver
     // was told no, and the one whose device is not there never ran.
     let [_, looked, refused, ..] = seen.of(LOOKS);
@@ -284,6 +335,12 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 11], new: 
     // whose program is not there as it was named.
     let ([_, told, epoch, ..], other) = (seen.of(STORED), seen.of(SPOILED));
     said.check(stored, (told, epoch) == (1, 1) && other == [0; 6]);
+    // Whoever has the network had its frames back from the peer, each once
+    // and whole, and the peer's own; and those that are too long came as
+    // slots with nothing in them.
+    let [_, told, epoch, _, wrong, own] = seen.of(CARRIES);
+    let good = (epoch, wrong) == (1, 0) && own >> 32 != 0;
+    said.check(frames, told != 0 && good);
 }
 
 /// Whether what the driver told is of its device: what it was told that
@@ -526,6 +583,22 @@ fn manages<G: Gate>(
     Ok(())
 }
 
+/// The checks that need a device, in their order.
+const OF_DEVICES: [&str; 12] = [
+    "a-device-goes-to-the-next-driver",
+    "drivers-start-again-with-who-manages",
+    "a-device-is-no-other-entrys",
+    "a-disk-goes-on-in-another-epoch",
+    "places-are-said-to-each-driver",
+    "what-two-share-outlives-both",
+    "frames-go-on-in-another-epoch",
+    "slots-outlast-who-gave-them",
+    "frames-outlast-their-driver",
+    "files-outlast-their-disks-driver",
+    "files-outlast-the-store",
+    "a-device-that-strays-is-told-of",
+];
+
 /// What becomes of a driver when it stops, and when whoever manages the
 /// devices does (docs/spec/columen-devices.md §5).
 fn devices<G: Gate>(
@@ -546,6 +619,12 @@ fn devices<G: Gate>(
         "a-device-that-is-not-there-is-said",
         lacks.is_ok_and(|s| (s.how, s.failures_by_run_time) == (How::Absent, 0)),
     );
+    if !said.devices {
+        said.left_out(&OF_DEVICES);
+        own.delete(&k, index)?;
+        root.slots.give_back(index);
+        return Ok(());
+    }
     // Every driver writes a word into its device, and tells what was there
     // before: to each it is as it was to the first one.
     let [.., was] = look(&k, witness, DRIVES, until);
@@ -631,6 +710,7 @@ fn devices<G: Gate>(
         "what-two-share-outlives-both",
         ended.is_ok() && finds && stays,
     );
+    frames(root, said, (by, witness), until);
     files(root, said, (by, witness), until);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
@@ -710,6 +790,16 @@ fn programs<G: Gate>(
     said: &mut Said<'_, Noted<G>>,
     (it, witness): (&Supervisor, Cap<Endpoint>),
 ) -> Result<(), Error> {
+    if !said.devices {
+        // Nobody has a disk that the store could be on.
+        said.left_out(&[
+            "a-changed-file-never-runs",
+            "a-file-that-is-not-there-is-said",
+            "who-waits-for-its-program-is-seen",
+            "a-program-comes-again-from-the-store",
+        ]);
+        return Ok(());
+    }
     let k = root.k;
     let (index, at) = root.slots.take().ok_or(Error::NoSlot)?;
     let own = root.own.root;
@@ -785,6 +875,48 @@ fn becomes<G: Gate>(root: &mut Root<'_, Noted<G>>, until: u64, so: impl Fn() -> 
     false
 }
 
+/// Whoever has the network goes on with another driver, and the driver with
+/// another of those (docs/spec/columen-network.md §7).
+fn frames<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (by, witness): (Manager, Cap<Endpoint>),
+    until: u64,
+) {
+    let k = root.k;
+    let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
+    let (carries, network) = (entry(b"carries"), entry(b"network"));
+    let first = by.state(&k, carries, until).map_or(u64::MAX, |s| s.number);
+    // Its frames come and go, by this epoch of the driver, for an instance
+    // later than that or the same.
+    let goes_on = |root: &mut Root<'_, Noted<G>>, least: u64, epoch: u64| {
+        let [_, before, ..] = look(&k, witness, CARRIES, until);
+        becomes(root, until, || {
+            let [who, told, is, _, wrong, _] = look(&k, witness, CARRIES, until);
+            who >= least && is == epoch && wrong == 0 && told > before.saturating_add(1)
+        })
+    };
+    let drives = |epoch| {
+        let state = by.state(&k, network, until);
+        state.is_ok_and(|s| (s.how, s.epoch, s.failures_by_run_time) == (How::Runs, epoch, 0))
+    };
+    // It came again twice with whoever manages the devices.
+    let good = goes_on(root, first, 3) && drives(3);
+    let same = by
+        .state(&k, carries, until)
+        .is_ok_and(|s| s.number == first);
+    said.check("frames-go-on-in-another-epoch", good && same);
+    // The driver has slots of the one that ends.
+    let good = by.restart(&k, carries, until).is_ok()
+        && goes_on(root, first.saturating_add(1), 3)
+        && drives(3);
+    said.check("slots-outlast-who-gave-them", good);
+    let good = by.restart(&k, network, until) == Ok(0)
+        && goes_on(root, first.saturating_add(1), 4)
+        && drives(4);
+    said.check("frames-outlast-their-driver", good);
+}
+
 /// Whoever reads files goes on when the driver of their disk is another one,
 /// and when the store is (docs/spec/columen-store.md §9).
 fn files<G: Gate>(
@@ -844,6 +976,25 @@ struct Lines {
 }
 
 impl Lines {
+    /// A bit for each that uses a driver of a disk or of the network.
+    fn behind_drivers(entry: &impl Fn(&[u8]) -> u64) -> u64 {
+        let names = [
+            &b"files"[..],
+            b"placed",
+            b"fat",
+            b"exfat",
+            b"parts",
+            b"blocks",
+            b"carries",
+        ];
+        let bit = |name: &&[u8]| {
+            u32::try_from(entry(name))
+                .ok()
+                .and_then(|n| 1u64.checked_shl(n))
+        };
+        names.iter().filter_map(bit).fold(0, |all, one| all | one)
+    }
+
     /// How many lines of an entry there are, all of them held against
     /// what they must be, and which.
     fn all<G: Gate>(
@@ -868,6 +1019,24 @@ impl Lines {
             from = number.saturating_add(1);
         }
         None
+    }
+
+    /// The store of files names what is damaged, and once. On a machine
+    /// that is slow it may also have waited in vain for the disk.
+    fn damaged<G: Gate>(&self, k: &Kernel<'_, G>, said: &mut Said<'_, G>, files: u64) {
+        let named = core::cell::Cell::new(0u64);
+        let damaged = self.all(k, files, |_, line| {
+            let text = line.text.iter().flat_map(|word| word.to_le_bytes());
+            let length = usize::from(line.about.length);
+            let text = text.take(length);
+            let is_named = text.clone().eq(SPOILED_CHUNK.bytes());
+            named.set(named.get().saturating_add(is_named.into()));
+            line.about.severity == Severity::Error && (is_named || text.eq(UNSURE.bytes()))
+        });
+        said.check(
+            "a-damaged-file-is-in-the-log",
+            damaged.is_some_and(|(_, b)| (named.get(), b.lost) == (1, 0)),
+        );
     }
 
     fn checks<G: Gate>(
@@ -895,21 +1064,11 @@ impl Lines {
             "last-words-are-kept",
             last.is_some_and(|(n, b)| n == BROKEN && (b.pushed, b.lost) == (0, 0)),
         );
-        // The store of files names what is damaged, and once. On a machine
-        // that is slow it may also have waited in vain for the disk.
-        let named = core::cell::Cell::new(0u64);
-        let damaged = self.all(&k, entry(b"files"), |_, line| {
-            let text = line.text.iter().flat_map(|word| word.to_le_bytes());
-            let length = usize::from(line.about.length);
-            let text = text.take(length);
-            let is_named = text.clone().eq(SPOILED_CHUNK.bytes());
-            named.set(named.get().saturating_add(is_named.into()));
-            line.about.severity == Severity::Error && (is_named || text.eq(UNSURE.bytes()))
-        });
-        said.check(
-            "a-damaged-file-is-in-the-log",
-            damaged.is_some_and(|(_, b)| (named.get(), b.lost) == (1, 0)),
-        );
+        if said.devices {
+            self.damaged(&k, said, entry(b"files"));
+        } else {
+            said.left_out(&["a-damaged-file-is-in-the-log"]);
+        }
         // One said more than a ring holds: its last lines are there, and
         // how many are not is known.
         let [_, _, refused, ..] = seen.of(WRITES);
@@ -951,6 +1110,12 @@ impl Lines {
                 break;
             }
         }
+        // Whoever had lost its way to a driver that is not there, which has
+        // one to the log, still has none.
+        let lost = match said.devices {
+            true => Ok(0),
+            false => again.map(|lost| lost & !Self::behind_drivers(&entry)),
+        };
         let gone = self.log.bounds(&k, store, self.until);
         let gone = gone.is_ok_and(|b| (b.oldest, b.next) == (2 << EPOCH_AT, 2 << EPOCH_AT));
         // Which of them it was, and who lost their way.
@@ -963,7 +1128,7 @@ impl Lines {
         line.say(k.gate);
         said.check(
             "log-starts-again",
-            again == Ok(0) && newer && goes_on && gone,
+            lost == Ok(0) && newer && goes_on && gone,
         );
     }
 }
@@ -1009,6 +1174,25 @@ fn logged<G: Gate>(
     Ok(())
 }
 
+/// Whether the machine has any of the devices that the plan's drivers are
+/// for. If not, each of those says so soon.
+fn has_devices<G: Gate>(root: &mut Root<'_, Noted<G>>, by: Manager) -> bool {
+    let k = root.k;
+    let until = root.within(60_000_000_000);
+    let names = [
+        &b"drives"[..],
+        b"disk",
+        b"disk-of-files",
+        b"disk-with-parts",
+        b"network",
+    ];
+    names.iter().any(|name| {
+        let entry = entry_of(&k, by, name, until).unwrap_or(u64::MAX);
+        let is = |s: &State| matches!(s.how, How::Runs | How::Absent);
+        comes_to(root, (by, entry), is).is_none_or(|s| s.how != How::Absent)
+    })
+}
+
 /// Make every check of the supervisor.
 pub(crate) fn run<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
@@ -1043,7 +1227,12 @@ pub(crate) fn run<G: Gate>(
     root.own.root.mint(&k, all, manages_at, ask, MANAGER)?;
     let by = Manager(Cap::at(by));
 
-    let first = settled(root, (way, scheduler, before.unwrap_or(0)), by);
+    said.devices = has_devices(root, by);
+    let first = settled(
+        root,
+        (way, scheduler, before.unwrap_or(0)),
+        (by, said.devices),
+    );
     checks(
         said,
         &first,
@@ -1055,10 +1244,11 @@ pub(crate) fn run<G: Gate>(
             "its-times-end-with-a-cell",
             "a-driver-has-its-device",
             "a-disk-is-read-and-written",
-            "partitions-are-reached-and-nothing-else",
+            "partitions-are-reached",
             "files-are-read",
             "files-are-changed",
             "a-program-comes-from-the-store",
+            "frames-are-carried",
         ],
         true,
     );
@@ -1104,7 +1294,11 @@ pub(crate) fn run<G: Gate>(
         said.why(e);
     }
     said.check("supervisor-starts-again", at_once && again == Ok(()));
-    let second = settled(root, (way, scheduler, before.unwrap_or(0)), by);
+    let second = settled(
+        root,
+        (way, scheduler, before.unwrap_or(0)),
+        (by, said.devices),
+    );
     checks(
         said,
         &second,
@@ -1120,6 +1314,7 @@ pub(crate) fn run<G: Gate>(
             "files-again",
             "changes-again",
             "program-again",
+            "frames-again",
         ],
         false,
     );

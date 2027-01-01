@@ -63,6 +63,7 @@ columen-disk = { path = "../disk" }
 columen-files = { path = "../files" }
 columen-log = { path = "../log" }
 columen-memory = { path = "../memory" }
+columen-net = { path = "../net" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }
 columen-supervisor = { path = "../supervisor" }

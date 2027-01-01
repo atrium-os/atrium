@@ -8,10 +8,14 @@ use columen_abi::Taking;
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest};
 use columen_supervisor::devices::{self, MAY_CLAIM};
-use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses, EVERYBODY};
+use columen_supervisor::plan::{
+    Again, Devices, Entry, Machine, Plan, Serves, Time, Uses, EVERYBODY,
+};
 use columen_supervisor::trial::{self as cell, parted};
 
-use crate::files::{ABSENT, DEVICES, DISK, FAT, FETCH, LOG, PARTS, SPOILED, STORE, STORED, TRIAL};
+use crate::files::{
+    ABSENT, DEVICES, DISK, FAT, FETCH, LOG, NET, PARTS, SPOILED, STORE, STORED, TRIAL,
+};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -92,7 +96,7 @@ const APP: Entry = Entry {
     },
     serves: None,
     uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
-    again: true,
+    again: Again::Mostly,
     fetches: false,
     devices: Devices::None,
     stops: false,
@@ -255,7 +259,7 @@ const ENTRIES: &[Entry] = &[
             },
             witness(cell::BREAKS),
         ],
-        again: false,
+        again: Again::Never,
         ..APP
     },
     Entry {
@@ -269,7 +273,7 @@ const ENTRIES: &[Entry] = &[
             },
             witness(cell::HOPES),
         ],
-        again: false,
+        again: Again::Never,
         ..APP
     },
     Entry {
@@ -278,20 +282,14 @@ const ENTRIES: &[Entry] = &[
         ..APP
     },
     Entry {
-        name: "holds",
-        uses: &[witness(cell::HOLDS)],
+        name: "writes",
+        uses: &[TO_LOG, TO_DEVICES, witness(cell::WRITES)],
         asks: Manifest {
             window: false,
             deadlines: 0,
             most: 2,
         },
-        again: false,
-        ..APP
-    },
-    Entry {
-        name: "writes",
-        uses: &[TO_LOG, witness(cell::WRITES)],
-        again: false,
+        again: Again::Never,
         ..APP
     },
     Entry {
@@ -303,12 +301,6 @@ const ENTRIES: &[Entry] = &[
         interrupts: cell::INTERRUPTS,
         transfers: true,
         slot_bits: 6,
-        ..APP
-    },
-    Entry {
-        name: "looks",
-        uses: &[TO_DEVICES, witness(cell::LOOKS)],
-        again: false,
         ..APP
     },
     Entry {
@@ -531,6 +523,41 @@ const ENTRIES: &[Entry] = &[
         name: "disk-with-parts",
         devices: Devices::Drives(cell::PARTED_DISK),
         serves: disk_as("disk-with-parts", 4),
+        ..THE_DISK
+    },
+    Entry {
+        name: "carries",
+        memory: true,
+        limit: 3,
+        uses: &[
+            Uses {
+                name: "network",
+                number: cell::TO_NETWORK,
+                rights: cell::NETWORK_ALL,
+                shares: cell::network::SHARES,
+            },
+            witness(cell::CARRIES),
+        ],
+        ..APP
+    },
+    // Whoever sends frames may be able to make the card fail.
+    Entry {
+        name: "network",
+        file: NET,
+        time: SMALLER,
+        devices: Devices::Drives(cell::CARD),
+        serves: disk_as("network", 1),
+        uses: &[
+            Uses {
+                number: cell::NETWORKS_DEVICES,
+                ..TO_DEVICES
+            },
+            Uses {
+                number: cell::NETWORKS_LOG,
+                ..TO_LOG
+            },
+        ],
+        again: Again::Always,
         ..THE_DISK
     },
     // Whoever manages the devices comes after whoever drives them: they

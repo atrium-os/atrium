@@ -8,6 +8,8 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+mod carries;
+#[cfg(target_os = "none")]
 mod changes;
 #[cfg(target_os = "none")]
 mod placed;
@@ -16,6 +18,7 @@ mod reads;
 
 #[cfg(target_os = "none")]
 mod program {
+    use crate::carries::Carries;
     use crate::changes::{tidies, Changes};
     use crate::placed::Placed;
     use crate::reads::Reads as ReadsFiles;
@@ -178,6 +181,27 @@ mod program {
                     says.say(&k, counter, note(n), text);
                 }
                 tell([refused?, epoch, 0, 0])?;
+                let to_scheduler = to(columen_supervisor::plan::TO_SCHEDULER)?;
+                let way = Way(to_scheduler.way);
+                let into = slots.take()?.1;
+                // A slice of 2 milliseconds: the time it runs on has the
+                // number 1.
+                let ask = |number, into, counts| {
+                    let words = (counts, counts);
+                    way.time(&k, (number, Class::Shared), words, None, into, FOREVER)
+                };
+                let slice = witness.patience.checked_div(PATIENCE_SLICES)?;
+                let given = ask(2, into, slice).is_ok();
+                let into = slots.take()?.1;
+                let more = ask(3, into, slice).is_ok();
+                let words = [HOLDS.into(), given.into(), more.into(), 0, 0];
+                call(&k, witness, TELL, &words).ok()?;
+                let devices = Devices(to(TO_DEVICES)?);
+                let device = devices.claim(&k, counter()).err();
+                let word = devices.config(&k, 0, counter()).err();
+                let no = (device, word) == (Some(NoDevice::Refused), Some(NoDevice::Refused));
+                let words = [LOOKS.into(), no.into(), epoch, 0, 0];
+                call(&k, witness, TELL, &words).ok()?;
                 parent_hears(DONE)?;
             }
             // It never comes to hear anybody.
@@ -200,23 +224,6 @@ mod program {
                 parent_hears(READY)?;
                 // It was answered, which it must not be.
                 tell([epoch, 1, 0, 0])?;
-            }
-            HOLDS => {
-                let to_scheduler = to(columen_supervisor::plan::TO_SCHEDULER)?;
-                let way = Way(to_scheduler.way);
-                let into = slots.take()?.1;
-                // A slice of 2 milliseconds: the time it runs on has the
-                // number 1.
-                let ask = |number, into, counts| {
-                    let words = (counts, counts);
-                    way.time(&k, (number, Class::Shared), words, None, into, FOREVER)
-                };
-                let slice = witness.patience.checked_div(PATIENCE_SLICES)?;
-                let given = ask(2, into, slice).is_ok();
-                let into = slots.take()?.1;
-                let more = ask(3, into, slice).is_ok();
-                tell([u64::from(given), u64::from(more), 0, 0])?;
-                parent_hears(DONE)?;
             }
             DRIVES => {
                 let devices = Devices(to(TO_DEVICES)?);
@@ -354,6 +361,55 @@ mod program {
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
                 }
             }
+            CARRIES => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                quiet(&k, witness, (nobody, reply));
+                let shared = Shared::of_record(record, With::Service(TO_NETWORK))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let inside = memory.make(&k, &mut slots, 4).ok()?;
+                let mut it = Carries::new(k, to(TO_NETWORK)?, mapped.ok()?, inside);
+                let (mut at, mut lost, mut wrong) = (0, 0u64, 0);
+                let mut said = 0u64;
+                // A batch in some 50 milliseconds.
+                let apart = witness.patience.checked_div(300)?;
+                loop {
+                    if wrong == 0 {
+                        let last = it.epoch();
+                        match it.round(apart) {
+                            Ok(()) if it.epoch() != last => said = it.counts.good,
+                            Ok(()) => {}
+                            // The driver ended under way, or is not there
+                            // yet; but not for minutes.
+                            Err(0) if lost < 4_000 => lost = lost.saturating_add(1),
+                            Err(0) => wrong = 12,
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    // Enough answers in this epoch.
+                    let good = it.counts.good.saturating_sub(said);
+                    if wrong == 0 && good >= 16 && it.counts.own != 0 && it.counts.woken != 0 {
+                        said = it.counts.good;
+                        match it.link() {
+                            Ok(()) => at = it.epoch(),
+                            Err(is) => wrong = is,
+                        }
+                        if wrong == 0 {
+                            let all = it.counts.own << 32 | it.counts.empty;
+                            tell([at, lost, 0, all])?;
+                        }
+                    }
+                    if wrong != 0 {
+                        tell([at, lost, wrong, 0])?;
+                    }
+                    if wrong != 0 || it.epoch() == 0 {
+                        let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(apart));
+                    }
+                }
+            }
             READS => {
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
@@ -436,14 +492,6 @@ mod program {
                     let pause = witness.patience.checked_div(50)?;
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
                 }
-            }
-            LOOKS => {
-                let devices = Devices(to(TO_DEVICES)?);
-                let device = devices.claim(&k, counter()).err();
-                let word = devices.config(&k, 0, counter()).err();
-                let refused = (device, word) == (Some(NoDevice::Refused), Some(NoDevice::Refused));
-                tell([u64::from(refused), epoch, 0, 0])?;
-                parent_hears(DONE)?;
             }
             LACKS => {
                 tell([epoch, 0, 0, 0])?;

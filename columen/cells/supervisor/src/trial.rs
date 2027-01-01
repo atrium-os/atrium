@@ -22,14 +22,16 @@ pub const NEVER: u32 = 3;
 pub const HOPES: u32 = 4;
 /// Says that it is ready twice.
 pub const LOUD: u32 = 5;
-/// Asks for a time of its own, and is done.
+/// No cell: under this number [`WRITES`], which asks for a time of its own,
+/// tells what came of it.
 pub const HOLDS: u32 = 6;
-/// Says more lines to the log than that keeps, tries to read them, and
-/// is done.
+/// Says more lines to the log than that keeps, tries to read them, asks for
+/// what [`HOLDS`] and [`LOOKS`] tell of, and is done.
 pub const WRITES: u32 = 7;
 /// Asks for its device, reads of it, and stays.
 pub const DRIVES: u32 = 8;
-/// May ask for a device, and none is its: it asks, and is done.
+/// No cell: under this number [`WRITES`], which may ask for a device and has
+/// none, tells what it heard.
 pub const LOOKS: u32 = 9;
 /// Its device is not in the machine, or another entry's: it is never
 /// started.
@@ -58,8 +60,10 @@ pub const SPOILED: u32 = 18;
 /// Has two places on the disk with partitions, and looks at both for ever;
 /// and changes files on the two volumes that are in others there.
 pub const PLACED: u32 = 19;
+/// Has the network, and a peer at the other end of the cable.
+pub const CARRIES: u32 = 20;
 /// How many there are.
-pub const ROLES: usize = 20;
+pub const ROLES: usize = 21;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -72,7 +76,7 @@ pub const DEVICE: Description = Description::Pci {
 };
 /// The places it is at in the machines this is tried on: what says so is
 /// the same device to everybody but the plan.
-pub const PLACES: [Description; 2] = [at(0x38), at(0x40)];
+pub const PLACES: [Description; 2] = [at(0x40), at(0x48)];
 
 const fn at(number: u16) -> Description {
     Description::PciAt {
@@ -145,6 +149,55 @@ pub mod parted {
     #[must_use]
     pub const fn rights(place: u8) -> u32 {
         super::DISK_READS | super::DISK_WRITES | super::place(place)
+    }
+}
+/// The network card.
+pub const CARD: Description = Description::Pci {
+    vendor: 0x1af4,
+    device: 0x1041,
+    which: 0,
+};
+/// The numbers by which its driver knows the device manager and the log, and
+/// the right it knows (`columen_net::calls`).
+pub const NETWORKS_DEVICES: u32 = 1;
+/// See [`NETWORKS_DEVICES`].
+pub const NETWORKS_LOG: u32 = 2;
+/// See [`NETWORKS_DEVICES`].
+pub const NETWORK_ALL: u32 = 1;
+/// The number by which [`CARRIES`] knows the driver.
+pub const TO_NETWORK: u32 = 15;
+/// What is on the cable. The peer knows it too
+/// (`scripts/columen-cells-peer.py`).
+pub mod network {
+    /// How much is shared with the driver: bytes as a power of two.
+    pub const SHARES: u8 = 16;
+    /// The card's address, and the peer's.
+    pub const ADDRESS: [u8; 6] = [0x02, 0x43, 0x4f, 0x4c, 0x00, 0x01];
+    /// See [`ADDRESS`].
+    pub const PEER: [u8; 6] = [0x02, 0x43, 0x4f, 0x4c, 0x00, 0x02];
+    /// The kind of protocol that is for trials.
+    pub const PROTOCOL: [u8; 2] = [0x88, 0xb5];
+    /// The byte after that: what frame it is. A nought follows, and a
+    /// number of eight bytes, the lowest first.
+    pub const KIND: u16 = 14;
+    /// To be answered by the peer, with the addresses changed about, and
+    /// every bit after the number the other way.
+    pub const ASK: u8 = 1;
+    /// See [`ASK`].
+    pub const ANSWER: u8 = 2;
+    /// Of the peer's own. It also sends some of 14 bytes, which have none
+    /// of this, and some that are longer than a card may bring.
+    pub const OWN: u8 = 3;
+    /// Where the bytes after the number begin.
+    pub const FIRST: u16 = 24;
+
+    /// The byte at `at` of the frame with this number.
+    #[must_use]
+    pub fn byte(number: u64, at: usize) -> u8 {
+        let at = u64::try_from(at).unwrap_or(0);
+        let all = number.wrapping_mul(31).wrapping_add(at.wrapping_mul(7));
+        let [low, ..] = (all ^ at >> 8).to_le_bytes();
+        low
     }
 }
 /// The names there in the reader's own directory, and in which it may not

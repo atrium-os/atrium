@@ -4,7 +4,7 @@
 use crate::files::LOG;
 use columen_abi::Taking;
 use columen_scheduler::{Class, Manifest};
-use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, EVERYBODY};
+use columen_supervisor::plan::{Again, Devices, Entry, Machine, Plan, Serves, Time, EVERYBODY};
 
 /// Nothing is taken with a message.
 #[allow(clippy::panic, reason = "a wrong plan is no program")]
@@ -43,7 +43,7 @@ const ENTRIES: &[Entry] = &[
             most: EVERYBODY,
         }),
         uses: &[],
-        again: true,
+        again: Again::Mostly,
         fetches: false,
         devices: Devices::None,
         stops: false,

@@ -17,7 +17,7 @@ use super::*;
 use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, RESTART, START, STATE, STOP};
 use crate::events::Event;
 use crate::manage::{How, Request, MOST_NAME, RATE};
-use crate::plan::{Machine, Program, Serves, Time, Uses, EVERYBODY, MOST_USES};
+use crate::plan::{Again, Machine, Program, Serves, Time, Uses, EVERYBODY, MOST_USES};
 use columen_abi::boot::{Info, Memory};
 use columen_abi::{buffer as at, MessageInfo, ObjectType, Taking, Transfer, Trap, REPLIED};
 use columen_loader as loader;
@@ -514,7 +514,7 @@ fn plan() -> &'static Plan {
         },
         serves: None,
         uses: uses(&[("namer", 0, 0), ("store", ALL_RIGHTS, 0)]),
-        again: true,
+        again: Again::Mostly,
         fetches: false,
         devices: plan::Devices::None,
         stops: false,
@@ -566,7 +566,7 @@ fn plan() -> &'static Plan {
                 most: 1,
             },
             uses: &[],
-            again: false,
+            again: Again::Never,
             ..app
         },
     ];
@@ -1390,6 +1390,29 @@ fn it_backs_off_and_gives_up_at_the_sixth() {
     let honest = b.cell(1).unwrap();
     let ways = b.within(honest.root).into_values();
     assert_eq!(ways.filter(|c| c.object == b.world.names[STORE]).count(), 0);
+    b.down();
+}
+
+/// Whoever the plan never gives up waits for a minute after the sixth, and
+/// then counts anew; and what ends of itself is down as any other.
+#[test]
+fn one_that_is_never_given_up_waits_for_a_minute() {
+    let mut entries = plan().entries().to_vec();
+    entries[STORE].again = Again::Always;
+    let machine = Machine { spoken: &[23, 17] };
+    let always = leak(Plan::new(leak(entries), &machine).unwrap());
+    let mut b = Bench::with(4, always);
+    b.all_up();
+    for _ in 0..2 {
+        let waits = [(); 6].map(|()| {
+            let at = b.now();
+            b.fault(STORE, None);
+            b.all_up();
+            (b.now() - at) / (50 * MILLI)
+        });
+        assert_eq!(waits.map(|n| n - 2), [0, 2, 4, 8, 16, 1200]);
+        assert_eq!(b.supervisor.rows[STORE].stage, Stage::Ready);
+    }
     b.down();
 }
 

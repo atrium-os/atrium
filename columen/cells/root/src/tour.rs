@@ -104,6 +104,9 @@ impl<G: Gate> Gate for Noted<G> {
 pub(crate) struct Said<'g, G: Gate> {
     gate: &'g G,
     failed: u64,
+    /// Whether the machine has any of the devices that the trial's drivers
+    /// are for.
+    pub(crate) devices: bool,
 }
 
 impl<G: Gate> Said<'_, G> {
@@ -114,6 +117,16 @@ impl<G: Gate> Said<'_, G> {
         } else {
             self.failed = self.failed.saturating_add(1);
             line.text(" FAILED").say(self.gate);
+        }
+    }
+
+    /// Checks that can't be made on a machine without what they are of. The
+    /// script that knows its machine wants each check by its name, so there
+    /// this is as good as a failure.
+    pub(crate) fn left_out(&self, names: &[&str]) {
+        for name in names {
+            let line = Line::new().text("root ").text(name);
+            line.text(" left out").say(self.gate);
         }
     }
 
@@ -165,7 +178,11 @@ pub fn run<G: Gate>(
     device: Option<Function>,
 ) -> u64 {
     let gate = root.k.gate;
-    let mut said = Said { gate, failed: 0 };
+    let mut said = Said {
+        gate,
+        failed: 0,
+        devices: true,
+    };
     let seed = root.seed.words();
     said.check("seed", seed.iter().all(|w| *w != 0));
     // What the second thread is to touch: a word of the root task's

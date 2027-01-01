@@ -130,6 +130,20 @@ impl Devices {
     }
 }
 
+/// Whether a cell is started again when it stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Again {
+    /// It is not: it is done then, or has failed.
+    Never,
+    /// Unless it fails too often in the time that it ran: then it stays
+    /// down until somebody starts it.
+    Mostly,
+    /// However often it fails. What fails too often waits a minute, and is
+    /// counted anew. For who can be made to fail by somebody from outside,
+    /// who could have it down for good otherwise.
+    Always,
+}
+
 /// A cell's program (docs/spec/columen-store-programs.md §2). The build
 /// writes it down from the file.
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +188,7 @@ pub struct Entry {
     /// The names it may call.
     pub uses: &'static [Uses],
     /// Whether it is started again when it stops.
-    pub again: bool,
+    pub again: Again,
     /// Whether it brings the programs that are in the store. Then it, and
     /// whatever its calls can lead to, has to be in the image itself.
     pub fetches: bool,

@@ -59,7 +59,7 @@ const SERVER: Entry = Entry {
     },
     serves: serves("files"),
     uses: &[],
-    again: true,
+    again: Again::Mostly,
     fetches: false,
     devices: Devices::None,
     stops: false,
