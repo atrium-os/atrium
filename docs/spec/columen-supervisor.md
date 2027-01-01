@@ -43,7 +43,7 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 | time | a reserve (a passive server; it starts on a shared time all the same, §4) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
 | serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread. With each: which kinds of capability it takes with a message, and how many (none has to be written too), and the deadline its clients call it with |
 | uses | the names it may call, each with the number it knows it by, and how much memory it shares with that service, if any ([columen-shared-memory.md](columen-shared-memory.md)) |
-| when it stops | start again, or leave it |
+| when it stops | start again, or leave it, or start it again whatever happens: after the sixth failure within a minute it then waits for a minute and is counted from nought ([columen-network.md](columen-network.md) §7) |
 
 - **Names are looked up when the plan is built, not while the machine runs.** A cell is handed the endpoints its entry names, at its start, and there is nobody to ask for more. So there is no name
   service, and "what can this cell reach" is read from its entry.

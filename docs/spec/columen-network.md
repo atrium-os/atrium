@@ -1,6 +1,6 @@
 # Columen: the network driver
 
-Design, 2027-01-01, before any code, with the review of the same day worked in (§11). It is the next driver after the [disk](columen-disk.md), on the same footing: [columen-devices.md](columen-devices.md) §11 to §14 for the device, [columen-shared-memory.md](columen-shared-memory.md) for the frames. What the whole network is to be is in the [system's spec](atrium-microkernel-system.md) §7.
+Design, 2027-01-01, with the review of the same day worked in (§11), and built that day (§12 says how it differs). It is the next driver after the [disk](columen-disk.md), on the same footing: [columen-devices.md](columen-devices.md) §11 to §14 for the device, [columen-shared-memory.md](columen-shared-memory.md) for the frames. What the whole network is to be is in the [system's spec](atrium-microkernel-system.md) §7.
 
 ## 1. What it is, and what not
 
@@ -12,7 +12,7 @@ A cell that has one network card and carries Ethernet frames between it and **on
 | **card** (`card`) | what a virtio card wants for a frame, its address, its link | another card's rings |
 | **transport and rings** (`columen/cells/virtio`) | virtio on PCI, a ring with many requests under way | virtio without PCI |
 
-The third part is today inside `columen/cells/disk`. It moves to a crate of its own, and the disk uses it from there. Two copies of code that stands before a hostile device would be one too many.
+The third part was inside `columen/cells/disk`. It has a crate of its own now, which the disk uses too. Two copies of code that stands before a hostile device would be one too many.
 
 ## 2. Frames are in slots that the two share
 
@@ -92,7 +92,7 @@ Needed: `VERSION_1`, `ACCESS_PLATFORM`, `MAC`. Taken if offered: `STATUS`, `EVEN
 
 *Host.* The ring with a card in software that follows the specification and gives back in any order, and with one that writes at random: never a panic, never a slot that is two parties', never a place twice. The disk's tests over the moved ring, all of them unchanged. The service against a plain model that keeps who has each slot, with random calls, good and bad, restarts of either side in between. A wake-up that would be lost: the card finishes something between each two steps of `Exchange`, and the client must be rung or told. The cable out for longer than the patience, with frames under way: no failure. Planted faults for each rule of §3 to §5, each of which has to fail.
 
-*On a boot.* Vaahana gives the card a cable to a UDP port (`--nic socket:`), and a small program in Python is at the other end, so nothing of ours judges itself. It sends back each frame with its bytes changed in a way that both know, and by itself sends the shortest, the longest, one too long, one of 13 bytes and a flood. Checked: each frame once and right, in both directions; frames after the flood still come; driver and client each started again under the flood, with the card never found broken by it; the counts of both ends against each other; that a store at work beside a flood keeps its time.
+*On a boot.* Vaahana gives the card a cable to a UDP port (`--nic socket:`), and a small program in Python is at the other end, so nothing of ours judges itself. It sends back each frame with its bytes changed in a way that both know, and by itself sends the shortest, the longest, one too long, and a flood (and, as designed, one of 13 bytes, see §12). Checked: each frame once and right, in both directions; frames after the flood still come; driver and client each started again under the flood, with the card never found broken by it; the counts of both ends against each other; that a store at work beside a flood keeps its time.
 
 It is one more PCI device, which moves the number of the test device (`PLACES` in the trial). On arm64 in Vaahana there is no IOMMU yet, so there the driver is refused, and the check is left out by name.
 
@@ -112,3 +112,23 @@ Then the switch and the first stack, which are notes of their own. No new `unsaf
 ## 11. What the review said
 
 2027-01-01, no High. *C-NW-1 (Medium):* a loose cable or a peer could have the driver given up for good: the patience stops with the cable out, and the driver is never given up (§7). *C-NW-2 (Medium):* whose the region is when the client is started again: the supervisor's, so the card never loses it (§7). Small: the notification is for the client alone (§4), a header that says what was not agreed on is refused (§5), and the disk's planted faults run over the code that has moved (§10).
+
+## 12. As built
+
+2027-01-01. `columen/cells/virtio` has the ring, the registers on PCI and the pieces of them; `columen/cells/net` has the card, the service, the client's side and the program.
+
+- **Late is judged twice.** The driver runs only when it is asked, so at the moment of the call it can't know how long the cable was out before. A frame counts as late if it was there for the patience at one look, and again a whole patience later, with the cable in both times.
+- **The order in `Exchange`** is: answer the interrupt, give the card what is new, then tell it what to wake for and take all that is done, again and again until a turn brought nothing. So the wish is always told before the last look (§4).
+- **64 frames under way each way,** or as many as the card's ring has pairs of entries.
+- **The supervisor:** an entry says `Again::Never`, `Mostly` or `Always`. For the last one the sixth failure within a minute is followed by a minute's wait and a count from nought. What ends by itself with `DONE`, or whose device isn't there, stays down as any other.
+- **The driver says in the log what it did not get** when it can't begin, and not only what the card lacks.
+
+What the first boots found, and no test on the host could: the program had no layout for the linker, and the loader refused it; its records were too large for its stack of 16 KiB, which the page below that caught (they are 9 KiB at most now, with all calls); and the device manager's client left the slot of its last answer named in the message buffer, so that the next call was refused (`OccupiedSlot`). The other clients that are handed something already took the name out again, and this one does now too.
+
+**Checked on the host** by 15 tests over a card in software and over the bare ring, with 49 planted faults, each of them caught. Four were not at first, which gave three more tests: a card that doesn't say whether its cable is in, one that is rung for before there is a client, an interrupt that is never answered, and a slot that comes back in a way in which it was not given. The disk's 13 tests pass over the moved crate unchanged.
+
+**On a boot** `scripts/columen-cells-peer.py` is at the other end of the cable. The cell `carries` asks four frames about every 50 ms in the lengths 24 to 1518 and compares each answer byte for byte; the peer sends frames of its own in between, of 14 bytes, of 1519 and 1600 (each has to come back as an empty slot), and 100 at once. The checks are `frames-are-carried`, `frames-go-on-in-another-epoch` (after the device manager was started again twice), `slots-outlast-who-gave-them` (another client, the same driver), `frames-outlast-their-driver`, `frames-again` with the second supervisor, and what the peer itself counted. In the first good boot it had 8,744 frames and none was wrong.
+
+**A machine without devices** (arm64 in Vaahana for now): every check that needs one is named as `left out` and not as failed. The script that knows its machine wants each by name, so on x86-64 a check left out fails the run.
+
+Owed: the numbers of §9; a store at work beside a flood (§8), since the flood of a boot is short; a frame of 13 bytes, which Vaahana's cable doesn't carry, so only the host's tests have it.
