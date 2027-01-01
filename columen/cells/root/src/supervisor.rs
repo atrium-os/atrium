@@ -151,7 +151,9 @@ impl<G: Gate> Root<'_, G> {
         let bytes = bytes_for(&SUPERVISOR_IMAGE, SLOT_BITS, STACK_BITS).ok_or(short)?;
         let bytes = bytes.checked_add(1 << OWN_BITS).ok_or(short)?;
         let whole = bytes.checked_next_power_of_two().ok_or(short)?;
-        if whole > 1 << (KEPT_BITS - 3) {
+        // Twice what the servers may have: its plan can have whole programs
+        // in it, and those of arm64 are larger.
+        if whole > 1 << (KEPT_BITS - 2) {
             return Err(short);
         }
         let memory_bits = u8::try_from(whole.trailing_zeros()).map_err(|_| short)?;

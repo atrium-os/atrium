@@ -1536,6 +1536,13 @@ fn giving<G: Gate>(
     let rate = root.clock.and_then(|c| c.rate()).map(|r| r.hz);
     let milli = rate.ok_or(Error::NoSlot)? / 1000;
     let cores = u64::from(root.cores.count);
+    // Each server has its reserve on a core of its own from this one on, and
+    // the numbers here are for a core with one of them: on a machine with
+    // fewer than three, this says why those that follow are others.
+    let runs = (0..root.cores.count)
+        .filter(|core| root.runs(*core))
+        .count();
+    said.check("three-cores-at-least", runs >= 3);
     cheat(root, bench, CALLER)?;
     let started = root.start_scheduler();
     let Some(it) = said.done("scheduler-started", started) else {
