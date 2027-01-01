@@ -1,0 +1,1 @@
+ENDED rc 1, boot 22f2b7b2-4a8a-4c43-8d9f-2bd27ff38572: REPORT use td3: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0 gate FAIL: use by turns: every draw exact, both kinds shared in order, no reset, 3 of 3 17:19:32.969 guest 1: stopped here, to look first 

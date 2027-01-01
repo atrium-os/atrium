@@ -1,0 +1,5 @@
+Jan 01 22:38:44.089279 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: enabling device (0002 -> 0003)
+Jan 01 22:38:44.099876 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 22:38:44.100096 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done
+Jan 01 22:39:12.525322 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: resetting
+Jan 01 22:39:12.526165 girivs-ubuntu kernel: vfio-pci 0000:7c:00.0: reset done

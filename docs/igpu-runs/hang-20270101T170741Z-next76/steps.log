@@ -1,0 +1,51 @@
+17:08:41.620 no app open
+17:08:41.645 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+17:08:41.654 guest 1: soak: start
+17:09:09.218 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:09:09.966 guest 1: reboot into the atrium kernel
+17:09:36.345 guest 1: the run
+REPORT wakes of this module: 1329 in       12 runs, slowest ping 39 us, slowest map 4946 us
+REPORT soak ws1: RESULT: wakesoak: from 100 us after the allow: 0 of 56 lost
+REPORT soak ws1: RESULT: wakesoak: from 300 us after the allow: 0 of 49 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000 us after the allow: 0 of 50 lost
+REPORT soak ws1: RESULT: wakesoak: from 3000 us after the allow: 0 of 50 lost
+REPORT soak ws1: RESULT: wakesoak: from 10000 us after the allow: 0 of 42 lost
+REPORT soak ws1: RESULT: wakesoak: from 30000 us after the allow: 0 of 99 lost
+REPORT soak ws1: RESULT: wakesoak: from 100000 us after the allow: 0 of 159 lost
+REPORT soak ws1: RESULT: wakesoak: from 300000 us after the allow: 0 of 47 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000000 us after the allow: 0 of 48 lost
+REPORT soak ws1: RESULT: wakesoak: SMU's OK after 248 us (27 to 832), ping 13 us (12 to 17)
+REPORT soak ws1: RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+REPORT soak ws2: RESULT: wakesoak: from 100 us after the allow: 0 of 53 lost
+REPORT soak ws2: RESULT: wakesoak: from 300 us after the allow: 0 of 49 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000 us after the allow: 0 of 53 lost
+REPORT soak ws2: RESULT: wakesoak: from 3000 us after the allow: 0 of 60 lost
+REPORT soak ws2: RESULT: wakesoak: from 10000 us after the allow: 0 of 48 lost
+REPORT soak ws2: RESULT: wakesoak: from 30000 us after the allow: 0 of 106 lost
+REPORT soak ws2: RESULT: wakesoak: from 100000 us after the allow: 0 of 129 lost
+REPORT soak ws2: RESULT: wakesoak: from 300000 us after the allow: 0 of 51 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000000 us after the allow: 0 of 51 lost
+REPORT soak ws2: RESULT: wakesoak: SMU's OK after 230 us (27 to 774), ping 13 us (12 to 21)
+REPORT soak ws2: RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+REPORT soak ac1: wakesoak: lost (5): wake 189, 4802 us after the allow, SMU 9494 us, ping 53 us, wakes 1
+REPORT soak ac1: RESULT: wakesoak: from 100 us after the allow: 0 of 55 lost
+REPORT soak ac1: RESULT: wakesoak: from 300 us after the allow: 1 of 62 lost
+REPORT soak ac1: RESULT: wakesoak: from 1000 us after the allow: 0 of 73 lost
+REPORT soak ac1: RESULT: wakesoak: SMU's OK after 9359 us (6826 to 10326), ping 10 us (10 to 53)
+REPORT soak ac1: RESULT: wakesoak: 1 lost, 190 wakes of ours, 0 left out, setup 0
+REPORT use td1: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use td2: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use td3: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use ts1: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 279 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use ts2: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 282 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use ts3: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 283 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use tc1: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 275 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tc2: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 277 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tc3: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 274 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tp1: RESULT: gfxpace: 117 jobs, one each 500000 us, 59 samples (0)
+gate FAIL: use by turns: every draw exact, both kinds shared in order, no reset, 3 of 3
+VGQ soak: FAIL, 7 of 7 checks ran, 1 failed
+17:19:25.778 guest 1: soak: rc 1
+17:19:25.791 guest 1: its results are on disk (82 files)
+17:19:32.961 down; iGPU driver: vfio-pci
+17:19:32.969 guest 1: stopped here, to look first
