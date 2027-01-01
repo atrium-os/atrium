@@ -2706,8 +2706,10 @@ fn cut_in_turn<G: Gate>(
 /// the third of the calls for which they had the most against the third
 /// for which they had the least. What the caller runs itself is broken off
 /// as soon in all of them. So what it is charged more is what they had
-/// more, and about nothing where the kernel doesn't charge it (scheduler's
-/// note §27 has what was seen). The two have to be far enough apart, else
+/// more and what a longer call costs it itself. A kernel that charged it
+/// twice would come to one more than this, and one that did not to one less:
+/// the lines are where the three part (scheduler's note §27 has what was
+/// seen). The two have to be far enough apart, else
 /// there is nothing to judge.
 fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
     for two in cuts.chunks(2) {
@@ -2732,7 +2734,7 @@ fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
         .hex(part)
         .text(" of 64 for");
     line.hex(spent).text(" beside").hex(least.0).say(k.gate);
-    spent > least.0 / 4 && (65..170).contains(&part)
+    spent > least.0 / 4 && (65..190).contains(&part)
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run
