@@ -1220,6 +1220,17 @@ the reserves' own size, 125 of 1000 of a core for each of the two servers, on wh
 | never (planted) | below 0 | 3 |
 | twice (planted) | 1.58 to 1.84 | 5 |
 
-It is less than 1 because the time a call is under way has some in it in which the caller waits. The lines are at 0.25 and 1.2.
+It is less than 1 because the time a call is under way has some in it in which the caller waits. The lines were at 0.25 and 1.2.
+
+**What is taken off, put right** (2027-01-01). Three boots under HVF gave 0.35, 0.49 and 0.53, near the lower line, and the reason was the check's own. It took the third of the calls for which the reserves had *least* for those that had nothing. On the Mac only one to three of 24 calls have nothing, so the middle one of that third was a whole call, and it was taken off every other one. Now only the calls for which the reserves had nothing count as such. The same lines, worked out again:
+
+| the kernel charges it | the middle one | boots |
+|---|---|---|
+| once, under HVF | 0.97 to 0.99 | 3 |
+| once, in the software machine | 0.64 to 1.18 | 23 |
+| never (planted) | 0 | 1 |
+| twice (planted) | 1.51 and 1.62 | 2 |
+
+The lines are at 0.25 and 1.35, and six calls are enough to judge by (of 24 there were 9 to 23).
 
 Owed under KVM: how long other askers wait while a reserve is drained so.

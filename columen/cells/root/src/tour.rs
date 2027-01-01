@@ -2725,21 +2725,23 @@ fn cut_in_turn<G: Gate>(
 }
 
 /// Whether what the reserves had is charged to who broke the calls off.
-/// A third of the calls is one for which they have nothing: the middle one
-/// of those says what the kernel counts besides. Of each other call it is
+/// The middle one of the calls for which they had nothing says what the
+/// kernel counts besides. Of each other call it is
 /// how much more than that the caller was charged, in parts of a hundred of
 /// what the reserves had for it, and the middle one of these counts: what
 /// else a machine does now and then is in a few calls and not in half of
 /// them. That is nothing where the kernel doesn't charge it, and a whole
 /// more where it does so twice (scheduler's note §27 has what was seen).
 fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
-    cuts.sort_unstable_by_key(|cut| cut.1);
-    let (idle, rest) = cuts.split_at_mut(CUTS / 3);
-    idle.sort_unstable();
+    cuts.sort_unstable_by_key(|cut| (cut.1, cut.0));
+    // Only those: a quick processor has one or three of them, and what a
+    // call came to for which the reserves worked is no measure for that.
+    // Where there is none at all nothing is taken off.
+    let (idle, rest) = cuts.split_at(cuts.partition_point(|cut| cut.1 == 0));
     let besides = idle.get(idle.len() / 2).map_or(0, |cut| cut.0);
     let mut parts = [0u64; CUTS];
     let mut count = 0usize;
-    for (cut, part) in rest.iter().filter(|cut| cut.1 != 0).zip(&mut parts) {
+    for (cut, part) in rest.iter().zip(&mut parts) {
         let more = cut.0.saturating_sub(besides).saturating_mul(100);
         *part = more.checked_div(cut.1).unwrap_or(0);
         count = count.saturating_add(1);
@@ -2752,7 +2754,7 @@ fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
         .text(" of 64 in")
         .hex(u64::try_from(count).unwrap_or(0));
     line.text(" beside").hex(besides).say(k.gate);
-    count >= CUTS / 3 && (25..120).contains(&middle)
+    count >= CUTS / 4 && (25..135).contains(&middle)
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run
