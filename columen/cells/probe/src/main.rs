@@ -550,9 +550,12 @@ mod program {
             }
             if how == CUTS_IN_TURN {
                 ask(NONE, &[], &[]);
-                ask(BEGIN, &begin, &[]);
-                ask(NONE, &[], &[]);
-                ask(END, &[1], &[]);
+                // Not each of these is long work: a cell that is still
+                // there is not begun, and one that is gone has no end.
+                for _ in 0..2 {
+                    ask(BEGIN, &begin, &[]);
+                    ask(END, &[1], &[]);
+                }
                 continue;
             }
             ask(BEGIN, &begin, &[]);

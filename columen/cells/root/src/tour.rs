@@ -2637,7 +2637,7 @@ fn paced<G: Gate>(
 }
 
 /// How many calls [`cut_in_turn`] looks at.
-const CUTS: usize = 24;
+const CUTS: usize = 40;
 
 /// What one call that was broken off came to, in counts: what the kernel
 /// counts for the time of the one that made it beyond what that one says
@@ -2645,8 +2645,9 @@ const CUTS: usize = 24;
 type Cut = (u64, u64);
 
 /// One that breaks its calls to the loader off, alone on the core, and
-/// this task between any two of them: the first of two is one for which
-/// the loader does nothing, the second is long work.
+/// this task between any two of them: the first of five is one for which
+/// the loader does nothing and that is let go to its end, the others begin
+/// a cell and end it.
 fn cut_in_turn<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
