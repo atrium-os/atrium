@@ -1977,7 +1977,8 @@ and a cell that never waits kept the core from it: the root task is above the ce
 ## 4za. A range of I/O ports (2026-12-30; kernel spec §7.4)
 
 `core/src/ports.rs`. The object is a header like the other control objects' (`Boot::io_ports`), with the slot below the published page's
-(`Boot::io_ports_index`). What is new is its badge: the one the kernel reads, and the one that can be set again.
+(`Boot::io_ports_index`). The kernel proper makes it only on a machine that has ports (`Found::ports`: x86-64): on arm64 the
+slot stays empty and the boot information names no `IoPorts`, which is how a program learns it (2027-01-01). What is new is its badge: the one the kernel reads, and the one that can be set again.
 
 - **Where a badge is set.** `derivable` is the one place where a capability gets a badge, for `Copy`, `CopyOwner`, `Mint`, the capabilities of a message and the copies the kernel keeps in a
   thread or a handler. It asks `may_badge`: for ports, both badges must be ranges and the new one inside the old; for an endpoint or a notification the old one must be nought; nothing else has a

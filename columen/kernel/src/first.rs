@@ -532,7 +532,9 @@ pub fn build<M: Mem, F: File + ?Sized, H: Enters>(
     b.note(What::IommuControl, name(iommu_control), 0)?;
     b.note(What::ExecGrant, name(exec_grant), 0)?;
     b.note(What::IrqControl, name(irq_control), 0)?;
-    b.note(What::IoPorts, name(told.io_ports), 0)?;
+    if let Some(ports) = told.io_ports {
+        b.note(What::IoPorts, name(ports), 0)?;
+    }
     b.space = b.make(ObjectType::AddressSpace, 0)?;
     b.note(What::Space, b.space, 0)?;
 

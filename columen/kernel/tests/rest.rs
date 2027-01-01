@@ -149,6 +149,7 @@ fn finish(
         vectors: 0,
         groups: 0,
         handed: &handed,
+        ports: false,
         fenced: &[],
         task: Some(TASK),
         seeds,
