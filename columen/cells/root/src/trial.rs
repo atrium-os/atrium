@@ -117,6 +117,11 @@ fn tried(times: u64) -> bool {
     times >= STARTS
 }
 
+/// How long one part of the checks may take, in nanoseconds, before it is
+/// at an end with what it has seen. It is only met by a fault: 180 seconds
+/// were not enough on a machine that was three times slower than usual.
+const AT_MOST: u64 = 600_000_000_000;
+
 /// How often it is looked, a tenth of a second apart, whether something
 /// has come again. In the software machine the devices' manager and a
 /// driver after it take 5 to 9 seconds, and more than 10 were seen once.
@@ -611,7 +616,7 @@ fn devices<G: Gate>(
     let own = root.own.root;
     own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(180_000_000_000);
+    let until = root.within(AT_MOST);
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     let (drives, manages) = (entry(b"drives"), entry(b"devices"));
     let lacks = by.state(&k, entry(b"lacks"), until);
@@ -805,7 +810,7 @@ fn programs<G: Gate>(
     let own = root.own.root;
     own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(180_000_000_000);
+    let until = root.within(AT_MOST);
     let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
     // One has a byte changed, and one is not there: each was tried as often
     // as any that fails, and nothing of either ever ran.
@@ -1157,7 +1162,7 @@ fn logged<G: Gate>(
     let ask = Rights::WRITE;
     own.mint(&k, it.endpoint.slot(), manages, ask, MANAGER)?;
     own.mint(&k, log, reads, ask, badge.raw())?;
-    let until = root.within(80_000_000_000);
+    let until = root.within(AT_MOST);
     let lines = Lines {
         by: Manager(Cap::at(by)),
         log: Reads(Service {

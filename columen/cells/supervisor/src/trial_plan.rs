@@ -429,11 +429,12 @@ const ENTRIES: &[Entry] = &[
         memory: true,
         limit: 3,
         // It is made to stop three times, and each time a call may stand
-        // behind the next that does it: longer than all of these together.
+        // behind the next that does it: longer than all of these together,
+        // which were 102 seconds on a slow machine.
         serves: Some(Serves {
             name: "store",
             takes: NOTHING,
-            patience: 4 * cell::PATIENCE,
+            patience: 20 * cell::PATIENCE,
             most: EVERYBODY,
         }),
         uses: &[TO_LOG, witness(cell::STORE)],
