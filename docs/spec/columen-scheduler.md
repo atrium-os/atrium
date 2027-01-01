@@ -1230,6 +1230,6 @@ It is less than 1 because the time a call is under way has some in it in which t
 | never (planted) | 0 to 0.01 | 3 | 23 to 25 |
 | twice (planted) | 1.70 to 2.05 | 5 | 24 to 27 |
 
-The lines are at 0.25 and 1.35. With fewer than three calls for which the reserves had nothing, or fewer than six others, the check fails: it has nothing to judge by. Owed: a boot of each planted kernel under HVF.
+The lines are at 0.25 and 1.35. With fewer than three calls for which the reserves had nothing, or fewer than six others, the check fails: it has nothing to judge by. Under HVF it is 0.97 with the right kernel and 1.93 with the one that charges twice, over 32 calls in each.
 
 Owed under KVM: how long other askers wait while a reserve is drained so.
