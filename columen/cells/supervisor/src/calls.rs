@@ -60,9 +60,9 @@ pub const START: u16 = 5;
 /// from that one on, or refused if there is none yet: its number, when,
 /// the instance, and [`crate::events::What`] in three words.
 pub const EVENTS: u16 = 6;
-/// End what runs of an entry and start it again, with nothing held against
-/// it: [`STOP`] and [`START`] as one request. Word and answer as for
-/// `START`. Whoever uses its name keeps its way to it and waits, as when it
+/// End an entry that runs and start it again, with nothing held against it:
+/// [`STOP`] and [`START`] as one request. Word and answer as for `START`,
+/// and to one that does not run or is being started it is the same. Whoever uses its name keeps its way to it and waits, as when it
 /// stops by itself; between two requests it can be down, and they lose it.
 pub const RESTART: u16 = 7;
 /// The answer to one of these that was done. [`REFUSED`] to an entry that

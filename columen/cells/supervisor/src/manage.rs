@@ -270,9 +270,13 @@ impl<G: Gate> Supervisor<'_, G> {
     }
 
     /// Both at once, so that it is never down in between: whoever uses its
-    /// name keeps its way.
+    /// name keeps its way. One that is being started goes on, with what is
+    /// held against it: this costs its clients nothing, and would be a way
+    /// around the wait and the end that come with failures.
     fn say_restart(&mut self, n: usize, now: u64) -> Option<[u64; 6]> {
-        self.say_stop(n, now)?;
+        if self.rows.get(n)?.stage == Stage::Ready {
+            self.say_stop(n, now)?;
+        }
         self.say_start(n, now)
     }
 

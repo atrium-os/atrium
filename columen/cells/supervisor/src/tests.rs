@@ -2147,6 +2147,52 @@ fn a_restart_takes_nobodys_way() {
     b.down();
 }
 
+/// A restart costs the clients nothing, so it forgives nothing: one that
+/// failed and is being started again goes on as it was.
+#[test]
+fn a_restart_does_not_hide_a_failure() {
+    let mut b = Bench::new(63);
+    b.all_up();
+    // Once at the call of a client, which is held against that one.
+    let client = b.cell(1).unwrap().number;
+    b.fault(STORE, Some(client));
+    b.all_up();
+    let harms = b.supervisor.rows[1].harms;
+    assert!(harms != [Times::NONE; MOST_ENTRIES]);
+    let mut waited = 0u32;
+    // Fewer than it is given up after.
+    for failed in 1..=4 {
+        b.fault(STORE, None);
+        // At each step of its end and its start, the wait among them.
+        for _ in 0..200 {
+            let row = |b: &Bench| {
+                let row = &b.supervisor.rows[STORE];
+                (row.stage, row.due, row.failures, row.ran)
+            };
+            let before = row(&b);
+            waited += u32::from(before.1 > b.now());
+            // A request takes a second here: every other time the end goes
+            // by without one, so that there is a wait left to keep.
+            if failed % 2 == 0 && matches!(before.0, Stage::Ending(..)) {
+                b.supervisor.step();
+                continue;
+            }
+            b.managed(RESTART, STORE).unwrap();
+            assert!(row(&b) == before, "{failed}: {:?}", before.0);
+            assert!(b.supervisor.rows[1].harms == harms);
+            if matches!(before.0, Stage::Waiting(_)) {
+                break;
+            }
+            b.supervisor.step();
+        }
+        b.all_up();
+        let state = b.managed(STATE, STORE).unwrap();
+        assert_eq!(state[3], failed);
+    }
+    assert_ne!(waited, 0);
+    b.down();
+}
+
 /// The story of an entry: what happened to it, in order.
 fn story(b: &mut Bench, n: usize) -> Vec<(u64, What)> {
     let (mut from, mut story) = (0, Vec::new());
