@@ -421,8 +421,8 @@ check "the root task to run, with nobody to serve, waits" 124,1,0 \
     "$(cat "$RUN/ordinary.log.code"),$(grep -a -c '^columen: leaving for the first program' "$LOG.ordinary" || true),$(grep -a -c "$trouble" "$LOG.ordinary" || true)"
 # It has five seconds to say that it is ready, and the root task does
 # not go on without it.
-for how in late silent stops; do boot "$RUN/$how.efi" 12 "$RUN/$how.log" & done
-wait
+# One after another: Vaahana lets one machine have a network address.
+for how in late silent stops; do boot "$RUN/$how.efi" 12 "$RUN/$how.log"; done
 # The kernel that checks itself takes its time over it, so of this run
 # only the kernel is asked: that it went to its end, and that every
 # sweep on the way and the last one found the state whole.
