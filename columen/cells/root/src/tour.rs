@@ -1076,7 +1076,7 @@ fn moved<G: Gate>(root: &mut Root<'_, Noted<G>>, soon: impl Fn() -> u64) -> Resu
 /// How much of the memory cell `number` is made from is left: it is
 /// all taken here, piece by piece, and each piece let go
 /// at once, which gives none of it back.
-fn room<G: Gate>(root: &mut Root<'_, Noted<G>>, number: u64) -> bool {
+pub(crate) fn room<G: Gate>(root: &mut Root<'_, Noted<G>>, number: u64) -> bool {
     let k = root.k;
     let memory = root.grants.of(number).find_map(|row| match row.what {
         What::Memory(bits) => Some((root.grants.at(&row)?, bits)),

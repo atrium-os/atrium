@@ -151,8 +151,9 @@ impl<G: Gate> Root<'_, G> {
         let bytes = bytes_for(&SUPERVISOR_IMAGE, SLOT_BITS, STACK_BITS).ok_or(short)?;
         let bytes = bytes.checked_add(1 << OWN_BITS).ok_or(short)?;
         let whole = bytes.checked_next_power_of_two().ok_or(short)?;
-        // Twice what the servers may have: its plan can have whole programs
-        // in it, and those of arm64 are larger.
+        // A quarter of all that the root task keeps, and twice what the
+        // servers may have: its plan can have whole programs in it. The
+        // other servers and one of them started anew are to fit beside it.
         if whole > 1 << (KEPT_BITS - 2) {
             return Err(short);
         }

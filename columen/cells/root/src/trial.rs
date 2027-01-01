@@ -5,7 +5,7 @@
 use crate::loader::Loader;
 use crate::scheduler::Scheduler;
 use crate::supervisor::{Supervisor, ASKER, SUPERVISOR};
-use crate::tour::{Noted, Said};
+use crate::tour::{room, Noted, Said};
 use crate::{Event, Root};
 use columen_abi::{Error as Status, Rights, FOREVER};
 use columen_log::calls::{Severity, EPOCH_AT, MAY_READ, MOST_TEXT};
@@ -1030,6 +1030,9 @@ pub(crate) fn run<G: Gate>(
     let Some(mut it) = said.done("supervisor-started", started) else {
         return Ok(());
     };
+    // How much of its memory is left is said too: its plan can have whole
+    // programs in it, and it grows with them.
+    said.check("supervisor-has-room", room(root, SUPERVISOR));
     let (index, way) = root.slots.take().ok_or(Error::NoSlot)?;
     let witness = it.names.get(WITNESS).ok_or(Error::NoSlot)?.slot();
     let ask = Rights::WRITE;
