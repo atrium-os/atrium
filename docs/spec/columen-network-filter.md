@@ -1,6 +1,6 @@
 # Columen: the cell between the network card and the stacks
 
-Design, 2027-01-02, before any code. It is the one client of the [network driver](columen-network.md), and the cell that the [system's spec](atrium-microkernel-system.md) §7.2 calls switch-and-filter. Above it stands one network stack for each persona, which are notes of their own.
+Design, 2027-01-02, before any code, with the review of the same day worked in (§12). It is the one client of the [network driver](columen-network.md), and the cell that the [system's spec](atrium-microkernel-system.md) §7.2 calls switch-and-filter. Above it stands one network stack for each persona, which are notes of their own.
 
 ## 1. What it is, and what not
 
@@ -26,11 +26,20 @@ The choice that shapes everything else. Three ways were weighed:
 
 **It is the third.** All stacks have the machine's own IPv4 address, and each has its own ports (RFC 6346 has the idea for whole networks). The stack is told its address and its ports, and picks by chance among them, as it has to anyway. This cell only compares: a lane that sends from a port that isn't its own is stopped.
 
-- **The ports:** 1024 to 65535 are 63 blocks of 1024. The plan gives each lane up to four ranges of whole blocks. A port below 1024, or one single port in another's block, can be given by a rule (§4) to one lane alone. That two lanes never have the same is checked when the plan is built, not when a packet comes.
+- **The ports:** 1024 to 65535 are 63 blocks of 1024, and all of them are given out: the plan says how many parts of the whole a lane gets, not which. With three lanes alike each has 21 blocks, more than 14 bits to pick from by chance. A port below 1024, or a single one in another's block, can be given by a rule (§4) to one lane alone. No two lanes ever have the same one.
+- **Which blocks are whose is drawn by chance,** for each start of the machine and for each network it is in. If they were always the same, every server could tell by the port which persona it has before it, for years and from any place. They are worked out from a secret of this start of the machine and the network's prefix and router. The supervisor gives each instance of this cell the same secret, so that another instance comes to the same blocks. In another network the address is another, so no connection is lost by it that would have lived.
+- **What an ICMP echo carries as its number** is a port as well: it has to be in the lane's blocks, or the answer would be another lane's.
 - **IPv6:** there each lane has addresses of its own in the machine's network, so nothing has to be shared. Two personas so don't show the same address to a server.
 - **Who needs more** (a virtual machine, a container with an address of its own) gets it from its persona's stack, which may rewrite as it likes within its own ports. That keeps the code for it out of the cell that all depend on.
 
 This differs from the system's spec, which has the filter take over `pf`'s NAT. It is less code in the one place where a fault costs all personas. What a stack loses by it is that it knows the machine's address in the local network, which a private one would have hidden. An app needn't be told: that is the stack's to decide.
+
+**What it costs,** and is accepted:
+
+- As long as the machine is in one network, a server that sees two personas sees two sets of ports, and could in time tell them apart. With rewriting it would see one.
+- A source port is picked from 14 bits and not from 16. So a resolver must not rest on the port alone against forged answers: it also varies the letters' case in the question, and goes over to TCP or TLS. That is for the resolver's note.
+- What insists on one port can be had by one lane at a time: a server on the same port, IKE (500 and 4500, so one persona's VPN of that kind), a time client that sends from 123.
+- A router that is asked to open a port (PCP, UPnP) can't tell personas apart. No stack gets to do that; if it is wanted, the uplink asks.
 
 ## 3. A lane
 
@@ -58,7 +67,7 @@ What is behind the headers may change while it is copied. Nothing here depends o
 | IPv4 with options, or an IPv6 header before TCP, UDP or ICMPv6 | the same |
 | a fragment | the same |
 | a source that is not the lane's own address, or not its port | a source that is the machine's own, a group, this host (127/8, `::1`) or nought |
-| to the machine's own address, or to a group | to an address that isn't ours; a frame not sent to our hardware address, or to a group |
+| to one of the machine's own addresses, a group, the network's own broadcast, 255.255.255.255, 0/8, 127/8 or 240/4; `::1`, `::` or `::ffff:0:0/96` | to an address that isn't ours; a frame not sent to our hardware address, or to a group |
 | DHCP, router and neighbour messages: these are the uplink's | these go to the uplink and to nobody else |
 
 Fragments: stacks find out how long a packet may be and don't make any. What is lost by it are answers over UDP beyond some 1400 bytes, which DNS servers have avoided since 2020. Our resolver asks again over TCP.
@@ -66,7 +75,7 @@ Fragments: stacks find out how long a packet may be and don't make any. What is 
 **Then the lane's rules.** There are up to 32 for each, and they only ever allow; what none allows is refused. So their order means nothing, and adding one can never forbid what another allows. One has: *out* or *in*; TCP, UDP or ICMP echo; a remote place; a range of remote ports; and for *in* the lane's own ports. The remote place is a prefix, or one of two names:
 
 - **the internet**: everything but the next one;
-- **around here**: the network that the machine is in, and what is private by its nature (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, `fc00::/7`, `fe80::/10`).
+- **around here**: the network that the machine is in, and what is private by its nature (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, `fc00::/7`, `fe80::/10`). For IPv6 that is every prefix that is reached without the router, since there each printer has an address of the whole internet. An IPv6 address that has an IPv4 address in it (`64:ff9b::/96`, `2002::/16`) is judged by that one too, and is only *the internet* if both are.
 
 With the names an app with "may use the internet" doesn't reach the router's settings page or the printer, which has to be said on its own. They are numbers of a typed message, checked where they are read, and never text. Until there is a cell that has the personas' rights, the plan says them.
 
@@ -79,10 +88,10 @@ With the names an app with "may use the internet" doesn't reach the router's set
 An *out* rule lets answers back in, so it has to be known what was asked. A **flow** is: protocol, remote address and port, own port, the last time something went out, and two bits for TCP, whether an answer came and whether it is over.
 
 - **Only a packet that goes out makes one.** Nothing that a stranger sends takes up a place. For an *in* rule no flow is kept at all: the rule itself allows the way there and the way back. So a flood against a server port fills no table here.
-- **Each lane has its own,** 2048 of 32 bytes, found by a bounded search of 8 places. Since only the lane itself makes flows, a table that is full, or made to collide, is full for that lane alone. If all 8 are in use the oldest one of them goes, the first choice being one that is over or never had an answer.
+- **Each lane has its own,** 2048 of 32 bytes, found by a bounded search of 8 places, which begins where a hash with a secret of this start says. Since only the lane itself makes flows, a table that is full, or made to collide, is full for that lane alone. If all 8 are in use the oldest one of them goes, the first choice being one that is over or never had an answer.
 - **They end** by time: UDP after 2 minutes, TCP after 2 hours and 4 minutes, 4 minutes once it is over, 30 seconds if no answer came. RFC 4787 and RFC 5382 want at least that of whoever stands in the way. Only what goes out begins the time anew, or a stranger could keep one alive.
-- **A reset that comes in ends nothing here at once.** It only makes the time shorter. Whether it is genuine the stack judges, which knows the sequence numbers.
-- **ICMP errors** come in if what they quote is a flow of ours: that the packet was too long, that nobody is there, that it was on its way for too long. They never end a flow. Others are refused.
+- **A reset that comes in ends nothing here at once.** It makes the time 4 minutes, never less, and the next packet out makes it the full one again. Whether it is genuine the stack judges, which knows the sequence numbers.
+- **ICMP errors** come in if what they quote is a flow of ours: that the packet was too long, that nobody is there, that it was on its way for too long. They never end a flow. One is also let in if what it quotes was sent from the lane's own port under one of its *in* rules, for which there is no flow: else a server would never hear that its packets are too long. Others are refused.
 
 **When this cell is started again** the tables are empty and everything else is as before: addresses, ports and rules come from the plan and the uplink. The next packet of a connection that goes out makes its flow anew, in the middle of a connection as well as at its beginning. So downloads stop for a moment and go on. This is what not rewriting gains.
 
@@ -91,7 +100,7 @@ An *out* rule lets answers back in, so it has to be known what was asked. A **fl
 Somebody has to ask for an address, answer who has it, and find the router. All of that is read from packets of a network that may be hostile, by code that has to understand them. It does not belong in here. So it is a lane like the others with other rights, and a cell of its own, the successor of today's `atrium-net`:
 
 - **It sends and gets whole frames,** and only those: ARP; DHCP's two ports; router and neighbour messages and those of group membership. Checked here: the sender's hardware address is the card's.
-- **It tells this cell what it found,** by a typed call that only its badge allows: our addresses with their prefixes, the router, which hardware address a neighbour has. Checked: none is a group, nought or this host, and there are at most 8 addresses, 2 routers and 64 neighbours.
+- **It tells this cell what it found,** by a typed call that only its badge allows: our addresses with their prefixes, the router, which hardware address a neighbour has. Checked: none is a group, nought or this host, and there are at most 8 addresses, 2 routers and 64 neighbours. What counts as *around here* hangs on the prefixes, so a network that lies about its own could make the printer a part of the internet. Therefore: a prefix is from /8 to /30, or from /32 to /64; a router is inside one of them (or `fe80::/10`), and a neighbour too; each change is a line in the log. Networks that hand out a single address without a prefix (/31, /32) are refused for now.
 - **This cell asks it** for a neighbour that it doesn't know. The packet waits in its own lane's slot, for a second at most, and comes back as `Refused` after that. So it costs the lane its slot and us nothing. A lane can have four such questions open.
 
 **What an uplink that was taken over can do:** send our packets to the wrong machine, or none. Whoever sits in the same network can do that by ARP today, and TLS is there for it. It can't read or write a packet of any lane, can't send in the name of one, and gives nobody a right.
@@ -108,6 +117,8 @@ Until it exists, the trial's uplink says fixed numbers.
 
 **When the reserve is used up** the card's slots stay full and the card throws away what comes, before it has cost us anything. Sending stops as well until the next period. How large the reserve has to be for a full gigabit is the first number wanted (§10).
 
+**A flood from outside** shares the card's turn with everything else that comes in. The lanes can still send, but all of them receive little while it lasts. Nobody behind the wire can change that.
+
 **To a lane that has no empty slot** a packet is lost and counted. It never waits here, or one slow stack would hold up all.
 
 **What one lane can tell of another:** that there is traffic, by how long its turn takes. The card shows that to everybody in any case. Ports and flows tell it nothing, since it shares neither.
@@ -123,7 +134,7 @@ Until it exists, the trial's uplink says fixed numbers.
 
 ## 9. How it is checked
 
-*The judgement* is one function: the packet's first bytes, the lane, its rules and addresses, the flow if there is one, and the answer is a verdict. Against it stands a second one, written from §4 alone as a plain list of conditions, and both have to agree for random packets, for good ones with one or two fields changed, and for each length from nought to 128. Each refusal of §4 has a test that fails without it.
+*The judgement* is one function: the packet's first bytes, the lane, its rules and addresses, the flow if there is one, and the answer is a verdict. Against it stands a second one, written from §4 alone as a plain list of conditions, and both have to agree for random packets, for good ones with one or two fields changed, and for each length from nought to 128. Each refusal of §4, each way in of §5 and each limit of §6 has a test that fails without it.
 
 *The whole* is checked against a model that keeps who has each slot and which flows there are, with random lanes, card and uplink, restarts of each at any time, and a region that changes between any two reads. What must always hold: no packet out with a source that isn't the lane's; none in to a lane that has neither flow nor rule for it; no slot of two parties; no lane without its turn for more than one round.
 
@@ -142,10 +153,8 @@ Under KVM, each at least three times: what one packet costs at 64 and 1514 bytes
 3. The trial's division, then the cell, its entry and the boot check.
 4. The numbers.
 
-Then the uplink with ARP and DHCP, and then the first stack with UDP. No new `unsafe` and nothing asked of the kernel, as far as it is seen now: a receive that also hears a notification and an answer that is given later are both there.
+Then the uplink with ARP and DHCP, and then the first stack with UDP. The supervisor gets one small thing: a secret that stays the same for all instances of an entry. No new `unsafe` and nothing asked of the kernel, as far as it is seen now: a receive that also hears a notification and an answer that is given later are both there.
 
-## 12. Questions for the review
+## 12. What the review said
 
-1. Is anything lost by sharing out the ports that a persona needs, other than two servers on the same port?
-2. Is the neighbour table safe enough if only the uplink writes it, or is a packet to the router to be held to the address the plan allows?
-3. Are 2 hours and 4 minutes right for a TCP connection that is silent, when the next packet out makes the flow anew in any case? A shorter time would leave less open, and would only hurt where the other side speaks first after a long silence.
+2027-01-02, no High. *C-NF-1 (Medium):* fixed blocks show which persona a connection is from: drawn by chance for each start and each network (§2). *C-NF-2 (Medium):* four blocks are too few to pick a port from: all 63 are given out, and the resolver is told not to rest on it (§2). *C-NF-3 (Medium to Low):* a server never heard that its packets are too long (§5). *C-NF-4 (Low to Medium):* ways around *around here* by broadcast, by IPv6 and by addresses within addresses (§4), and by a lying network (§6). *C-NF-5 (Low):* a forged reset could have cut a silent connection's time to nothing (§5). Of the three questions: what else sharing ports costs is in §2; holding the router to an address of the plan adds little, bounding the prefixes does (§6); 2 hours and 4 minutes stay, as mail that waits in silence needs them.
