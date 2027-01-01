@@ -98,7 +98,7 @@ It is one more PCI device, which moves the number of the test device (`PLACES` i
 
 ## 9. Numbers wanted
 
-Under KVM, each at least three times: from a frame's arrival to the client having it; what an `Exchange` costs with 1, 8 and 32 frames; frames a second each way at 64 and 1514 bytes, and the client's share of a core at that. They decide whether a call for each batch is enough or the client needs a ring of its own.
+Under KVM, each at least three times: from a frame's arrival to the client having it; what an `Exchange` costs with 1, 8 and 32 frames; frames a second each way at 64 and 1514 bytes, and the client's share of a core at that. And how much of a call is telling the card (`EVENT_IDX` would let the driver leave that out while the card is at work, which it doesn't look at yet: C-NW-3). They decide whether a call for each batch is enough or the client needs a ring of its own.
 
 ## 10. Steps
 
@@ -127,8 +127,10 @@ What the first boots found, and no test on the host could: the program had no la
 
 **Checked on the host** by 15 tests over a card in software and over the bare ring, with 49 planted faults, each of them caught. Four were not at first, which gave three more tests: a card that doesn't say whether its cable is in, one that is rung for before there is a client, an interrupt that is never answered, and a slot that comes back in a way in which it was not given. The disk's 13 tests pass over the moved crate unchanged.
 
-**On a boot** `scripts/columen-cells-peer.py` is at the other end of the cable. The cell `carries` asks four frames about every 50 ms in the lengths 24 to 1518 and compares each answer byte for byte; the peer sends frames of its own in between, of 14 bytes, of 1519 and 1600 (each has to come back as an empty slot), and 100 at once. The checks are `frames-are-carried`, `frames-go-on-in-another-epoch` (after the device manager was started again twice), `slots-outlast-who-gave-them` (another client, the same driver), `frames-outlast-their-driver`, `frames-again` with the second supervisor, and what the peer itself counted. In the first good boot it had 8,744 frames and none was wrong.
+**On a boot** `scripts/columen-cells-peer.py` is at the other end of the cable. The cell `carries` asks four frames about every 50 ms in the lengths 24 to 1518 and compares each answer byte for byte; the peer sends frames of its own in between, of 14 bytes, of 1519 and 1600 (each has to come back as an empty slot), and 100 at once. The checks are `frames-are-carried`, `frames-go-on-in-another-epoch` (after the device manager was started again twice), `slots-outlast-who-gave-them` (another client, the same driver), `frames-outlast-their-driver`, `frames-again` with the second supervisor, and what the peer itself counted. In the first good boot it had 8,744 frames and none was wrong. Two faults planted for a boot fail `frames-are-carried`: a peer that changes one byte in every ninth answer, and a driver that never answers the card's interrupt. The second passed the check as it was first, since the few times the interrupt does ring were enough for it; the client now has to have been woken eight times in each epoch.
 
 **A machine without devices** (arm64 in Vaahana for now): every check that needs one is named as `left out` and not as failed. The script that knows its machine wants each by name, so on x86-64 a check left out fails the run.
 
 Owed: the numbers of §9; a store at work beside a flood (§8), since the flood of a boot is short; a frame of 13 bytes, which Vaahana's cable doesn't carry, so only the host's tests have it.
+
+**The code's review** (2027-01-01) had nothing of High or Medium. C-NW-3: see §9. C-NW-4, that an answer has room for every slot: `ROOM` is defined as two more than there are slots, so the branch is only there because nothing may panic. C-NW-5, that a register can't be outside what the manager gave: each access is looked up in the mapped pieces and refused beyond the end of one (`Pieces::at`, `Mapped`), so a capability that says too much leads to a card that isn't begun.

@@ -373,14 +373,16 @@ mod program {
                 let inside = memory.make(&k, &mut slots, 4).ok()?;
                 let mut it = Carries::new(k, to(TO_NETWORK)?, mapped.ok()?, inside);
                 let (mut at, mut lost, mut wrong) = (0, 0u64, 0);
-                let mut said = 0u64;
+                let (mut said, mut woken) = (0u64, 0u64);
                 // A batch in some 50 milliseconds.
                 let apart = witness.patience.checked_div(300)?;
                 loop {
                     if wrong == 0 {
                         let last = it.epoch();
                         match it.round(apart) {
-                            Ok(()) if it.epoch() != last => said = it.counts.good,
+                            Ok(()) if it.epoch() != last => {
+                                (said, woken) = (it.counts.good, it.counts.woken);
+                            }
                             Ok(()) => {}
                             // The driver ended under way, or is not there
                             // yet; but not for minutes.
@@ -389,10 +391,12 @@ mod program {
                             Err(is) => wrong = is,
                         }
                     }
-                    // Enough answers in this epoch.
+                    // Enough answers in this epoch, and it was woken more
+                    // often than an interrupt rings that nobody answers.
+                    let rang = it.counts.woken.saturating_sub(woken) >= 8;
                     let good = it.counts.good.saturating_sub(said);
-                    if wrong == 0 && good >= 16 && it.counts.own != 0 && it.counts.woken != 0 {
-                        said = it.counts.good;
+                    if wrong == 0 && good >= 16 && it.counts.own != 0 && rang {
+                        (said, woken) = (it.counts.good, it.counts.woken);
                         match it.link() {
                             Ok(()) => at = it.epoch(),
                             Err(is) => wrong = is,
