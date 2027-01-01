@@ -2,7 +2,9 @@
 
 use crate::queue::{Broken, Part, Queue, Shared, TAKES};
 use crate::service::MOST_SHARED;
-use crate::{halves, long, of_device, Data, Do, Wrong};
+use crate::{Data, Do, Wrong};
+pub use columen_virtio::Buffer;
+use columen_virtio::{halves, long, of_device};
 
 /// The kinds of request.
 const READS: u32 = 0;
@@ -18,15 +20,6 @@ const NOTHING: u32 = 0xff;
 const FINE: u32 = 0;
 const FAILED: u32 = 1;
 const UNKNOWN: u32 = 2;
-
-/// Memory for the driver and at one place for the device.
-#[derive(Clone, Copy, Debug)]
-pub struct Buffer<S> {
-    /// For the driver.
-    pub here: S,
-    /// For the device.
-    pub there: u64,
-}
 
 /// What the device reaches: a page each, nought at first.
 #[derive(Clone, Copy, Debug)]

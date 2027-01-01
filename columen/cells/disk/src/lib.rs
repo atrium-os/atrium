@@ -2,9 +2,10 @@
 //! serves to whoever the plan lets.
 //!
 //! [`service`] is the same for every disk. [`block`] is what a virtio
-//! block device wants for a request, [`queue`] how any virtio device is
-//! given one, and [`pci`] where such a device has its registers on PCI.
-//! None of them knows a machine: each asks through a trait.
+//! block device wants for a request, [`queue`] the one queue that such a
+//! device has here, and [`pci`] how it is begun. What is the same for
+//! every virtio device is in `columen_virtio`. None of them knows a
+//! machine: each asks through a trait.
 #![no_std]
 
 pub mod areas;
@@ -16,6 +17,8 @@ pub mod pci;
 pub mod queue;
 pub mod service;
 
+#[cfg(test)]
+use columen_virtio::shorts;
 #[cfg(test)]
 mod tests;
 
@@ -100,30 +103,4 @@ pub trait Drive {
     /// # Errors
     /// See [`Wrong`]; of what was to be read nothing is good then.
     fn does(&mut self, what: Do, sector: u64, data: Data<'_>) -> Result<(), Wrong>;
-}
-
-/// A number of four bytes as a device has it, whatever the processor's
-/// order is.
-const fn of_device(word: u32) -> u32 {
-    u32::from_le(word)
-}
-
-/// The lower and the upper half.
-const fn halves(word: u64) -> [u32; 2] {
-    let [a, b, c, d, e, f, g, h] = word.to_le_bytes();
-    [
-        u32::from_le_bytes([a, b, c, d]),
-        u32::from_le_bytes([e, f, g, h]),
-    ]
-}
-
-/// The lower and the upper half of four bytes.
-const fn shorts(word: u32) -> [u16; 2] {
-    let [a, b, c, d] = word.to_le_bytes();
-    [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])]
-}
-
-const fn long([low, high]: [u32; 2]) -> u64 {
-    let ([a, b, c, d], [e, f, g, h]) = (low.to_le_bytes(), high.to_le_bytes());
-    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }

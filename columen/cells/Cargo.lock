@@ -34,6 +34,7 @@ dependencies = [
  "columen-log",
  "columen-rt",
  "columen-supervisor",
+ "columen-virtio",
 ]
 
 [[package]]
@@ -112,6 +113,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-net"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-devices",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+ "columen-virtio",
+]
+
+[[package]]
 name = "columen-parts"
 version = "0.0.1"
 dependencies = [
@@ -140,6 +153,7 @@ dependencies = [
  "columen-files",
  "columen-log",
  "columen-memory",
+ "columen-net",
  "columen-rt",
  "columen-scheduler",
  "columen-sha256",
@@ -216,6 +230,15 @@ dependencies = [
  "columen-rt",
  "columen-sha256",
  "tessera-decode",
+]
+
+[[package]]
+name = "columen-virtio"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-devices",
+ "columen-rt",
 ]
 
 [[package]]

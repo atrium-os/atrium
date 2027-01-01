@@ -15,7 +15,7 @@ mod program {
     use columen_disk::block::{Buffer, Buffers, Requests};
     use columen_disk::calls::{TO_DEVICES, TO_LOG};
     use columen_disk::driver::{Disk, Machine};
-    use columen_disk::pci::{Device, Lacks, Places, Registers};
+    use columen_disk::pci::{Device, Lacks, Places};
     use columen_disk::queue::Queue;
     use columen_disk::service::{handle, Clients, Request, With, MOST_SHARED, ROOM};
     use columen_disk::Wrong;
@@ -30,6 +30,7 @@ mod program {
     use columen_rt::slots::Slots;
     use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Shared, Started};
     use columen_supervisor::calls::{DONE, HEARD, READY};
+    use columen_virtio::pieces::Pieces;
 
     cell_entry!(main);
 
@@ -43,9 +44,6 @@ mod program {
 
     /// How often in a row its receive may fail before that is its end.
     const TRIES: u32 = 10_000;
-    /// How many pieces of registers it looks at, and has mapped at most.
-    const PIECES: u64 = 32;
-    const MAPPED: usize = 8;
 
     type Own<'a> = Kernel<'a, TrapPage>;
 
@@ -53,53 +51,6 @@ mod program {
         let _ = serve(&started);
         // Whoever comes here has nothing more to serve.
         stop()
-    }
-
-    /// A piece of the device's registers.
-    #[derive(Clone, Copy)]
-    struct Piece {
-        range: u8,
-        from: u64,
-        at: Mapped,
-    }
-
-    /// The device's registers, as far as there are any for a driver.
-    struct Pieces([Option<Piece>; MAPPED]);
-
-    impl Pieces {
-        /// Do this in the piece that has this place.
-        fn at<T>(
-            &self,
-            (range, at): (u8, u32),
-            mut does: impl FnMut(&Mapped, usize) -> Option<T>,
-        ) -> Option<T> {
-            self.0.iter().flatten().find_map(|piece| {
-                let inside = u64::from(at).checked_sub(piece.from)?;
-                let inside = usize::try_from(inside).ok()?;
-                (piece.range == range).then(|| does(&piece.at, inside))?
-            })
-        }
-    }
-
-    impl Registers for Pieces {
-        fn read8(&self, range: u8, at: u32) -> Option<u8> {
-            self.at((range, at), Mapped::read8)
-        }
-        fn read16(&self, range: u8, at: u32) -> Option<u16> {
-            self.at((range, at), Mapped::read16)
-        }
-        fn read32(&self, range: u8, at: u32) -> Option<u32> {
-            self.at((range, at), Mapped::read32)
-        }
-        fn write8(&self, range: u8, at: u32, value: u8) -> Option<()> {
-            self.at((range, at), |piece, at| piece.write8(at, value))
-        }
-        fn write16(&self, range: u8, at: u32, value: u16) -> Option<()> {
-            self.at((range, at), |piece, at| piece.write16(at, value))
-        }
-        fn write32(&self, range: u8, at: u32, value: u32) -> Option<()> {
-            self.at((range, at), |piece, at| piece.write32(at, value))
-        }
     }
 
     /// The device's interrupt, and the time.
@@ -158,36 +109,6 @@ mod program {
     type Whole<'a> = Disk<Pieces, Mapped, Waits<'a>>;
 
     impl<'a> Has<'a> {
-        /// The registers that are needed.
-        fn pieces(&mut self, devices: Devices, places: &Places) -> Option<Pieces> {
-            let mut pieces = [None; MAPPED];
-            let mut to = pieces.iter_mut();
-            for n in 0..PIECES {
-                let into = self.slots.take()?.1;
-                let piece = match devices.registers(&self.k, n, into, counter()) {
-                    Ok(piece) => piece,
-                    Err(No::Refused) => return Some(Pieces(pieces)),
-                    Err(No::Call(_)) => return None,
-                };
-                let range = u8::try_from(piece.range).ok()?;
-                if !places.needs(range) {
-                    continue;
-                }
-                let (memory, slots) = (&self.memory, &mut self.slots);
-                let write = Access::Write;
-                let at = self
-                    .space
-                    .map(memory, slots, piece.frame, piece.bits, write);
-                *to.next()? = Some(Piece {
-                    range,
-                    from: piece.from,
-                    at: at.ok()?,
-                });
-            }
-            // There may be more, which it does without.
-            Some(Pieces(pieces))
-        }
-
         /// A page that the device may read, or write too.
         fn buffer(&mut self, reach: &mut Reach, device: Access) -> Option<Buffer<Mapped>> {
             let with = (&mut self.space, &self.memory, &mut self.slots);
@@ -210,7 +131,9 @@ mod program {
             devices.claim(&k, counter()).map_err(|_| Without::Fails)?;
             let registers_at = Places::find(|at| devices.config(&k, at, counter()).ok());
             let registers_at = registers_at.ok_or(Lacks::Registers)?;
-            let registers = self.pieces(devices, &registers_at).ok_or(fails)?;
+            let with = (&mut self.space, &self.memory, &mut self.slots);
+            let registers = Pieces::of(&k, with, devices, &registers_at);
+            let registers = registers.ok_or(fails)?;
 
             let bell = self.memory.make(&k, &mut self.slots, 0);
             let bell: Cap<Notification> = bell.map_err(|_| Without::Fails)?;
@@ -272,6 +195,8 @@ mod program {
             Lacks::Interrupt => "the disk takes no interrupt",
             Lacks::Blocks => "the disk's blocks are larger than 512 bytes",
             Lacks::Changes => "the disk has another size each time",
+            // No disk is asked for these.
+            Lacks::Address | Lacks::Frames => "the disk is none",
         }
     }
 
