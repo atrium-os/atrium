@@ -88,7 +88,7 @@ With the names an app with "may use the internet" doesn't reach the router's set
 An *out* rule lets answers back in, so it has to be known what was asked. A **flow** is: protocol, remote address and port, own port, the last time something went out, and two bits for TCP, whether an answer came and whether it is over.
 
 - **Only a packet that goes out makes one.** Nothing that a stranger sends takes up a place. For an *in* rule no flow is kept at all: the rule itself allows the way there and the way back. So a flood against a server port fills no table here.
-- **Each lane has its own,** 2048 of 32 bytes, found by a bounded search of 8 places, which begins where a hash with a secret of this start says. Since only the lane itself makes flows, a table that is full, or made to collide, is full for that lane alone. If all 8 are in use the oldest one of them goes, the first choice being one that is over or never had an answer.
+- **Each lane has its own,** 2048 of 32 bytes, found by a bounded search of 8 places, which begins where a hash with a secret of this start says. Since only the lane itself makes flows, a table that is full, or made to collide, is full for that lane alone. If all 8 are in use the one goes that was quiet for the longest, the first choice being one that is over or never had an answer.
 - **They end** by time: UDP after 2 minutes, TCP after 2 hours and 4 minutes, 4 minutes once it is over, 30 seconds if no answer came. RFC 4787 and RFC 5382 want at least that of whoever stands in the way. Only what goes out begins the time anew, or a stranger could keep one alive.
 - **A reset that comes in ends nothing here at once.** It makes the time 4 minutes, never less, and the next packet out makes it the full one again. Whether it is genuine the stack judges, which knows the sequence numbers.
 - **ICMP errors** come in if what they quote is a flow of ours: that the packet was too long, that nobody is there, that it was on its way for too long. They never end a flow. One is also let in if what it quotes was sent from the lane's own port under one of its *in* rules, for which there is no flow: else a server would never hear that its packets are too long. Others are refused.
@@ -158,3 +158,13 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 ## 12. What the review said
 
 2027-01-02, no High. *C-NF-1 (Medium):* fixed blocks show which persona a connection is from: drawn by chance for each start and each network (§2). *C-NF-2 (Medium):* four blocks are too few to pick a port from: all 63 are given out, and the resolver is told not to rest on it (§2). *C-NF-3 (Medium to Low):* a server never heard that its packets are too long (§5). *C-NF-4 (Low to Medium):* ways around *around here* by broadcast, by IPv6 and by addresses within addresses (§4), and by a lying network (§6). *C-NF-5 (Low):* a forged reset could have cut a silent connection's time to nothing (§5). Of the three questions: what else sharing ports costs is in §2; holding the router to an address of the plan adds little, bounding the prefixes does (§6); 2 hours and 4 minutes stay, as mail that waits in silence needs them.
+
+## 13. As built
+
+*Step 1, `columen/cells/filter`:* `packet` (what a packet says), `address`, `judge` (rules and ways in), `ports` (whose each port is), `flows`, `secret` (SipHash-2-4). What the sections above leave open, and how it is:
+
+- A packet that goes out has exactly the bytes that it says. What comes in may have more, as short frames are filled up; the lane gets the packet and not the rest, and an error is read no further than it says it goes.
+- To either of DHCP's ports nobody but the uplink sends, whatever port it is from: a server there looks at no more than that.
+- Also refused are 0/8 and 240/4 as a source, `::/96` both ways, the network's own first address, our own addresses within a `64:ff9b::/96` or `2002::/16` one, and `64:ff9b:1::/48` is *around here*: who made it knows alone where it goes.
+- Where a lane may both ask and serve, what it sends from its server's port makes no flow, or strangers' questions would fill them with answers. An *in* rule has no echo: nobody here answers one. That is for the uplink, if it is wanted.
+- A flow whose first packet is not a connection's first is taken to be answered: this cell was started again in its middle.
