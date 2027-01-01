@@ -2734,9 +2734,8 @@ fn cut_in_turn<G: Gate>(
 /// more where it does so twice (scheduler's note §27 has what was seen).
 fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
     cuts.sort_unstable_by_key(|cut| (cut.1, cut.0));
-    // Only those: a quick processor has one or three of them, and what a
-    // call came to for which the reserves worked is no measure for that.
-    // Where there is none at all nothing is taken off.
+    // Only those: what a call came to for which the reserves worked is no
+    // measure for that.
     let (idle, rest) = cuts.split_at(cuts.partition_point(|cut| cut.1 == 0));
     let besides = idle.get(idle.len() / 2).map_or(0, |cut| cut.0);
     let mut parts = [0u64; CUTS];
@@ -2753,8 +2752,13 @@ fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
     let line = line
         .text(" of 64 in")
         .hex(u64::try_from(count).unwrap_or(0));
-    line.text(" beside").hex(besides).say(k.gate);
-    count >= CUTS / 4 && (25..135).contains(&middle)
+    let none = u64::try_from(idle.len()).unwrap_or(0);
+    line.text(" and")
+        .hex(none)
+        .text(" beside")
+        .hex(besides)
+        .say(k.gate);
+    idle.len() >= 3 && count >= 6 && (25..135).contains(&middle)
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run

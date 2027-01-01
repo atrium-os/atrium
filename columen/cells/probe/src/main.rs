@@ -506,7 +506,10 @@ mod program {
                 let _ = ipc::call(k, parent, &waits, FOREVER);
             }
             let from = counter();
-            let until = if cuts {
+            // In turn, the one for which nothing is done is let go to its
+            // end: then no reserve has a part in it, on any machine.
+            let whole = how == CUTS_IN_TURN && label == NONE;
+            let until = if cuts && !whole {
                 from.saturating_add(after)
             } else {
                 FOREVER
