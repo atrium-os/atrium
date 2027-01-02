@@ -4,7 +4,7 @@
 
 use crate::supervisor::{Supervisor, SUPERVISOR_NETWORK_IMAGE};
 use crate::tour::{Noted, Said};
-use crate::trial::{becomes, entry_of, look, Told, AT_MOST};
+use crate::trial::{becomes, entry_of, look, who_is_late, Told, AT_MOST};
 use crate::Root;
 use columen_abi::Rights;
 use columen_log::calls::MAY_READ;
@@ -121,6 +121,9 @@ fn go_on<G: Gate>(
         let line = Line::new().text("root lane worst").hex(lane.worst);
         let line = line.text(" flooded").hex(lane.flooded);
         line.text(" refused").hex(lane.refused).say(root.k.gate);
+    }
+    if !gone {
+        who_is_late(&root.k, sees.by, sees.until);
     }
     (gone && is.iter().all(|lane| lane.wrong == 0)).then_some(is)
 }

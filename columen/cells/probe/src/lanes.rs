@@ -5,7 +5,7 @@ use columen_filter::address::Address;
 use columen_filter::calls::Fact;
 use columen_filter::client::{Begun, Filter, No};
 use columen_filter::packet::Why;
-use columen_filter::rounds::{Done, LONGEST};
+use columen_filter::rounds::{Done, BEFORE, LONGEST};
 use columen_net::{Give, Wakes, SLOT};
 use columen_rt::arch::own::counter;
 use columen_rt::cap::{CNode, Cap, Kernel, Notification};
@@ -557,10 +557,10 @@ fn first_of(blocks: u64) -> u16 {
         .unwrap_or(0)
 }
 
-/// Where a slot begins.
+/// Where the packet in a slot begins.
 fn start_of(slot: u8) -> usize {
     let each = usize::try_from(SLOT).unwrap_or(0);
-    usize::from(slot).saturating_mul(each)
+    usize::from(slot).saturating_mul(each).saturating_add(BEFORE)
 }
 
 fn bit(slot: u8) -> u32 {

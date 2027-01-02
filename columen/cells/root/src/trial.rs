@@ -217,7 +217,7 @@ fn settled<G: Gate>(
 }
 
 /// It did not settle: say how each entry is, and what went wrong with any.
-fn who_is_late<G: Gate>(k: &Kernel<'_, G>, by: Manager, until: u64) {
+pub(crate) fn who_is_late<G: Gate>(k: &Kernel<'_, G>, by: Manager, until: u64) {
     for n in 0..32 {
         if let Ok(s) = by.state(k, n, until) {
             let line = Line::new().text("root late").hex(n).hex(s.how.raw());

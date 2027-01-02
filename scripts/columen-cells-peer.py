@@ -117,7 +117,8 @@ class Peer:
                 packet(to, ECHO, port, never)[:60],
             ]
         if n % 64 == 0:
-            out += [packet(to, ECHO, 1024 + 977 * at % 64000, never) for at in range(100)]
+            # More at once than there is room for. Nobody asked that port of ours.
+            out += [packet(to, 8, 1024 + 977 * at % 64000, never) for at in range(100)]
         return out
 
     def answers(self, data):

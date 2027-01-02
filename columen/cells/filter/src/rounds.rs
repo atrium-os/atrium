@@ -218,7 +218,7 @@ fn card_bit(slot: u8) -> u128 {
 }
 
 /// The bytes of a frame before its packet: to whom, from whom, and what it is.
-const BEFORE: usize = 14;
+pub const BEFORE: usize = 14;
 const _: () = assert!(AROUND == 14 && SHORTEST == 14);
 
 /// What it is.
