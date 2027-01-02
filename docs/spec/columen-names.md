@@ -1,0 +1,89 @@
+# Columen: a name's addresses
+
+Design, 2027-01-02, before its review. The cell `names` is given a name and says which addresses it has. There is one beside each persona's [stack](columen-stack.md), and it is one of that stack's apps. What it reads is written by strangers, and that is why it is a cell and not a part of the stack. It is not the Nomenclator, which looks up who published something and uses this.
+
+## 1. What it is, and what not
+
+It asks the servers that the network named (the filter's `About`, which the stack hands on), by DNS over UDP. It asks for addresses only: of IPv4 at first, and of IPv6 when the stack has that.
+
+- **It keeps no answers.** An app's own library does, for as long as the answer said. A store that several apps use tells each of them by its speed what the others asked lately, and one false answer in it would be everybody's. Here it is only the asker's. The router at home has a store anyway, a millisecond away.
+- **It doesn't say that an answer is true.** Whoever is on the way to the server can write one, and a network that lies names a server that does. So no app may take a name's address for a proof of who is there: that is TLS's. An app that has none is told so in its manifest's check, not here. Signed answers (DNSSEC) are not looked at, as almost nothing that an app asks for is signed.
+- **Nobody reads along** is not promised either until it asks by TLS, which needs TCP first (§8). Until then the network sees each name.
+- It has no list of names of its own, no names to be added to a short one (the network may offer some, which the uplink drops), and doesn't know the names of machines around here that say them by themselves (`.local`, by multicast). That is another protocol, for another cell.
+
+## 2. Who stops whom
+
+**A name is a way out.** `secret-text.somebody.example` is a question that reaches whoever has `somebody.example`, by our own router, and the answer is a way in. So only an app with the right to **the internet** may ask for any name. One that has *around here* alone may ask for what ends in `home.arpa` or `internal`, which no server sends on. An app with neither has no way to this cell.
+
+**What a taken-over one can do:** send its persona's apps elsewhere, which TLS in them notices, and see what they ask. It must not be able to do more, so it doesn't get the stack's rights to the internet or to what is around here. The stack gets a fifth one, **names**: to the servers that `About` names, to port 53, and nowhere else.
+
+**What an app learns:** the addresses, each with whether it is *around here*, by the filter's own function. A name of the internet with an address at home is how a page reaches the router behind somebody's back. The filter stops that for an app that may only the internet. One that may both (a browser) can now see it and refuse.
+
+**An app learns of another** nothing: not what it asked, nor how much. What is left is time, as in the stack.
+
+## 3. What an app says
+
+- `Look`: a name, up to 253 bytes in the message, and what is wanted. The answer is a number. Refused if it is no name: parts of 1 to 63 letters, digits, `-` or `_`, with a dot between them. Another alphabet is the app's to write in these letters. What is a number of IPv4 already, `localhost`, and what ends in `local`, `onion`, `invalid` or `test` is refused too, and never leaves the machine.
+- `Hear`: waits for the next of them that is done, and says its number and how it went:
+
+| | |
+|---|---|
+| **addresses** | up to 8, in the server's order, and for how many seconds they may be kept |
+| **none** | the name isn't there, or has none of that kind; also with seconds |
+| **nobody** | no server answered, or none that could help |
+| **strange** | answers came that can't be to this question: somebody may be trying (§4) |
+| **longer** | the answer doesn't fit in one packet; with TCP this goes away |
+
+An app has 8 questions open at most, and one call of `Hear` waiting. Its library has a simple `addresses(name)` above this, which keeps what it heard: 32 names, seconds as said, but from 5 to 3600, and after *none* never more than 300.
+
+## 4. An answer must be to the question
+
+Somebody who can't see the question can still send answers, as many as they like, in the server's name. What they have to guess, all at once:
+
+| | bits |
+|---|---|
+| the question's number, drawn by chance | 16 |
+| the port: a socket for the server alone, its port drawn by chance from this lane's blocks | about 14 |
+| which letters of the name are large: drawn by chance, and the answer repeats them | one for each letter, commonly 8 to 20 |
+| a word of 8 bytes, if the server knows cookies (RFC 7873) and has once repeated one of ours | 64 |
+
+- *A new socket for each question* would use up the ports: an app of the stack has 320 in two minutes. So there are 16 sockets. A question goes by one that has none open, and is drawn among those. Each is closed after 8 questions, or at once when something came that wasn't an answer to its question. That makes some 20 questions a second for long, and 16 at a time.
+- *Whoever guesses:* the first answer that fits ends a question. After 4 that don't, in all its tries together, it is given up as *strange*. With TCP it is asked that way then. A million answers a second for the 20 ms that a question is open, against 2^38, hit once in ten million questions.
+- *A server that doesn't repeat the letters* (there are few) would always be *strange*. Then the app can't use that network's server. That is better than to ask again without them, which is what somebody would bring about who wants them gone. The question for the reviewer is whether this is too strict.
+- *The stack sends no "nobody is here"*, so that the port can't be found out by asking around.
+
+## 5. What an answer may be
+
+Read from our own copy, once, by a reader that only goes forward but for the names' jumps, each of which goes to an earlier place and to no more than 255 bytes in all:
+
+1. The number, one question, and that is ours, letter for letter. That it is an answer, and whole.
+2. The records of the answer's own part, 64 at most. First what the name is another name for (`CNAME`), up to 8 in a row, each from the one before, in any order in the packet. Then the addresses of the last one. What is about any other name is passed over.
+3. From the other parts only how long *none* lasts (the `SOA` of a name above ours), and the server's own word about sizes and cookies. Nothing else there is ever looked at. That is where false answers were hidden.
+
+Of an address that no one machine can have (0/8, 127/8, 224/3, our own network's first and last) nothing is told. An answer that has only such ones is *none*.
+
+*Sizes:* we say that we take 1232 bytes, which fit on any way without being cut, and the stack drops parts of packets anyway.
+
+## 6. On whose time, and how long
+
+It runs on its persona's time, and is one of the stack's apps. It hears its callers and the stack in one receive, as the stack hears its apps and the filter: it *listens* to the stack (columen-supervisor.md §18), which then has to ring such pairs as the filter does. Who comes next among the apps is the same `Credit` and turns, by questions sent.
+
+*One question:* to the first server, again after 1 s, then to each of the others after 2 s more, and given up after 8 s in all. An `Unreachable` from the stack goes on to the next at once. So does an answer that the server can't help. It isn't remembered which server was good: that is a store again, if a small one, and the first one almost always is.
+
+## 7. When something ends
+
+- **The app:** its next instance's `Look` or `Hear` forgets what the one before had open.
+- **This cell:** the app's call ends with the epoch, and its library asks again.
+- **The stack, or the network becomes another one:** all sockets are gone. Every open question is asked anew, of the new servers, with the time it has left. The library is told of the new network by a number in each answer, and forgets what it kept: a name at home may be another machine at the airport.
+
+*In the log:* how many were *strange*, and that no server answers. Never a name.
+
+## 8. How it is built and checked, and in which steps
+
+1. `message`, on the host: to write a question, and to read an answer. Against random bytes, against every bit of good answers changed, and against another reader (`hickory-proto`, MIT or Apache-2.0, in the tests alone) on a few thousand random good ones.
+2. The stack's right *names*, and that it rings for who listens.
+3. `questions` (what is open, on which socket, and until when) over a model with servers that are slow, silent, wrong, and somebody who guesses. What must always hold: an app hears only of its own, each question ends once and within its time, no answer counts that wasn't to the question that stands, and the ports never run out.
+4. The cell, the client and its library, and a boot with a server in the peer: a good name, one that is none, one with other names, one that is at home, a server that lies and one that is silent.
+5. After TCP: long answers, and questions by TLS to a server that the person chose (RFC 7858), for which this cell then needs a name to check and a list of who may sign.
+
+*Not decided:* records for mail and for the web's keys (`MX`, `SRV`, `HTTPS`), which don't fit in a message. They come when an app needs one.
