@@ -1,0 +1,207 @@
+//! What is lost, on a simulated way that says what really was.
+
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions
+)]
+
+extern crate std;
+
+use crate::gaps::Piece;
+use crate::sent::{Sent, MOST_SENT};
+use crate::tests_parts::Chance;
+use std::collections::BTreeMap;
+use std::vec;
+use std::vec::Vec;
+
+type Answer = (u64, Vec<Option<Piece>>);
+
+const PACKET: u64 = 1000;
+const TICK: u64 = 100;
+/// One way, in ticks.
+const WAY: u64 = 100;
+const TRIP: u64 = 2 * WAY * TICK;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Is {
+    Away,
+    Dropped,
+    There,
+}
+
+/// How a way went.
+#[derive(Default, Debug)]
+struct Went {
+    /// Sent again though it wasn't lost.
+    needless: u64,
+    again: u64,
+    /// Nothing more to hear of, with something missing.
+    stood: u64,
+    dropped: u64,
+}
+
+/// `packets` over a way that loses `drops` in 1000, and holds `late` in 1000
+/// back for `by` ticks; `answers` in 1000 are lost.
+fn way(
+    chance: &mut Chance,
+    packets: u64,
+    (drops, answers): (u64, u64),
+    (late, by): (u64, u64),
+) -> Went {
+    let mut sent = Sent::new();
+    let mut is = vec![Is::Away; packets as usize];
+    let mut there = vec![false; packets as usize];
+    // By when it comes: packets, and answers.
+    let mut going: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut back: BTreeMap<(u64, u64), Answer> = BTreeMap::new();
+    let (mut next, mut count, mut heard) = (0, 0, 0);
+    let mut went = Went::default();
+    for tick in 0..packets * 200 {
+        let now = tick * TICK;
+        while let Some(entry) = going.first_entry().filter(|e| e.key().0 <= tick) {
+            let packet = entry.remove();
+            there[packet as usize] = true;
+            is[packet as usize] = Is::There;
+            let run = |from: u64| {
+                (from..packets)
+                    .find(|n| !there[*n as usize])
+                    .unwrap_or(packets)
+            };
+            let upto = run(0);
+            let mut pieces = Vec::new();
+            // The one that this packet belongs to first, then others.
+            let begin = (0..=packet)
+                .rev()
+                .find(|n| !there[*n as usize])
+                .map_or(0, |n| n + 1);
+            if begin > upto {
+                pieces.push(Some((begin * PACKET, run(packet) * PACKET)));
+            }
+            let mut at = upto;
+            while pieces.len() < 3 {
+                let Some(from) = (at..packets).find(|n| there[*n as usize]) else {
+                    break;
+                };
+                at = run(from);
+                let piece = Some((from * PACKET, at * PACKET));
+                if !pieces.contains(&piece) {
+                    pieces.push(piece);
+                }
+            }
+            count += 1;
+            if chance.below(1000) >= answers {
+                back.insert((tick + WAY, count), (upto * PACKET, pieces));
+            }
+        }
+        while let Some(entry) = back.first_entry().filter(|e| e.key().0 <= tick) {
+            let (upto, pieces) = entry.remove();
+            sent.arrived(upto, &pieces, (now, TRIP));
+            heard = tick;
+        }
+        if sent.upto() == packets * PACKET {
+            return went;
+        }
+        let _ = sent.looks((now, TRIP), PACKET);
+        if tick - heard > 4 * WAY {
+            went.stood += 1;
+            sent.all_lost(next * PACKET);
+            heard = tick;
+        }
+        if sent.on_the_way(next * PACKET) >= 60 * PACKET {
+            continue;
+        }
+        let (packet, again) = match sent.first_lost() {
+            Some((from, _)) => (from / PACKET, true),
+            None if next < packets => (next, false),
+            None => continue,
+        };
+        if again {
+            went.again += 1;
+            went.needless += u64::from(is[packet as usize] != Is::Dropped);
+        } else {
+            next += 1;
+        }
+        sent.goes((packet * PACKET, (packet + 1) * PACKET), again, (now, TRIP));
+        if chance.below(1000) < drops {
+            is[packet as usize] = Is::Dropped;
+            went.dropped += 1;
+        } else {
+            is[packet as usize] = Is::Away;
+            let more = if chance.below(1000) < late { by } else { 0 };
+            count += 1;
+            going.insert((tick + WAY + more, count), packet);
+        }
+    }
+    // It never arrived.
+    went.stood = u64::MAX;
+    went
+}
+
+#[test]
+fn only_what_is_lost_goes_again() {
+    let mut chance = Chance(11);
+    let mut all = Went::default();
+    for drops in [0, 1, 10, 50, 100] {
+        for _ in 0..8 {
+            let went = way(&mut chance, 600, (drops, 0), (0, 0));
+            all.stood += went.stood;
+            all.dropped += went.dropped;
+            if went.stood == 0 {
+                assert_eq!((went.needless, went.again), (0, went.dropped), "{drops}");
+            }
+        }
+    }
+    // Only where nothing came after it does it need the long wait.
+    assert!(all.dropped > 300 && all.stood <= 12, "{all:?}");
+}
+
+#[test]
+fn lost_answers_cost_little() {
+    let mut chance = Chance(12);
+    for _ in 0..8 {
+        let went = way(&mut chance, 600, (20, 300), (0, 0));
+        assert!(went.stood < 10, "{went:?}");
+        // After a long wait all goes again, as what was heard may be void.
+        assert!(went.needless <= 3 + 60 * went.stood, "{went:?}");
+    }
+}
+
+#[test]
+fn a_way_that_mixes_them_up_is_learnt() {
+    let mut chance = Chance(13);
+    for _ in 0..8 {
+        // Later by less than a quarter of the round trip.
+        let went = way(&mut chance, 2000, (0, 0), (50, 40));
+        assert!(went.needless <= 12 && went.stood == 0, "{went:?}");
+    }
+}
+
+#[test]
+fn small_packets_need_no_more_memory() {
+    // C-TCP-1: 4 MiB in packets of 536 bytes, each other one lost.
+    let many = (4 << 20) / 536;
+    let mut sent = Sent::new();
+    for n in 0..many {
+        sent.goes((n * 536, (n + 1) * 536), false, (n * 2000, TRIP));
+    }
+    assert!(core::mem::size_of::<Sent>() <= 2200);
+    let mut lost = 0;
+    let mut now = many * 2000;
+    // From the last to the first, so that it has as many pieces as it can.
+    for n in (1..many).rev().step_by(2) {
+        now += 10;
+        sent.arrived(0, &[Some((n * 536, (n + 1) * 536))], (now, TRIP));
+        let _ = sent.looks((now, TRIP), 536);
+        while let Some(piece) = sent.first_lost() {
+            let piece = (piece.0, piece.1.min(piece.0 + 536));
+            sent.goes(piece, true, (now, TRIP));
+            lost += 1;
+        }
+    }
+    assert!(lost >= MOST_SENT, "{lost}");
+    let news = sent.arrived(many * 536, &[], (now, TRIP));
+    assert!(news.goes_on && sent.on_the_way(many * 536) == 0);
+    assert_eq!((sent.first_lost(), sent.last()), (None, None));
+}

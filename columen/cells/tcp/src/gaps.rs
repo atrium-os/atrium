@@ -99,6 +99,16 @@ impl<const N: usize> Pieces<N> {
         reached
     }
 
+    /// What is before this count isn't there any more.
+    pub fn drops(&mut self, count: u64) {
+        let mut new = Pieces::<N>::NONE;
+        for (from, end) in self.all().iter().filter(|(_, end)| *end > count) {
+            // It has as many places as this.
+            let _ = new.push(((*from).max(count), *end));
+        }
+        *self = new;
+    }
+
     /// How many counts are there.
     #[must_use]
     pub fn sum(&self) -> u64 {

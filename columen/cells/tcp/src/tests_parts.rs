@@ -16,17 +16,17 @@ use crate::segment::{Options, Segment, LEAST, MOST};
 use std::collections::BTreeSet;
 use std::vec::Vec;
 
-struct Chance(u64);
+pub(crate) struct Chance(pub u64);
 
 impl Chance {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn below(&mut self, below: u64) -> u64 {
+    pub(crate) fn below(&mut self, below: u64) -> u64 {
         (self.next() >> 8) % below
     }
 }
@@ -95,6 +95,10 @@ fn pieces_are_what_was_put() {
             assert_eq!(pieces.lacks((a, b)), first, "{a}..{b} of {plain:?}");
             assert_eq!(pieces.with(a).is_some(), plain.contains(&a));
             if chance.below(8) == 0 {
+                let count = chance.below(40);
+                pieces.drops(count);
+                plain = plain.split_off(&count);
+                assert_eq!(pieces.all(), runs(&plain));
                 let count = chance.below(40);
                 let reached = (count..).find(|n| !plain.contains(n)).unwrap();
                 assert_eq!(pieces.up_to(count), reached);

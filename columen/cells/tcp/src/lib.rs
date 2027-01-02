@@ -4,6 +4,13 @@
 
 pub mod gaps;
 pub mod numbers;
+pub mod pace;
 pub mod segment;
+pub mod sent;
+#[cfg(test)]
+mod tests_pace;
 #[cfg(test)]
 mod tests_parts;
+#[cfg(test)]
+mod tests_sent;
+pub mod trip;
