@@ -414,7 +414,6 @@ impl<'f> Filter<'f> {
     /// What is over by now.
     pub fn is_late(&mut self, now: u64) {
         if now >= self.ends {
-            self.ends = u64::MAX;
             // To say nothing is never refused.
             let _ = self.tell(&[], true, now);
             self.ends = u64::MAX;

@@ -494,6 +494,9 @@ fn what_is_for_the_uplink_reaches_it_whole_and_nobody_else() {
     // And the shortest there is.
     assert!(!rig.frame(&arp.frame(), 42));
     assert_eq!(rig.says(&[], 0), [Done::Filled(28)]);
+    // And the longest.
+    assert!(!rig.frame(&answer(CARD, (67, 68)), 1514));
+    assert_eq!(rig.says(&[], 0), [Done::Filled(1500)]);
 }
 
 #[test]
@@ -526,6 +529,24 @@ fn a_packet_waits_until_its_receiver_is_found() {
     assert!(rig.tell(MORE, &[Fact::Gone(is(him))]));
     rig.rest();
     assert_eq!(rig.sends(0, 1, &[], 0), [Done::Refused(Why::NoWay)]);
+}
+
+#[test]
+fn each_waits_for_its_own_second() {
+    let mut rig = known();
+    for (lane, him) in [(0, "192.168.7.9"), (1, "192.168.7.10")] {
+        let packet = udp((FOUR, rig.port(lane)), (him, 9));
+        assert_eq!(rig.sends(lane, 1, &[packet], 0), []);
+        rig.now += 300;
+    }
+    assert_eq!(rig.filter.next(), 1000);
+    rig.now = 1000;
+    rig.passes(0);
+    assert_eq!(rig.sends(0, 1, &[], 0), [Done::Refused(Why::NoWay)]);
+    assert_eq!(rig.sends(1, 1, &[], 0), []);
+    assert_eq!(rig.filter.next(), 1300);
+    rig.passes(300);
+    assert_eq!(rig.sends(1, 1, &[], 0), [Done::Refused(Why::NoWay)]);
 }
 
 #[test]
