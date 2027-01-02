@@ -86,7 +86,7 @@ What anybody can send from anywhere, in somebody else's name:
 
 ## 7. Who pays
 
-A connection is some 1.2 KiB in the stack, most of it when what was sent and what of it has arrived. It has one of the same 64 places per app that UDP's sockets have, and all places are there from the beginning, 2.4 MiB for a stack, so that no app can use up another's. Turns go by bytes, as for datagrams, over all sockets of an app together: who opens 60 connections gets one app's share and not sixty. Within one app each connection has its turn. An acknowledgement has no turn and goes first, but 40 bytes count as 256 as before.
+A connection is 3.3 KiB in the stack, most of it when what was sent and what of it has arrived. It has one of the same 64 places per app that UDP's sockets have, and all places are there from the beginning, 6.5 MiB for a stack with 32 apps, so that no app can use up another's. Turns go by bytes, as for datagrams, over all sockets of an app together: who opens 60 connections gets one app's share and not sixty. Within one app each connection has its turn. An acknowledgement has no turn and goes first, but 40 bytes count as 256 as before.
 
 What comes is bounded by what the rings have room for, and the stack says no more to the other end than there is. An app that reads nothing fills its ring, and then its connection stands still, and nobody else's.
 
@@ -138,3 +138,31 @@ A connection that waits for its last minute (§6) has one of its app's 320 ports
 - *A page with counts that only the stack writes* and only the app reads is no breach of §2, as the app trusts its stack. Whether it is worth it the first measurement says.
 - *An app that is gone for good:* its next `Begin` is enough as long as the plan stands; once servers hear of an end (C-ST-10) the stack resets by itself.
 - Besides: the checks of every count (§3), what happens when the gaps are full (§4), the minute's table and its bound (§7), and the boot check for the reset (§9).
+
+## 12. As built
+
+So far the library, `columen/cells/tcp`, without a cell, without bytes and without a clock: steps 2 and 3 of §10 but for the proofs. `numbers`, `gaps` and `segment` are as in §9. `lost` is called `sent`; `trip` has the round trip and the timers' lengths, `pace` the window, and `connection` with `hears` and `goes` the rest.
+
+**What is taken from where** (FreeBSD's `main` of 2 January 2027, read and written anew):
+
+| ours | theirs | what is different |
+|---|---|---|
+| `hears_first` | `tcp_do_segment`, `SYN_SENT` | two that begin at once don't find each other; bytes beside a beginning are not taken, and come again |
+| `hears_more`, `challenges` | `tcp_do_segment`, `tcp_send_challenge_ack` | five answers a second for one connection to all that can't be together; a segment without times, if they were agreed upon, counts as such |
+| `is_answered`, `goes_on` | the same, and `tcp_sack_doack` | RACK in place of three equal answers; no D-SACK |
+| `takes` | `tcp_reass` | nothing is kept; 32 gaps |
+| `what_goes`, `what_is_new` | `tcp_output` | Minshall's rule in place of Nagle's |
+| `was_long` | `tcp_timer_rexmt` | shorter packets come after the second time, and stay |
+| `at_a_shut_window` | `tcp_timer_persist` | an old number without a byte asks, and not a byte that has no room |
+| `asks_at` | `tcp_timer_keep` | eight times, ten seconds apart, only if the app wants it |
+| `left_at` | `tcp_finwait2_timeout` | the same |
+| `looks`, `probe` | `rack.c` has them; written from RFC 8985 | by pieces and not by packets (§5) |
+| `pace` | `cc_cubic.c`, `cc_newreno.c`; written from RFC 9438, 9406 and 6937 | whole numbers |
+
+*Left out besides §1's list:* D-SACK, in both directions (RFC 2883; that something went again for nothing is found by the times alone), ECN (RFC 3168; the filter would have to let its bits through), and growing the rings by themselves (`tcp_autorcvbuf`): their sizes are the app's.
+
+**What the simulation found** while it was written: a window that no head can say (more than 64 KiB without a shift) had been announced again with each read, hundreds of times; who had left was dropped after a minute though much was still to go; and a sign of life was asked for at other times than `when` had said.
+
+**Checked:** 20,000 connections between two of ours with rings from 4 to 512 KiB, packets from 536 to 8960 bytes, up to one in five lost, doubled, late by up to 300 ms, or nothing at all for up to 40 s: all arrived whole and came to an end (1,500 of them are in the tests). 300 with `smoltcp`. 100,000 guesses by somebody who knows the ports: nothing changed, and five answers. With one in a hundred lost 1.4 in a hundred go again; of packets that are only late none does.
+
+*A connection has 3.3 KiB* and not the 1.2 that were thought. Half would do with counts of 32 bits beside one of 64; that can come when somebody has many stacks.

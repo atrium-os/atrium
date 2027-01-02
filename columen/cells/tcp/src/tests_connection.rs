@@ -632,3 +632,94 @@ fn what_an_app_says_is_checked() {
     assert!(reset.resets && reset.number == c.out.number(c.next));
     assert!(c.sends(now).is_none());
 }
+
+/// What the other end says: a count of its own, one of ours, and the time.
+fn says(c: &Connection, theirs: Start, (count, wants): (u64, u64), at: u64) -> Segment {
+    Segment {
+        from: 443,
+        to: 50_000,
+        number: theirs.number(count),
+        wants: Some(c.out.number(wants)),
+        window: 1000,
+        options: Options {
+            times: Some((c.times.unwrap().recent, c.time(at))),
+            ..Options::default()
+        },
+        ..Segment::default()
+    }
+}
+
+#[test]
+fn who_left_waits_for_the_end_but_not_for_ever() {
+    let mut chance = Chance(38);
+    let start = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    assert!(c.writes(10, (false, false), start));
+    c.leaves(start);
+    let goes = c.sends(start).unwrap();
+    assert!(goes.segment.ends && goes.bytes == (0, 10));
+    // As long as it isn't answered the long timer counts, and not the minute.
+    let (now, _) = runs(&mut c, start, start + 100 * SECOND);
+    assert_eq!(c.stands(), Stands::Open);
+    let answer = says(&c, theirs, (1, 12), now);
+    assert!(c.hears(&answer, 0, now).is_none() && c.stands() == Stands::Open);
+    let (end, went) = runs(&mut c, now, now + 1000 * SECOND);
+    assert_eq!(end - now, 60 * SECOND);
+    assert!(went.len() == 1 && went[0].1.segment.resets);
+    // With the other's end it is done, and keeps its port.
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    c.leaves(start);
+    assert!(c.sends(start).unwrap().segment.ends);
+    let mut answer = says(&c, theirs, (1, 2), start + MS);
+    answer.ends = true;
+    assert!(c.hears(&answer, 0, start + MS).is_none());
+    assert!(c.stands() == Stands::Over(Why::Done) && c.keeps_its_port());
+    let last = c.sends(start + MS).unwrap().segment;
+    assert_eq!(last.wants, Some(theirs.number(2)));
+    assert!(c.sends(start + MS).is_none());
+    // If the other ended first a reset in place of the last answer is no fault.
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    let mut end = says(&c, theirs, (1, 1), start + MS);
+    end.ends = true;
+    assert!(c.hears(&end, 0, start + MS).is_none() && c.is_all());
+    c.leaves(start + MS);
+    assert!(c.sends(start + MS).unwrap().segment.ends);
+    let mut reset = says(&c, theirs, (2, 2), start + 2 * MS);
+    (reset.resets, reset.wants) = (true, None);
+    let _ = c.hears(&reset, 0, start + 2 * MS);
+    assert!(c.stands() == Stands::Over(Why::Done) && !c.keeps_its_port());
+}
+
+/// What goes again though the first had only been late: the window is as it
+/// was, and nothing more goes again.
+#[test]
+fn a_late_answer_takes_the_loss_back() {
+    let mut chance = Chance(39);
+    let start = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    let wide = Segment {
+        window: 60_000,
+        ..says(&c, theirs, (1, 1), start)
+    };
+    let _ = c.hears(&wide, 0, start);
+    assert!(c.writes(10 * 1448, (false, false), start));
+    let (_, went) = runs(&mut c, start, start + 1);
+    assert_eq!(went.len(), 10);
+    let window = c.pace.window();
+    // For so long that one of them went again.
+    let (now, went) = runs(&mut c, start + 1, start + 300 * MS);
+    assert!(!went.is_empty() && c.pace.window() < window);
+    let mut late = says(&c, theirs, (1, 1 + 1448), now);
+    late.options.times = Some((c.times.unwrap().recent, c.time(start)));
+    let _ = c.hears(&late, 0, now);
+    assert_eq!(c.pace.window().max(window), c.pace.window());
+    assert!(c.sends(now).is_none(), "nothing goes again");
+}
+
+/// C-TCP-1: a connection is as large as it is, whatever the other end does.
+#[test]
+fn how_large_one_is() {
+    let size = core::mem::size_of::<Connection>();
+    std::eprintln!("size {size}");
+    assert!(size <= 3400, "{size}");
+}

@@ -1,6 +1,6 @@
 //! What is to be sent, and when: FreeBSD's `tcp_output` and its timers.
 
-use crate::connection::{Connection, Goes, Owes, Stands, Why, BEGINS, LEFT, TIMES, TRIES};
+use crate::connection::{Connection, Goes, Owes, Stands, Why, BEGINS, TIMES, TRIES};
 use crate::gaps::Piece;
 use crate::segment::{Options, Segment, MOST_PIECES};
 
@@ -87,7 +87,7 @@ impl Connection {
     /// Whatever was to be done by now if nothing came.
     fn times_out(&mut self, now: u64) {
         let is = |when: Option<u64>| when.is_some_and(|when| when <= now);
-        if is(self.left.map(|left| left.saturating_add(LEFT))) {
+        if is(self.left_at()) {
             self.drops();
             return;
         }

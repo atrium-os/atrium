@@ -394,11 +394,10 @@ impl Connection {
             Owes::By(when) => Some(when),
             _ => None,
         };
-        let left = self.left.map(|left| left.saturating_add(LEFT));
         let all = [
             owes,
             self.asks_at(),
-            left,
+            self.left_at(),
             self.long,
             self.probe,
             self.lost_by,
@@ -406,6 +405,13 @@ impl Connection {
             self.more,
         ];
         all.into_iter().flatten().min()
+    }
+
+    /// When it is over because nobody here reads any more, and the other end
+    /// has all and doesn't end: `tcp_finwait2_timeout`.
+    pub(crate) fn left_at(&self) -> Option<u64> {
+        let since = self.left.filter(|_| self.sent.upto() > self.written)?;
+        Some(since.max(self.last_heard).saturating_add(LEFT))
     }
 
     /// When a sign of life is asked for. Not while anything is under way: then

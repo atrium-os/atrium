@@ -99,7 +99,10 @@ impl Connection {
         if segment.resets {
             // RFC 5961, 3.2.
             if from == Some(self.came) {
-                self.over(Why::Reset);
+                // Once both have said that they end, it has no more to say.
+                let all = self.ended && self.sent.upto() >= self.written;
+                let done = all && self.is_all();
+                self.over(if done { Why::Done } else { Why::Reset });
             } else if from.is_some_and(|from| from > self.came && from < self.told) {
                 self.challenges(now);
             }
