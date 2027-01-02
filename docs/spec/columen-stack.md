@@ -1,6 +1,6 @@
 # Columen: a persona's network stack, and what an app says to it
 
-Design, 2027-01-02, reviewed (§10). The stack is the cell above a lane of the [filter](columen-network-filter.md), one for each persona, as the [system's spec](atrium-microkernel-system.md) §7.2 has it. This note is about its first part: UDP over IPv4, and the way between an app and its stack, which TCP will use too. TCP is a port of FreeBSD's (system §7) and gets a note of its own.
+Design, 2027-01-02, reviewed (§11). The stack is the cell above a lane of the [filter](columen-network-filter.md), one for each persona, as the [system's spec](atrium-microkernel-system.md) §7.2 has it. This note is about its first part: UDP over IPv4, and the way between an app and its stack, which TCP will use too. TCP is a port of FreeBSD's (system §7) and gets a note of its own.
 
 ## 1. What it is, and what not
 
@@ -37,7 +37,7 @@ The calls are those of a lane, once more, so that there is one way to do this an
 - `About` says the machine's address, the longest that fits, and the name servers, with a number that grows at each change.
 - `Open` makes a **socket:** for anybody, or for one address and port alone. The answer is its number, which is the app's own count and is never used a second time, and its port. `Close` ends it. What still comes for it is then for nobody.
 
-**A slot holds one datagram.** Before the bytes stand 32 of who it is from or to: the socket, the address (16 bytes, as IPv4 in IPv6's form), the port and the length. In a slot to be sent the app writes them and the stack copies them before it judges them. In one that comes back filled the stack has written them.
+**A slot holds one datagram.** Before the bytes stand 32 of who it is from or to: the socket, the address (16 bytes, as IPv4 in IPv6's form), the port, and of one that came how many were lost before it. The length, with these 32, is in the word that gives the slot. In a slot to be sent the app writes them and the stack copies them before it judges them. In one that comes back filled the stack has written them.
 
 - *Longer than fits* (1472 bytes of UDP over IPv4 in 1500) is refused, with what would fit. No packet is ever sent in parts, and the filter lets none in. What needs more has TCP.
 - *For a socket with no empty slot of its app's* nothing is kept: it is lost, as UDP may be, and counted. So an app that doesn't look costs nobody any memory. The next datagram of that socket says how many were lost before it, as a protocol like QUIC goes slower then.
@@ -59,7 +59,7 @@ The filter has looked already whether a packet is whole, and whether this lane a
 
 ## 5. When something ends
 
-- **The app** ends: its sockets are closed and its slots forgotten. The supervisor says so, as it does to each server whose client is gone, and it says so before the next instance can begin. Its ports wait their two minutes and count for the next one, or an app that ends all the time would use them up for all.
+- **The app** ends: nobody tells the stack, as no server is told. Its place belongs to its entry in the plan, so what it left open is in nobody's way, and what comes for it is lost. The next instance's `Begin` closes the sockets and forgets the slots before anything else. The ports wait their two minutes and count for the next one, or an app that ends all the time would use them up for all.
 - **The stack** is started again: each app's wait ends, it begins anew and opens its sockets again, with other ports. A question that had no answer yet is asked again by the app, as if it had been lost. With UDP no more than that is lost; TCP's note has to say what becomes of a connection.
 - **The filter** is started again: the stack begins with the next one. The ports are the same, so the apps hear nothing of it.
 - **The network is another one:** address and blocks are others. Every socket's port is dead. Each app's bell rings, `About` has another number, and what it sends by an old socket is refused as `Elsewhere`, until it opens a new one. To move a socket silently would be wrong: an app in a talk with somebody at home must not go on with somebody at the airport.
@@ -71,6 +71,10 @@ The stack runs on the persona's time and on no other: one share of each core tha
 Between its apps it goes round as the filter does between its lanes: so many bytes a turn, and whoever has more to do waits for the next. Each packet counts as 256 bytes more than it has, or the one with the smallest would have the most. The stack uses the filter's crate for the queues, the addresses and the reading of a packet.
 
 An app's call is answered when its slots were looked at, and never waits for the network.
+
+**Who sends to where nobody is** keeps slots of the lane for as long as the filter looks for somebody, which is seconds. So an app may have another slot only while it has fewer than are free. Alone it gets half of them; and with up to four such apps there is one left for the next, whose packets go at once and give it back. An app whose slots all wait like that is passed over, and an app that only waits for the filter to take its packets keeps its turn, without a new share.
+
+What came in has no share: it is never more than the lane has slots, and what waits in the stack keeps the filter from bringing more.
 
 ## 7. What it can't know
 
@@ -101,6 +105,17 @@ An app's call is answered when its slots were looked at, and never waits for the
 5. TCP (a note first).
 6. IPv6, with the uplink's.
 
-## 10. What the review said
+## 10. As built: the library
+
+2027-01-02, step 2, `columen/cells/stack`. `sockets` (which app has which port), `datagrams` (from a slot to a packet and back), `work` (slots, turns, and what may go), `service` and `calls`. Different from the above:
+
+- An app is told nothing of a damaged packet, and a packet of its own that the filter refuses for whatever reason comes back as `Unreachable`, in an empty slot, as it was told `Sent` before.
+- Who is around here is decided by the filter's own `World`, with only our address in it.
+- The bytes are copied in pieces of 256 through the stack's memory. So the sum is of what was written, and nobody can change them in between.
+- Half of the lane's slots are for what comes: 16 packets. What more comes before the stack has looked is lost in the filter, and counted there. Whether that is enough is to be measured (§8).
+
+*Tests:* random apps against the plainest account of who has which port; all packets against the filter's judgement and the RFCs' sums by another way; every bit of an answer changed; random apps and a filter that holds what it likes, over memory that is written to meanwhile; and the chain of two stacks with two apps each, the filter's own code, and a peer that sends all back. Not yet: the comparison with FreeBSD's stack.
+
+## 11. What the review said
 
 2027-01-02, no High and no Medium. The three questions: headers alone are copied, and the bytes once (§4); a closed port counts for its app (§3), where the review proposed 64 together and it is 320, as an app that asks 64 names in two minutes does nothing wrong; what was lost is said with the next datagram (§3). Besides: one function for what is around here (§2), an echo's number from the blocks (§3), errors that somebody made up (§7), and the order when an app ends (§5).

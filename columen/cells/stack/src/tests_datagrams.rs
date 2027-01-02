@@ -1,3 +1,12 @@
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions
+)]
+
 extern crate std;
 
 use crate::datagrams::{came, write, Came, Head, Sum, Way, HEAD, HEADERS};
@@ -20,7 +29,7 @@ fn way(kind: Kind) -> Way {
 }
 
 /// By the RFC's own words: one by one, and the end carried round.
-fn plain_sum(bytes: &[u8]) -> u16 {
+pub(crate) fn plain_sum(bytes: &[u8]) -> u16 {
     let mut sum = 0u16;
     for two in bytes.chunks(2) {
         let word = u16::from_be_bytes([two[0], *two.get(1).unwrap_or(&0)]);
@@ -42,7 +51,7 @@ fn ends(packet: &[u8]) -> Vec<u8> {
 }
 
 /// The same packet on its way back.
-fn back(packet: &[u8]) -> Vec<u8> {
+pub(crate) fn back(packet: &[u8]) -> Vec<u8> {
     let mut back = packet.to_vec();
     back[12..16].copy_from_slice(&packet[16..20]);
     back[16..20].copy_from_slice(&packet[12..16]);
@@ -189,7 +198,7 @@ fn what_comes_back_is_whole_or_nothing() {
 }
 
 /// What a router at 1.1.1.1 says of this packet.
-fn error(of: &[u8], what: [u8; 2], more: [u8; 4]) -> Vec<u8> {
+pub(crate) fn error(of: &[u8], what: [u8; 2], more: [u8; 4]) -> Vec<u8> {
     let quoted = &of[..28];
     let mut next = [&what[..], &[0, 0], &more, quoted].concat();
     let sum = plain_sum(&next).to_be_bytes();

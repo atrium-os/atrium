@@ -5,12 +5,19 @@
 //! All of this is without a cell, and without a clock of its own.
 #![no_std]
 
+pub mod calls;
 pub mod datagrams;
+pub mod service;
 pub mod sockets;
+#[cfg(test)]
+mod tests_chain;
 #[cfg(test)]
 mod tests_datagrams;
 #[cfg(test)]
+mod tests_service;
+#[cfg(test)]
 mod tests_sockets;
+pub mod work;
 
 /// The most apps of a persona that use the network at a time.
 pub const MOST_APPS: usize = 32;

@@ -202,12 +202,16 @@ impl Fact {
     }
 }
 
-pub(crate) fn halves(Address(address): Address) -> [u64; 2] {
+/// An address in two words, the higher first.
+#[must_use]
+pub fn halves(Address(address): Address) -> [u64; 2] {
     let half = |part: u128| u64::try_from(part & u128::from(u64::MAX)).unwrap_or(0);
     [half(address >> 64), half(address)]
 }
 
-pub(crate) fn whole([high, low]: [u64; 2]) -> Address {
+/// The address that they are.
+#[must_use]
+pub fn whole([high, low]: [u64; 2]) -> Address {
     Address(u128::from(high) << 64 | u128::from(low))
 }
 

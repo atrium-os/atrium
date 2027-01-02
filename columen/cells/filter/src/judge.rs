@@ -114,7 +114,8 @@ impl World {
     }
 
     /// Whether nobody else can be there: it is ours, all, or nobody's.
-    fn is_nobody(&self, address: Address) -> bool {
+    #[must_use]
+    pub fn is_nobody(&self, address: Address) -> bool {
         let is = |a: Address| {
             let mut own = self.own.iter().flatten();
             own.any(|own| own.address == a || own.near.is_all(a))

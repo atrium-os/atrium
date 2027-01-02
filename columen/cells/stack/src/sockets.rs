@@ -29,7 +29,7 @@ pub const ALL_CLOSED: usize = MOST_APPS * MOST_PORTS;
 /// socket.
 const FREE: u16 = 0;
 const CLOSED: u16 = u16::MAX;
-const _: () = assert!(ALL_SOCKETS < 0xffff);
+const _: () = assert!(ALL_SOCKETS < 0xfffe);
 
 /// What an app can send from, and get answers to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +44,16 @@ pub struct Socket {
     pub only: Option<(Address, u16)>,
     /// How many that were for it were lost since the app had one.
     pub lost: u32,
+}
+
+impl Socket {
+    /// Whether this one at the other end is anything to it. For an echo the
+    /// port says which one it is, and nothing of who.
+    #[must_use]
+    pub fn is_for(&self, address: Address, port: u16) -> bool {
+        self.only
+            .is_none_or(|(only, its)| only == address && (self.kind == Kind::Echo || its == port))
+    }
 }
 
 /// A port that waits, and for whom it counts.
@@ -142,6 +152,12 @@ impl Sockets {
             app.closed = 0;
         }
         (self.first, self.count, self.blocks) = (0, 0, blocks);
+    }
+
+    /// The blocks that are ours.
+    #[must_use]
+    pub const fn blocks(&self) -> u64 {
+        self.blocks
     }
 
     /// How many ports an app may have: so many that never more than half of
@@ -263,9 +279,7 @@ impl Sockets {
     /// Who has this port, and its socket.
     pub fn at(&mut self, port: u16) -> Option<(usize, &mut Socket)> {
         let whose = *self.tables.ports.get(usize::from(port))?;
-        if whose == FREE || whose == CLOSED {
-            return None;
-        }
+        // There is no place for one that is free, or that waits.
         let at = usize::from(whose).checked_sub(1)?;
         let socket = self.tables.sockets.get_mut(at)?.as_mut()?;
         Some((at.checked_div(MOST_SOCKETS)?, socket))
@@ -314,10 +328,8 @@ impl Sockets {
     /// place next.
     pub fn ends(&mut self, app: usize, second: u32) {
         self.frees(second);
-        if app < MOST_APPS {
-            for at in places(app) {
-                self.closes(app, at, second);
-            }
+        for at in places(app) {
+            self.closes(app, at, second);
         }
     }
 }

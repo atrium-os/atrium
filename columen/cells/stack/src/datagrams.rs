@@ -11,6 +11,8 @@ const IP: usize = 20;
 const NEXT: usize = 8;
 /// What stands before the bytes in a packet.
 pub const HEADERS: usize = IP + NEXT;
+/// The longest datagram of a packet of 1500 bytes, which is the longest.
+pub const LONGEST: usize = 1472;
 /// What stands before them in an app's slot: see [`Head`].
 pub const HEAD: usize = 32;
 
@@ -91,6 +93,12 @@ impl Sum {
         Sum(all.saturating_add(last))
     }
 
+    /// With what another piece comes to.
+    #[must_use]
+    pub const fn and(self, Sum(other): Sum) -> Sum {
+        Sum(self.0.saturating_add(other))
+    }
+
     /// As it stands in a header: the one that makes the whole come to
     /// nothing.
     #[must_use]
@@ -147,9 +155,8 @@ pub fn write(way: &Way, long: usize, sum: Sum) -> Option<[u8; HEADERS]> {
     let carried = |start: [[u8; 2]; 3]| start.iter().fold(sum, |sum, two| sum.with(two));
     let second: [[u8; 2]; 4] = match way.kind {
         Kind::Udp => {
-            let Sum(ends) = with_ends(way.ours, way.other, next);
-            let Sum(rest) = carried([ours, at, long]);
-            let sum = match Sum(ends.saturating_add(rest)).ends() {
+            let ends = with_ends(way.ours, way.other, next);
+            let sum = match carried([ours, at, long]).and(ends).ends() {
                 // Nought says that there is none.
                 0 => u16::MAX,
                 sum => sum,
