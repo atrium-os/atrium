@@ -4498,15 +4498,16 @@ the control node are as they say, with the new names.
 - **Descriptors the gate mints itself** are minted as the broker's user in the
   broker's jail: the driver takes no other caller while the lease is set.
 
-**Seen so far** (2027-01-02, a disposable guest in the cloud on an emulated processor, no GPU): with the
-first two repairs the broker runs as its own user in its jail and holds the doors; two supervised games and
-one launched the ordinary way each got an executor jail of their own through it and said they draw on
-`atrium-vk-icd (software:2)`. The launched game played to its end: the ball was where it belongs and every
-one of its 179 pictures was presented and shown. A frame takes about four seconds there and the first one
-minutes, past the supervisor's limits, so the supervised games were ended early. The two repairs of the picture were seen
-on a Linux host with the same executor: `scripts/ludus-cpu-driver-check.sh` passes whole at 47c338aa3 (M1 33,
-M2 46), Lamplighter's three levels played to the gate among it. Run it after every change to the renderer:
-nobody had since the pre-pass. **Not run:** the whole gate on a machine with KVM, and anything of
+**Seen so far** (2027-01-02, disposable guests in the cloud on an emulated processor, no GPU): with the
+repairs the gate starts the shipped broker, which runs as its own user in its jail and holds the doors. Two
+supervised games and one launched the ordinary way each got an executor jail of their own through it and said
+they draw on `atrium-vk-icd (software:2)`, and the launched one's yard stands in its window on the screen. In
+an earlier run that game played to its end: the ball was where it belongs and every one of its 179 pictures
+was presented and shown. A frame takes about four seconds there and the first one minutes, past the
+supervisor's limits, so the gate as a whole can't pass on such a processor.
+`scripts/ludus-cpu-driver-check.sh` passes whole on a Linux host (M1 33, M2 46), Lamplighter's three levels
+played to the gate among it. Run it after every change to the renderer: nobody had since the pre-pass.
+**Not run:** the whole gate on a machine with KVM, and anything of
 the iGPU stage.
 
 **Also open.** On FreeBSD `ludus-worker` draws with the native backend unless it is told `vulkan`, and the
