@@ -11,7 +11,7 @@ extern crate std;
 
 use crate::calls::{
     came_back, About, ABOUT, ABOUT_WORDS, ANOTHER, APP, AROUND, BEGIN, CLOSE, DONE, ECHO, ECHOES,
-    EXCHANGE, FULL, INTERNET, LATER, OPEN, REFUSED, ROOM, UDP,
+    EXCHANGE, FULL, INTERNET, LATER, NAMES, OPEN, REFUSED, ROOM, UDP,
 };
 use crate::datagrams::{Head, HEAD, LONGEST};
 use crate::service::{Answer, Request, Stack};
@@ -564,6 +564,55 @@ fn rights_are_what_the_badge_says() {
             }
         }
     }
+}
+
+/// Who may ask for names may go to whom the network named for that, and to
+/// nobody else.
+#[test]
+fn who_asks_for_names_goes_to_their_servers_alone() {
+    const SERVER: [u8; 4] = [1; 4];
+    for rights in [APP | NAMES, APP | AROUND, APP | AROUND | NAMES] {
+        let names = rights & NAMES != 0;
+        let mut rig = Rig::new(1);
+        rig.ask(0, 2, rights, BEGIN, &[]);
+        let echo = rig.ask(0, 2, rights, OPEN, &[EPOCH, ECHO, 0, 0, 0]).0;
+        assert_eq!(echo, Answer::Now(REFUSED, 0));
+        let (answer, words) = rig.ask(0, 2, rights, OPEN, &[EPOCH, UDP, 0, 0, 0]);
+        assert_eq!(answer, Answer::Now(DONE, 2));
+        let may = |rig: &mut Rig, to, port| {
+            let (slot, give_) = rig.puts(0, 0, (words[0], to, port), b"?");
+            rig.ask(0, 2, rights, EXCHANGE, &[EPOCH, 3, give(slot, give_)]);
+            rig.rest(&[]);
+            let (_, how, _) = rig.told(0)[0];
+            assert!(
+                matches!(how, Done::Sent | Done::Refused(Not::Right)),
+                "{how:?}"
+            );
+            how == Done::Sent
+        };
+        assert_eq!(may(&mut rig, SERVER, 53), names);
+        for (to, port) in [(SERVER, 54), ([1, 1, 1, 2], 53), (FAR, 53)] {
+            assert!(!may(&mut rig, to, port), "{to:?} {port}");
+        }
+        assert_eq!(may(&mut rig, NEAR, 53), rights & AROUND != 0);
+        // The network names another, and is the same else.
+        let (mut about, _) = lane(0);
+        about.names = [[0; 4], FAR, [0; 4]];
+        about.changes += 1;
+        rig.stack.network(&about);
+        assert!(!may(&mut rig, SERVER, 53));
+        assert_eq!(may(&mut rig, FAR, 53), names);
+    }
+}
+
+/// A stack rings for every app when it begins: who listens from its start hears
+/// of it by that.
+#[test]
+fn a_new_one_rings_for_all() {
+    let mut stack = stack(&[(0, 1 << 16)]).unwrap();
+    let mut rung = || core::iter::from_fn(|| stack.wakes()).collect::<Vec<_>>();
+    assert_eq!(rung(), (0..32).collect::<Vec<_>>());
+    assert!(rung().is_empty());
 }
 
 #[test]

@@ -22,7 +22,7 @@ Three parties look at a packet that goes out, and each has its own question:
 | **the stack** | may this *app* send this? | this persona's apps: what they send without TLS, and all that the persona may |
 | the app | | itself |
 
-So what an app may is the stack's to check, by the badge that the supervisor made from the app's manifest. What is around here and what is the internet is said by the filter's own function, with its cases of IPv6 that have an address of IPv4 in them, and not by a second one: two would drift apart. For that the filter tells its lanes how large the network is. Four rights at first, as few as the filter has: **the internet**, **around here**, **serve** (strangers may begin), and **echo** (ask whether somebody is there). An app without any of them has no way to the stack at all, rather than one that refuses everything.
+So what an app may is the stack's to check, by the badge that the supervisor made from the app's manifest. What is around here and what is the internet is said by the filter's own function, with its cases of IPv6 that have an address of IPv4 in them, and not by a second one: two would drift apart. For that the filter tells its lanes how large the network is. Four rights at first, as few as the filter has: **the internet**, **around here**, **serve** (strangers may begin), and **echo** (ask whether somebody is there). A fifth came with the [cell for names](columen-names.md): **names**, to the servers that the network named, at port 53, and to nobody else. An app without any of them has no way to the stack at all, rather than one that refuses everything.
 
 The persona's rights in the filter are all that any of its apps may have. That is what a taken-over stack can do, and no more.
 

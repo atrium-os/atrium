@@ -2,7 +2,7 @@
 
 use crate::arch::own::{self as arch, TrapPage};
 use crate::buffer::{Buffer, IMAGE, MOST_CAPS};
-use crate::cap::{self, Cap, Endpoint, Frame, Kernel};
+use crate::cap::{self, Cap, Endpoint, Frame, Kernel, Notification};
 use crate::clock::Clock;
 use crate::ipc::{self, Incoming, Message};
 use crate::memory::{Space, Untypeds};
@@ -418,6 +418,15 @@ impl Shared {
             })
         })
     }
+}
+
+/// The bell of a client that listens to this service from its start: the plan's,
+/// which outlives both. Nothing if that one doesn't.
+#[must_use]
+pub fn bell_of(record: &Record<'_>, client: u32) -> Option<Cap<Notification>> {
+    let mut all = record.all(Given::Rings);
+    let (its, _) = all.find(|(_, number)| *number == u64::from(client))?;
+    Some(Cap::at(its))
 }
 
 /// Where a cell that writes frames for others has its window: beside

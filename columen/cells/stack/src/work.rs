@@ -5,7 +5,7 @@
 //! does one turn of one of them: of an app up to [`SHARE`] of what it costs,
 //! and then it is the next one's. Between two steps the cell hears who calls.
 
-use crate::calls::{AROUND, ECHOES, INTERNET};
+use crate::calls::{AROUND, ECHOES, INTERNET, NAMES};
 use crate::datagrams::{came, write, Came, Head, Sum, Way, HEAD, HEADERS, LONGEST};
 use crate::sockets::{Socket, Sockets};
 use crate::MOST_APPS;
@@ -224,6 +224,8 @@ pub struct Network {
     ours: Option<[u8; 4]>,
     /// The longest datagram.
     longest: usize,
+    /// Who is asked for names, by the network's own account.
+    names: [[u8; 4]; 3],
 }
 
 impl Network {
@@ -232,6 +234,7 @@ impl Network {
         world: World::NONE,
         ours: None,
         longest: 0,
+        names: [[0; 4]; 3],
     };
 }
 
@@ -305,6 +308,9 @@ fn carry<S: Slots>(
     }
     Ok(sum)
 }
+
+/// Where servers are asked for names.
+const NAMES_PORT: u16 = 53;
 
 /// Where a datagram begins in a slot of the lane.
 const LANE_HEAD: usize = BEFORE + HEADERS;
@@ -380,6 +386,7 @@ impl Work {
         };
         network.longest = usize::from(about.longest).saturating_sub(HEADERS);
         network.longest = network.longest.min(LONGEST);
+        network.names = about.names;
         let blocks = if ours.is_some() { about.blocks } else { 0 };
         let Some(first) = network.world.own.first_mut() else {
             return false;
@@ -709,7 +716,9 @@ impl Work {
 
     /// Whether an app with these rights may send there by this socket.
     fn may(&self, rights: u32, socket: Option<&Socket>, head: &Head) -> Result<Way, Not> {
-        let Network { world, ours, .. } = &*self.network;
+        let Network {
+            world, ours, names, ..
+        } = &*self.network;
         let socket = socket.ok_or(Not::Socket)?;
         let port = socket.port.ok_or(Not::Elsewhere)?;
         let ours = ours.ok_or(Not::Elsewhere)?;
@@ -721,7 +730,9 @@ impl Work {
         let around = world.is_around(head.other);
         let needs = if around { AROUND } else { INTERNET };
         let echoes = socket.kind != Kind::Echo || rights & ECHOES != 0;
-        if rights & needs == 0 || !echoes {
+        let asks = socket.kind == Kind::Udp && head.port == NAMES_PORT && names.contains(&other);
+        let asks = asks && rights & NAMES != 0;
+        if !asks && (rights & needs == 0 || !echoes) {
             return Err(Not::Right);
         }
         Ok(Way {

@@ -2,7 +2,7 @@
 
 use crate::calls::{
     back, About, ABOUT, ANOTHER, APP, AROUND, BEGIN, CLOSE, DONE, ECHO, ECHOES, EXCHANGE, FULL,
-    INTERNET, LATER, OPEN, REFUSED, ROOM, UDP,
+    INTERNET, LATER, NAMES, OPEN, REFUSED, ROOM, UDP,
 };
 use crate::sockets::No;
 use crate::work::{Work, MOST_APP_SLOTS};
@@ -57,7 +57,8 @@ pub struct Stack {
     pub work: Work,
     apps: [Option<App>; MOST_APPS],
     about: About,
-    /// A bit for each app that has not heard of the last change.
+    /// A bit for each app that has not heard of the last change: at first all,
+    /// as they may wait for what the stack before this one had.
     rings: u32,
 }
 
@@ -92,7 +93,7 @@ impl Stack {
             work,
             apps: all,
             about: NOTHING,
-            rings: 0,
+            rings: u32::MAX,
         })
     }
 
@@ -191,7 +192,7 @@ impl Stack {
             }
             (OPEN, [kind, high, low, port]) => {
                 let kind = match *kind {
-                    UDP if badge.rights() & (INTERNET | AROUND) != 0 => Kind::Udp,
+                    UDP if badge.rights() & (INTERNET | AROUND | NAMES) != 0 => Kind::Udp,
                     ECHO if badge.may(ECHOES) => Kind::Echo,
                     _ => return None,
                 };

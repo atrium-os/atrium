@@ -12,7 +12,7 @@ use crate::work::{Done, Not, MOST_APP_SLOTS};
 /// are closed, and all slots are the app's. Answer: the epoch, how many slots
 /// there are, and the number of changes ([`ABOUT`]). With it comes a
 /// capability to the notification that wakes it, with the right to wait and
-/// no other.
+/// no other; but none to an app that listens to one from its start.
 pub const BEGIN: u16 = 1;
 /// Give slots, and have back those that are done with. Words: the epoch, what
 /// to be woken for ([`columen_net::calls::wakes`]), and one for each slot
@@ -65,6 +65,10 @@ pub const ECHOES: u32 = 2;
 pub const INTERNET: u32 = 4;
 /// And with who is around here.
 pub const AROUND: u32 = 8;
+
+/// The right to ask the servers that the network named for names: no others
+/// than those in [`About`], and at port 53 alone.
+pub const NAMES: u32 = 16;
 
 /// How many words [`About`] has.
 pub const ABOUT_WORDS: usize = 7;

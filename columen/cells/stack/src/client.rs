@@ -98,15 +98,33 @@ impl Stack {
         into: SlotAddr,
         now: u64,
     ) -> Result<(Begun, Cap<Notification>), No> {
-        let answer = self.ask(k, (BEGIN, &[]), Some(into), now)?;
+        Ok((self.begins(k, Some(into), now)?, Cap::at(into)))
+    }
+
+    /// The same, for a cell that listens to the notification from its start
+    /// ([`columen_rt::record::Given::Listens`]). It hears of the next stack by
+    /// it, once that one is there.
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn begin_listening<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<Begun, No> {
+        self.begins(k, None, now)
+    }
+
+    fn begins<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        into: Option<SlotAddr>,
+        now: u64,
+    ) -> Result<Begun, No> {
+        let answer = self.ask(k, (BEGIN, &[]), into, now)?;
         let odd = No::Answer(answer.label);
         let word = |n| answer.word(k, n).ok_or(odd);
-        let begun = Begun {
+        Ok(Begun {
             epoch: word(0)?,
             many: u8::try_from(word(1)?).map_err(|_| odd)?,
             changes: word(2)?,
-        };
-        Ok((begun, Cap::at(into)))
+        })
     }
 
     /// Give these slots, and have back what is done with. To be woken, all

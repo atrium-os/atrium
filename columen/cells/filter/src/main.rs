@@ -30,7 +30,7 @@ mod program {
     use columen_rt::rows::Rows;
     use columen_rt::secret::Secret;
     use columen_rt::slots::Slots;
-    use columen_rt::start::{Mapped, Service, Serving, Shared, Started, With};
+    use columen_rt::start::{bell_of, Mapped, Service, Serving, Shared, Started, With};
     use columen_rt::{cell_entry, Error};
     use columen_supervisor::calls::{HEARD, READY};
 
@@ -347,9 +347,8 @@ mod program {
         let mut free = lanes.iter_mut().zip(&mut regions.lanes).zip(theirs);
         for (entry, shared) in Shared::with_clients(record) {
             let ((lane, region), (bell, listens)) = free.next()?;
-            let mut rings = record.all(Given::Rings);
-            if let Some((its, _)) = rings.find(|(_, number)| *number == u64::from(entry)) {
-                (*bell, *listens) = (Cap::at(its), true);
+            if let Some(its) = bell_of(record, entry) {
+                (*bell, *listens) = (its, true);
             }
             *region = Some(map(shared)?);
             let bytes = 1u64.checked_shl(shared.bits.into())?;

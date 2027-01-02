@@ -24,7 +24,7 @@ mod program {
     use columen_rt::rows::Rows;
     use columen_rt::secret::Secret;
     use columen_rt::slots::Slots;
-    use columen_rt::start::{Mapped, Service, Serving, Shared, Started, With};
+    use columen_rt::start::{bell_of, Mapped, Service, Serving, Shared, Started, With};
     use columen_rt::{cell_entry, Error};
     use columen_stack::calls::{DONE, REFUSED, ROOM, TO_FILTER, TO_LOG};
     use columen_stack::service::{Answer, Request, Stack};
@@ -257,15 +257,22 @@ mod program {
         *first = Some(memory.make(&k, &mut slots, 0).ok()?);
         // In the order of the record, which is the plan's.
         let mut apps = [None; MOST_APPS];
-        let theirs = others.iter_mut().zip(&mut bells);
+        let mut listens = [false; MOST_APPS];
+        let theirs = bells.iter_mut().zip(&mut listens);
+        let theirs = others.iter_mut().zip(theirs);
         let mut free = apps.iter_mut().zip(&mut regions.apps).zip(theirs);
         for (entry, shared) in Shared::with_clients(record) {
-            let ((app, region), (reply, bell)) = free.next()?;
+            let ((app, region), (reply, (bell, listens))) = free.next()?;
             let (frame, bits) = (shared.frame, shared.bits);
             let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
             *region = Some(mapped.ok()?);
             *reply = Some(memory.make(&k, &mut slots, 0).ok()?);
-            *bell = Some(memory.make(&k, &mut slots, 0).ok()?);
+            let its = bell_of(record, entry);
+            *listens = its.is_some();
+            *bell = match its {
+                Some(its) => Some(its),
+                None => Some(memory.make(&k, &mut slots, 0).ok()?),
+            };
             let bytes = 1u64.checked_shl(shared.bits.into())?;
             *app = Some((usize::try_from(entry).ok()?, bytes));
         }
@@ -303,6 +310,7 @@ mod program {
             nobody,
             replies,
             bells,
+            listens,
             regions,
             stack,
             lane: Lane {
@@ -328,6 +336,8 @@ mod program {
         nobody: Nobody,
         replies: Replies,
         bells: [Option<Cap<Notification>>; MOST_APPS],
+        /// Which of the apps listen to theirs from their start.
+        listens: [bool; MOST_APPS],
         regions: Regions,
         stack: Stack,
         lane: Lane,
@@ -452,8 +462,10 @@ mod program {
                     self.say(reply, (label, room.get(..count)?), None);
                 }
                 Answer::Bell(whose, count) => {
-                    let bell = (*self.bells.get(whose)?)?.slot();
-                    self.say(reply, (DONE, room.get(..count)?), Some(bell));
+                    let has = *self.listens.get(whose)?;
+                    let bell = (*self.bells.get(whose)?).filter(|_| !has);
+                    let words = room.get(..count)?;
+                    self.say(reply, (DONE, words), bell.map(|bell| bell.slot()));
                 }
                 Answer::Later(app) => {
                     *self.replies.of.get_mut(usize::from(app))? = Some(reply);
