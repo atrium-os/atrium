@@ -1323,6 +1323,31 @@ Extensions are added as concrete apps need them, with a hard "no
 extension we can't implement honestly under sandbox semantics" policy
 (no `VK_KHR_synchronization2` stub that silently ignores barriers).
 
+#### 7.1.2. For app authors: sharing the GPU
+
+On an AMD iGPU with the driver's `turns` on (off by default so far;
+[rdna2-shared-gfx-queue.md](../design/rdna2-shared-gfx-queue.md) §9), apps take
+turns on the GPU, one job at a time.
+
+- **Split long work.** While another app waits, one submitted job may run
+  250 ms, or 100 ms while the compositor waits. Past that it is killed and its
+  queue is lost. Alone, a job has until the hang limit (4 s), but an app can't
+  know when another starts. Aim for a few milliseconds a submission: a long
+  compute pass goes out as several dispatches in several submissions, not one.
+  More commands in one submission don't help, because the limit is on the job.
+- **Closing with work outstanding** follows the same limit. Wait for the last
+  fence before you close.
+- **Repeated kills cost the app the GPU**: three a minute are free, the fourth
+  bans the account for a minute.
+- **Expect a lost device.** A killed job is an error on its fence, not a
+  timeout. Make the device again, as after any `VK_ERROR_DEVICE_LOST`.
+- **For code that writes its own command buffers: set all state in every one.**
+  Registers and shader memory carry over from one job to the next only while
+  the app is alone; another app's turn in between clears them. The ICD's own
+  command buffers do this already.
+
+The limits are the driver's `turn_ms` and `turn_comp_ms`, and may still change.
+
 ### 7.2. Composition: semantic vs surface
 
 Apps emit work in one of two composition modes, independently of API

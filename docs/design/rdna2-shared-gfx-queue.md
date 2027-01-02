@@ -529,7 +529,7 @@ Also needed before `turns` goes on, from the review:
 | 9 | **The compositor next, after every app's turn, with the short limit** (9.1) | two apps and a node client all with work: every second turn is the node's. A minted client asking for it is refused. Behind A's endless job the node waits under 0.45 s |
 | 10 | **frescod's fallback** (9.4) | a GPU reset and a killed job under a running frescod: the last frame stays up, then new ones come |
 | 11 | **Round robin by account** (9.1) | two clients of uid A and one of uid B, all always with work: B gets half the turns, not a third |
-| 12 | **The limit written down for app authors**, and Shankar's choice of its value | the ICD's notes say to split long compute |
+| 12 | **The limit written down for app authors**, and Shankar's choice of its value | the ICD's notes say to split long compute ([written](../spec/aqueduct-gpu.md), §7.1.2; the value is still to be chosen) |
 | 13 | **The limit for a queue being closed.** Today a close gives the job up to 1 s to finish whoever waits, and one that finishes in it is not counted. While another account waits, the grace must be what is left of the 250 ms, and a job that runs over is killed and counted as a kill at the limit | a loop of open, 0.9 s of work and close, with B waiting: each is killed at the limit and counted, and the fourth bans. Control: today's grace, none is counted |
 
 *Item 10, what it has to do* (reviewed 2 January, not written). On main only
