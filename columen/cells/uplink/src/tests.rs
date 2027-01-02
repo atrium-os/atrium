@@ -187,10 +187,15 @@ fn an_arp_frame_with_anything_wrong_says_nothing() {
         };
         assert_eq!(arp::read(&arp::write(&says, US), US), None, "{card:?}");
     }
-    assert_eq!(
-        arp::read(&arp::write(&Arp { to: NOBODY, ..says }, US), US),
-        None
-    );
+    // Nobody asks while an address isn't ours yet, and is answered.
+    for asks in [true, false] {
+        let says = Arp {
+            asks,
+            to: NOBODY,
+            ..says
+        };
+        assert_eq!(arp::read(&arp::write(&says, US), US).is_some(), !asks);
+    }
 }
 
 #[test]

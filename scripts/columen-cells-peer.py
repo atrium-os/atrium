@@ -103,13 +103,16 @@ class Peer:
     def __init__(self):
         self.packets = self.odd = self.taken = 0
         self.asked = self.wrong = self.own = 0
-        self.given = self.again = self.longer = self.who = self.strange = 0
+        self.given = self.again = self.longer = self.ours = self.who = self.strange = 0
         self.lengths = set()
 
     def arp(self, data):
         """Whose card is it? Those who are there say so."""
         kind = data[14:22]
         card, source, _, whose = data[22:28], data[28:32], data[32:38], data[38:42]
+        if data == arp(2, CARD, OWN_ADDRESS, CARDS[ROUTER], ROUTER)[: len(data)] and len(data) in (42, 60):
+            self.ours += 1
+            return []
         good = len(data) in (42, 60) and data[6:12] == card == CARD and source in (OWN_ADDRESS, NOBODY)
         if not good or kind != struct.pack(">HHBBH", 1, 0x0800, 6, 4, 1) or data[:6] not in (ALL, CARDS.get(whose)):
             self.strange += 1
@@ -164,7 +167,9 @@ class Peer:
             return [says(ACK, number ^ 1, LIAR, LIAR), says(ACK)]
         elif (ours, wants, server) == (OWN_ADDRESS, None, None):
             self.longer += 1
-            return [says(ACK, number, LIAR, LIAR), says(ACK)]
+            # And asks itself whose the address is.
+            whose = arp(1, CARDS[ROUTER], ROUTER, bytes(6), OWN_ADDRESS)
+            return [says(ACK, number, LIAR, LIAR), says(ACK), ALL + whose[6:]]
         else:
             self.strange += 1
         return []
@@ -257,7 +262,7 @@ def main():
             print(f"packets {peer.packets}; odd {peer.odd}; taken {peer.taken}", file=to)
             print(
                 f"given {peer.given}; again {peer.again}; longer {peer.longer}; "
-                f"who {peer.who}; strange {peer.strange}",
+                f"ours {peer.ours}; who {peer.who}; strange {peer.strange}",
                 file=to,
             )
         os._exit(0)

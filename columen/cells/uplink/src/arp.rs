@@ -39,9 +39,11 @@ pub fn read(frame: &[u8], us: Hardware) -> Option<Arp> {
     let (sender, address) = (some::<6>(frame, 22)?, some::<4>(frame, 28)?);
     let (asked, target) = (some::<6>(frame, 32)?, some::<4>(frame, 38)?);
     let for_us = to == us || asks && to == ALL_CARDS;
-    // An answer names who it is for. A question doesn't know it.
-    let whole = head == HEAD && sender == from && is_cards(from) && (asks || asked == us);
-    (for_us && whole && from != us && target != NOBODY).then_some(Arp {
+    // An answer names who it is for, which is nobody if nobody asked, as we do
+    // while an address isn't ours yet. A question doesn't know the card.
+    let whole = head == HEAD && sender == from && is_cards(from);
+    let names = if asks { target != NOBODY } else { asked == us };
+    (for_us && whole && from != us && names).then_some(Arp {
         asks,
         from: (from, address),
         to: target,

@@ -31,6 +31,14 @@ impl Address {
         Address(FOUR | u128::from(u32::from_be_bytes(bytes)))
     }
 
+    /// The bytes of one of IPv4.
+    #[must_use]
+    pub fn as_four(self) -> Option<[u8; 4]> {
+        let Address(all) = self;
+        let low = u32::try_from(all & u128::from(u32::MAX)).ok()?;
+        self.is_four().then_some(low.to_be_bytes())
+    }
+
     /// Of a packet of IPv6.
     #[must_use]
     pub const fn six(bytes: [u8; 16]) -> Address {

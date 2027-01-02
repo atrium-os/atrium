@@ -12,6 +12,14 @@ use columen_rt::secret::Secret;
 /// The most answers in a second, to whoever asks for our address.
 const ANSWERS: usize = 3;
 
+/// How often the filter has to see that nobody answers for our address before
+/// it lets us speak for it, how long apart, and how long after the last one.
+const SHOWS: u32 = 3;
+const SHOWS_APART: u64 = SECOND;
+const SHOWN_AFTER: u64 = 2 * SECOND;
+/// How long after another card said that it has our address it is shown anew.
+const RESTS: u64 = 10 * SECOND;
+
 /// A frame to go out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
@@ -70,6 +78,9 @@ pub struct Uplink {
     network: (Four, u8, Option<Four>),
     answers: Pace<ANSWERS>,
     left: [Option<Left>; 2],
+    /// How often it was asked for our address, for the filter to see, and
+    /// when it is the next time, if it may not have seen it.
+    shows: Option<(u32, u64)>,
 }
 
 impl Uplink {
@@ -84,6 +95,7 @@ impl Uplink {
             network: (NOBODY, 0, None),
             answers: Pace::new(SECOND),
             left: [None; 2],
+            shows: None,
         }
     }
 
@@ -104,7 +116,19 @@ impl Uplink {
     }
 
     /// Another filter is there, which knows nothing.
-    pub fn is_anew(&mut self) {
+    pub fn another_filter(&mut self, now: u64) {
+        self.lease.says();
+        self.shows = Some((0, now));
+    }
+
+    /// The filter kept a frame back: perhaps since it heard more of our
+    /// address than this did.
+    pub fn is_kept(&mut self, now: u64) {
+        self.shows = self.shows.or(Some((0, now)));
+    }
+
+    /// Say everything once more, as the filter may have lost it.
+    pub fn says(&mut self) {
         self.lease.says();
     }
 
@@ -112,6 +136,10 @@ impl Uplink {
     pub fn cable(&mut self, now: u64, is_in: bool) {
         if let Some(table) = self.table.as_mut().filter(|_| is_in && !self.is_in) {
             table.doubts(now);
+        }
+        // To the filter it is another network.
+        if is_in && !self.is_in {
+            self.shows = Some((0, now));
         }
         self.is_in = is_in;
         self.lease.cable(now, is_in);
@@ -149,6 +177,10 @@ impl Uplink {
 
     fn arp(&mut self, now: u64, says: &Arp) {
         self.lease.claims(now, says);
+        let ours = self.lease.address();
+        if ours != NOBODY && says.from.1 == ours && self.shows.is_none_or(|(times, _)| times != 0) {
+            self.shows = Some((0, now.saturating_add(RESTS)));
+        }
         let us = (self.us, self.lease.address());
         if let Some((answer, to)) = table::answer(says, us) {
             if self.answers.may(now) {
@@ -183,6 +215,8 @@ impl Uplink {
                 }
             } else if let Some(what) = self.lease.step(now) {
                 self.of_lease(now, what)
+            } else if let Some(address) = self.shows(now) {
+                address
             } else {
                 let table = self.table.as_mut().filter(|_| self.is_in)?;
                 let what = table.step(now)?;
@@ -193,6 +227,27 @@ impl Uplink {
             }
         }
         None
+    }
+
+    /// Ask for our own address as nobody, and in the end say that it is ours.
+    fn shows(&mut self, now: u64) -> Option<Option<Say>> {
+        let address = self.lease.address();
+        // Before it is ours the lease does it.
+        let shows = self.shows.filter(|_| address != NOBODY);
+        self.shows = shows;
+        let (times, _) = shows.filter(|(_, next)| self.is_in && now >= *next)?;
+        if times == SHOWS {
+            self.shows = None;
+            return Some(self.asks(address, address, ALL_CARDS));
+        }
+        let times = times.saturating_add(1);
+        let wait = if times == SHOWS {
+            SHOWN_AFTER
+        } else {
+            SHOWS_APART
+        };
+        self.shows = Some((times, now.saturating_add(wait)));
+        Some(self.asks(NOBODY, address, ALL_CARDS))
     }
 
     fn frame(&self, bytes: &[u8]) -> Option<Say> {
@@ -213,7 +268,15 @@ impl Uplink {
 
     fn of_table(&self, what: table::Do) -> Option<Say> {
         match what {
-            table::Do::Ask(address, card) => self.asks(self.lease.address(), address, card),
+            table::Do::Ask(address, card) => {
+                // While the filter doesn't let us speak for ours nobody asks,
+                // and is answered as well.
+                let from = match self.shows {
+                    Some(_) => NOBODY,
+                    None => self.lease.address(),
+                };
+                self.asks(from, address, card)
+            }
             table::Do::Is(address, card) => Some(Say::Neighbour(address, Some(card))),
             table::Do::IsNot(address) => Some(Say::Neighbour(address, None)),
             table::Do::Claims(address, card) => Some(Say::Claims(address, card)),
@@ -250,6 +313,8 @@ impl Uplink {
     pub fn next(&self) -> u64 {
         let table = self.table.as_ref().filter(|_| self.is_in);
         let table = table.and_then(Table::next).unwrap_or(u64::MAX);
-        self.lease.next().min(table)
+        let shows = self.shows.filter(|_| self.is_in);
+        let shows = shows.map_or(u64::MAX, |(_, next)| next);
+        self.lease.next().min(table).min(shows)
     }
 }

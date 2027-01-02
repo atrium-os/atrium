@@ -11,6 +11,7 @@ use crate::frames::{self, Form, ARPS, DECLINES, DHCPS, LONGEST_OUT};
 use crate::judge::{Comes, Goes, World};
 use crate::pace::Pace;
 use crate::packet::{bytes, short, Why, HEADS};
+use crate::proof::Proof;
 use crate::queue::Queue;
 use crate::uplink::Told;
 use crate::wants::Wants;
@@ -240,6 +241,7 @@ struct Uplink {
     arps: Pace<ARPS>,
     dhcps: Pace<DHCPS>,
     declines: Pace<1>,
+    proof: Proof,
 }
 
 /// What becomes of a packet of a lane's.
@@ -300,6 +302,7 @@ impl Work {
             arps: Pace::new(second),
             dhcps: Pace::new(second),
             declines: Pace::new(second.saturating_mul(DECLINES)),
+            proof: Proof::new(second),
         }));
         self.wants.again();
         self.used = u64::MAX;
@@ -738,7 +741,19 @@ impl Work {
         // Only the copy counts.
         ground.slots.read(from, 0, all).ok_or(Broken)?;
         let ours = ground.told.four().map(|(address, _)| address);
+        let four = ours.and_then(Address::as_four);
         let may = match frames::out(all, self.card.address, ours) {
+            Ok(Form::Asks(address)) => {
+                let may = uplink.arps.may(ground.now);
+                if may {
+                    uplink.proof.asks(ground.now, address, four);
+                }
+                may
+            }
+            // It may be that another has it.
+            Ok(Form::Arp) if !four.is_some_and(|four| uplink.proof.may(ground.now, four)) => {
+                return Ok(Fate::Not(Why::Source));
+            }
             Ok(Form::Arp) => uplink.arps.may(ground.now),
             Ok(Form::Dhcp) => uplink.dhcps.may(ground.now),
             Ok(Form::Declines) => uplink.dhcps.may(ground.now) && uplink.declines.may(ground.now),
@@ -864,6 +879,7 @@ impl Work {
         ground.slots.read(from, around, head).ok_or(Broken)?;
         if let Some(lane) = self.uplink() {
             if frames::is_for_it(&before, head, long, self.card.address) {
+                self.hears(short(&before, 12).ok(), head, ground.now);
                 let long = u16::try_from(long).ok().filter(|long| *long <= LONGEST);
                 let Some(long) = long else {
                     return Ok(None);
@@ -892,6 +908,30 @@ impl Work {
         let head = head.get(..head.len().min(says.into())).ok_or(Broken)?;
         // Nobody needs to know the router's hardware address.
         self.puts(from, lane, (&[0; BEFORE], head, says), ground)
+    }
+
+    /// Who speaks for an address, whatever the uplink makes of it.
+    fn hears(&mut self, kind: Option<u16>, head: &[u8], now: u64) {
+        let arp = kind.filter(|kind| *kind == frames::ARP);
+        let address = arp.and_then(|_| frames::speaks_for(head, self.card.address));
+        if let (Some(address), Some(uplink)) = (address, &mut self.uplink) {
+            uplink.proof.claims(now, address);
+        }
+    }
+
+    /// The uplink said that this is our address of IPv4, or that none is.
+    pub(crate) fn is_ours(&mut self, ours: Option<Address>) {
+        if let Some(uplink) = &mut self.uplink {
+            uplink.proof.is_ours(ours.and_then(Address::as_four));
+        }
+    }
+
+    /// The cable was pulled or put in.
+    pub(crate) fn another_cable(&mut self) {
+        if let Some(uplink) = &mut self.uplink {
+            uplink.proof.forgets();
+        }
+        self.rings_uplink();
     }
 
     /// Put what came in an empty slot of the lane that it is for: what stands

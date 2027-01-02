@@ -22,15 +22,17 @@ pub const DECLINES: u64 = 10;
 /// The two forms.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Form {
-    /// Who has which address.
+    /// By ARP, that our card has the address that is ours.
     Arp,
+    /// Who has this address, by ARP, as nobody.
+    Asks([u8; 4]),
     /// What a client says to a server that gives addresses.
     Dhcp,
     /// Likewise, that an address is not free.
     Declines,
 }
 
-const ARP: u16 = 0x0806;
+pub(crate) const ARP: u16 = 0x0806;
 const FOUR: u16 = 0x0800;
 /// Ethernet, IPv4, and how long their addresses are.
 const ARP_HEAD: [u8; 6] = [0, 1, 0x08, 0, 6, 4];
@@ -64,7 +66,7 @@ pub fn out(frame: &[u8], card: [u8; 6], ours: Option<Address>) -> Result<Form, W
         return Err(Why::Source);
     }
     match short(frame, 12)? {
-        ARP => arp(frame, to, card, ours).map(|()| Form::Arp),
+        ARP => arp(frame, to, card, ours),
         FOUR => dhcp(frame, to, card, ours),
         _ => Err(Why::Uplinks),
     }
@@ -79,7 +81,7 @@ fn ours_or_none(says: [u8; 4], ours: Option<Address>) -> Result<(), Why> {
     }
 }
 
-fn arp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Result<(), Why> {
+fn arp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Result<Form, Why> {
     is(frame.len() == ARP_LENGTH && bytes(frame, 14)? == ARP_HEAD)?;
     let (sender, address): ([u8; 6], [u8; 4]) = (bytes(frame, 22)?, bytes(frame, 28)?);
     if sender != card {
@@ -91,7 +93,12 @@ fn arp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Resul
         ASKS => is(target == [0; 6]),
         ANSWERS => is(target == to && to != ALL_CARDS && address != [0; 4]),
         _ => Err(Why::Uplinks),
-    }
+    }?;
+    Ok(if address == [0; 4] {
+        Form::Asks(bytes(frame, 38)?)
+    } else {
+        Form::Arp
+    })
 }
 
 fn dhcp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Result<Form, Why> {
@@ -176,6 +183,14 @@ fn ports(packet: &[u8], length: usize) -> Result<(u16, u16), Why> {
         return Err(Why::Broken);
     }
     Ok((short(packet, 20)?, short(packet, 22)?))
+}
+
+/// Which address another card has by this packet of ARP that came, if it says
+/// one.
+#[must_use]
+pub fn speaks_for(head: &[u8], card: [u8; 6]) -> Option<[u8; 4]> {
+    let (sender, address): ([u8; 6], [u8; 4]) = (bytes(head, 8).ok()?, bytes(head, 14).ok()?);
+    (sender != card && address != [0; 4]).then_some(address)
 }
 
 /// Whether a frame that came is one for the uplink: to this card or to all,

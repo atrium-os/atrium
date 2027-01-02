@@ -22,6 +22,7 @@ pub mod lines;
 pub mod pace;
 pub mod packet;
 pub mod ports;
+pub mod proof;
 pub mod queue;
 pub mod rounds;
 pub mod service;

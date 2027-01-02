@@ -40,6 +40,7 @@ struct Arp {
     sender: [u8; 6],
     address: [u8; 4],
     target: [u8; 6],
+    whose: [u8; 4],
 }
 
 impl Arp {
@@ -52,6 +53,7 @@ impl Arp {
             sender,
             address,
             target,
+            whose: [192, 168, 7, 9],
         }
     }
 
@@ -66,7 +68,6 @@ impl Arp {
 
     fn frame(self) -> Vec<u8> {
         let head = [8, 6, 0, 1, 8, 0, 6, 4, 0, self.op];
-        let there = [192, 168, 7, 9];
         [
             &self.to[..],
             &self.from,
@@ -74,7 +75,7 @@ impl Arp {
             &self.sender,
             &self.address,
             &self.target,
-            &there,
+            &self.whose,
         ]
         .concat()
     }
@@ -136,9 +137,11 @@ fn out(frame: &[u8]) -> Result<Form, Why> {
 fn what_an_honest_client_says_may_go() {
     let of_ours = [192, 168, 7, 20];
     assert_eq!(is(FOUR), Address::four(of_ours));
-    for arp in [Arp::asks([0; 4]), Arp::asks(OURS), Arp::answers()] {
+    for arp in [Arp::asks(OURS), Arp::answers()] {
         assert_eq!(out(&arp.frame()), Ok(Form::Arp));
     }
+    let asked = Arp::asks([0; 4]);
+    assert_eq!(out(&asked.frame()), Ok(Form::Asks(asked.whose)));
     // One that is known is asked directly.
     assert_eq!(
         out(&Arp {
@@ -398,9 +401,90 @@ fn known() -> Rig {
     rig
 }
 
+/// Ask three times who has this one, and wait a second after each.
+fn shows(rig: &mut Rig, whose: [u8; 4]) {
+    let asks = Arp {
+        whose,
+        ..Arp::asks([0; 4])
+    };
+    for _ in 0..3 {
+        assert_eq!(rig.says(&[asks.frame()], 0), [Done::Sent]);
+        rig.wire();
+        rig.now += 1000;
+    }
+}
+
+/// Another card, which has this address, says so to ours.
+fn has(address: [u8; 4]) -> Vec<u8> {
+    Arp {
+        to: CARD,
+        from: OTHER,
+        sender: OTHER,
+        op: 2,
+        address,
+        target: CARD,
+        whose: [0; 4],
+    }
+    .frame()
+}
+
+#[test]
+fn the_uplink_speaks_for_nobody_who_is_there() {
+    let kept = Done::Refused(Why::Source);
+    let speaks = |rig: &mut Rig| {
+        let went = rig.says(&[Arp::answers().frame()], 0)[0];
+        rig.wire();
+        went
+    };
+    let mut rig = Rig::new();
+    assert!(rig.tell(NETWORK, &network()));
+    // The filter was told that it is ours, and has seen nothing.
+    assert_eq!(speaks(&mut rig), kept);
+    shows(&mut rig, OURS);
+    assert_eq!(speaks(&mut rig), Done::Sent);
+    // Another network is another question.
+    assert!(rig.tell(NETWORK, &[]));
+    assert!(rig.tell(NETWORK, &network()));
+    assert_eq!(speaks(&mut rig), kept);
+    // The one who has it answers, also if the uplink gives no room for it.
+    shows(&mut rig, OURS);
+    assert!(!rig.frame(&has(OURS), 42));
+    assert_eq!(speaks(&mut rig), kept);
+    // What another one says, or our own card, is no answer to that.
+    shows(&mut rig, OURS);
+    rig.frame(&has([192, 168, 7, 9]), 42);
+    let own = Arp {
+        to: CARD,
+        ..Arp::answers()
+    };
+    rig.frame(&own.frame(), 42);
+    assert_eq!(speaks(&mut rig), Done::Sent);
+    // To begin anew changes nothing, and another cable does.
+    rig.ask(uplink(1), BEGIN, &[]);
+    assert_eq!(speaks(&mut rig), Done::Sent);
+    for is_in in [false, true] {
+        shows(&mut rig, OURS);
+        assert_eq!(speaks(&mut rig), Done::Sent);
+        rig.filter.cable(!is_in);
+        rig.filter.cable(is_in);
+        assert_eq!(speaks(&mut rig), kept);
+    }
+    // Who comes later and says it twice has it.
+    shows(&mut rig, OURS);
+    assert_eq!(speaks(&mut rig), Done::Sent);
+    for went in [Done::Sent, kept] {
+        rig.frame(&has(OURS), 42);
+        assert_eq!(speaks(&mut rig), went);
+    }
+    // It was never said to be ours: nobody is the only one to ask as.
+    let as_ours = Arp::asks(OURS).frame();
+    assert_eq!(rig.says(&[as_ours], 0), [kept]);
+}
+
 #[test]
 fn the_uplink_sends_its_own_frames_and_no_packets() {
     let mut rig = known();
+    shows(&mut rig, OURS);
     let (arp, dhcp) = (Arp::asks(OURS).frame(), discover());
     let packet = udp((FOUR, 68), (FAR, 53));
     let around = [&ROUTER[..], &CARD, &[8, 0], &packet].concat();
@@ -497,6 +581,7 @@ fn nobody_takes_or_spoils_all_addresses() {
 #[test]
 fn the_uplink_sends_no_more_than_so_many() {
     let mut rig = known();
+    shows(&mut rig, OURS);
     let arp = Arp::asks(OURS).frame();
     let count = |went: Vec<Done>| went.iter().filter(|how| **how == Done::Sent).count();
     let bad = Arp {
@@ -545,6 +630,7 @@ fn what_is_for_the_uplink_reaches_it_whole_and_nobody_else() {
         op: 2,
         address: OURS,
         target: CARD,
+        whose: OURS,
     };
     for to in [CARD, ALL] {
         // Filled up, as the shortest that go over a cable are.

@@ -10,6 +10,7 @@ use crate::uplink::{Say, Uplink};
 use crate::*;
 use columen_filter::address::Address;
 use columen_filter::frames::{self, Form, DECLINES};
+use columen_filter::proof::Proof;
 use columen_rt::secret::Secret;
 use std::collections::BTreeMap;
 
@@ -132,6 +133,10 @@ struct World {
     claims: u32,
     lost: u32,
     numbers: Vec<u32>,
+    /// What the filter has seen of who has our address, and how often it
+    /// kept a frame back for that.
+    proof: Proof,
+    kept: u32,
 }
 
 impl World {
@@ -158,6 +163,8 @@ impl World {
             claims: 0,
             lost: 0,
             numbers: vec![],
+            proof: Proof::new(SECOND),
+            kept: 0,
         }
     }
 
@@ -217,6 +224,16 @@ impl World {
         // The filter lets it out, by what it was told.
         let ours = self.network.map(|(grant, _)| Address::four(grant.address));
         let form = frames::out(frame, US, ours).unwrap();
+        let four = self.address();
+        match form {
+            Form::Asks(address) => self.proof.asks(self.now, address, four),
+            Form::Arp if !self.proof.may(self.now, four.unwrap()) => {
+                self.kept += 1;
+                self.cell.is_kept(self.now);
+                return;
+            }
+            _ => {}
+        }
         if form == Form::Declines {
             let before = self.declined.replace(self.now);
             assert!(before.is_none_or(|at| at + DECLINES * SECOND <= self.now));
@@ -268,7 +285,8 @@ impl World {
         }
         if from == NOBODY {
             self.probed.entry(address).or_default().push(self.now);
-        } else if address != from {
+        }
+        if address != from {
             self.asked.insert(address, self.now);
         }
         let card = self.hosts.get(&address).copied();
@@ -283,14 +301,6 @@ impl World {
             let mut frame = arp::write(&says, US);
             frame[38..42].copy_from_slice(&from);
             self.comes(frame.to_vec());
-            if from == NOBODY {
-                let says = Arp {
-                    asks: true,
-                    from: (card, address),
-                    to: address,
-                };
-                self.comes(arp::write(&says, ALL_CARDS).to_vec());
-            }
         }
         address
     }
@@ -301,6 +311,7 @@ impl World {
             Say::Network(grant, until) => {
                 let before = self.network.replace((grant, until));
                 let address = grant.address;
+                self.proof.is_ours(Some(address));
                 if before.is_none_or(|(before, _)| before.address != address) {
                     // Asked three times, and two seconds since the last.
                     let asked = &self.probed[&address];
@@ -376,6 +387,12 @@ impl World {
             if way == next {
                 let (_, frame) = self.way.pop_first().unwrap();
                 if self.is_in {
+                    if let Some(address) = Some(&frame).filter(|frame| frame[12..14] == [8, 6]) {
+                        let whose = frames::speaks_for(&address[14..], US);
+                        if let Some(whose) = whose {
+                            self.proof.claims(self.now, whose);
+                        }
+                    }
                     self.cell.heard(self.now, &frame);
                 }
             }
@@ -388,6 +405,9 @@ impl World {
     }
 
     fn cable(&mut self, is_in: bool) {
+        if self.is_in != is_in {
+            self.proof.forgets();
+        }
         self.is_in = is_in;
         self.cell.cable(self.now, is_in);
         self.settles();
@@ -488,7 +508,9 @@ fn one_who_takes_our_address_later_is_told_and_we_stay() {
         world.on(100);
     }
     assert_eq!((world.address(), world.claims), (Some(ours), 2));
-    assert_eq!(world.arps.len() - before, 2);
+    // It is defended once. The second time the filter lets nobody say it, and
+    // then it is shown anew, which never ends as long as the other one speaks.
+    assert_eq!((world.arps.len() - before, world.kept), (3, 1));
 }
 
 #[test]
@@ -569,8 +591,10 @@ fn another_instance_goes_on_with_the_same() {
     }
     world.on(700_000);
     assert_eq!((world.address(), world.lost), (Some([10, 0, 2, 20]), 0));
-    // It probes only once, as the address was ours all the while.
-    assert_eq!(world.probed[&[10, 0, 2, 20]].len(), 3);
+    // It was ours all the while, and each one shows it to the filter, as it
+    // can't know whether that saw it.
+    assert_eq!(world.probed[&[10, 0, 2, 20]].len(), 3 * 49);
+    assert_eq!(world.kept, 0);
 }
 
 #[test]
@@ -767,7 +791,7 @@ fn another_filter_is_told_what_is_known() {
     (world.network, world.known) = (None, BTreeMap::new());
     // It is allowed here to say it without having asked just now.
     world.asked.insert([10, 0, 2, 1], world.now);
-    world.cell.is_anew();
+    world.cell.says();
     // Nobody wants anybody of a filter that has no network yet.
     world.settles();
     world.cell.wants(world.now, [10, 0, 2, 1]);
@@ -776,6 +800,61 @@ fn another_filter_is_told_what_is_known() {
     assert_eq!(world.known.get(&[10, 0, 2, 1]), Some(&[2, 0, 0, 0, 2, 1]));
     // Without an address there is nothing to say.
     world.cell = Uplink::new(US, SECRET, 9);
-    world.cell.is_anew();
+    world.cell.says();
     assert_eq!(world.cell.step(world.now), None);
+}
+
+/// Another filter than the one that saw who has our address.
+fn with_another_filter(world: &mut World) {
+    world.known = BTreeMap::new();
+    world.proof = Proof::new(SECOND);
+    world.cell.another_filter(world.now);
+    world.settles();
+}
+
+#[test]
+fn another_filter_sees_that_our_address_is_ours() {
+    let mut world = honest(600);
+    world.on(5_000);
+    assert_eq!(world.kept, 0);
+    let ours = world.address().unwrap();
+    with_another_filter(&mut world);
+    // Whom a lane wants is found all the same, which is known here.
+    world.asked.insert([10, 0, 2, 1], world.now);
+    world.cell.wants(world.now, [10, 0, 2, 1]);
+    world.on(900);
+    assert!(world.known.contains_key(&[10, 0, 2, 1]));
+    world.on(3_100);
+    assert_eq!(world.kept, 0);
+    assert!(world.proof.may(world.now, ours));
+    // And who asks in the meantime is answered as soon as it has.
+    with_another_filter(&mut world);
+    let asks = Arp {
+        asks: true,
+        from: (FORGER, [10, 0, 2, 77]),
+        to: ours,
+    };
+    world.comes(arp::write(&asks, ALL_CARDS).to_vec());
+    world.on(1_000);
+    assert_eq!(world.kept, 1);
+    world.on(3_000);
+    world.comes(arp::write(&asks, ALL_CARDS).to_vec());
+    world.on(1_000);
+    assert_eq!(world.kept, 1);
+}
+
+#[test]
+fn who_has_our_address_too_keeps_us_silent_while_it_is_there() {
+    let mut world = honest(600);
+    world.on(5_000);
+    let ours = world.address().unwrap();
+    world.hosts.insert(ours, FORGER);
+    with_another_filter(&mut world);
+    world.on(60_000);
+    assert!(!world.proof.may(world.now, ours));
+    // Three questions, and then ten seconds.
+    assert!(world.arps.len() < 40, "{}", world.arps.len());
+    world.hosts.remove(&ours);
+    world.on(20_000);
+    assert!(world.proof.may(world.now, ours));
 }

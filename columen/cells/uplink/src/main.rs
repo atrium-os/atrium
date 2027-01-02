@@ -206,7 +206,7 @@ mod program {
             let old = self.filter.told(&self.k, counter());
             let old = old.map_err(|no| self.ended(no))?;
             if let Some((_, uplink)) = &mut self.uplink {
-                uplink.is_anew();
+                uplink.another_filter(self.clock.now());
             }
             let mut tells = self.clock.now().saturating_add(TELLS);
             loop {
@@ -217,7 +217,7 @@ mod program {
                 if now >= tells {
                     tells = now.saturating_add(TELLS);
                     if let Some((_, uplink)) = &mut self.uplink {
-                        uplink.is_anew();
+                        uplink.says();
                     }
                     self.steps()?;
                 }
@@ -394,6 +394,10 @@ mod program {
                 self.refused = self.refused.saturating_add(refused);
                 let text = "the filter kept frames back";
                 self.log(Severity::Warning, self.refused, text);
+                let now = self.clock.now();
+                if let Some((_, uplink)) = &mut self.uplink {
+                    uplink.is_kept(now);
+                }
             }
             self.steps()
         }

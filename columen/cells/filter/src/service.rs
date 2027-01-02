@@ -370,6 +370,7 @@ impl<'f> Filter<'f> {
         let other = *told.own() != self.world.own || told.network() != self.told.network();
         let for_lanes = told.for_lanes() != self.told.for_lanes();
         self.told = told;
+        self.work.is_ours(told.four().map(|(address, _)| address));
         if anew {
             self.work.is_elsewhere();
         }
@@ -405,7 +406,7 @@ impl<'f> Filter<'f> {
         let (changes, was) = self.cable;
         if is_in != was {
             self.cable = (changes.saturating_add(1), is_in);
-            self.work.rings_uplink();
+            self.work.another_cable();
             self.is_new();
         }
         is_in != was

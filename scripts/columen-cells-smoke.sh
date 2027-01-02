@@ -386,9 +386,10 @@ check "the peer at the other end of the cable had whole frames, and no others" 1
 check "the peer had whole packets of the lanes, and nothing that was refused" 1 \
     "$(grep -c '^packets [0-9][0-9][0-9]*; odd 0; taken [0-9][0-9]*$' "$RUN/test.log.peer" || true)"
 # It gave the address, was asked for it again by the next instance and for
-# longer by each, and was asked who is there. Nothing else came of these.
+# longer by each, was told whose the address is when it asked, and was asked
+# who is there. Nothing else came of these.
 check "the peer gave an address, which was kept, and nobody asked for what may not be" 1 \
-    "$(grep -c '^given [1-9][0-9]*; again [1-9][0-9]*; longer [1-9][0-9]*; who [1-9][0-9]*; strange 0$' "$RUN/test.log.peer" || true)"
+    "$(grep -c '^given [1-9][0-9]*; again [1-9][0-9]*; longer [1-9][0-9]*; ours [1-9][0-9]*; who [1-9][0-9]*; strange 0$' "$RUN/test.log.peer" || true)"
 # The third line of these is of who tidies up, and its last number the least
 # room that was ever seen free: near nought the writers were close to waiting.
 least=$(sed -n 's/^COLUMEN-TEST root files \(.*\)$/\1/p' "$RUN/test.log" | sed -n '3s/.* //p')
