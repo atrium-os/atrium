@@ -61,6 +61,7 @@ columen-abi = { path = "../../abi" }
 columen-devices = { path = "../devices" }
 columen-disk = { path = "../disk" }
 columen-files = { path = "../files" }
+columen-filter = { path = "../filter" }
 columen-log = { path = "../log" }
 columen-memory = { path = "../memory" }
 columen-net = { path = "../net" }

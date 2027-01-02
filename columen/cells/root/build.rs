@@ -26,6 +26,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     hash("DEVICES_HASH", "COLUMEN_CELL_DEVICES")?;
     if env::var_os("CARGO_FEATURE_TEST_KERNEL").is_some() {
         take_in("PROBE", "COLUMEN_CELL_PROBE", machine)?;
+        // Of the second part of the supervisor's test; whoever makes no such
+        // test has no need to name it.
+        let second = "COLUMEN_CELL_SUPERVISOR_NETWORK";
+        println!("cargo:rerun-if-env-changed={second}");
+        let named = match env::var_os(second) {
+            Some(_) => second,
+            None => "COLUMEN_CELL_SUPERVISOR",
+        };
+        take_in("SUPERVISOR_NETWORK_IMAGE", named, machine)?;
         whole("PROBE_FILE", "COLUMEN_CELL_PROBE")?;
         written_and_run("PROBE_FILE", "COLUMEN_CELL_PROBE")?;
     }

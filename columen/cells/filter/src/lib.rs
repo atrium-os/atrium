@@ -6,21 +6,28 @@
 //! against what its lane is and may, and [`flows`] remembers what was asked
 //! for. None of them changes a packet. [`uplink`] is what we know of the
 //! network, and [`rounds`] who has which slot, and whose turn it is.
+//! [`service`] is what may be asked, [`calls`] the words for that, and
+//! [`client`] the other side.
 #![no_std]
 
 pub mod address;
+pub mod calls;
+pub mod client;
 pub mod flows;
 pub mod judge;
 pub mod packet;
 pub mod ports;
 pub mod queue;
 pub mod rounds;
+pub mod service;
 pub mod uplink;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_rounds;
+#[cfg(test)]
+mod tests_service;
 
 /// How many lanes there can be.
 pub const MOST_LANES: usize = 8;

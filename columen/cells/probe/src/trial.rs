@@ -12,6 +12,8 @@ mod carries;
 #[cfg(target_os = "none")]
 mod changes;
 #[cfg(target_os = "none")]
+mod lanes;
+#[cfg(target_os = "none")]
 mod placed;
 #[cfg(target_os = "none")]
 mod reads;
@@ -20,6 +22,7 @@ mod reads;
 mod program {
     use crate::carries::Carries;
     use crate::changes::{tidies, Changes};
+    use crate::lanes::{Kind, Lane, Tells};
     use crate::placed::Placed;
     use crate::reads::Reads as ReadsFiles;
     use columen_abi::{Access, Error as Status, FOREVER};
@@ -412,6 +415,78 @@ mod program {
                     if wrong != 0 || it.epoch() == 0 {
                         let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(apart));
                     }
+                }
+            }
+            QUIET | FLOODS => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let shared = Shared::of_record(record, With::Service(TO_FILTER))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let inside = memory.make(&k, &mut slots, 4).ok()?;
+                let nobody: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
+                let kind = if role == QUIET {
+                    Kind::Quiet
+                } else {
+                    Kind::Floods
+                };
+                let way = to(TO_FILTER)?;
+                let mut it = Lane::new(k, (kind, way), mapped.ok()?, inside);
+                // A batch in some 50 milliseconds.
+                let apart = witness.patience.checked_div(300)?;
+                let (mut wrong, mut lost, mut next) = (0u64, 0u64, 0u64);
+                loop {
+                    if wrong == 0 {
+                        match it.round(apart) {
+                            Ok(()) => {}
+                            // The filter ended under way, or is not there
+                            // yet; but not for minutes.
+                            Err(0) if lost < 4_000 => lost = lost.saturating_add(1),
+                            Err(0) => wrong = 12,
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    let now = counter();
+                    if now >= next {
+                        next = now.saturating_add(apart);
+                        let c = it.counts;
+                        tell([it.epoch(), c.good, wrong, it.blocks])?;
+                        let more = [
+                            u64::from(role.saturating_add(MORE_OF)),
+                            c.worst,
+                            c.flooded,
+                            c.refused,
+                            c.late,
+                        ];
+                        call(&k, witness, TELL, &more).ok()?;
+                    }
+                    if wrong != 0 || it.epoch() == 0 {
+                        let _ = ipc::wait(&k, nobody, now.saturating_add(apart));
+                    }
+                }
+            }
+            TELLS => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let inside = memory.make(&k, &mut slots, 4).ok()?;
+                let nobody: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
+                let it = Tells::new(k, to(TO_FILTER)?, inside);
+                let (mut told, mut lost) = (0u64, 0u64);
+                loop {
+                    match it.says() {
+                        Ok((epoch, bell)) => {
+                            told = told.saturating_add(1);
+                            tell([epoch, told, 0, lost])?;
+                            // It never rings for this one, and has ended
+                            // when the wait fails.
+                            while ipc::wait(&k, bell, FOREVER).is_ok() {}
+                        }
+                        Err(0) => lost = lost.saturating_add(1),
+                        Err(wrong) => {
+                            tell([0, told, wrong, lost])?;
+                        }
+                    }
+                    let pause = witness.patience.checked_div(300)?;
+                    let _ = ipc::wait(&k, nobody, counter().saturating_add(pause));
                 }
             }
             READS => {

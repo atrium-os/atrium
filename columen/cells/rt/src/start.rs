@@ -4,13 +4,14 @@ use crate::arch::own::{self as arch, TrapPage};
 use crate::buffer::{Buffer, IMAGE, MOST_CAPS};
 use crate::cap::{self, Cap, Endpoint, Frame, Kernel};
 use crate::clock::Clock;
+use crate::ipc::{self, Incoming, Message};
 use crate::memory::{Space, Untypeds};
 use crate::record::{Given, Record};
 use crate::slots::Slots;
 use crate::window::Window;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
-use columen_abi::{Access, SlotAddr, Taking, PAGE_SIZE};
+use columen_abi::{Access, ObjectType, SlotAddr, Taking, PAGE_SIZE};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// What the kernel gave the root task.
@@ -318,6 +319,38 @@ impl Service {
     }
 }
 
+impl Service {
+    /// Ask it, and wait for so long as it may take from `now` on. Of what the
+    /// answer brings only a notification is taken, into the empty slot `into`
+    /// if there is one.
+    ///
+    /// # Errors
+    /// [`ipc::call`]'s, and [`Error::NoBuffer`].
+    pub fn ask<G: crate::Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        (label, words): (u16, &[u64]),
+        into: Option<SlotAddr>,
+        now: u64,
+    ) -> Result<Incoming, Error> {
+        let buffer = k.buffer.ok_or(Error::NoBuffer)?;
+        let (slots, kinds) = into.map_or((0, 0), |_| (1, 1 << ObjectType::Notification.raw()));
+        let taking = Taking::new(slots, false, false, kinds).ok_or(Error::TooLong)?;
+        buffer.take_into(into.as_slice(), taking)?;
+        let message = Message {
+            label,
+            words,
+            caps: &[],
+        };
+        let answer = ipc::call(k, self.way, &message, now.saturating_add(self.patience));
+        // The slot is full now, or another's to use: no later message is to
+        // name it.
+        let nothing = Taking::new(0, false, false, 0).ok_or(Error::TooLong)?;
+        buffer.take_into(&[], nothing)?;
+        answer
+    }
+}
+
 /// With whom a cell shares a piece of memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum With {
@@ -471,6 +504,66 @@ impl Mapped {
         Some(())
     }
 
+    /// Read as many bytes as `into` has, from `offset` on. Whoever shares the
+    /// frame may write there meanwhile, so each two may be of another time.
+    /// Nothing beyond the end: what `into` has then is no matter.
+    pub fn read_bytes(&self, offset: usize, into: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(into.len())?;
+        let (mut at, mut rest) = (offset, into);
+        while !rest.is_empty() {
+            let size = step(at, end.saturating_sub(at));
+            let (now, more) = core::mem::take(&mut rest).split_at_mut_checked(size)?;
+            match now {
+                [a, b, c, d] => [*a, *b, *c, *d] = self.read32(at)?.to_ne_bytes(),
+                [a, b] => [*a, *b] = self.read16(at)?.to_ne_bytes(),
+                [a] => *a = self.read8(at)?,
+                _ => return None,
+            }
+            at = at.checked_add(size)?;
+            rest = more;
+        }
+        Some(())
+    }
+
+    /// Write these from `offset` on. Nothing beyond the end, up to which
+    /// something may have been written then. As [`Mapped::write32`].
+    pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Option<()> {
+        let end = offset.checked_add(bytes.len())?;
+        let (mut at, mut rest) = (offset, bytes);
+        while !rest.is_empty() {
+            let size = step(at, end.saturating_sub(at));
+            let (now, more) = rest.split_at_checked(size)?;
+            match now {
+                [a, b, c, d] => self.write32(at, u32::from_ne_bytes([*a, *b, *c, *d]))?,
+                [a, b] => self.write16(at, u16::from_ne_bytes([*a, *b]))?,
+                [a] => self.write8(at, *a)?,
+                _ => return None,
+            }
+            at = at.checked_add(size)?;
+            rest = more;
+        }
+        Some(())
+    }
+
+    /// Copy so many bytes from `offset` to the other's `to`. As
+    /// [`Mapped::read_bytes`] and [`Mapped::write_bytes`].
+    pub fn copy(&self, offset: usize, other: &Mapped, to: usize, bytes: usize) -> Option<()> {
+        let end = offset.checked_add(bytes)?;
+        let (mut at, mut to) = (offset, to);
+        while at < end {
+            // Both are multiples of it.
+            let size = step(at | to, end.saturating_sub(at));
+            match size {
+                4 => other.write32(to, self.read32(at)?)?,
+                2 => other.write16(to, self.read16(at)?)?,
+                _ => other.write8(to, self.read8(at)?)?,
+            }
+            at = at.checked_add(size)?;
+            to = to.checked_add(size)?;
+        }
+        Some(())
+    }
+
     /// The address of `offset`, if it is a multiple of `bytes` and all of
     /// them lie in the frame.
     fn inside(&self, offset: usize, bytes: usize) -> Option<usize> {
@@ -478,6 +571,13 @@ impl Mapped {
         let whole = offset.checked_rem(bytes) == Some(0) && end <= self.bytes;
         whole.then(|| self.at.checked_add(offset))?
     }
+}
+
+/// How many bytes to move at once from `at` with so many `left`: four, two
+/// or one.
+fn step(at: usize, left: usize) -> usize {
+    let fits = |size: &usize| at.checked_rem(*size) == Some(0) && left >= *size;
+    [4, 2].into_iter().find(fits).unwrap_or(1)
 }
 
 impl OwnSpace<'_> {
@@ -578,4 +678,52 @@ macro_rules! root_entry {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    use super::Mapped;
+
+    /// Each place and length, against a plain copy, and nothing beside it.
+    #[test]
+    fn bytes_go_as_they_are() {
+        const N: usize = 24;
+        let first: [u8; N] = core::array::from_fn(|n| u8::try_from(n + 1).unwrap());
+        for offset in 0..=N {
+            for to in 0..=N {
+                for length in 0..=N + 1 {
+                    let [mut one, mut two] = [[0u32; N / 4]; 2];
+                    let mapped = |words: &mut [u32; N / 4]| Mapped {
+                        at: words.as_mut_ptr().expose_provenance(),
+                        bytes: N,
+                    };
+                    let (a, b) = (mapped(&mut one), mapped(&mut two));
+                    a.write_bytes(0, &first).unwrap();
+                    let fits = offset + length <= N && to + length <= N;
+                    assert_eq!(a.copy(offset, &b, to, length).is_some(), fits);
+                    if !fits {
+                        continue;
+                    }
+                    let mut all = [0; N];
+                    b.read_bytes(0, &mut all).unwrap();
+                    let mut must = [0; N];
+                    must[to..to + length].copy_from_slice(&first[offset..offset + length]);
+                    assert_eq!(all, must);
+                    let mut some = [0; N];
+                    b.read_bytes(to, &mut some[..length]).unwrap();
+                    assert_eq!(some[..length], first[offset..offset + length]);
+                    // To where it came from, over what was there.
+                    b.write_bytes(offset, &some[..length]).unwrap();
+                    b.read_bytes(0, &mut all).unwrap();
+                    must[offset..offset + length].copy_from_slice(&some[..length]);
+                    assert_eq!(all, must);
+                }
+            }
+        }
+    }
 }

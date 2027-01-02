@@ -8,24 +8,30 @@
 mod files {
     include!(concat!(env!("OUT_DIR"), "/FILES.rs"));
 }
-#[cfg(not(feature = "trial"))]
+#[cfg(not(any(feature = "trial", feature = "trial-network")))]
 mod system;
+#[cfg(feature = "trial-network")]
+mod trial_network_plan;
 #[cfg(feature = "trial")]
 mod trial_plan;
 
 #[cfg(not(target_os = "none"))]
 fn main() {
     // The plan is checked when this is built.
-    #[cfg(not(feature = "trial"))]
+    #[cfg(not(any(feature = "trial", feature = "trial-network")))]
     let _ = system::PLAN;
+    #[cfg(feature = "trial-network")]
+    let _ = trial_network_plan::PLAN;
     #[cfg(feature = "trial")]
     let _ = trial_plan::PLAN;
 }
 
 #[cfg(target_os = "none")]
 mod program {
-    #[cfg(not(feature = "trial"))]
+    #[cfg(not(any(feature = "trial", feature = "trial-network")))]
     use crate::system::PLAN;
+    #[cfg(all(feature = "trial-network", not(feature = "trial")))]
+    use crate::trial_network_plan::PLAN;
     #[cfg(feature = "trial")]
     use crate::trial_plan::PLAN;
     use columen_abi::{Rights, SlotAddr, FOREVER};

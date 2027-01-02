@@ -26,6 +26,8 @@ use columen_supervisor::FIRST_NUMBER;
 use columen_supervisor::{Failures, Ran, STARTS_BITS};
 
 include!(concat!(env!("OUT_DIR"), "/SUPERVISOR_IMAGE.rs"));
+#[cfg(feature = "test-kernel")]
+include!(concat!(env!("OUT_DIR"), "/SUPERVISOR_NETWORK_IMAGE.rs"));
 
 /// The supervisor's number among the cells.
 pub const SUPERVISOR: u64 = 4;
@@ -64,6 +66,8 @@ const LAST: u64 = 1 << 15;
 /// the root task's memory: they outlive it.
 #[derive(Debug)]
 pub struct Supervisor {
+    /// Its program, with its plan.
+    image: &'static Image<'static>,
     /// Where cells speak to it.
     pub(crate) endpoint: Cap<Endpoint>,
     /// The endpoints for the names that its plan has, without a badge
@@ -124,6 +128,7 @@ impl<G: Gate> Root<'_, G> {
         let given = scheduler.way.time(&k, what, words, None, time, until);
         given.map_err(no)?;
         let mut it = Supervisor {
+            image: &SUPERVISOR_IMAGE,
             endpoint,
             names,
             shared,
@@ -149,7 +154,7 @@ impl<G: Gate> Root<'_, G> {
     fn run_supervisor(&mut self, it: &mut Supervisor) -> Result<(), Error> {
         let k = self.k;
         let short = Error::Kernel(Status::NoMemory);
-        let bytes = bytes_for(&SUPERVISOR_IMAGE, SLOT_BITS, STACK_BITS).ok_or(short)?;
+        let bytes = bytes_for(it.image, SLOT_BITS, STACK_BITS).ok_or(short)?;
         let bytes = bytes.checked_add(1 << OWN_BITS).ok_or(short)?;
         let whole = bytes.checked_next_power_of_two().ok_or(short)?;
         // A quarter of all that the root task keeps, and twice what the
@@ -206,7 +211,7 @@ impl<G: Gate> Root<'_, G> {
             }
             let plan = Plan {
                 number: SUPERVISOR,
-                image: &SUPERVISOR_IMAGE,
+                image: it.image,
                 memory_bits,
                 stack_bits: STACK_BITS,
                 slot_bits: SLOT_BITS,
@@ -271,6 +276,44 @@ impl Supervisor {
         root.run_supervisor(self)
     }
 
+    /// End it and every cell it started, and start another with another plan
+    /// in its place: it has the same names to give. Only a test does that.
+    ///
+    /// # Errors
+    /// As [`Root::start_supervisor`].
+    #[cfg(feature = "test-kernel")]
+    pub fn becomes<G: Gate>(
+        &mut self,
+        root: &mut Root<'_, G>,
+        image: &'static Image<'static>,
+    ) -> Result<(), Error> {
+        root.take_down(SUPERVISOR)?;
+        root.devices.take(&root.k)?;
+        let soon = root.within(READY_WITHIN);
+        // The next one knows of no more than its own plan has.
+        let way = self.end_all(root, soon)?.slot().index();
+        root.own.root.delete(&root.k, way)?;
+        root.slots.give_back(way);
+        self.image = image;
+        root.run_supervisor(self)
+    }
+
+    /// End every cell it started, by a way to the loader that is made for
+    /// this and is the caller's then.
+    #[cfg(feature = "test-kernel")]
+    fn end_all<G: Gate>(&self, root: &mut Root<'_, G>, soon: u64) -> Result<Cap<Endpoint>, Error> {
+        let k = root.k;
+        let (way, at) = root.slots.take().ok_or(Error::NoSlot)?;
+        let from = self.loader.slot();
+        root.own.root.mint(&k, from, way, Rights::WRITE, ASKER)?;
+        let loader: Cap<Endpoint> = Cap::at(at);
+        for cell in 1..=self.entries {
+            let ended = columen_loader::client::Asker(loader).end(&k, cell, || soon);
+            ended.map_err(|_| Error::BadAnswer(cell))?;
+        }
+        Ok(loader)
+    }
+
     /// Take it down for good with every cell it started, which only a
     /// test does.
     ///
@@ -282,16 +325,8 @@ impl Supervisor {
         root.take_down(SUPERVISOR)?;
         root.devices.take(&k)?;
         let soon = root.within(READY_WITHIN);
-        let (way, at) = root.slots.take().ok_or(Error::NoSlot)?;
-        let from = self.loader.slot();
-        root.own.root.mint(&k, from, way, Rights::WRITE, ASKER)?;
-        let loader: Cap<Endpoint> = Cap::at(at);
+        let loader = self.end_all(root, soon)?;
         let mine = [loader, self.endpoint].into_iter().chain(self.names);
-        let loader = columen_loader::client::Asker(loader);
-        for cell in 1..=self.entries {
-            let ended = loader.end(&k, cell, || soon);
-            ended.map_err(|_| Error::BadAnswer(cell))?;
-        }
         let way = Way(self.scheduler);
         way.leave(&k, 0, || soon).map_err(no)?;
         // Whoever asked by a number that it gave.

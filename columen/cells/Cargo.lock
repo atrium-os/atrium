@@ -78,8 +78,10 @@ name = "columen-filter"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-log",
  "columen-net",
  "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -160,6 +162,7 @@ dependencies = [
  "columen-devices",
  "columen-disk",
  "columen-files",
+ "columen-filter",
  "columen-log",
  "columen-memory",
  "columen-net",

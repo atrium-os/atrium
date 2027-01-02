@@ -27,8 +27,8 @@ use crate::uplink::{Not, Told};
 use crate::MOST_LANES;
 use columen_net::{Back, Give, Wakes};
 
-const CARD: [u8; 6] = [2, 0, 0, 0, 0, 1];
-const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 2];
+pub(crate) const CARD: [u8; 6] = [2, 0, 0, 0, 0, 1];
+pub(crate) const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 2];
 const PRINTER: [u8; 6] = [2, 0, 0, 0, 0, 3];
 const SLOT: usize = 2048;
 const ALL: Wakes = Wakes {
@@ -37,13 +37,21 @@ const ALL: Wakes = Wakes {
 };
 
 /// Memory, to which others write meanwhile if they are bad.
-struct Memory {
+pub(crate) struct Memory {
     card: RefCell<Vec<u8>>,
     lanes: RefCell<Vec<u8>>,
     bad: RefCell<Option<Chance>>,
 }
 
 impl Memory {
+    pub(crate) fn new() -> Memory {
+        Memory {
+            card: RefCell::new(vec![0; 128 * SLOT]),
+            lanes: RefCell::new(vec![0; MOST_LANES * 64 * SLOT]),
+            bad: RefCell::new(None),
+        }
+    }
+
     fn place(at: Place) -> (bool, usize) {
         match at {
             Place::Card(slot) => (true, usize::from(slot) * SLOT),
@@ -51,13 +59,13 @@ impl Memory {
         }
     }
 
-    fn get(&self, from: Place, at: usize, bytes: usize) -> Vec<u8> {
+    pub(crate) fn get(&self, from: Place, at: usize, bytes: usize) -> Vec<u8> {
         let (card, start) = Memory::place(from);
         let all = if card { &self.card } else { &self.lanes };
         all.borrow()[start + at..start + at + bytes].to_vec()
     }
 
-    fn put(&self, to: Place, at: usize, bytes: &[u8]) {
+    pub(crate) fn put(&self, to: Place, at: usize, bytes: &[u8]) {
         assert!(at + bytes.len() <= SLOT);
         let (card, start) = Memory::place(to);
         let all = if card { &self.card } else { &self.lanes };
@@ -116,7 +124,7 @@ struct Rig {
     now: u64,
 }
 
-const TIMES: Times = Times::new(1000);
+pub(crate) const TIMES: Times = Times::new(1000);
 const SLOTS: u8 = 64;
 
 impl Rig {
@@ -134,11 +142,7 @@ impl Rig {
             world: world(),
             told: told(),
             rows: vec![vec![None; FLOWS]; MOST_LANES],
-            memory: Memory {
-                card: RefCell::new(vec![0; 128 * SLOT]),
-                lanes: RefCell::new(vec![0; MOST_LANES * 64 * SLOT]),
-                bad: RefCell::new(None),
-            },
+            memory: Memory::new(),
             now: 0,
         }
     }

@@ -4,9 +4,9 @@ use crate::calls::{
     came_back, give, wakes, ANOTHER, BEGIN, DONE, ENDS, EXCHANGE, LINK, MAY, REFUSED, ROOM,
 };
 use crate::{Back, Give, Wakes, MOST_SLOTS};
-use columen_abi::{ObjectType, SlotAddr, Taking};
+use columen_abi::SlotAddr;
 use columen_rt::cap::{Cap, Kernel, Notification};
-use columen_rt::ipc::{self, Incoming, Message};
+use columen_rt::ipc::Incoming;
 use columen_rt::start::Service;
 use columen_rt::{Error, Gate};
 
@@ -85,30 +85,11 @@ impl Network {
     fn ask<G: Gate>(
         self,
         k: &Kernel<'_, G>,
-        (label, words): (u16, &[u64]),
+        what: (u16, &[u64]),
         into: Option<SlotAddr>,
         now: u64,
     ) -> Result<Incoming, No> {
-        let buffer = k.buffer.ok_or(No::Call(Error::NoBuffer))?;
-        let kind = 1 << ObjectType::Notification.raw();
-        let (slots, kinds) = into.map_or((0, 0), |_| (1, kind));
-        let taking = Taking::new(slots, false, false, kinds);
-        let taking = taking.ok_or(No::Call(Error::TooLong))?;
-        buffer
-            .take_into(into.as_slice(), taking)
-            .map_err(No::Call)?;
-        let message = Message {
-            label,
-            words,
-            caps: &[],
-        };
-        let until = now.saturating_add(self.0.patience);
-        let answer = ipc::call(k, self.0.way, &message, until);
-        // The slot is full now, or another's to use: no later message is
-        // to name it.
-        let nothing = Taking::new(0, false, false, 0);
-        let nothing = nothing.ok_or(No::Call(Error::TooLong))?;
-        buffer.take_into(&[], nothing).map_err(No::Call)?;
+        let answer = self.0.ask(k, what, into, now);
         let answer = answer.map_err(No::Call)?;
         match answer.label {
             DONE => Ok(answer),

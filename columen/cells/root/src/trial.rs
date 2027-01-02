@@ -65,7 +65,7 @@ const PATIENCE: u64 = 300_000_000_000;
 
 /// What the witness knows of a cell: the number of the instance that
 /// told it last, how often it was told, and four words.
-type Told = [u64; 6];
+pub(crate) type Told = [u64; 6];
 
 /// What the witness says of each, and how many times there are with the
 /// scheduler that were not there before.
@@ -120,14 +120,14 @@ fn tried(times: u64) -> bool {
 /// How long one part of the checks may take, in nanoseconds, before it is
 /// at an end with what it has seen. It is only met by a fault: 180 seconds
 /// were not enough on a machine that was three times slower than usual.
-const AT_MOST: u64 = 600_000_000_000;
+pub(crate) const AT_MOST: u64 = 600_000_000_000;
 
 /// How often it is looked, a tenth of a second apart, whether something
 /// has come again. In the software machine the devices' manager and a
 /// driver after it take 5 to 9 seconds, and more than 10 were seen once.
 const LOOKS_AGAIN: u32 = 400;
 
-fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -> Told {
+pub(crate) fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -> Told {
     let ask = Message {
         label: LOOK,
         words: &[u64::from(role)],
@@ -359,7 +359,12 @@ fn has_device(told: Told) -> bool {
 }
 
 /// Which entry has this name.
-fn entry_of<G: Gate>(k: &Kernel<'_, G>, by: Manager, name: &[u8], until: u64) -> Option<u64> {
+pub(crate) fn entry_of<G: Gate>(
+    k: &Kernel<'_, G>,
+    by: Manager,
+    name: &[u8],
+    until: u64,
+) -> Option<u64> {
     (0..64).find(|n| by.list(k, *n, until).is_ok_and(|e| e.name() == name))
 }
 
@@ -867,7 +872,11 @@ fn programs<G: Gate>(
 }
 
 /// Look ten times a second until it is so, and not beyond that time.
-fn becomes<G: Gate>(root: &mut Root<'_, Noted<G>>, until: u64, so: impl Fn() -> bool) -> bool {
+pub(crate) fn becomes<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    until: u64,
+    so: impl Fn() -> bool,
+) -> bool {
     for _ in 0..LOOKS_AGAIN {
         if so() {
             return true;
@@ -1352,6 +1361,10 @@ pub(crate) fn run<G: Gate>(
         root.slots.give_back(slot);
     }
     let entries = it.entries;
+    if let Err(e) = crate::lanes::run(root, said, &mut it) {
+        said.why(&e);
+        said.check("network-supervisor", false);
+    }
     let down = it.down(root, scheduler.way);
     if let Err(e) = &down {
         said.why(e);

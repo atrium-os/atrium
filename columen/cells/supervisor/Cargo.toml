@@ -16,6 +16,8 @@ bench = false
 # In place of the system's plan, that of the boot test, which is made of
 # cells of the tests' own. Never in a system to run.
 trial = []
+# The plan of the boot test's second part.
+trial-network = []
 
 [lints.rust]
 unsafe_code = "forbid"

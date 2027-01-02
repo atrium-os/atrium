@@ -62,8 +62,19 @@ pub const SPOILED: u32 = 18;
 pub const PLACED: u32 = 19;
 /// Has the network, and a peer at the other end of the cable.
 pub const CARRIES: u32 = 20;
-/// How many there are.
-pub const ROLES: usize = 21;
+/// In the second part: has a lane of the network, asks for an echo now and
+/// then, and tries each time what it may not. It may have the internet.
+pub const QUIET: u32 = 21;
+/// Has the other lane, and sends without a pause. It may also have what is
+/// around here.
+pub const FLOODS: u32 = 22;
+/// Says what the network is.
+pub const TELLS: u32 = 23;
+/// Of the two with a lane each tells the witness more by another number:
+/// its own and this.
+pub const MORE_OF: u32 = 3;
+/// How many there are in both, with these two.
+pub const ROLES: usize = 26;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -199,6 +210,47 @@ pub mod network {
         let [low, ..] = (all ^ at >> 8).to_le_bytes();
         low
     }
+}
+/// The numbers by which the filter knows the driver and the log, and the
+/// rights that it knows (`columen_filter::calls`).
+pub const FILTERS_NETWORK: u32 = 1;
+/// See [`FILTERS_NETWORK`].
+pub const FILTERS_LOG: u32 = 2;
+/// See [`FILTERS_NETWORK`]. A lane, the uplink, the internet, and what is
+/// around here.
+pub const FILTERS_RIGHTS: [u32; 4] = [1, 2, 4, 8];
+/// The number by which the second part's cells know the filter.
+pub const TO_FILTER: u32 = 17;
+/// What the second part has on the cable: packets of IPv4 with UDP in them.
+/// The peer knows it too (`scripts/columen-cells-peer.py`).
+pub mod packets {
+    /// How much a lane shares with the filter: bytes as a power of two.
+    pub const SHARES: u8 = 16;
+    /// And the filter with the driver.
+    pub const CARD_SHARES: u8 = 18;
+    /// The machine's address, in a network of so many bits.
+    pub const OWN: [u8; 4] = [10, 67, 0, 2];
+    /// See [`OWN`].
+    pub const BITS: u8 = 24;
+    /// The router's, who has the peer's hardware address, and answers itself.
+    pub const ROUTER: [u8; 4] = [10, 67, 0, 1];
+    /// Somebody else there, of whom nobody knows the hardware address.
+    pub const NEIGHBOUR: [u8; 4] = [10, 67, 0, 9];
+    /// Somebody in the internet, for whom the peer answers.
+    pub const FAR: [u8; 4] = [198, 51, 100, 7];
+    /// The port that answers.
+    pub const ECHO: u16 = 7;
+    /// The port that takes everything and says nothing.
+    pub const DISCARD: u16 = 9;
+    /// The first byte of what is in a packet: to be answered.
+    pub const ASK: u8 = 1;
+    /// The answer: every bit after the number the other way.
+    pub const ANSWER: u8 = 2;
+    /// This one is to reach nobody. The peer sends such ones, and the cells.
+    pub const NEVER: u8 = 3;
+    /// A nought follows, and a number of eight bytes, the lowest first; then
+    /// come those of [`super::network::byte`], from the byte after it on.
+    pub const FIRST: usize = 10;
 }
 /// The names there in the reader's own directory, and in which it may not
 /// look.

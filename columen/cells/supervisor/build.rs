@@ -14,14 +14,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("cargo:rerun-if-changed=../program.ld");
     let mut files = file("LOG", "COLUMEN_CELL_LOG", machine)?;
-    if env::var_os("CARGO_FEATURE_TRIAL").is_some() {
+    let is = |feature| env::var_os(feature).is_some();
+    let (trial, network) = (is("CARGO_FEATURE_TRIAL"), is("CARGO_FEATURE_TRIAL_NETWORK"));
+    if trial || network {
         files += &file("TRIAL", "COLUMEN_CELL_TRIAL", machine)?;
+        files += &file("NET", "COLUMEN_CELL_NET", machine)?;
+        files += &file("DEVICES", "COLUMEN_CELL_DEVICES", machine)?;
+    }
+    if network {
+        files += &file("FILTER", "COLUMEN_CELL_FILTER", machine)?;
+    }
+    if trial {
         files += &file("STORE", "COLUMEN_CELL_STORE", machine)?;
         files += &file("DISK", "COLUMEN_CELL_DISK", machine)?;
-        files += &file("NET", "COLUMEN_CELL_NET", machine)?;
         files += &file("PARTS", "COLUMEN_CELL_PARTS", machine)?;
         files += &file("FAT", "COLUMEN_CELL_FAT", machine)?;
-        files += &file("DEVICES", "COLUMEN_CELL_DEVICES", machine)?;
         files += &file("FETCH", "COLUMEN_CELL_FETCH", machine)?;
         files += &stored("STORED", "COLUMEN_CELL_STORED", machine)?;
         files += &stored("SPOILED", "COLUMEN_CELL_SPOILED", machine)?;
