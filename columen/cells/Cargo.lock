@@ -245,6 +245,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-uplink"
+version = "0.0.1"
+dependencies = [
+ "columen-rt",
+]
+
+[[package]]
 name = "columen-virtio"
 version = "0.0.1"
 dependencies = [

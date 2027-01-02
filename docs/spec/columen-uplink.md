@@ -103,3 +103,16 @@ A lane of frames beside those of packets, with §2's list; `Wanted` and a packet
 ## 12. What the review said
 
 2027-01-02, no High. *C-UL-1 (Medium):* the filter holds an uplink to what this machine may say in the local network, not only to the card's address (§2). Also that only the chosen server grants (§4). Of the three questions: what the filter keeps ends with the lease, and after a day at the latest (§6); a router that is taken over by a spare one as it is usually done (VRRP) keeps its hardware address, so the old one isn't held on to in vain, and *forget it* comes with Curia's settings; a stack is the right one to ask for `State`, which says nothing of other lanes. For IPv6: no routes but the one router, and no name servers from a router's message, for the reason of §4.
+
+## 13. As built
+
+**Step 1 (2027-01-02):** the crate `columen/cells/uplink`, without its program: `arp` and `dhcp` read and write, `table` and `lease` keep, and `uplink` joins them: it is given frames, calls and the time, and gives frames and what to tell the filter and the log. 49 tests: each bit of an answer wrong in turn, a second reading of what we send, and 400 networks in software with losses, doubles, delays, two servers, cables pulled, this cell started again, and in every second one somebody who sees all we say and forges. They found two faults in `lease`: two states that ended in one step left the cell awake for nothing, and a lease that ended while it was asked for again was kept up to four seconds too long. 312 planted faults are caught, but for eight that change nothing.
+
+What the code says more exactly than the sections above:
+
+- *Ten ARP frames a second* (§2) are shared out: five questions, three answers, and what the lease needs, which is one. Questions beyond that wait, the router's first. An answer counts for a second after its question, however long the question had waited.
+- *A lease counts* from when its offer was first taken, or from the first question for more time, so it is never longer here than at the server.
+- *At half of the time* the server is asked directly, and only what it says directly counts. Each next question comes after half of what is left, and a minute at least.
+- *After a cable came back* each neighbour that was known is asked directly, and stays until it doesn't answer. If no server says anything but the router answers with the same card, the address stays ours.
+- *An instance that came after* knows address, prefix and router from the filter, and not the router's card. So if no server answers it within four seconds, the address is given up. The filter asks it anew for the neighbours that it uses (step 2).
+- *A neighbour that is forgotten* to make place is told to the filter as gone.
