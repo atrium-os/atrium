@@ -1157,9 +1157,10 @@ rdna2_attach(device_t dev)
 	    "turn_close_overruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->turn_close_overruns, 0, priv_uint_sysctl, "IU",
 	    "turns: closing queues whose work was not waited for past it");
-	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "turn_ms", CTLFLAG_RD, &sc->turn_ms, 0,
+	    "turn_ms", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_ms, 0, priv_uint_sysctl, "IU",
 	    "turns: the limit for a job while another account waits (kenv "
 	    "hw.atrium_rdna2.turn_ms at attach only)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
