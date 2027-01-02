@@ -193,6 +193,13 @@ impl Lease {
         self.does(Do::Has(ours.grant, ours.end()));
     }
 
+    /// Say once more what is ours, to one who has heard nothing.
+    pub fn says(&mut self) {
+        if let State::Has(ours, _) | State::Again(ours, _) | State::Out(Some(ours)) = self.state {
+            self.does(Do::Has(ours.grant, ours.end()));
+        }
+    }
+
     /// The cable is in, or out.
     pub fn cable(&mut self, now: u64, is_in: bool) {
         match (is_in, self.state) {

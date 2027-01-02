@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod arp;
+pub mod calls;
 pub mod dhcp;
 pub mod lease;
 pub mod table;
@@ -27,16 +28,19 @@ pub type Hardware = [u8; 6];
 
 /// Nobody's address yet, or any.
 pub const NOBODY: Four = [0; 4];
+/// How many of this crate's times a second has.
+pub const SECOND: u64 = 1_000;
 /// To all in this network.
 pub const ALL: Four = [0xff; 4];
 /// See [`ALL`].
 pub const ALL_CARDS: Hardware = [0xff; 6];
 
 /// Whether one host can have this address, in whatever network: not nought
-/// and what follows it, this machine's own, a group's, nor what is kept back.
+/// and what follows it, this machine's own, one that somebody gives itself, a
+/// group's, nor what is kept back.
 #[must_use]
 pub const fn is_hosts(address: Four) -> bool {
-    !matches!(address, [0 | 127 | 224..=255, ..])
+    !matches!(address, [0 | 127 | 224..=255, ..] | [169, 254, ..])
 }
 
 /// Whether one card can have this one.

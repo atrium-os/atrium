@@ -4,8 +4,9 @@
 use crate::arp::{self, Arp};
 use crate::dhcp::{self, Grant};
 use crate::lease::{self, Lease};
-use crate::table::{self, Pace, Table};
-use crate::{are_near, put, Four, Hardware, ALL_CARDS, NOBODY};
+use crate::table::{self, Table};
+use crate::{are_near, put, Four, Hardware, ALL_CARDS, NOBODY, SECOND};
+use columen_filter::pace::Pace;
 use columen_rt::secret::Secret;
 
 /// The most answers in a second, to whoever asks for our address.
@@ -81,7 +82,7 @@ impl Uplink {
             lease: Lease::new(secret, began),
             table: None,
             network: (NOBODY, 0, None),
-            answers: Pace::NEW,
+            answers: Pace::new(SECOND),
             left: [None; 2],
         }
     }
@@ -100,6 +101,11 @@ impl Uplink {
             self.network = network;
             self.table.insert(Table::new(grant.router)).begins(now);
         }
+    }
+
+    /// Another filter is there, which knows nothing.
+    pub fn is_anew(&mut self) {
+        self.lease.says();
     }
 
     /// The cable is in, or out.

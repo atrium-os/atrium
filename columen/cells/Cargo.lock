@@ -248,7 +248,12 @@ dependencies = [
 name = "columen-uplink"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
+ "columen-filter",
+ "columen-log",
+ "columen-net",
  "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]

@@ -17,7 +17,7 @@ use columen_rt::{Error, Gate};
 use columen_supervisor::calls::MANAGER;
 use columen_supervisor::client::Manager;
 use columen_supervisor::manage::How;
-use columen_supervisor::trial::{FLOODS, MORE_OF, QUIET, TELLS};
+use columen_supervisor::trial::{FLOODS, MORE_OF, QUIET};
 
 /// The first and the second of that plan's entries that serve.
 const LOG: usize = 0;
@@ -25,13 +25,15 @@ const WITNESS: usize = 1;
 /// How many entries it has.
 const ENTRIES: u64 = 8;
 
-const CHECKS: [&str; 8] = [
+const CHECKS: [&str; 10] = [
     "another-plan-is-started",
     "each-lane-has-its-own-ports",
     "each-lane-has-its-own-packets",
+    "a-neighbour-is-found",
     "a-flood-leaves-the-other-its-turn",
     "lanes-go-on-over-another-driver",
     "another-filter-gives-the-same-ports",
+    "nobody-notices-another-uplink",
     "another-in-a-lane-has-its-ports",
     "what-was-refused-is-in-the-log",
 ];
@@ -47,6 +49,8 @@ struct Lane {
     worst: u64,
     flooded: u64,
     refused: u64,
+    /// Answers of a neighbour.
+    near: u64,
 }
 
 struct Sees<'a, G: Gate> {
@@ -63,7 +67,7 @@ impl<G: Gate> Sees<'_, G> {
 
     fn lane(&self, role: u32) -> Lane {
         let [number, _, epoch, good, wrong, blocks] = self.told(role);
-        let [_, _, worst, flooded, refused, _] = self.told(role.saturating_add(MORE_OF));
+        let [_, _, worst, flooded, refused, near] = self.told(role.saturating_add(MORE_OF));
         Lane {
             number,
             epoch,
@@ -73,6 +77,7 @@ impl<G: Gate> Sees<'_, G> {
             worst,
             flooded,
             refused,
+            near,
         }
     }
 
@@ -139,7 +144,7 @@ pub(crate) fn run<G: Gate>(
         said.left_out(&CHECKS);
         return Ok(());
     }
-    let [started, ports, packets, flood, driver, filter, another, log] = CHECKS;
+    let [started, ports, packets, neighbour, flood, driver, filter, uplink, another, log] = CHECKS;
     let k = root.k;
     let other = it.becomes(root, &SUPERVISOR_NETWORK_IMAGE);
     if let Err(e) = &other {
@@ -174,6 +179,9 @@ pub(crate) fn run<G: Gate>(
     };
 
     let first = go_on(root, &sees, 1);
+    // There is an address, and after a sixth of a minute the uplink asks for
+    // more time.
+    let longer = root.within(15_000_000_000);
     // All but the lowest 1024, which are for who may serve there.
     let own = |lanes: [Lane; 2]| {
         let [a, b] = lanes.map(|lane| lane.blocks);
@@ -181,14 +189,17 @@ pub(crate) fn run<G: Gate>(
     };
     said.check(ports, first.is_some_and(own));
     // Each kind of packet that it may not send was refused, for the right
-    // reason: else something would be wrong.
-    let refused = |lanes: [Lane; 2]| lanes.iter().all(|lane| lane.refused >= MORE);
+    // reason: else something would be wrong. One of them is waited for first.
+    let refused = |lanes: [Lane; 2]| lanes.iter().all(|lane| lane.refused >= MORE / 2);
     said.check(
         packets,
         first.is_some_and(refused) && sees.runs(b"filter", 1),
     );
 
     let then = go_on(root, &sees, 1);
+    // Who found out which card has that address, and the router's.
+    let found = then.is_some_and(|[quiet, floods]| (quiet.near, floods.near >= 4) == (0, true));
+    said.check(neighbour, found && sees.runs(b"uplink", 1));
     let good = first.zip(then).is_some_and(|([quiet, floods], [q, f])| {
         let went = f.flooded.saturating_sub(floods.flooded);
         // The one sends some for each of the other's all the while.
@@ -214,15 +225,27 @@ pub(crate) fn run<G: Gate>(
         good && sees.runs(b"network", 2) && sees.runs(b"filter", 1),
     );
 
-    // The flood goes on meanwhile, and whoever says what the network is says
-    // it to the next one.
+    // The flood goes on meanwhile, and the uplink says what the network is to
+    // the next one.
     let again = sees.by.restart(&k, sees.entry(b"filter"), sees.until);
     let then = go_on(root, &sees, 2);
     let good = again == Ok(0) && same(then, [true; 2]) && sees.runs(b"filter", 2);
-    let [_, _, epoch, _, wrong, _] = sees.told(TELLS);
     said.check(
         filter,
-        good && (epoch, wrong) == (2, 0) && sees.runs(b"network", 2),
+        good && sees.runs(b"uplink", 1) && sees.runs(b"network", 2),
+    );
+
+    // It is told who the machine is by the filter, and the peer sees that it
+    // asks for the same address again, after it asked for more time.
+    let _ = root.pause(longer);
+    let again = sees.by.restart(&k, sees.entry(b"uplink"), sees.until);
+    // The lanes don't wait for it.
+    let is_there = becomes(root, sees.until, || sees.runs(b"uplink", 2));
+    let then = go_on(root, &sees, 2);
+    let good = again == Ok(0) && is_there && same(then, [true; 2]);
+    said.check(
+        uplink,
+        good && sees.runs(b"uplink", 2) && sees.runs(b"filter", 2),
     );
 
     let again = sees.by.restart(&k, sees.entry(b"quiet"), sees.until);
@@ -234,8 +257,8 @@ pub(crate) fn run<G: Gate>(
         way: reads,
         patience: 0,
     });
-    let has = |text: &str| {
-        let (who, mut from) = (sees.entry(b"filter"), 0);
+    let has = |who: &[u8], text: &str| {
+        let (who, mut from) = (sees.entry(who), 0);
         // A ring holds no more than 512.
         for _ in 0..600u32 {
             let Ok(Some((number, line))) = lines.read(&k, (who, from), sees.until) else {
@@ -249,9 +272,16 @@ pub(crate) fn run<G: Gate>(
         }
         false
     };
-    let good = has("refused packets of lane 0")
-        && has("refused packets of lane 1")
-        && has("frames that were for nobody here");
+    // The uplink has one of the three, and which one is as they came.
+    let lanes = [
+        "refused packets of lane 0",
+        "refused packets of lane 1",
+        "refused packets of lane 2",
+    ];
+    let lanes = lanes.iter().filter(|text| has(b"filter", text)).count();
+    let good = lanes == 2
+        && has(b"filter", "frames that were for nobody here")
+        && has(b"uplink", "this is our address");
     said.check(log, good);
 
     for slot in made {

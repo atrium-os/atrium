@@ -104,6 +104,26 @@ pub struct Grant {
     pub asks: (u32, u32),
 }
 
+impl Grant {
+    /// What is left of one that another instance had: nobody knows any more
+    /// who gave it. Nothing if it can't be one.
+    #[must_use]
+    pub fn had(address: Four, bits: u8, router: Option<Four>, lasts: u32) -> Option<Grant> {
+        let near = router.is_none_or(|router| are_near(address, router, bits));
+        let good = near && (8..=30).contains(&bits) && are_near(address, address, bits);
+        (good && lasts != 0).then_some(Grant {
+            server: NOBODY,
+            address,
+            bits,
+            router,
+            names: [None; 3],
+            longest: LONGEST,
+            lasts,
+            asks: (lasts / 2, lasts.saturating_sub(lasts / 8)),
+        })
+    }
+}
+
 /// What a server says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Heard {

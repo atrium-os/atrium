@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "columen-uplink"
+path = "src/main.rs"
+test = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -22,4 +28,12 @@ arithmetic_side_effects = "deny"
 as_conversions = "deny"
 
 [dependencies]
+columen-filter = { path = "../filter" }
 columen-rt = { path = "../rt" }
+
+# It is an empty program anywhere else.
+[target.'cfg(target_os = "none")'.dependencies]
+columen-abi = { path = "../../abi" }
+columen-log = { path = "../log" }
+columen-net = { path = "../net" }
+columen-supervisor = { path = "../supervisor" }

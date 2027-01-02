@@ -56,7 +56,7 @@ RFC 2131, as a client and nothing else.
 
 *The filter* gets the network whole (`Network`) when an address, its prefix or the router is another, and only then; each of these ends all connections. Neighbours come with `More`.
 
-*Whoever has the right to look* can ask `State`: no cable, asking, somebody else has our address, or there, with address, prefix, router, name servers, the longest packet, and how long it has been so. It has a number that grows at each change. Stacks have that right, since a resolver needs the name servers, and later whoever shows it on the bar. Who asks learns nothing of who else asks.
+*The stacks* learn the address, the name servers, the longest packet and whether the cable is in from the filter, by its `About`, whose number grows at each change. This cell tells them nothing: it answers nobody, and has no service. (The note had a call `State` here at first. Then each stack would have had two places to ask, and a second way into the cell that reads the network.)
 
 *The log* has each change, and each claim on an address of ours or the router's.
 
@@ -91,7 +91,7 @@ It has a slice among the others and no reserve, since nothing it does is urgent:
 
 ## 10. What changes in the filter
 
-A lane of frames beside those of packets, with §2's list; `Wanted` and a packet that waits a second for its answer; what it was told can be read by the uplink, and has an end; the link is passed on. Its rule stays: it compares, and speaks no protocol. Nothing is asked of the kernel, and there is no new `unsafe`.
+A lane of frames beside those of packets, with §2's list; a packet that waits a second for its receiver; what it was told can be read by the uplink, and has an end; the link, the name servers and the longest packet are passed on. Its rule stays: it compares, and speaks no protocol. Nothing is asked of the kernel, and there is no new `unsafe`.
 
 ## 11. Steps
 
@@ -116,3 +116,19 @@ What the code says more exactly than the sections above:
 - *After a cable came back* each neighbour that was known is asked directly, and stays until it doesn't answer. If no server says anything but the router answers with the same card, the address stays ours.
 - *An instance that came after* knows address, prefix and router from the filter, and not the router's card. So if no server answers it within four seconds, the address is given up. The filter asks it anew for the neighbours that it uses (step 2).
 - *A neighbour that is forgotten* to make place is told to the filter as gone.
+- *After this cell or the cable came back* the address of before is asked for of everybody, as the protocol wants it, and whoever grants it first is believed, with its router and its names. So somebody in the same network can take us over at that moment, as at the first question (C-UL-2, Low). To ask only the server of before would need its name, which a new instance doesn't have, and a forger can say that name too.
+- *An address of 169.254* from a server is refused, and so are networks of two addresses (/31, RFC 3021) for now, which are found between routers.
+
+**Step 2 (2027-01-02), in the filter:** `frames` (which frames the uplink may send and get), `pace` (no more than so many in any second), `wants` (who is wanted), and the packets that wait in `rounds`.
+
+- The uplink is one of the eight lanes, so there are seven for stacks. It has no ports, no address and no rules. What the network is can be said only by the lane that began as the uplink.
+- *A packet whose receiver nobody knows* waits in its lane's slot for a second. When its receiver is known or gone all that wait are judged anew. At most 32 are wanted at a time, and four of a lane; a packet beyond that is `NoWay` at once.
+- *Two calls more:* `LOOK` gives the cable, the card's address, and whom somebody wants or has sent to since the last time; `TOLD` gives what the uplink before this one had said. *Four facts more:* how long the network lasts (a day if nobody says, and a day at most), a neighbour that is gone, the name servers, the longest packet. A network whose time is over is forgotten, without a word from anybody.
+- The paces of ARP and DHCP go on when the uplink begins anew, so it can't have more by that.
+- *The driver doesn't ring for a cable.* The filter asks it when the uplink looks, once a second at most, and the uplink looks every five seconds. A ring is owed by the driver.
+
+**Step 3 (2027-01-02), the program and the boot test.** The program is a loop around `uplink`: look, say, exchange frames, and wait for the filter or for the next time. When the filter ended it begins with the next one and says everything again. An entry for it has the secret of §4, and shares 64 KiB with the filter.
+
+In the boot test's second plan it has the place of the cell that said fixed numbers. The peer gives the address for a minute and wants to be asked again after ten seconds, and says which cards the router and one neighbour have. Before and after each true answer it lies: an offer with another number, a second offer, a grant of another server, a way around the router in each of them (121), ARP answers that come after the true one, and greetings of somebody who claims the same address. Whoever believed one would send packets to a card that isn't there, and the peer counts these. Three checks of the boot are new: a neighbour is found, and the address that nobody has is `NoWay`; nobody notices another uplink; and the peer was asked for an address, for the same one again, and for more time, and heard nothing that may not be sent.
+
+The first boot found that `Work`, with the packets that wait, had outgrown the filter's stack of 32 KiB, on which it is made. The plan gives it 64 now, and the build fails if `Work` is more than 40.

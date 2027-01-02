@@ -110,7 +110,7 @@ Somebody has to ask for an address, answer who has it, and find the router. All 
 
 **What an uplink that was taken over can do:** send our packets to the wrong machine, or none. Whoever sits in the same network can do that by ARP today, and TLS is there for it. It can't read or write a packet of any lane, can't send in the name of one, and gives nobody a right.
 
-Until it exists, the trial's uplink says fixed numbers, and a packet for a neighbour that isn't known is refused at once (`NoWay`) and counted: nobody waits, as there is nobody to ask (C-NF-8).
+It is written: [columen-uplink.md](columen-uplink.md), whose §13 says what it added to this cell. Without one a packet for a neighbour that isn't known is refused at once (`NoWay`) and counted: nobody waits, as there is nobody to ask (C-NF-8).
 
 ## 7. On whose time, and who comes next
 
@@ -189,7 +189,7 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 - **When the card has no free slot** whoever's turn it is keeps it, with what is left of its share and no new one. Else whoever comes first after each slot that gets free would have them all. Who calls is answered all the same.
 - A lane has at most 64 slots. It gets its packet with nought before it, and is never told of the router's hardware address.
 - A lane that begins has all its slots at once: nothing of its memory is ever half used between two steps.
-- Who is next on the way is not asked for yet: if nobody knows, the packet comes back as `Refused` at once. Waiting a second for the uplink's answer comes with the uplink.
+- Who is next on the way is not asked for yet: if nobody knows, the packet comes back as `Refused` at once. Since the uplink is there it waits a second for its answer.
 - There are up to 16 addresses in place of 8, as each lane has its own of IPv6 and a local one.
 
 *Step 3, the cell:* `calls` (what is said to it), `service` (who may say what), `client` (for a stack and for the uplink) and the program. It maps the card's region and each lane's, and its tables are in statics, as the flows of eight lanes take half a MiB.
@@ -201,16 +201,18 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 - **How long a driver is waited for that may not be there** is 50 ms, five times a second. First it was 1 ms. On the software machine a driver's first answer often takes longer, and a call that is given up is not only lost: the driver works on it on its own reserve, and the next call found it slow again. So the cell once heard nothing of a good driver for minutes.
 - What goes to the log: how many packets of a lane were refused, how many frames were for nobody, when the driver rings for nothing more than a thousand times a second, and when the network became another one more than once in a minute. An uplink that was taken over can end all connections that way as often as it likes; it could as well say nothing at all, so that is only said (C-NF-13).
 
-*On a boot* there is a second plan, for a supervisor that the root task starts in the place of the trial's first one when that is done (`supervisor/src/trial_network_plan.rs`). Its eight entries are the log, two lanes, whoever says what the network is, a witness, this cell, the driver and the devices' manager. One core has 13 parts in 100 left for the filter beside what the system's plan has out: 600 µs in every 5 ms. The checks:
+*On a boot* there is a second plan, for a supervisor that the root task starts in the place of the trial's first one when that is done (`supervisor/src/trial_network_plan.rs`). Its eight entries are the log, two lanes, the uplink, a witness, this cell, the driver and the devices' manager. One core has 13 parts in 100 left for the filter beside what the system's plan has out: 600 µs in every 5 ms. The checks:
 
 | check | what has to be so |
 |---|---|
 | `another-plan-is-started` | the same endpoints, another program and plan |
 | `each-lane-has-its-own-ports` | no block is both's, and all but the lowest are given out |
 | `each-lane-has-its-own-packets` | answers come to who asked, whole; what a lane may not send (another's port, another's source, no rule, no way, itself, fragments) is refused for that reason; and what the peer sends besides reaches nobody |
+| `a-neighbour-is-found` | one of the two sends to somebody in the same network besides, whom the uplink asked for |
 | `a-flood-leaves-the-other-its-turn` | the one goes on while the other fills every slot it has |
 | `lanes-go-on-over-another-driver` | neither the filter nor a lane was started again, and the ports are the same |
 | `another-filter-gives-the-same-ports` | while the flood goes on |
+| `nobody-notices-another-uplink` | neither the filter nor a lane was started again, and the address is the same |
 | `another-in-a-lane-has-its-ports` | its instance is another, and the other lane's is not |
 | `what-was-refused-is-in-the-log` | of both lanes, and the frames for nobody |
 

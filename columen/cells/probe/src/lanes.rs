@@ -1,5 +1,5 @@
-//! Whoever has a lane of the network in the boot test, and whoever says what
-//! the network is (`columen_supervisor::trial::packets`).
+//! Whoever has a lane of the network in the boot test
+//! (`columen_supervisor::trial::packets`).
 
 use columen_filter::address::Address;
 use columen_filter::calls::Fact;
@@ -14,7 +14,7 @@ use columen_rt::start::{Mapped, Service};
 use columen_rt::Gate;
 use columen_supervisor::trial::network::{byte, PEER};
 use columen_supervisor::trial::packets::{
-    ANSWER, ASK, BITS, DISCARD, ECHO, FAR, FIRST, NEIGHBOUR, NEVER, OWN, ROUTER,
+    ANSWER, ASK, DISCARD, ECHO, FAR, FIRST, NEIGHBOUR, NEVER, NOBODY, OWN, ROUTER,
 };
 
 /// How many slots are for packets that come, and as many after them for
@@ -41,7 +41,7 @@ pub mod wrong {
     pub const CALL: u64 = 1;
     /// A slot came back that was not given, or not in that way.
     pub const SLOT: u64 = 2;
-    /// It could say what the network is.
+    /// It could say or ask what is for the uplink alone.
     pub const SAID: u64 = 3;
     /// What came is not for it.
     pub const NOT_ITS: u64 = 4;
@@ -64,7 +64,8 @@ pub mod wrong {
 pub enum Kind {
     /// Somebody in the internet, one packet in a batch.
     Quiet,
-    /// The router, which is around here, and it sends all it can besides.
+    /// The router and a neighbour in turn, which are around here, and it
+    /// sends all it can besides.
     Floods,
 }
 
@@ -89,6 +90,8 @@ pub struct Counts {
     pub flooded: u64,
     /// The longest time that an answer took.
     pub worst: u64,
+    /// Those of the right answers that a neighbour gave.
+    pub near: u64,
     /// Those that no answer came for in time.
     pub late: u64,
 }
@@ -281,11 +284,16 @@ impl<'a, G: Gate> Lane<'a, G> {
         if (begun.0.many, begun.0.longest) != (2 * WAYS, LONGEST) {
             return Err(wrong::CALL);
         }
-        // It may have a lane, and say nothing of the network.
-        match self.filter.tell(&self.k, &facts(), true, counter()) {
-            Err(No::Refused) => {}
-            Ok(()) => return Err(wrong::SAID),
-            Err(no) => return Err(self.ended(no)),
+        // It may have a lane, and nothing of what the uplink may.
+        let tells = self.filter.tell(&self.k, &facts(), true, counter());
+        let looks = self.filter.look(&self.k, counter()).map(|_| ());
+        let told = self.filter.told(&self.k, counter()).map(|_| ());
+        for what in [tells, looks, told] {
+            match what {
+                Err(No::Refused) => {}
+                Ok(()) => return Err(wrong::SAID),
+                Err(no) => return Err(self.ended(no)),
+            }
         }
         self.given = 0;
         self.is_told = false;
@@ -329,14 +337,20 @@ impl<'a, G: Gate> Lane<'a, G> {
         first_of(self.blocks).saturating_add(n)
     }
 
+    /// Who is asked with this number.
+    fn whom(&self, number: u64) -> [u8; 4] {
+        match self.kind {
+            Kind::Quiet => FAR,
+            Kind::Floods if number.is_multiple_of(2) => ROUTER,
+            Kind::Floods => NEIGHBOUR,
+        }
+    }
+
     fn plain(&self, port: u16) -> Sends {
         Sends {
             from: OWN,
             port,
-            to: match self.kind {
-                Kind::Quiet => FAR,
-                Kind::Floods => ROUTER,
-            },
+            to: self.whom(0),
             to_port: ECHO,
             kind: ASK,
             bytes: 60,
@@ -367,6 +381,7 @@ impl<'a, G: Gate> Lane<'a, G> {
         self.next = number.saturating_add(1);
         Some(Sends {
             bytes,
+            to: self.whom(number),
             ..self.plain(port)
         })
     }
@@ -392,9 +407,10 @@ impl<'a, G: Gate> Lane<'a, G> {
                 let to = ROUTER;
                 (Sends { to, ..plain }, Why::NoRule)
             }
-            // It may ask there, and nobody has said where that is.
+            // It may ask there, and nobody says that it is they: it is told
+            // so only when they were asked for.
             2 => {
-                let to = NEIGHBOUR;
+                let to = NOBODY;
                 (Sends { to, ..plain }, Why::NoWay)
             }
             3 => (Sends { to: OWN, ..plain }, Why::Place),
@@ -453,23 +469,20 @@ impl<'a, G: Gate> Lane<'a, G> {
         read.ok_or(wrong::HERE)?;
         let (ip, rest) = packet.split_at_checked(IP).ok_or(wrong::OTHER)?;
         let (udp, inside) = rest.split_at_checked(8).ok_or(wrong::OTHER)?;
-        let from = match self.kind {
-            Kind::Quiet => FAR,
-            Kind::Floods => ROUTER,
-        };
         let port = |at| {
             let two = udp.get(at..).and_then(|rest| rest.first_chunk::<2>());
             two.map_or(0, |two| u16::from_be_bytes(*two))
         };
-        let ends = ip.iter().skip(12).copied();
-        if !ends.eq(from.into_iter().chain(OWN)) || port(0) != ECHO {
-            return Err(wrong::NOT_ITS);
-        }
         let named = inside.split_first_chunk::<2>().and_then(|(kind, rest)| {
             let number = rest.first_chunk::<8>()?;
             Some((*kind, u64::from_le_bytes(*number)))
         });
         let ([kind, _], number) = named.ok_or(wrong::OTHER)?;
+        let from = self.whom(number);
+        let ends = ip.iter().skip(12).copied();
+        if !ends.eq(from.into_iter().chain(OWN)) || port(0) != ECHO {
+            return Err(wrong::NOT_ITS);
+        }
         if kind != ANSWER {
             return Err(wrong::CAME);
         }
@@ -485,6 +498,9 @@ impl<'a, G: Gate> Lane<'a, G> {
             let took = now.saturating_sub(asked.at);
             self.counts.worst = self.counts.worst.max(took);
             self.counts.good = self.counts.good.saturating_add(1);
+            if from == NEIGHBOUR {
+                self.counts.near = self.counts.near.saturating_add(1);
+            }
         } else if (self.first..self.next).contains(&number) {
             // It came twice, if none is late.
             self.counts.late = self.counts.late.checked_sub(1).ok_or(wrong::TWICE)?;
@@ -494,57 +510,14 @@ impl<'a, G: Gate> Lane<'a, G> {
     }
 }
 
-/// What the network is.
+/// What only the uplink may say.
 fn facts() -> [Fact; 3] {
     let router = Address::four(ROUTER);
     [
-        Fact::Address(Address::four(OWN), BITS, None),
+        Fact::Address(Address::four(OWN), 24, None),
         Fact::Router(router),
         Fact::Neighbour(router, PEER),
     ]
-}
-
-/// Whoever says what the network is: to this filter, and to the next one.
-pub struct Tells<'a, G: Gate> {
-    k: Kernel<'a, G>,
-    filter: Filter,
-    cnode: Cap<CNode>,
-}
-
-impl<'a, G: Gate> Tells<'a, G> {
-    /// By this way, with a CNode with nothing in it.
-    pub fn new(k: Kernel<'a, G>, way: Service, cnode: Cap<CNode>) -> Tells<'a, G> {
-        Tells {
-            k,
-            filter: Filter(way),
-            cnode,
-        }
-    }
-
-    /// Say it to the filter that is there: its epoch, and what wakes this
-    /// cell, which fails once that one has ended.
-    ///
-    /// # Errors
-    /// As [`Lane::round`].
-    pub fn says(&self) -> Result<(u64, Cap<Notification>), Wrong> {
-        let why = |no| match no {
-            No::Anew | No::Call(_) => 0,
-            _ => wrong::CALL,
-        };
-        let _ = self.cnode.delete(&self.k, INSIDE);
-        let into = columen_abi::SlotAddr::within(self.cnode.slot().index(), INSIDE);
-        let into = into.ok_or(wrong::HERE)?;
-        let (begun, bell) = self.filter.begin(&self.k, into, counter()).map_err(why)?;
-        // It has no lane, and two others do.
-        match self.filter.about(&self.k, counter()) {
-            Err(No::Refused) if begun.many == 2 => {}
-            Err(no @ (No::Anew | No::Call(_))) => return Err(why(no)),
-            _ => return Err(wrong::SAID),
-        }
-        let told = self.filter.tell(&self.k, &facts(), true, counter());
-        told.map_err(why)?;
-        Ok((begun.epoch, bell))
-    }
 }
 
 const UDP: u8 = 17;

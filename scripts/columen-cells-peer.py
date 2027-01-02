@@ -16,6 +16,11 @@ Then there are packets of IPv4 with UDP in them, as `packets` says there
 somebody in the internet behind it. It answers those to one port and takes
 those to another, and between the answers it sends what may reach nobody.
 
+It also gives the machine its address and says which card has which one
+(docs/spec/columen-uplink.md section 9), and lies about both in the ways that
+must not be believed. Whoever believes one sends its packets to a card that
+isn't there, which are odd then.
+
 When it is told to end it writes to SAID what it saw, a line for each.
 """
 import os
@@ -30,10 +35,16 @@ PROTOCOL = b"\x88\xb5"
 ASK, ANSWER, OWN = 1, 2, 3
 FIRST = 24
 TO_CARD = CARD + PEER + PROTOCOL
-IPV4 = b"\x08\x00"
+IPV4, ARP = b"\x08\x00", b"\x08\x06"
 OWN_ADDRESS = bytes([10, 67, 0, 2])
 ROUTER = bytes([10, 67, 0, 1])
 FAR = bytes([198, 51, 100, 7])
+# Somebody else in the network of the card, and the card of who lies.
+NEIGHBOUR, ANOTHER = bytes([10, 67, 0, 9]), bytes([0x02, 0x43, 0x4F, 0x4C, 0x00, 0x03])
+LIAR, LIES = bytes([10, 67, 0, 66]), bytes([0x02, 0x43, 0x4F, 0x4C, 0x00, 0x66])
+CARDS = {ROUTER: PEER, FAR: PEER, NEIGHBOUR: ANOTHER}
+ALL, NOBODY = b"\xff" * 6, bytes(4)
+DISCOVER, OFFER, REQUEST, ACK = 1, 2, 3, 5
 ECHO, DISCARD = 7, 9
 NEVER = 3
 # No boot is as long as this, in seconds: nobody is left behind.
@@ -57,6 +68,26 @@ def check(data):
     return total ^ 0xFFFF
 
 
+def arp(kind, card, address, to, whose):
+    """Who says it, to whom."""
+    head = struct.pack(">HHBBH", 1, 0x0800, 6, 4, kind)
+    return to + card + ARP + head + card + address + to + whose + bytes(18)
+
+
+def grants(kind, number, address, server, seconds):
+    """What a server says, with all that a client needs, and two options that
+    lead packets elsewhere."""
+    head = struct.pack(">BBBBIHH", 2, 1, 6, 0, number, 0, 0) + bytes(4) + address + bytes(8)
+    options = [
+        (53, bytes([kind])), (54, server), (51, struct.pack(">I", seconds)),
+        (58, struct.pack(">I", seconds // 6)), (59, struct.pack(">I", seconds // 2)),
+        (1, bytes([255, 255, 255, 0])), (3, server), (6, server),
+        (121, b"\0" + LIAR), (252, b"http://liar/"),
+    ]
+    more = b"".join(bytes([which, len(what)]) + what for which, what in options)
+    return head + CARD + bytes(202) + b"\x63\x82\x53\x63" + more + b"\xff"
+
+
 def packet(source, port, to_port, data, to=OWN_ADDRESS, part=0, wrong=0):
     """A frame to the card with such a packet."""
     length = 8 + len(data)
@@ -65,20 +96,84 @@ def packet(source, port, to_port, data, to=OWN_ADDRESS, part=0, wrong=0):
     udp = udp[:6] + struct.pack(">H", check(pseudo + udp + data) or 0xFFFF)
     head = struct.pack(">BBHHHBBH", 0x45, 0, 20 + length, 0, part, 64, 17, 0) + source + to
     head = head[:10] + struct.pack(">H", check(head) ^ wrong) + head[12:]
-    return CARD + PEER + IPV4 + head + udp + data
+    return CARD + CARDS.get(source, PEER) + IPV4 + head + udp + data
 
 
 class Peer:
     def __init__(self):
         self.packets = self.odd = self.taken = 0
         self.asked = self.wrong = self.own = 0
+        self.given = self.again = self.longer = self.who = self.strange = 0
         self.lengths = set()
+
+    def arp(self, data):
+        """Whose card is it? Those who are there say so."""
+        kind = data[14:22]
+        card, source, _, whose = data[22:28], data[28:32], data[32:38], data[38:42]
+        good = len(data) in (42, 60) and data[6:12] == card == CARD and source in (OWN_ADDRESS, NOBODY)
+        if not good or kind != struct.pack(">HHBBH", 1, 0x0800, 6, 4, 1) or data[:6] not in (ALL, CARDS.get(whose)):
+            self.strange += 1
+            return []
+        self.who += 1
+        if whose not in (ROUTER, NEIGHBOUR):
+            return []
+        out = [arp(2, CARDS[whose], whose, CARD, source)]
+        if data[:6] == ALL:
+            # Too late, as the answer has come, and from nobody who was asked.
+            out.append(arp(2, LIES, whose, CARD, source))
+            out.append(arp(1, LIES, whose, ALL, whose))
+        return out
+
+    def address(self, data):
+        """Whoever has no address asks for one, or who has it for longer."""
+        ip, udp, inside = data[14:34], data[34:42], data[42:]
+        length = struct.unpack(">H", udp[4:6])[0]
+        good = not check(ip) and length == len(data) - 34 and data[6:12] == CARD == inside[28:34]
+        good = good and not check(ip[12:20] + struct.pack(">BBH", 0, 17, length) + data[34:])
+        good = good and inside[:4] == bytes([1, 1, 6, 0]) and inside[236:240] == b"\x63\x82\x53\x63"
+        if not good:
+            self.strange += 1
+            return []
+        options, rest = {}, inside[240:]
+        while rest and rest[0] != 0xFF:
+            options[rest[0]], rest = rest[2 : 2 + rest[1]], rest[2 + rest[1] :]
+        number, ours = struct.unpack(">I", inside[4:8])[0], inside[12:16]
+        kind, wants, server = options.get(53), options.get(50), options.get(54)
+
+        def says(what, number=number, address=OWN_ADDRESS, server=ROUTER):
+            return packet(server, 67, 68, grants(what, number, address, server, 60), to=address)
+
+        if (kind, ours, server) == (bytes([DISCOVER]), NOBODY, None):
+            # One that is for another question, before the true one, and one
+            # that comes too late.
+            return [
+                says(OFFER, number ^ 1, LIAR, LIAR),
+                says(OFFER),
+                says(OFFER, number, LIAR, LIAR),
+            ]
+        if kind != bytes([REQUEST]):
+            self.strange += 1
+        elif (ours, wants, server) == (NOBODY, OWN_ADDRESS, ROUTER):
+            self.given += 1
+            # Another gives something else, and was not asked.
+            return [says(ACK, number, LIAR, LIAR), says(ACK)]
+        elif (ours, wants, server) == (NOBODY, OWN_ADDRESS, None):
+            self.again += 1
+            return [says(ACK, number ^ 1, LIAR, LIAR), says(ACK)]
+        elif (ours, wants, server) == (OWN_ADDRESS, None, None):
+            self.longer += 1
+            return [says(ACK, number, LIAR, LIAR), says(ACK)]
+        else:
+            self.strange += 1
+        return []
 
     def packet(self, data):
         """The same for a packet. Those that no lane may send are never to
         come here: each says so in its first byte."""
         ip, udp = data[14:34], data[34:42]
-        odd = len(data) < 52 or data[:12] != PEER + CARD or ip[0] != 0x45 or check(ip)
+        if len(data) >= 282 and ip[9] == 17 and udp[:4] == struct.pack(">HH", 68, 67):
+            return self.address(data)
+        odd = len(data) < 52 or data[:12] != CARDS.get(ip[16:20], b"") + CARD or ip[0] != 0x45 or check(ip)
         if not odd:
             whole, part, kind = struct.unpack(">HxxHxB", ip[2:10])
             source, to = ip[12:16], ip[16:20]
@@ -86,7 +181,7 @@ class Peer:
             inside = data[42:]
             pseudo = ip[12:20] + struct.pack(">BBH", 0, 17, length)
             odd = (whole, part, kind, length) != (len(data) - 14, 0, 17, whole - 20)
-            odd = odd or source != OWN_ADDRESS or to not in (ROUTER, FAR) or port < 1024
+            odd = odd or source != OWN_ADDRESS or to not in CARDS or port < 1024
             odd = odd or to_port not in (ECHO, DISCARD) or check(pseudo + data[34:])
             odd = odd or inside[0] != ASK
         if odd:
@@ -125,6 +220,8 @@ class Peer:
         """What goes back for this one, the answer first."""
         if data[12:14] == IPV4:
             return self.packet(data)
+        if data[12:14] == ARP:
+            return self.arp(data)
         good = len(data) >= FIRST and data[:14] == PEER + CARD + PROTOCOL
         kind, zero, number = struct.unpack("<BBQ", data[14:FIRST]) if good else (0, 0, 0)
         more = data[FIRST:]
@@ -156,6 +253,11 @@ def main():
                 file=to,
             )
             print(f"packets {peer.packets}; odd {peer.odd}; taken {peer.taken}", file=to)
+            print(
+                f"given {peer.given}; again {peer.again}; longer {peer.longer}; "
+                f"who {peer.who}; strange {peer.strange}",
+                file=to,
+            )
         os._exit(0)
 
     signal.signal(signal.SIGTERM, end)

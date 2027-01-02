@@ -15,7 +15,7 @@ use std::vec::Vec;
 use crate::address::Address;
 use crate::calls::{
     back, came_back, About, Fact, ABOUT, ABOUT_WORDS, ANOTHER, AROUND, BEGIN, DONE, EXCHANGE, FACT,
-    INTERNET, LANE, MORE, NETWORK, REFUSED, ROOM, UPLINK,
+    INTERNET, LANE, LOOK, MORE, NETWORK, REFUSED, ROOM, TOLD, UPLINK,
 };
 use crate::flows::{Flows, FLOWS};
 use crate::judge::World;
@@ -30,14 +30,16 @@ use columen_net::{Back, Give};
 use columen_rt::badge::InstanceBadge;
 
 /// Of which entries the first two lanes are, and the uplink.
-const ENTRIES: [usize; 2] = [3, 9];
-const THE_UPLINK: usize = 12;
-const EPOCH: u64 = 77;
+pub(crate) const ENTRIES: [usize; 2] = [3, 9];
+pub(crate) const THE_UPLINK: usize = 12;
+/// Its lane.
+pub(crate) const TWO: u8 = 2;
+pub(crate) const EPOCH: u64 = 77;
 
-struct Rig {
-    filter: Filter<'static>,
-    memory: Memory,
-    now: u64,
+pub(crate) struct Rig {
+    pub filter: Filter<'static>,
+    pub memory: Memory,
+    pub now: u64,
 }
 
 fn new(lanes: &[(usize, u64)]) -> Option<Filter<'static>> {
@@ -48,28 +50,47 @@ fn new(lanes: &[(usize, u64)]) -> Option<Filter<'static>> {
         Box::leak(Box::new(Work::new())),
         Box::leak(Box::new(World::NONE)),
     );
-    Filter::new(large, lanes.iter().copied(), flows, SECRET)
+    Filter::new(large, lanes.iter().copied(), flows, (SECRET, 1000))
 }
 
 /// The `n`th instance of an entry, with these rights.
-fn badge(entry: usize, n: u64, rights: u32) -> u64 {
+pub(crate) fn badge(entry: usize, n: u64, rights: u32) -> u64 {
     let badge = InstanceBadge::new(n * 32 + entry as u64, rights);
     badge.unwrap().raw()
 }
 
+pub(crate) fn uplink(n: u64) -> u64 {
+    badge(THE_UPLINK, n, LANE | UPLINK)
+}
+
 impl Rig {
-    fn new() -> Rig {
-        let mut filter = new(&[(ENTRIES[0], 1 << 17), (ENTRIES[1], 1 << 13)]).unwrap();
+    /// Two lanes, and the uplink, which has begun.
+    pub(crate) fn new() -> Rig {
+        let lanes = [
+            (ENTRIES[0], 1 << 17),
+            (ENTRIES[1], 1 << 13),
+            (THE_UPLINK, 1 << 14),
+        ];
+        let mut filter = new(&lanes).unwrap();
         filter.epoch = EPOCH;
         filter.work.card_begins(CARD, (16, 8, 8), 0).unwrap();
-        Rig {
+        let mut rig = Rig {
             filter,
             memory: Memory::new(),
             now: 0,
-        }
+        };
+        let (answer, words, _) = rig.ask(uplink(1), BEGIN, &[]);
+        assert_eq!(answer, Answer::Bell(TWO.into(), 4));
+        assert_eq!(words, [EPOCH, 8, LONGEST.into(), 0]);
+        rig
     }
 
-    fn ask(&mut self, badge: u64, label: u16, words: &[u64]) -> (Answer, Vec<u64>, Option<u8>) {
+    pub(crate) fn ask(
+        &mut self,
+        badge: u64,
+        label: u16,
+        words: &[u64],
+    ) -> (Answer, Vec<u64>, Option<u8>) {
         let mut room = [0; ROOM];
         room[..words.len()].copy_from_slice(words);
         let request = Request {
@@ -77,7 +98,7 @@ impl Rig {
             label,
             count: words.len(),
         };
-        let heard = self.filter.handle(request, &mut room);
+        let heard = self.filter.handle(request, &mut room, self.now);
         let count = match heard.answer {
             Answer::Now(_, count) | Answer::Bell(_, count) => count,
             Answer::Later(_) => 0,
@@ -90,14 +111,14 @@ impl Rig {
         assert_eq!(answer, Answer::Now(REFUSED, 0), "{label} {words:x?}");
     }
 
-    fn tell(&mut self, label: u16, facts: &[Fact]) -> bool {
+    pub(crate) fn tell(&mut self, label: u16, facts: &[Fact]) -> bool {
         let words: Vec<u64> = facts.iter().flat_map(|fact| fact.words()).collect();
-        let (answer, ..) = self.ask(badge(THE_UPLINK, 1, UPLINK), label, &words);
+        let (answer, ..) = self.ask(uplink(1), label, &words);
         assert!(matches!(answer, Answer::Now(DONE | REFUSED, 0)));
         answer == Answer::Now(DONE, 0)
     }
 
-    fn about(&mut self, lane: usize) -> About {
+    pub(crate) fn about(&mut self, lane: usize) -> About {
         let (answer, words, _) = self.ask(badge(ENTRIES[lane], 1, LANE), ABOUT, &[]);
         assert_eq!(answer, Answer::Now(DONE, ABOUT_WORDS));
         About::of(words.as_slice().try_into().unwrap())
@@ -105,7 +126,7 @@ impl Rig {
 
     /// Until there is nothing to do: who is answered, and what with, and who
     /// is woken.
-    fn rest(&mut self) -> (Vec<(u8, Vec<u64>)>, Vec<u8>) {
+    pub(crate) fn rest(&mut self) -> (Vec<(u8, Vec<u64>)>, Vec<u8>) {
         let (mut answers, mut woken) = (Vec::new(), Vec::new());
         for _ in 0..1000 {
             let did = self.filter.step(&mut self.memory, self.now).unwrap();
@@ -123,7 +144,13 @@ impl Rig {
 
     /// One call of this lane's with these packets and so many empty slots
     /// after them: how each packet went.
-    fn sends(&mut self, lane: usize, n: u64, packets: &[Vec<u8>], empty: u8) -> Vec<Done> {
+    pub(crate) fn sends(
+        &mut self,
+        lane: usize,
+        n: u64,
+        packets: &[Vec<u8>],
+        empty: u8,
+    ) -> Vec<Done> {
         let mut words = vec![EPOCH, 3];
         for (slot, packet) in (0u8..).zip(packets) {
             self.memory.put(Place::Lane(lane as u8, slot), 14, packet);
@@ -142,7 +169,7 @@ impl Rig {
     }
 
     /// A frame comes, in the first slot that the driver has for that.
-    fn comes(&mut self, packet: &[u8]) {
+    pub(crate) fn comes(&mut self, packet: &[u8]) {
         let gives: Vec<_> = core::iter::from_fn(|| self.filter.work.give()).collect();
         for (slot, what) in gives {
             if let Give::Send(_) = what {
@@ -156,7 +183,7 @@ impl Rig {
         self.rest();
     }
 
-    fn begins(&mut self, lane: usize, n: u64, rights: u32) {
+    pub(crate) fn begins(&mut self, lane: usize, n: u64, rights: u32) {
         let (answer, words, _) = self.ask(badge(ENTRIES[lane], n, LANE | rights), BEGIN, &[]);
         assert_eq!(answer, Answer::Bell(lane, 4));
         let slots = [64, 4][lane];
@@ -164,12 +191,12 @@ impl Rig {
     }
 }
 
-fn is(text: &str) -> Address {
+pub(crate) fn is(text: &str) -> Address {
     address(at(text))
 }
 
 /// A network with a router, and an address for the first lane alone.
-fn network() -> [Fact; 4] {
+pub(crate) fn network() -> [Fact; 4] {
     [
         Fact::Address(is(FOUR), 24, None),
         Fact::Address(is(SIX[0]), 64, Some(0)),
@@ -198,7 +225,12 @@ fn words_are_what_they_were() {
     ] {
         assert_eq!(came_back(bad), None, "{bad:x}");
     }
-    for fact in network() {
+    let more = [
+        Fact::Gone(is(FOUR)),
+        Fact::Lasts(3600),
+        Fact::Lasts(u32::MAX),
+    ];
+    for fact in network().into_iter().chain(more) {
         assert_eq!(Fact::of(fact.words()), Some(fact));
         // Each bit says something, or it is no fact.
         for bit in 0..64 * FACT {
@@ -210,7 +242,10 @@ fn words_are_what_they_were() {
             }
         }
     }
-    let words: [u64; ABOUT_WORDS] = core::array::from_fn(|n| ((n as u64 + 1) << 40) | n as u64);
+    let mut words: [u64; ABOUT_WORDS] = core::array::from_fn(|n| ((n as u64 + 1) << 40) | n as u64);
+    // A third name is half a word.
+    words[5] = 7;
+    words[7] = 1400;
     assert_eq!(About::of(&words).words(), words);
     let nothing = About::of(&[0; ABOUT_WORDS]);
     assert_eq!((nothing.four, nothing.six), (None, None));
@@ -220,19 +255,27 @@ fn words_are_what_they_were() {
 fn each_may_ask_what_is_its_own() {
     let mut rig = Rig::new();
     let lane = badge(ENTRIES[0], 1, LANE);
-    let uplink = badge(THE_UPLINK, 1, UPLINK);
+    let uplink = uplink(1);
     let fact = network()[0].words();
     // A lane that is none, without the right, or with the uplink's.
     for (who, label, words) in [
         (badge(4, 1, LANE), BEGIN, &[][..]),
         (badge(ENTRIES[0], 1, UPLINK), ABOUT, &[]),
         (badge(ENTRIES[0], 1, INTERNET), BEGIN, &[]),
-        (uplink, ABOUT, &[]),
-        (uplink, EXCHANGE, &[EPOCH, 0]),
+        // Another entry with the uplink's right, which has no lane.
+        (badge(5, 1, LANE | UPLINK), NETWORK, &fact),
+        // A stack that has it too, but is not what began as the uplink.
+        (badge(ENTRIES[0], 1, LANE | UPLINK), NETWORK, &fact),
+        (badge(ENTRIES[0], 1, LANE | UPLINK), LOOK, &[]),
+        (badge(ENTRIES[0], 1, LANE | UPLINK), TOLD, &[]),
+        (lane, TOLD, &[]),
+        (uplink, LOOK, &[0]),
+        (uplink, TOLD, &[0]),
+        (uplink, 8, &[]),
         (lane, NETWORK, &fact),
         (lane, MORE, &fact),
         (lane, 0, &[]),
-        (lane, 6, &[]),
+        (lane, LOOK, &[]),
         (lane, BEGIN, &[0]),
         (uplink, BEGIN, &[0]),
         (lane, ABOUT, &[0]),
@@ -241,9 +284,6 @@ fn each_may_ask_what_is_its_own() {
     ] {
         rig.is_refused(who, label, words);
     }
-    let (answer, words, _) = rig.ask(uplink, BEGIN, &[]);
-    assert_eq!(answer, Answer::Bell(MOST_LANES, 4));
-    assert_eq!(words, [EPOCH, 2, LONGEST.into(), 0]);
     // More lanes than there can be.
     assert!(new(&[(1, 1 << 16); 8]).is_some());
     assert!(new(&[(1, 1 << 16); 9]).is_none());
@@ -323,7 +363,7 @@ fn the_uplink_says_who_we_are() {
     }
     let mut words = more.words().to_vec();
     words.push(0);
-    rig.is_refused(badge(THE_UPLINK, 1, UPLINK), MORE, &words);
+    rig.is_refused(uplink(1), MORE, &words);
     // The first lane's address is not given to the other one, also in
     // another network.
     let mut other = network();
@@ -337,8 +377,13 @@ fn the_uplink_says_who_we_are() {
     );
     assert_eq!(
         rig.sends(1, 1, core::slice::from_ref(&near), 0),
-        [Done::Refused(Why::NoWay)]
+        [],
+        "it waits for a second"
     );
+    rig.now += 1000;
+    rig.filter.is_late(rig.now);
+    rig.rest();
+    assert_eq!(rig.sends(1, 1, &[], 0), [Done::Refused(Why::NoWay)]);
 
     // More of the same network changes no address.
     assert!(rig.tell(MORE, &[more]));

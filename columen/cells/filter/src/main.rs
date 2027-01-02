@@ -11,7 +11,7 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Access, Error as Status, Rights, SlotAddr, Transfer, FOREVER, NO_WAIT};
-    use columen_filter::calls::{REFUSED, ROOM, TO_LOG, TO_NETWORK};
+    use columen_filter::calls::{LOOK, REFUSED, ROOM, TO_LOG, TO_NETWORK};
     use columen_filter::flows::{Flow, Flows, Times, FLOWS};
     use columen_filter::judge::World;
     use columen_filter::packet::Why;
@@ -47,6 +47,9 @@ mod program {
     static ASKED: Rows<Option<Flow>, { FLOWS * MOST_LANES }> = Rows::new();
     static WORK: Rows<Work, 1> = Rows::new();
     static WORLD: Rows<World, 1> = Rows::new();
+    /// It is made on the stack before it goes there.
+    /// The plan gives this cell 64 KiB.
+    const _: () = assert!(size_of::<Work>() <= 40 << 10);
 
     /// How often in a row its receive may fail before that is its end.
     const TRIES: u32 = 10_000;
@@ -125,6 +128,8 @@ mod program {
         wakes: Wakes,
         /// It has rung since it was asked last.
         rang: bool,
+        /// When the cable may be asked about again.
+        cable: u64,
         /// Rings that brought nothing.
         idle: u64,
         hz: u64,
@@ -156,6 +161,22 @@ mod program {
                 self.epoch = Some(begun.epoch);
                 // What it rings for is said with the first exchange.
                 self.rang = true;
+                self.cable(k, filter);
+            }
+        }
+
+        /// Ask whether the cable is in, and whether that is new.
+        /// At most once a second: the uplink can ask for it as often as it
+        /// likes.
+        fn cable(&mut self, k: &Own<'_>, filter: &mut Filter<'_>) -> bool {
+            let now = counter();
+            if self.epoch.is_none() || now < self.cable {
+                return false;
+            }
+            self.cable = now.saturating_add(self.hz);
+            match self.network.link(k, counter()) {
+                Ok(link) => filter.cable(link.is_in),
+                Err(_) => false,
             }
         }
 
@@ -200,7 +221,8 @@ mod program {
                     return false;
                 }
             }
-            if rang && !came && count == 0 {
+            // It also rings when the cable is put in or pulled.
+            if rang && !came && count == 0 && !self.cable(k, filter) {
                 self.idle = self.idle.saturating_add(1);
             }
             came
@@ -265,7 +287,7 @@ mod program {
                 let text = "the driver rang for nothing";
                 self.says.say(k, counter, (Severity::Warning, idle), text);
             }
-            let changes = filter.changes();
+            let changes = filter.networks();
             let at = (at.0, self.hz.saturating_mul(CALM));
             if is_due(&mut self.changes, changes, at, 1) {
                 let text = "the network became another one again and again";
@@ -314,9 +336,9 @@ mod program {
         for reply in replies.all.iter_mut().skip(1) {
             *reply = memory.make(&k, &mut slots, 0).ok()?;
         }
-        // One for each lane, and the uplink's.
+        // One for each lane.
         let first: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
-        let mut bells = [first; MOST_LANES + 1];
+        let mut bells = [first; MOST_LANES];
         for bell in bells.iter_mut().skip(1) {
             *bell = memory.make(&k, &mut slots, 0).ok()?;
         }
@@ -364,7 +386,7 @@ mod program {
             WORK.take_each(Work::new)?.first_mut()?,
             WORLD.take(World::NONE)?.first_mut()?,
         );
-        let filter = Filter::new(large, lanes.iter().flatten().copied(), flows, secret)?;
+        let filter = Filter::new(large, lanes.iter().flatten().copied(), flows, (secret, hz))?;
         let log = Service::of_record(record, TO_LOG).map(|log| Service {
             patience: hz.checked_div(LOGS).unwrap_or(0),
             ..log
@@ -388,6 +410,7 @@ mod program {
                     sent: false,
                 },
                 rang: false,
+                cable: 0,
                 idle: 0,
                 hz,
             },
@@ -409,7 +432,7 @@ mod program {
         endpoint: Cap<Endpoint>,
         nobody: Nobody,
         replies: Replies,
-        bells: [Cap<Notification>; MOST_LANES + 1],
+        bells: [Cap<Notification>; MOST_LANES],
         regions: Regions,
         filter: Filter<'f>,
         card: Card,
@@ -424,8 +447,8 @@ mod program {
                 let reply = self.replies.free()?;
                 let until = match (busy, self.card.epoch) {
                     (true, _) => NO_WAIT,
-                    (false, None) => self.card.next,
-                    (false, Some(_)) => FOREVER,
+                    (false, None) => self.card.next.min(self.filter.next()),
+                    (false, Some(_)) => self.filter.next(),
                 };
                 match ipc::recv(&self.k, self.endpoint, reply, until).heard {
                     Ok(Heard::Message(m)) => {
@@ -461,6 +484,7 @@ mod program {
         /// to do.
         fn turn(&mut self) -> Result<bool, Broken> {
             self.card.look(&self.k, &mut self.filter);
+            self.filter.is_late(counter());
             let step = self.filter.step(&mut self.regions, counter())?;
             let mut room = [0; ROOM];
             while let Some((lane, count)) = self.filter.answers(&mut room) {
@@ -494,7 +518,12 @@ mod program {
             request: Request,
             room: &mut [u64; ROOM],
         ) -> Option<()> {
-            let heard = self.filter.handle(request, room);
+            // The driver doesn't ring for it, so it is looked at when somebody
+            // wants to know.
+            if request.label == LOOK {
+                self.card.cable(&self.k, &mut self.filter);
+            }
+            let heard = self.filter.handle(request, room, counter());
             if let Some(held) = heard.ends.and_then(|lane| self.replies.take(lane)) {
                 self.say(held, (REFUSED, &[]), None);
             }

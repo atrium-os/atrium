@@ -321,6 +321,9 @@ impl World {
                 (self.lost, self.known) = (self.lost + 1, BTreeMap::new());
             }
             Say::Neighbour(address, Some(card)) => {
+                if self.known.get(&address) == Some(&card) {
+                    return;
+                }
                 let asked = self.asked[&address];
                 assert!(self.now < asked + 1_000, "{address:?} {card:?}");
                 let before = self.known.insert(address, card);
@@ -386,17 +389,14 @@ impl World {
         self.known.clear();
         if let Some((grant, until)) = self.network {
             let lasts = ((until - self.now) / 1000) as u32;
-            let server = NOBODY;
-            let asks = (lasts / 2, lasts - lasts / 8);
-            self.cell.had(
-                self.now,
-                Grant {
-                    server,
-                    lasts,
-                    asks,
-                    ..grant
-                },
-            );
+            let (address, bits, router) = (grant.address, grant.bits, grant.router);
+            let had = Grant::had(address, bits, router, lasts);
+            // In its last second there is nothing left to go on with.
+            let Some(had) = had else {
+                self.network = None;
+                return self.cable(self.is_in);
+            };
+            self.cell.had(self.now, had);
         }
         self.cable(self.is_in);
     }
@@ -743,4 +743,25 @@ fn a_cable_that_is_still_in_changes_nothing() {
     world.cable(true);
     world.on(5_000);
     assert_eq!((world.arps.len(), world.dhcps.len()), before);
+}
+
+#[test]
+fn another_filter_is_told_what_is_known() {
+    let mut world = honest(600);
+    world.on(4_500);
+    let before = (world.network, world.arps.len(), world.dhcps.len());
+    (world.network, world.known) = (None, BTreeMap::new());
+    // It is allowed here to say it without having asked just now.
+    world.asked.insert([10, 0, 2, 1], world.now);
+    world.cell.is_anew();
+    // Nobody wants anybody of a filter that has no network yet.
+    world.settles();
+    world.cell.wants(world.now, [10, 0, 2, 1]);
+    world.settles();
+    assert_eq!((world.network, world.arps.len(), world.dhcps.len()), before);
+    assert_eq!(world.known.get(&[10, 0, 2, 1]), Some(&[2, 0, 0, 0, 2, 1]));
+    // Without an address there is nothing to say.
+    world.cell = Uplink::new(US, SECRET, 9);
+    world.cell.is_anew();
+    assert_eq!(world.cell.step(world.now), None);
 }

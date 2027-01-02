@@ -3,11 +3,15 @@
 
 use crate::address::{Address, Prefix};
 use crate::judge::{Own, MOST_OWN};
+use crate::rounds::LONGEST;
 
 /// How many routers it can tell of.
 pub const MOST_ROUTERS: usize = 2;
 /// How many neighbours.
 pub const MOST_NEIGHBOURS: usize = 64;
+
+/// Every network with IPv6 in it takes packets of that length.
+const SHORTEST: u16 = 1280;
 
 /// What it says of a network that is as it should be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,6 +19,9 @@ pub struct Told {
     own: [Option<Own>; MOST_OWN],
     routers: [Option<Address>; MOST_ROUTERS],
     neighbours: [Option<(Address, [u8; 6])>; MOST_NEIGHBOURS],
+    /// Who knows names, which is not looked at here: a lane is told.
+    names: [[u8; 4]; 3],
+    longest: u16,
 }
 
 /// Why it is not believed.
@@ -45,6 +52,8 @@ impl Told {
         own: [None; MOST_OWN],
         routers: [None; MOST_ROUTERS],
         neighbours: [None; MOST_NEIGHBOURS],
+        names: [[0; 4]; 3],
+        longest: LONGEST,
     };
 
     /// Our addresses.
@@ -133,19 +142,89 @@ impl Told {
         put(&mut self.neighbours, (address, hardware))
     }
 
-    /// The hardware address that a packet for there goes to next, if it is
-    /// known.
-    #[must_use]
-    pub fn next(&self, to: Address) -> Option<[u8; 6]> {
-        let mut routers = self.routers.iter().flatten();
-        let next = if self.is_near(to) {
-            to
-        } else {
-            *routers.find(|router| router.is_four() == to.is_four())?
+    /// These know names, by IPv4. One that is nought is none.
+    ///
+    /// # Errors
+    /// Why not. Nothing is changed then.
+    pub fn names(&mut self, names: [[u8; 4]; 3]) -> Result<(), Not> {
+        let bad = |name: &[u8; 4]| {
+            let address = Address::four(*name);
+            *name != [0; 4] && (address.is_nobody() || self.is_own(address))
         };
-        let mut known = self.neighbours.iter().flatten();
-        let (_, hardware) = known.find(|(is, _)| *is == next)?;
-        Some(*hardware)
+        if names.iter().any(bad) {
+            return Err(Not::Address);
+        }
+        self.names = names;
+        Ok(())
+    }
+
+    /// No packet here may be longer than that.
+    ///
+    /// # Errors
+    /// Why not. Nothing is changed then.
+    pub fn longest(&mut self, longest: u16) -> Result<(), Not> {
+        if !(SHORTEST..=LONGEST).contains(&longest) {
+            return Err(Not::Size);
+        }
+        self.longest = longest;
+        Ok(())
+    }
+
+    /// Who knows names, and the longest packet: for the lanes.
+    #[must_use]
+    pub const fn for_lanes(&self) -> ([[u8; 4]; 3], u16) {
+        (self.names, self.longest)
+    }
+
+    /// Nobody has this address any more, if it was a neighbour's.
+    pub fn gone(&mut self, address: Address) {
+        for known in &mut self.neighbours {
+            *known = known.filter(|(is, _)| *is != address);
+        }
+    }
+
+    /// Who is next on the way there: itself, or the router.
+    #[must_use]
+    pub fn hop(&self, to: Address) -> Option<Address> {
+        if self.is_near(to) {
+            return Some(to);
+        }
+        let mut routers = self.routers.iter().flatten();
+        let router = routers.find(|router| router.is_four() == to.is_four());
+        router.copied()
+    }
+
+    /// The hardware address of this neighbour if it is known, and in which
+    /// place.
+    #[must_use]
+    pub fn card(&self, address: Address) -> Option<(usize, [u8; 6])> {
+        let mut known = self.neighbours.iter().enumerate();
+        known.find_map(|(place, known)| {
+            let (is, hardware) = (*known)?;
+            (is == address).then_some((place, hardware))
+        })
+    }
+
+    /// The neighbour in this place.
+    #[must_use]
+    pub fn neighbour_at(&self, place: usize) -> Option<Address> {
+        let known = (*self.neighbours.get(place)?)?;
+        Some(known.0)
+    }
+
+    /// Our address of IPv4, and how many bits of it are the network's.
+    #[must_use]
+    pub fn four(&self) -> Option<(Address, u32)> {
+        let mut own = self.own.iter().flatten();
+        let own = own.find(|own| own.address.is_four())?;
+        Some((own.address, own.near.bits()))
+    }
+
+    /// The router for IPv4.
+    #[must_use]
+    pub fn four_router(&self) -> Option<Address> {
+        let mut routers = self.routers.iter().flatten();
+        routers.find(|router| router.is_four()).copied()
     }
 
     /// Words by which to know the network that we are in by IPv4: its
@@ -155,12 +234,11 @@ impl Told {
         let low = |Address(a): Address| u64::try_from(a & 0xffff_ffff).unwrap_or(0);
         let mut own = self.own.iter().flatten();
         let own = own.find(|own| own.address.is_four());
-        let mut routers = self.routers.iter().flatten();
-        let router = routers.find(|router| router.is_four());
+        let router = self.four_router();
         [
             own.map_or(0, |own| low(own.near.first())),
             own.map_or(0, |own| own.near.bits().into()),
-            router.map_or(0, |router| low(*router)),
+            router.map_or(0, low),
             0,
         ]
     }

@@ -795,6 +795,7 @@ fn nothing_gets_out_that_may_not() {
 #[test]
 fn what_the_uplink_tells() {
     let a = |text: &str| address(at(text));
+    let next = |told: &Told, to: &str| Some(told.card(told.hop(a(to))?)?.1);
     let mut new = Told::NOTHING;
     for bits in [0, 7, 31, 32, 33] {
         assert_eq!(new.address(a("10.1.2.3"), bits, None), Err(Not::Size));
@@ -853,13 +854,13 @@ fn what_the_uplink_tells() {
         );
     }
     assert_eq!(told, same);
-    assert_eq!(told.next(a("192.168.7.3")), None);
-    assert_eq!(told.next(a(FAR)), Some(ROUTER));
-    assert_eq!(told.next(a("2001:db8:7::9")), None);
-    assert_eq!(told.next(a(FAR_SIX)), Some(ROUTER));
+    assert_eq!(next(&told, "192.168.7.3"), None);
+    assert_eq!(next(&told, FAR), Some(ROUTER));
+    assert_eq!(next(&told, "2001:db8:7::9"), None);
+    assert_eq!(next(&told, FAR_SIX), Some(ROUTER));
     // Who is known already has the newer one.
     told.neighbour(a("192.168.7.9"), ROUTER).unwrap();
-    assert_eq!(told.next(a("192.168.7.9")), Some(ROUTER));
+    assert_eq!(next(&told, "192.168.7.9"), Some(ROUTER));
     for n in 10..71 {
         let text = std::format!("2001:db8:7::1:{n}");
         told.neighbour(a(&text), PRINTER).unwrap();
@@ -871,6 +872,6 @@ fn what_the_uplink_tells() {
     six.address(a(SIX[0]), 64, Some(0)).unwrap();
     six.router(a("2001:db8:7::1")).unwrap();
     six.neighbour(a("2001:db8:7::1"), ROUTER).unwrap();
-    assert_eq!(six.next(a(FAR)), None);
-    assert_eq!(six.next(a(FAR_SIX)), Some(ROUTER));
+    assert_eq!(next(&six, FAR), None);
+    assert_eq!(next(&six, FAR_SIX), Some(ROUTER));
 }

@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if network {
         files += &file("FILTER", "COLUMEN_CELL_FILTER", machine)?;
+        files += &file("UPLINK", "COLUMEN_CELL_UPLINK", machine)?;
     }
     if trial {
         files += &file("STORE", "COLUMEN_CELL_STORE", machine)?;

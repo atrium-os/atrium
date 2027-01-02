@@ -1,6 +1,6 @@
 //! The plan of the boot test's second part
-//! (docs/spec/columen-network-filter.md §9): two lanes, whoever says what the
-//! network is, and the filter between these and the driver. The first part's
+//! (docs/spec/columen-network-filter.md §9): two lanes, the uplink,
+//! which finds out what the network is, and the filter between these and the driver. The first part's
 //! plan is full.
 
 use columen_abi::Taking;
@@ -11,7 +11,7 @@ use columen_supervisor::plan::{
 };
 use columen_supervisor::trial::{self as cell, packets};
 
-use crate::files::{DEVICES, FILTER, LOG, NET, TRIAL};
+use crate::files::{DEVICES, FILTER, LOG, NET, TRIAL, UPLINK as UPLINKS};
 
 /// Nothing is taken with a message.
 #[allow(clippy::panic, reason = "a wrong plan is no program")]
@@ -118,11 +118,22 @@ const ENTRIES: &[Entry] = &[
         ..APP
     },
     Entry {
-        name: "tells",
+        name: "uplink",
+        file: UPLINKS,
+        slot_bits: 6,
+        stack_bits: 15,
         uses: &[
-            uses("filter", cell::TO_FILTER, UPLINK, 0),
-            witness(cell::TELLS),
+            uses(
+                "filter",
+                cell::UPLINKS_FILTER,
+                LANE | UPLINK,
+                packets::SHARES,
+            ),
+            uses("log", cell::UPLINKS_LOG, 0, 0),
         ],
+        // A stranger's frame may be what ended it.
+        again: Again::Always,
+        secret: true,
         ..APP
     },
     Entry {
@@ -137,7 +148,7 @@ const ENTRIES: &[Entry] = &[
         name: "filter",
         file: FILTER,
         slot_bits: 7,
-        stack_bits: 15,
+        stack_bits: 16,
         time: Time {
             class: Class::Deadline,
             budget: 600,

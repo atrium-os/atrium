@@ -2,7 +2,8 @@
 //! (§3 of the note).
 
 use crate::arp::Arp;
-use crate::{Four, Hardware, ALL_CARDS, NOBODY};
+use crate::{Four, Hardware, ALL_CARDS, NOBODY, SECOND};
+use columen_filter::pace::Pace;
 
 /// The most neighbours that are known or asked for.
 pub const MOST: usize = 64;
@@ -93,7 +94,7 @@ impl Table {
         Table {
             rows: [None; MOST],
             router,
-            pace: Pace::NEW,
+            pace: Pace::new(SECOND),
         }
     }
 
@@ -105,12 +106,16 @@ impl Table {
         }
     }
 
-    /// Somebody has a packet for this one. Another may be forgotten for it.
+    /// Somebody has a packet for this one, who may have to be told what is
+    /// known. Another may be forgotten for it.
     pub fn wants(&mut self, now: u64, address: Four) -> Option<Do> {
         let mut rows = self.rows.iter_mut().flatten();
         if let Some(row) = rows.find(|row| row.address == address) {
             (row.used, row.is_used) = (now, true);
-            return None;
+            return match row.state {
+                State::Known(card) | State::Checks(card, _) => Some(Do::Is(address, card)),
+                State::Asked(_) => None,
+            };
         }
         let new = Row {
             address,
@@ -252,38 +257,6 @@ impl Table {
             State::Known(card) | State::Checks(card, _) => Some(card),
             State::Asked(_) => None,
         }
-    }
-}
-
-/// No more than so many of something in any second.
-#[derive(Clone, Copy, Debug)]
-pub struct Pace<const MOST: usize> {
-    /// When each of the last ones was, the oldest first.
-    last: [Option<u64>; MOST],
-}
-
-impl<const MOST: usize> Pace<MOST> {
-    /// None yet.
-    pub const NEW: Pace<MOST> = Pace { last: [None; MOST] };
-
-    /// When there may be the next one.
-    #[must_use]
-    pub fn next(&self) -> u64 {
-        match self.last.first() {
-            Some(Some(at)) => at.saturating_add(1_000),
-            Some(None) => 0,
-            None => u64::MAX,
-        }
-    }
-
-    /// Whether there may be one now, which then counts.
-    pub fn may(&mut self, now: u64) -> bool {
-        let may = now >= self.next();
-        if let Some(oldest) = self.last.first_mut().filter(|_| may) {
-            *oldest = Some(now);
-            self.last.rotate_left(1);
-        }
-        may
     }
 }
 

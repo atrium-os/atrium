@@ -22,7 +22,7 @@ mod reads;
 mod program {
     use crate::carries::Carries;
     use crate::changes::{tidies, Changes};
-    use crate::lanes::{Kind, Lane, Tells};
+    use crate::lanes::{Kind, Lane};
     use crate::placed::Placed;
     use crate::reads::Reads as ReadsFiles;
     use columen_abi::{Access, Error as Status, FOREVER};
@@ -456,37 +456,13 @@ mod program {
                             c.worst,
                             c.flooded,
                             c.refused,
-                            c.late,
+                            c.near,
                         ];
                         call(&k, witness, TELL, &more).ok()?;
                     }
                     if wrong != 0 || it.epoch() == 0 {
                         let _ = ipc::wait(&k, nobody, now.saturating_add(apart));
                     }
-                }
-            }
-            TELLS => {
-                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
-                let inside = memory.make(&k, &mut slots, 4).ok()?;
-                let nobody: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
-                let it = Tells::new(k, to(TO_FILTER)?, inside);
-                let (mut told, mut lost) = (0u64, 0u64);
-                loop {
-                    match it.says() {
-                        Ok((epoch, bell)) => {
-                            told = told.saturating_add(1);
-                            tell([epoch, told, 0, lost])?;
-                            // It never rings for this one, and has ended
-                            // when the wait fails.
-                            while ipc::wait(&k, bell, FOREVER).is_ok() {}
-                        }
-                        Err(0) => lost = lost.saturating_add(1),
-                        Err(wrong) => {
-                            tell([0, told, wrong, lost])?;
-                        }
-                    }
-                    let pause = witness.patience.checked_div(300)?;
-                    let _ = ipc::wait(&k, nobody, counter().saturating_add(pause));
                 }
             }
             READS => {

@@ -144,7 +144,7 @@ struct Carries {
 }
 
 /// The sum that a header of IPv4 has to come to.
-fn sum(head: &[u8]) -> bool {
+pub(crate) fn sum(head: &[u8]) -> bool {
     let words = head.as_chunks::<2>().0.iter();
     let all: u32 = words.map(|w| u32::from(u16::from_be_bytes(*w))).sum();
     let once = (all & 0xffff).saturating_add(all >> 16);

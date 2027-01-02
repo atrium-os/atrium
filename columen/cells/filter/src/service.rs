@@ -2,8 +2,8 @@
 
 use crate::address::Address;
 use crate::calls::{
-    back, About, Fact, ABOUT, ANOTHER, AROUND, BEGIN, DONE, EXCHANGE, FACT, INTERNET, LANE, MORE,
-    NETWORK, REFUSED, ROOM, UPLINK,
+    back, halves, link, About, Fact, ABOUT, ANOTHER, AROUND, BEGIN, DONE, EXCHANGE, FACT, INTERNET,
+    LANE, LOOK, MORE, NETWORK, REFUSED, ROOM, SEEN, TOLD, UPLINK,
 };
 use crate::flows::Flows;
 use crate::judge::{Remote, Rule, Way, World};
@@ -24,8 +24,7 @@ pub use columen_net::service::Request;
 pub enum Answer {
     /// This one, now, with the first so many words.
     Now(u16, usize),
-    /// This one, now, and with it a capability to the bell of this one
-    /// ([`MOST_LANES`] is the uplink's).
+    /// This one, now, and with it a capability to the bell of this lane.
     Bell(usize, usize),
     /// This one later, when the lane had its turn.
     Later(u8),
@@ -62,13 +61,24 @@ pub struct Filter<'f> {
     lanes: [Option<Lane>; MOST_LANES],
     world: &'f mut World,
     told: Told,
+    /// When that is over, if nobody says it anew.
+    ends: u64,
+    /// How much the clock counts in a second.
+    second: u64,
+    /// How often the cable changed, and whether it is in.
+    cable: (u64, bool),
     flows: [Flows<'f>; MOST_LANES],
     secret: Secret,
-    /// How often the lanes' addresses and ports became others.
+    /// How often anything became another that the lanes are told.
     changes: u64,
+    /// How often the addresses and ports did.
+    networks: u64,
     /// A bit for each lane that has not heard of the last change.
     rings: u8,
 }
+
+/// The longest that a network is believed in, in seconds.
+const DAY: u32 = 86_400;
 
 const KINDS: [Kind; 3] = [Kind::Tcp, Kind::Udp, Kind::Echo];
 
@@ -98,12 +108,13 @@ fn rules(rights: u32) -> [Option<Rule>; MOST_RULES] {
 impl<'f> Filter<'f> {
     /// With these lanes, by the entry in the plan and how many bytes are
     /// shared with it, in the order of the plan. Nothing if they are too
-    /// many. `work` and `world` are new ones, which are large.
+    /// many. `work` and `world` are new ones, which are large. The clock
+    /// counts so much in a `second`.
     pub fn new(
         (work, world): (&'f mut Work, &'f mut World),
         lanes: impl Iterator<Item = (usize, u64)>,
         flows: [Flows<'f>; MOST_LANES],
-        secret: Secret,
+        (secret, second): (Secret, u64),
     ) -> Option<Filter<'f>> {
         let mut all = [None; MOST_LANES];
         let mut free = all.iter_mut();
@@ -123,9 +134,13 @@ impl<'f> Filter<'f> {
             lanes: all,
             world,
             told: Told::NOTHING,
+            ends: u64::MAX,
+            second,
+            cable: (0, false),
             flows,
             secret,
             changes: 0,
+            networks: 0,
             rings: 0,
         })
     }
@@ -142,9 +157,9 @@ impl<'f> Filter<'f> {
 
     /// Do what is asked. The words of the request are the first `count` of
     /// `room`, and those of an answer the first of its count.
-    pub fn handle(&mut self, request: Request, room: &mut [u64; ROOM]) -> Heard {
+    pub fn handle(&mut self, request: Request, room: &mut [u64; ROOM], now: u64) -> Heard {
         let mut ends = None;
-        let answer = self.answer(request, room, &mut ends);
+        let answer = self.answer(request, room, &mut ends, now);
         Heard {
             answer: answer.unwrap_or(Answer::Now(REFUSED, 0)),
             ends,
@@ -156,19 +171,21 @@ impl<'f> Filter<'f> {
         request: Request,
         room: &mut [u64; ROOM],
         ends: &mut Option<u8>,
+        now: u64,
     ) -> Option<Answer> {
         let badge = InstanceBadge::from_raw(request.badge);
         let words = room.get(..request.count)?;
+        // Who says what the network is has begun as that.
+        let uplink = self.work.uplink();
+        let is_uplink =
+            badge.may(UPLINK) && uplink.is_some() && uplink == self.lane_of(badge.entry());
         let count = match request.label {
-            BEGIN if badge.may(UPLINK) && request.count == 0 => {
-                let lanes = self.lanes.iter().flatten().count();
-                let count = self.begun(u64::try_from(lanes).ok()?, room);
-                return Some(Answer::Bell(MOST_LANES, count));
-            }
-            NETWORK | MORE if badge.may(UPLINK) => {
-                self.tell(words, request.label == NETWORK).ok()?;
+            NETWORK | MORE if is_uplink => {
+                self.tell(words, request.label == NETWORK, now).ok()?;
                 0
             }
+            LOOK if is_uplink && request.count == 0 => self.look(room),
+            TOLD if is_uplink && request.count == 0 => self.says_told(room, now),
             BEGIN | EXCHANGE | ABOUT if badge.may(LANE) => {
                 let n = self.lane_of(badge.entry())?;
                 return self.ask(n, badge, request, room, ends);
@@ -204,7 +221,12 @@ impl<'f> Filter<'f> {
                 self.work.begin(n, slots)?;
                 // Answers to the one before are for nobody.
                 self.flows.get_mut(usize::from(n))?.forget();
-                *self.world.rules.get_mut(usize::from(n))? = rules(badge.rights());
+                let is_uplink = badge.may(UPLINK);
+                let rights = if is_uplink { 0 } else { badge.rights() };
+                *self.world.rules.get_mut(usize::from(n))? = rules(rights);
+                if is_uplink {
+                    self.work.is_uplinks(n, self.second);
+                }
                 let count = self.begun(slots.into(), room);
                 Some(Answer::Bell(n.into(), count))
             }
@@ -245,10 +267,14 @@ impl<'f> Filter<'f> {
             *to = port;
         }
         let counts = self.work.counts(n);
+        let (names, longest) = self.told.for_lanes();
         About {
             changes: self.changes,
             four: own().find(|own| own.lane.is_none()).map(|own| own.address),
             six: own().find(|own| own.lane == Some(n)).map(|own| own.address),
+            names,
+            longest,
+            cable: self.cable,
             blocks: self.world.ports.blocks_of(n),
             single,
             sent: counts.sent,
@@ -258,17 +284,73 @@ impl<'f> Filter<'f> {
         }
     }
 
+    /// How things are, for the uplink.
+    fn look(&mut self, room: &mut [u64; ROOM]) -> usize {
+        let (changes, is_in) = self.cable;
+        let lanes = self.stacks().iter().filter(|there| **there).count();
+        let lanes = u64::try_from(lanes).unwrap_or(0);
+        let [a, b, c, d, e, f] = self.work.card();
+        let card = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        let mut count = say::<SEEN>(room, [link(changes, is_in), lanes, card]);
+        let rest = room.split_at_mut_checked(SEEN).map(|(_, rest)| rest);
+        for to in rest.unwrap_or(&mut []).as_chunks_mut::<2>().0 {
+            let Some(address) = self.work.wanted(&self.told) else {
+                break;
+            };
+            *to = halves(address);
+            count = count.saturating_add(2);
+        }
+        count
+    }
+
+    /// What the uplink told of IPv4.
+    fn says_told(&self, room: &mut [u64; ROOM], now: u64) -> usize {
+        let Some((address, bits)) = self.told.four() else {
+            return 0;
+        };
+        let left = self.ends.saturating_sub(now).checked_div(self.second);
+        let left = left.and_then(|left| u32::try_from(left).ok()).unwrap_or(0);
+        let bits = u8::try_from(bits).unwrap_or(0);
+        let facts = [
+            Some(Fact::Lasts(left)),
+            Some(Fact::Address(address, bits, None)),
+            self.told.four_router().map(Fact::Router),
+        ];
+        let mut count = 0usize;
+        for (to, fact) in room
+            .as_chunks_mut::<FACT>()
+            .0
+            .iter_mut()
+            .zip(facts.iter().flatten())
+        {
+            *to = fact.words();
+            count = count.saturating_add(FACT);
+        }
+        count
+    }
+
+    /// Which lanes are those of stacks.
+    fn stacks(&self) -> [bool; MOST_LANES] {
+        let uplink = self.work.uplink().map(usize::from);
+        core::array::from_fn(|n| {
+            let there = self.lanes.get(n).is_some_and(Option::is_some);
+            there && Some(n) != uplink
+        })
+    }
+
     /// The uplink says what the network is, or more of it.
-    fn tell(&mut self, words: &[u64], anew: bool) -> Result<(), Not> {
+    fn tell(&mut self, words: &[u64], anew: bool, now: u64) -> Result<(), Not> {
         let (facts, rest) = words.as_chunks::<FACT>();
         if !rest.is_empty() {
             return Err(Not::Full);
         }
         let mut told = if anew { Told::NOTHING } else { self.told };
+        let mut lasts = anew.then_some(DAY);
+        let stacks = self.stacks();
         for fact in facts {
             match Fact::of(*fact).ok_or(Not::Address)? {
                 Fact::Address(address, bits, lane) => {
-                    let there = |n| self.lanes.get(usize::from(n)).is_some_and(Option::is_some);
+                    let there = |n| stacks.get(usize::from(n)) == Some(&true);
                     if !lane.is_none_or(there) || self.is_anothers(address, lane) {
                         return Err(Not::Address);
                     }
@@ -276,22 +358,74 @@ impl<'f> Filter<'f> {
                 }
                 Fact::Router(address) => told.router(address)?,
                 Fact::Neighbour(address, hardware) => told.neighbour(address, hardware)?,
+                Fact::Names(names) => told.names(names)?,
+                Fact::Longest(longest) => told.longest(longest)?,
+                Fact::Gone(address) => told.gone(address),
+                Fact::Lasts(seconds) => lasts = Some(seconds.min(DAY)),
             }
         }
+        if let Some(lasts) = lasts {
+            self.ends = now.saturating_add(u64::from(lasts).saturating_mul(self.second));
+        }
         let other = *told.own() != self.world.own || told.network() != self.told.network();
+        let for_lanes = told.for_lanes() != self.told.for_lanes();
         self.told = told;
+        if anew {
+            self.work.is_elsewhere();
+        }
+        for fact in facts {
+            if let Some(Fact::Neighbour(address, _) | Fact::Gone(address)) = Fact::of(*fact) {
+                self.work.is_found(address);
+            }
+        }
         if other {
             self.world.own = *self.told.own();
-            let parts = self.lanes.each_ref().map(|lane| lane.is_some().into());
+            let parts = stacks.map(u8::from);
             let network = self.told.network();
             self.world.ports = Ports::drawn(&self.secret, network, parts, [None; MOST_SINGLE]);
             for flows in &mut self.flows {
                 flows.forget();
             }
-            self.changes = self.changes.saturating_add(1);
-            self.rings = u8::MAX;
+            self.networks = self.networks.saturating_add(1);
+        }
+        if other || for_lanes {
+            self.is_new();
         }
         Ok(())
+    }
+
+    /// The lanes are to hear of something.
+    fn is_new(&mut self) {
+        self.changes = self.changes.saturating_add(1);
+        self.rings = u8::MAX;
+    }
+
+    /// The cable is in, or out: whether that is new.
+    pub fn cable(&mut self, is_in: bool) -> bool {
+        let (changes, was) = self.cable;
+        if is_in != was {
+            self.cable = (changes.saturating_add(1), is_in);
+            self.work.rings_uplink();
+            self.is_new();
+        }
+        is_in != was
+    }
+
+    /// What is over by now.
+    pub fn is_late(&mut self, now: u64) {
+        if now >= self.ends {
+            self.ends = u64::MAX;
+            // To say nothing is never refused.
+            let _ = self.tell(&[], true, now);
+            self.ends = u64::MAX;
+        }
+        self.work.is_late(now);
+    }
+
+    /// When [`Filter::is_late`] has something to do.
+    #[must_use]
+    pub fn next(&self) -> u64 {
+        self.ends.min(self.work.next())
     }
 
     /// Whether another lane has this address now.
@@ -303,8 +437,8 @@ impl<'f> Filter<'f> {
     /// How often the addresses or the network became others: each time all
     /// ports are drawn anew, and who asked for what is forgotten.
     #[must_use]
-    pub const fn changes(&self) -> u64 {
-        self.changes
+    pub const fn networks(&self) -> u64 {
+        self.networks
     }
 
     /// Do one turn ([`Work::step`]).

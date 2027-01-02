@@ -1,8 +1,9 @@
 //! Ask this cell: for a stack, which has a lane, and for the uplink.
 
+use crate::address::Address;
 use crate::calls::{
-    came_back, About, Fact, ABOUT, ABOUT_WORDS, ANOTHER, BEGIN, DONE, EXCHANGE, FACT, MORE,
-    MOST_FACTS, NETWORK, REFUSED, ROOM,
+    cable, came_back, whole, About, Fact, ABOUT, ABOUT_WORDS, ANOTHER, BEGIN, DONE, EXCHANGE, FACT,
+    LOOK, MORE, MOST_FACTS, NETWORK, REFUSED, ROOM, SEEN, TOLD,
 };
 use crate::rounds::{Done, MOST_LANE_SLOTS};
 use columen_abi::SlotAddr;
@@ -33,12 +34,36 @@ pub enum No {
 pub struct Begun {
     /// For every exchange from now on.
     pub epoch: u64,
-    /// How many slots the lane has; for the uplink how many lanes there are.
+    /// How many slots the lane has.
     pub many: u8,
     /// The longest packet.
     pub longest: u16,
     /// How often the addresses became others.
     pub changes: u64,
+}
+
+/// How many addresses an answer to [`LOOK`] has at most.
+const MOST_SEEN: usize = (ROOM - SEEN) / 2;
+
+/// How things are, for the uplink.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    /// How often the cable was put in or pulled.
+    pub changes: u64,
+    /// It is in.
+    pub is_in: bool,
+    /// How many stacks there are.
+    pub stacks: u64,
+    /// The card's address, if there is a card.
+    pub card: Option<[u8; 6]>,
+    wanted: [Option<Address>; MOST_SEEN],
+}
+
+impl Seen {
+    /// Whom somebody wants to reach, or sends to.
+    pub fn wanted(&self) -> impl Iterator<Item = Address> + '_ {
+        self.wanted.iter().flatten().copied()
+    }
 }
 
 /// The slots that came back.
@@ -146,6 +171,50 @@ impl Filter {
             *word = answer.word(k, n).ok_or(No::Answer(answer.label))?;
         }
         Ok(About::of(&words))
+    }
+
+    /// Of the uplink: how things are, and who is wanted since the last time.
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn look<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<Seen, No> {
+        let answer = self.ask(k, (LOOK, &[]), None, now)?;
+        let word = |n| answer.word(k, n).ok_or(No::Answer(answer.label));
+        let (changes, is_in) = cable(word(0)?);
+        let count = usize::from(answer.words);
+        let places = (SEEN..count).step_by(2).map(|n| (n, n.saturating_add(1)));
+        let mut wanted = [None; MOST_SEEN];
+        for (to, (high, low)) in wanted.iter_mut().zip(places) {
+            *to = Some(whole([word(high)?, word(low)?]));
+        }
+        let [a, b, c, d, e, f, ..] = word(2)?.to_le_bytes();
+        let card = [a, b, c, d, e, f];
+        Ok(Seen {
+            changes,
+            is_in,
+            stacks: word(1)?,
+            card: (card != [0; 6]).then_some(card),
+            wanted,
+        })
+    }
+
+    /// Of the uplink: what one before it told of IPv4.
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn told<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<[Option<Fact>; 3], No> {
+        let answer = self.ask(k, (TOLD, &[]), None, now)?;
+        let odd = No::Answer(answer.label);
+        let mut facts = [None; 3];
+        let places = (0..usize::from(answer.words)).step_by(FACT);
+        for (to, at) in facts.iter_mut().zip(places) {
+            let mut words = [0; FACT];
+            for (n, word) in (at..).zip(&mut words) {
+                *word = answer.word(k, n).ok_or(odd)?;
+            }
+            *to = Some(Fact::of(words).ok_or(odd)?);
+        }
+        Ok(facts)
     }
 
     /// Of the uplink: this is the network, and nothing of what it was before

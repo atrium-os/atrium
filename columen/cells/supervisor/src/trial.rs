@@ -68,8 +68,6 @@ pub const QUIET: u32 = 21;
 /// Has the other lane, and sends without a pause. It may also have what is
 /// around here.
 pub const FLOODS: u32 = 22;
-/// Says what the network is.
-pub const TELLS: u32 = 23;
 /// Of the two with a lane each tells the witness more by another number:
 /// its own and this.
 pub const MORE_OF: u32 = 3;
@@ -219,6 +217,11 @@ pub const FILTERS_LOG: u32 = 2;
 /// See [`FILTERS_NETWORK`]. A lane, the uplink, the internet, and what is
 /// around here.
 pub const FILTERS_RIGHTS: [u32; 4] = [1, 2, 4, 8];
+/// The numbers by which the uplink knows the filter and the log
+/// (`columen_uplink::calls`).
+pub const UPLINKS_FILTER: u32 = 1;
+/// See [`UPLINKS_FILTER`].
+pub const UPLINKS_LOG: u32 = 2;
 /// The number by which the second part's cells know the filter.
 pub const TO_FILTER: u32 = 17;
 /// What the second part has on the cable: packets of IPv4 with UDP in them.
@@ -228,14 +231,15 @@ pub mod packets {
     pub const SHARES: u8 = 16;
     /// And the filter with the driver.
     pub const CARD_SHARES: u8 = 18;
-    /// The machine's address, in a network of so many bits.
+    /// The address that the peer gives to the machine, in a network of 24
+    /// bits.
     pub const OWN: [u8; 4] = [10, 67, 0, 2];
-    /// See [`OWN`].
-    pub const BITS: u8 = 24;
     /// The router's, who has the peer's hardware address, and answers itself.
     pub const ROUTER: [u8; 4] = [10, 67, 0, 1];
-    /// Somebody else there, of whom nobody knows the hardware address.
+    /// Somebody else there, who has another card and answers too.
     pub const NEIGHBOUR: [u8; 4] = [10, 67, 0, 9];
+    /// Nobody has this one.
+    pub const NOBODY: [u8; 4] = [10, 67, 0, 8];
     /// Somebody in the internet, for whom the peer answers.
     pub const FAR: [u8; 4] = [198, 51, 100, 7];
     /// The port that answers.

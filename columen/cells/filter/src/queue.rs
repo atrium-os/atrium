@@ -40,6 +40,11 @@ impl<T: Copy, const N: usize> Queue<T, N> {
         Some(())
     }
 
+    /// All of them, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter().flatten().take(self.count)
+    }
+
     /// The one that waited the longest.
     #[must_use]
     pub fn first(&self) -> Option<T> {
@@ -52,6 +57,7 @@ impl<T: Copy, const N: usize> Queue<T, N> {
     /// The same, and it doesn't wait any more.
     pub fn take(&mut self) -> Option<T> {
         let item = self.first()?;
+        *self.items.get_mut(self.first)? = None;
         self.first = self.first.saturating_add(1).checked_rem(N)?;
         self.count = self.count.saturating_sub(1);
         Some(item)

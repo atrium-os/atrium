@@ -3,7 +3,7 @@
 
 use crate::arp::{self, Arp};
 use crate::dhcp::{self, Answer, Grant, Heard, Says};
-use crate::table::{self, Do, Pace, Table};
+use crate::table::{self, Do, Table};
 use crate::*;
 
 pub(crate) const US: Hardware = [2, 0, 0, 0, 0, 9];
@@ -242,7 +242,13 @@ fn only_who_asks_for_ours_is_answered() {
 
 #[test]
 fn which_addresses_are_hosts_and_near() {
-    for no in [[0, 0, 0, 1], [127, 0, 0, 1], [224, 0, 0, 1], [255; 4]] {
+    for no in [
+        [0, 0, 0, 1],
+        [169, 254, 7, 7],
+        [127, 0, 0, 1],
+        [224, 0, 0, 1],
+        [255; 4],
+    ] {
         assert!(!is_hosts(no), "{no:?}");
     }
     assert!(is_hosts(OURS) && is_hosts([223, 255, 255, 1]) && is_hosts([1, 0, 0, 1]));
@@ -800,17 +806,6 @@ fn many_questions_take_their_time_and_all_get_their_answer() {
 }
 
 #[test]
-fn a_pace_holds_in_every_second() {
-    let mut pace: Pace<3> = Pace::NEW;
-    let went: Vec<u64> = (0..5000).step_by(7).filter(|now| pace.may(*now)).collect();
-    assert_eq!(went[..3], [0, 7, 14]);
-    assert!(went.windows(4).all(|some| some[3] - some[0] >= 1000));
-    assert!(went.len() >= 14);
-    let mut none: Pace<0> = Pace::NEW;
-    assert!(!none.may(5) && none.next() == u64::MAX);
-}
-
-#[test]
 fn the_router_waits_for_its_turn_like_all_and_says_until_when() {
     let mut table = Table::new(Some(ROUTER));
     table.begins(0);
@@ -844,5 +839,27 @@ fn what_is_for_another_card_or_program_is_left_alone() {
         let mut bad = good.clone();
         bad[at] ^= 1;
         assert_eq!(dhcp::read(&bad, US, 77), None, "{at}");
+    }
+}
+
+#[test]
+fn what_another_instance_had_is_checked_like_a_grant() {
+    let had = Grant::had(OURS, 24, Some(ROUTER), 80).unwrap();
+    assert_eq!((had.address, had.router), (OURS, Some(ROUTER)));
+    assert_eq!((had.server, had.lasts, had.asks), (NOBODY, 80, (40, 70)));
+    assert!(Grant::had(OURS, 24, None, 80).is_some());
+    for (address, bits, router, lasts) in [
+        (OURS, 24, Some(ROUTER), 0),
+        (OURS, 31, None, 80),
+        (OURS, 7, None, 80),
+        (OURS, 24, Some([10, 0, 3, 1]), 80),
+        ([10, 0, 2, 255], 24, None, 80),
+        ([127, 0, 0, 1], 8, None, 80),
+    ] {
+        assert_eq!(
+            Grant::had(address, bits, router, lasts),
+            None,
+            "{address:?}"
+        );
     }
 }
