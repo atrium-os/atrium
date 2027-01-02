@@ -13,7 +13,10 @@
 use std::os::unix::io::{OwnedFd, RawFd};
 use std::path::Path;
 
-use atrium_gpu_native_proto::{CompiledShader, ShaderTarget, MAX_BINARY_BYTES};
+use atrium_gpu_native_proto::{
+    vertex_layout_hash, CompiledShader, ShaderStage, ShaderTarget, MAX_BINARY_BYTES,
+    SHADER_CACHE_COMPILER_BUILD_HASH, SHADER_CACHE_COMPILER_VERSION,
+};
 use atrium_shader_cache::{ByteDiskCache, CacheError, CacheStats};
 
 /// Magic header for self-describing executor shader cache records.
@@ -88,15 +91,113 @@ impl ExecutorShaderCache {
     }
 
     /// Compute the domain-separated 32-byte cache key over the full canonical
-    /// unauthenticated `(manifest || code)` bytes and target so no two distinct
-    /// `CompiledShader`s or `ShaderManifest`s can ever collide, while allowing
-    /// verified executor-owned on-disk entries to persist across reboots.
+    /// unauthenticated `(manifest || code)` bytes and target (used as a fallback
+    /// only for synthetic shaders with an all-zero `source_spirv_sha256`).
     pub fn key_for_compiled(&self, cs: &CompiledShader) -> Option<[u8; 32]> {
         let canonical = cs.encode_unauthenticated_bytes().ok()?;
         Some(self.inner.compute_key(
             b"compiled-shader-v2",
             &[&[cs.manifest.target as u8], &canonical],
         ))
+    }
+
+    /// Compute the domain-separated 32-byte cache key from source SPIR-V inputs
+    /// and this executor's own build-derived compiler identity so warm sessions
+    /// (including apps built against an older SDK/tree) hit the executor's disk
+    /// cache before spawning `atrium-shader-compile`.
+    pub fn key_for_source(
+        &self,
+        target: ShaderTarget,
+        stage: ShaderStage,
+        source_spirv_sha256: &[u8; 32],
+        layout_hash: &[u8; 32],
+        mrt_remap: [u8; 4],
+    ) -> [u8; 32] {
+        let ver_le = SHADER_CACHE_COMPILER_VERSION.to_le_bytes();
+        self.inner.compute_key(
+            b"compiled-shader-src-v2",
+            &[
+                &[target as u8],
+                &[stage as u8],
+                source_spirv_sha256,
+                layout_hash,
+                &mrt_remap,
+                &ver_le,
+                &SHADER_CACHE_COMPILER_BUILD_HASH,
+            ],
+        )
+    }
+
+    /// Primary cache key for a validated `CompiledShader`: keyed by source inputs
+    /// whenever `source_spirv_sha256` is non-zero so `LookupShader` /
+    /// `ShaderRef::CachedSource` hits the same on-disk entry without doubling
+    /// storage, falling back to `key_for_compiled` only when `source_spirv_sha256`
+    /// is all zeros.
+    fn primary_key_for_compiled(&self, cs: &CompiledShader) -> Option<[u8; 32]> {
+        if cs.manifest.source_spirv_sha256 != [0u8; 32] {
+            let layout_hash = if cs.manifest.stage == ShaderStage::Vertex {
+                vertex_layout_hash(&cs.manifest.abi.vertex_attributes)
+            } else {
+                vertex_layout_hash(&[])
+            };
+            Some(self.key_for_source(
+                cs.manifest.target,
+                cs.manifest.stage,
+                &cs.manifest.source_spirv_sha256,
+                &layout_hash,
+                cs.manifest.mrt_remap,
+            ))
+        } else {
+            self.key_for_compiled(cs)
+        }
+    }
+
+    /// Look up a cached `CompiledShader` by source SPIR-V hash + layout + MRT remap
+    /// under this executor's own compiler build hash without requiring the client
+    /// to compile first or share the executor's build tree.
+    ///
+    /// Returns `None` on miss, zero source hash, or any corrupt/mismatched
+    /// on-disk record (recording `rejects += 1, misses += 1`).
+    pub fn lookup_by_source(
+        &self,
+        expected_target: ShaderTarget,
+        expected_stage: ShaderStage,
+        source_spirv_sha256: &[u8; 32],
+        expected_layout_hash: &[u8; 32],
+        expected_mrt_remap: [u8; 4],
+    ) -> Option<CompiledShader> {
+        if *source_spirv_sha256 == [0u8; 32] {
+            return None;
+        }
+        let key = self.key_for_source(
+            expected_target,
+            expected_stage,
+            source_spirv_sha256,
+            expected_layout_hash,
+            expected_mrt_remap,
+        );
+        self.inner.lookup_validated(&key, |raw| {
+            let decoded = decode_and_verify_record_inner(raw, &key, expected_target)?;
+            if decoded.manifest.stage != expected_stage
+                || decoded.manifest.source_spirv_sha256 != *source_spirv_sha256
+                || decoded.manifest.mrt_remap != expected_mrt_remap
+            {
+                return None;
+            }
+            let decoded_layout = if decoded.manifest.stage == ShaderStage::Vertex {
+                vertex_layout_hash(&decoded.manifest.abi.vertex_attributes)
+            } else {
+                vertex_layout_hash(&[])
+            };
+            if decoded_layout != *expected_layout_hash {
+                return None;
+            }
+            let recomputed = self.primary_key_for_compiled(&decoded)?;
+            if recomputed != key {
+                return None;
+            }
+            Some(decoded)
+        })
     }
 
     /// Look up a validated `CompiledShader` in the cache, or persist it on miss.
@@ -111,13 +212,13 @@ impl ExecutorShaderCache {
         cs: &CompiledShader,
         expected_target: ShaderTarget,
     ) -> CompiledShader {
-        let Some(key) = self.key_for_compiled(cs) else {
+        let Some(key) = self.primary_key_for_compiled(cs) else {
             return cs.clone();
         };
 
         if let Some(cached) = self.inner.lookup_validated(&key, |raw| {
             let decoded = decode_and_verify_record(raw, &key, expected_target, cs)?;
-            let recomputed = self.key_for_compiled(&decoded)?;
+            let recomputed = self.primary_key_for_compiled(&decoded)?;
             if recomputed != key {
                 return None;
             }
@@ -162,12 +263,10 @@ pub fn encode_record(
     Some(out)
 }
 
-/// Decode and rigorously verify an `AGNC` cache record envelope.
-pub fn decode_and_verify_record(
+fn decode_and_verify_record_inner(
     raw: &[u8],
     expected_key: &[u8; 32],
     expected_target: ShaderTarget,
-    expected: &CompiledShader,
 ) -> Option<CompiledShader> {
     if raw.len() < RECORD_HEADER_BYTES || raw.len() > MAX_CACHE_ENTRY_BYTES {
         return None;
@@ -194,6 +293,17 @@ pub fn decode_and_verify_record(
     if decoded.attestation_mac != [0u8; atrium_gpu_native_proto::ATTESTATION_MAC_BYTES] {
         return None;
     }
+    Some(decoded)
+}
+
+/// Decode and rigorously verify an `AGNC` cache record envelope.
+pub fn decode_and_verify_record(
+    raw: &[u8],
+    expected_key: &[u8; 32],
+    expected_target: ShaderTarget,
+    expected: &CompiledShader,
+) -> Option<CompiledShader> {
+    let decoded = decode_and_verify_record_inner(raw, expected_key, expected_target)?;
     if decoded.manifest.code_sha256 != expected.manifest.code_sha256 {
         return None;
     }

@@ -268,8 +268,25 @@ inode(uint32_t ino, uint32_t mode, uint64_t mtime, uint64_t size,
 	r.mode = mode;
 	r.mtime_ns = r.ctime_ns = r.atime_ns = r.btime_ns = mtime;
 	r.size = size;
-	r.nlink = (mode & 0170000) == 0040000 ? 2 : 1;
+	/* That of a file is counted by those who name it. */
+	r.nlink = (mode & 0170000) == 0040000 ? 2 : 0;
 	memcpy(r.manifest_hash, hash, 32);
+	NEED(tessera_btree_put(inodes, key, &r, &inode_root) == 0);
+}
+
+/* This directory has a name for that inode. */
+static void
+named(uint32_t directory, uint32_t ino)
+{
+	tessera_inode_record_t r;
+	uint8_t key[4] = { (uint8_t)(ino >> 24), (uint8_t)(ino >> 16),
+	    (uint8_t)(ino >> 8), (uint8_t)ino };
+	if (tessera_btree_get(inodes, key, &r) != 0)
+		return;
+	if ((r.mode & 0170000) == 0040000)
+		r.parent_dir_inode = directory;
+	else
+		r.nlink++;
 	NEED(tessera_btree_put(inodes, key, &r, &inode_root) == 0);
 }
 
@@ -456,6 +473,8 @@ directory(void)
 	else
 		names_tree(n, count, h);
 	inode(ino, 0040755, mtime, 0, h);
+	for (size_t i = 0; i < count; i++)
+		named(ino, (uint32_t)n[i].ino);
 	free(n);
 }
 
@@ -518,6 +537,24 @@ raw(int is_inode)
 	free(b);
 }
 
+/* A file that is there already gets attributes. */
+static void
+attributes(void)
+{
+	unsigned ino;
+	char path[1024];
+	size_t len;
+	tessera_inode_record_t r;
+	NEED(scanf("%u %1023s", &ino, path) == 2);
+	uint8_t key[4] = { (uint8_t)(ino >> 24), (uint8_t)(ino >> 16),
+	    (uint8_t)(ino >> 8), (uint8_t)ino };
+	uint8_t *b = load(path, &len);
+	NEED(tessera_btree_get(inodes, key, &r) == 0);
+	blob(b, len, TESSERA_BLOB_FLAG_MANIFEST, r.xattr_hash);
+	NEED(tessera_btree_put(inodes, key, &r, &inode_root) == 0);
+	free(b);
+}
+
 static int
 make(const char *mib, const char *name)
 {
@@ -546,8 +583,9 @@ make(const char *mib, const char *name)
 	NEED(inodes && packs && space);
 
 	uint64_t index_root = 0;
-	char word[8];
-	while (scanf("%7s", word) == 1) {
+	int snapshot = 0;
+	char word[16];
+	while (scanf("%15s", word) == 1) {
 		if (strcmp(word, "file") == 0)
 			file();
 		else if (strcmp(word, "link") == 0)
@@ -558,6 +596,10 @@ make(const char *mib, const char *name)
 			raw(0);
 		else if (strcmp(word, "dir") == 0)
 			directory();
+		else if (strcmp(word, "attributes") == 0)
+			attributes();
+		else if (strcmp(word, "snapshot") == 0)
+			snapshot = 1;
 		else if (strcmp(word, "pack") == 0) {
 			unsigned pieces;
 			NEED(scanf("%u", &pieces) == 1 && pieces > 0);
@@ -589,6 +631,20 @@ make(const char *mib, const char *name)
 	NEED(tessera_extent_flush_via(space, &io, &r.free_extent_root) == 0);
 	r.quota_tree_root = tessera_volume_quota_tree_root(v);
 	r.snapshots_root = tessera_volume_snapshots_root(v);
+	if (snapshot) {
+		tessera_snapshot_record_t s;
+		uint8_t key[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+		memset(&s, 0, sizeof s);
+		s.generation = 1;
+		s.inode_root = inode_root;
+		s.pack_registry_root = pack_root;
+		s.free_extent_root = r.free_extent_root;
+		tessera_btree_t *t = tessera_btree_create(&io,
+		    TESSERA_BTREE_KIND_SNAPSHOT, sizeof key, sizeof s,
+		    &r.snapshots_root);
+		NEED(t);
+		NEED(tessera_btree_put(t, key, &s, &r.snapshots_root) == 0);
+	}
 	r.meta_reserve_bump = next_node;
 	r.next_inode_no = 1000000;
 	r.blob_index_root = index_root;

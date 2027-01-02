@@ -270,19 +270,56 @@ impl<B: GpuHwBackend> GpuFrontEnd<B> {
         Ok(())
     }
 
-    /// `SCHED_JAIL` ('A', 97) on `control_fd`. Refuses targeting a compositor jail (`EPERM`).
+    /// Allocate a unique non-zero owner ID for an opened `control_fd` so closing
+    /// that descriptor via [`Self::on_control_close`] reverts all leases it installed.
+    pub fn open_control(&self) -> u64 {
+        self.alloc_id()
+    }
+
+    /// Revert every `SCHED_JAIL` and `RESP_LEASE` override installed by `owner_id`
+    /// when its `control_fd` closes.
+    pub fn on_control_close(&self, owner_id: u64) {
+        let res = self.leases.revert_for_owner(owner_id);
+        for jid in res.reverted_jails {
+            let _ = self
+                .hw
+                .apply_jail_sched(jid, ATRIUM_GPU_PRIORITY_NORMAL, SCHED_JAIL_DEFAULT_WEIGHT, false);
+        }
+        if res.resp_reverted {
+            let _ = self.hw.set_resp_lease(false);
+        }
+    }
+
+    /// `SCHED_JAIL` ('A', 97) on `control_fd`. Refuses targeting a compositor jail (`EPERM`)
+    /// checked against the kernel compositor lease even before `frescod` mints a client,
+    /// refuses `jail_id <= 0` (`EINVAL`), caps slots at 128 (`ENOSPC`), and records `owner_id`.
     pub fn ctl_sched_jail(
         &self,
         cred: &CallerCred,
+        owner_id: u64,
         req: &AtriumGpuSchedJail,
     ) -> Result<(), Errno> {
         self.hw.check_broker_lease(cred)?;
         check_struct_size::<AtriumGpuSchedJail>(req.struct_size)?;
-        if self.accounts.get(req.jail_id).is_some_and(|a| a.is_compositor()) {
+        if req.jail_id <= 0 {
+            return Err(Errno::Einval);
+        }
+        if self.hw.is_compositor_jail(req.jail_id)
+            || self.accounts.get(req.jail_id).is_some_and(|a| a.is_compositor())
+        {
             return Err(Errno::Eperm);
         }
         let now_ns = self.hw.monotonic_ns();
-        let (jid, prio, weight, suspend_occluded) = self.leases.apply_sched_jail(req, now_ns)?;
+        let (jid, prio, weight, suspend_occluded, expired) =
+            self.leases.apply_sched_jail(req, owner_id, now_ns)?;
+        for exp_jid in expired {
+            let _ = self.hw.apply_jail_sched(
+                exp_jid,
+                ATRIUM_GPU_PRIORITY_NORMAL,
+                SCHED_JAIL_DEFAULT_WEIGHT,
+                false,
+            );
+        }
         self.hw
             .apply_jail_sched(jid, prio, weight, suspend_occluded)?;
         self.hw.arm_watchdog();
@@ -293,6 +330,7 @@ impl<B: GpuHwBackend> GpuFrontEnd<B> {
     pub fn ctl_resp_lease(
         &self,
         cred: &CallerCred,
+        owner_id: u64,
         req: &AtriumGpuRespLease,
     ) -> Result<(), Errno> {
         // Fail closed: require either active compositor_lease or broker_lease.
@@ -301,7 +339,7 @@ impl<B: GpuHwBackend> GpuFrontEnd<B> {
         }
         check_struct_size::<AtriumGpuRespLease>(req.struct_size)?;
         let now_ns = self.hw.monotonic_ns();
-        let active = self.leases.apply_resp_lease(req, now_ns)?;
+        let active = self.leases.apply_resp_lease(req, owner_id, now_ns)?;
         self.hw.set_resp_lease(active)?;
         if active {
             self.hw.arm_watchdog();
@@ -341,10 +379,11 @@ impl<B: GpuHwBackend> GpuFrontEnd<B> {
             return Err(Errno::Einval);
         }
         if req.target_jail >= 0
-            && self
-                .accounts
-                .get(req.target_jail)
-                .is_some_and(|a| a.is_compositor())
+            && (self.hw.is_compositor_jail(req.target_jail)
+                || self
+                    .accounts
+                    .get(req.target_jail)
+                    .is_some_and(|a| a.is_compositor()))
         {
             return Err(Errno::Eperm);
         }
@@ -361,6 +400,7 @@ impl<B: GpuHwBackend> GpuFrontEnd<B> {
                         || b.flags().scanout
                         || b.scanout_pins() > 0
                         || b.owner().is_compositor()
+                        || self.hw.is_compositor_jail(b.owner().jail_id())
                     {
                         return false;
                     }

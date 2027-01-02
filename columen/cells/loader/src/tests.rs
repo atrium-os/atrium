@@ -105,7 +105,11 @@ fn file(parts: &[Part]) -> Vec<u8> {
     let mut f = vec![0u8; 64 + 56 * parts.len()];
     f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
     f[16] = 2;
-    f[18] = 62;
+    f[18] = if cfg!(target_arch = "aarch64") {
+        183
+    } else {
+        62
+    };
     let code = parts.iter().find(|p| p.0 == CODE).map_or(0, |p| p.1);
     f[24..32].copy_from_slice(&code.to_le_bytes());
     f[32] = 64;
@@ -318,7 +322,10 @@ impl Bench {
         self.gave = answer.gives();
         assert!(self.gave.is_none() || (label, answer.label) == (OPEN, DONE));
         // What failed can only be ended, unless it runs.
-        if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
+        if (label, answer.label) == (BEGIN, NOT_ALLOWED) {
+            let theirs = |r: &Row| r.stage != Stage::Free && (r.asker, r.name) == (badge, words[0]);
+            assert!(!self.loader.rows.iter().any(theirs));
+        } else if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
             let row = self.row(badge, *name);
             let runs = matches!(label, RETIME | AT_WORK) && row.stage == Stage::Running;
             assert!(row.failed() || runs, "{:?}", row.stage);
@@ -335,7 +342,19 @@ impl Bench {
     }
 
     fn begin(&mut self, badge: u64, name: u64, file: &[u8], limit: u64, account: u64) -> u16 {
-        let words = [name, file.len() as u64, limit, 5, 14, account];
+        self.begin_as(badge, name, (file.len(), file), (limit, account))
+    }
+
+    /// So many bytes, that are said to be this file.
+    fn begin_as(
+        &mut self,
+        badge: u64,
+        name: u64,
+        (length, file): (usize, &[u8]),
+        (limit, account): (u64, u64),
+    ) -> u16 {
+        let mut words = vec![name, length as u64, limit, 5, 14, account];
+        words.extend(hash_words(file));
         let (label, words) = self.ask(badge, BEGIN, &words, &[]);
         if label == DONE {
             let row = self.row(badge, name);
@@ -507,7 +526,7 @@ impl Bench {
                 assert!(pages.insert(page, (access, bytes)).is_none());
             }
         }
-        let image = elf::Image::read_within(file, ROOM.0, ROOM.1).unwrap();
+        let image = elf::Image::read_for(MACHINE, file, ROOM.0, ROOM.1).unwrap();
         for s in image.segments() {
             let mut there = file[s.offset..][..s.filled].to_vec();
             there.resize(s.pages() as usize * 4096, 0);
@@ -698,6 +717,12 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
     let other = if both { 3 } else { 3 - badge };
     let length = file.len() as u64;
     let next = Bench::part(name, file, cell.sent.min(file.len() - 1), 1);
+    let begin = |name: u64, rest: &[u64]| {
+        let mut words = vec![name];
+        words.extend(rest);
+        words.extend(hash_words(file));
+        words
+    };
     let mut asked = vec![
         (0, STATE, vec![]),
         (0, END, vec![name]),
@@ -709,8 +734,11 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         (badge, 99, vec![name]),
         (badge, 0, vec![name]),
         // The same cell again.
-        (badge, BEGIN, vec![name, length, 9, 5, 14, 0]),
-        (badge, BEGIN, vec![name, length, 9, 5, 14]),
+        (badge, BEGIN, begin(name, &[length, 9, 5, 14, 0])),
+        // Too few words for a hash, and one too many.
+        (badge, BEGIN, vec![name + 1000, length, 9, 5, 14, 0]),
+        (badge, BEGIN, begin(name + 1000, &[length, 9, 5, 14])),
+        (badge, BEGIN, begin(name + 1000, &[length, 9, 5, 14, 0, 0])),
         (badge, START, vec![name, 2]),
         (badge, FILE, vec![name]),
         (badge, FILE, vec![name, cell.sent as u64]),
@@ -727,9 +755,7 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         [length, 9, 5 + (1 << 32), 14, 0],
         [length, 9, 5, 14, 2],
     ] {
-        let mut words = vec![name + 1000];
-        words.extend(bad);
-        asked.push((badge, BEGIN, words));
+        asked.push((badge, BEGIN, begin(name + 1000, &bad)));
     }
     if cell.how != How::Filling {
         asked.push((badge, FILE, next));
@@ -1422,7 +1448,7 @@ fn only_what_is_on_the_list_and_a_program_is_started() {
 
     // What the reader takes all the same is a program: a field that
     // says less than it might, and the like.
-    let read = |f: &Vec<u8>| elf::Image::read_within(f.as_slice(), ROOM.0, ROOM.1).is_ok();
+    let read = |f: &Vec<u8>| elf::Image::read_for(MACHINE, f.as_slice(), ROOM.0, ROOM.1).is_ok();
     let first = bad.len() - 7;
     let kept: Vec<Vec<u8>> = (bad.iter().enumerate())
         .filter(|(n, f)| *n == first || *n == first + 1 || !read(f))
@@ -1445,7 +1471,9 @@ fn only_what_is_on_the_list_and_a_program_is_started() {
     for bit in (0..good.len() * 8).step_by(4099) {
         let mut file = good.clone();
         file[bit / 8] ^= 1 << (bit % 8);
-        assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+        assert_eq!(b.begin(1, 1, &file, 40, 0), NOT_ALLOWED);
+        let named = (file.len(), &good[..]);
+        assert_eq!(b.begin_as(1, 1, named, (40, 0)), DONE);
         assert_eq!(b.send(1, 1, &file), NOT_ALLOWED, "bit {bit}");
         b.end(1, 1);
     }
@@ -1517,7 +1545,7 @@ fn what_it_takes_for_a_program_is_enough() {
 fn more_parts_than_slots_are_refused_whatever_the_chunks() {
     let of = |size: u64, most| {
         let file = file(&[(CODE, LOW, 1, 1), (CONSTANT, LOW + 0x1_0000, 1, size)]);
-        let program = elf::Image::read_within(file.as_slice(), ROOM.0, ROOM.1).unwrap();
+        let program = elf::Image::read_for(MACHINE, file.as_slice(), ROOM.0, ROOM.1).unwrap();
         Needs::of(&program, 128 << 4, 16, most).map(|needs| needs.chunks)
     };
     // 640 frames of the largest size, and 1024.
@@ -1544,12 +1572,48 @@ fn the_longest_file_is_started() {
 /// The words of an [`OPEN`]: a cell of asker `asker`'s, of this file.
 fn open(asker: u64, name: u64, account: u64, file: &[u8]) -> Vec<u64> {
     let mut words = vec![asker, name, account, Given::DeviceBox.raw().into()];
-    let hash = Sha256::of(file);
-    words.extend(
-        hash.chunks(8)
-            .map(|w| u64::from_le_bytes(w.try_into().unwrap())),
-    );
+    words.extend(hash_words(file));
     words
+}
+
+/// The hash of a file, as it is said.
+fn hash_words(file: &[u8]) -> Vec<u64> {
+    let hash = Sha256::of(file);
+    let words = hash.chunks(8);
+    words
+        .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+        .collect()
+}
+
+/// A cell is made of the file that was named for it: another one of the
+/// list, whole and good, is refused in its place, and so are its first
+/// bytes and it with one more. What is not on the list is refused before a
+/// byte of it comes, and takes nothing.
+#[test]
+fn a_cell_is_made_of_the_file_that_was_named() {
+    let files = [small_file(), large_file()];
+    let mut b = Bench::new(81, 3, &files);
+    let before = b.shared.state.get();
+    let asked = b.shared.calls.get();
+    let mut longer = files[0].clone();
+    longer.push(0);
+    assert_eq!(b.begin(1, 1, &longer, 40, 0), NOT_ALLOWED);
+    assert_eq!(b.shared.calls.get(), asked);
+    b.nothing_left(&before);
+    let shorter = &files[0][..files[0].len() - 1];
+    for (wanted, sent) in [
+        (&files[0], &files[1][..]),
+        (&files[1], &files[0][..]),
+        (&files[0], &longer[..]),
+        (&files[0], shorter),
+    ] {
+        assert_eq!(b.begin_as(1, 1, (sent.len(), wanted), (40, 0)), DONE);
+        assert_eq!(b.send(1, 1, sent), NOT_ALLOWED);
+        assert_eq!(b.ask(1, STEP, &[1], &[]).0, REFUSED);
+        b.end(1, 1);
+        b.nothing_left(&before);
+    }
+    assert!(whole_life(&mut b, &files[1]));
 }
 
 /// Whoever started the loader gets a way into a cell of another asker's:
@@ -1703,4 +1767,45 @@ fn what_is_shared_is_a_frame_that_stays() {
     assert_eq!(all, [(3, shared)]);
     b.end(1, 1);
     assert!(b.gate.objects.borrow().contains_key(&frame));
+}
+
+/// Its thread is bound to what it listens to before it runs, and to one; a
+/// secret has no capability.
+#[test]
+fn a_cell_listens_from_its_start() {
+    let file = small_file();
+    let mut b = Bench::new(84, 1, core::slice::from_ref(&file));
+    let [bell, other] = [(); 2].map(|()| b.thing(ObjectType::Notification));
+    let give = |what: Given, number| [1, u64::from(what.raw()), number];
+    assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+    assert_eq!(b.send(1, 1, &file), DONE);
+    let listens = give(Given::Listens, 3);
+    assert_eq!(b.ask(1, GIVE, &listens, &[]).0, REFUSED);
+    assert_eq!(b.ask(1, GIVE, &listens, &[bell]).0, DONE);
+    assert_eq!(b.ask(1, GIVE, &listens, &[other]).0, REFUSED);
+    assert_eq!(b.ask(1, GIVE, &give(Given::Rings, 4), &[other]).0, DONE);
+    assert_eq!(b.ask(1, GIVE, &give(Given::Secret, 5), &[other]).0, REFUSED);
+    for half in [5, 6] {
+        assert_eq!(b.ask(1, GIVE, &give(Given::Secret, half), &[]).0, DONE);
+    }
+    let making = b.row(1, 1).making.as_ref().unwrap();
+    let thread = b.gate.resolve(making.thread.slot().raw()).unwrap();
+    let thread = b.gate.cap(thread).unwrap().object;
+    let (time, parent) = (
+        b.thing(ObjectType::SchedContext),
+        b.thing(ObjectType::Endpoint),
+    );
+    assert_eq!(b.run(1, 1, 0, time, parent), DONE);
+    assert_eq!(b.gate.objects.borrow()[&thread].thread.bound, Some(bell));
+    let (words, slots, _) = b.record(1, 1);
+    let record = Record::read(&words).unwrap();
+    for (what, number, is) in [(Given::Listens, 3, bell), (Given::Rings, 4, other)] {
+        let (slot, with) = record.given(what).unwrap();
+        let has = &slots[&slot.index()];
+        assert_eq!((with, has.object, has.owner), (number, is, false));
+    }
+    let secret = columen_rt::secret::Secret::of_record(&record).unwrap();
+    assert_eq!(secret.0, [5, 6]);
+    b.end(1, 1);
+    assert!(b.gate.objects.borrow().contains_key(&bell));
 }

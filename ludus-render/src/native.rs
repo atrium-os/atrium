@@ -35,13 +35,13 @@ use atrium_gpu_native_proto::{
     PipelineCreateDesc, QualityBias as WireQualityBias, ReadbackMode, Request, Response, RowsDesc,
     ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
     TargetBudget as WireTargetBudget, ThermalTier as WireThermalTier, VertexAttrDesc,
-    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, CAP_VISBUF,
-    DEFAULT_MRT_REMAP,
-    JOINTS_BLOCK, JOINT_BYTES, MAX_BUFFERS, MAX_BUFFER_BYTES, MAX_COMPILE_RESPONSE_BYTES,
-    MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_EXTENT, MAX_FRAME_BYTES, MAX_FRAME_CONSTANTS, MAX_GROUPS,
-    MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_OWNS, MAX_PIPELINES, MAX_POSES, MAX_SHADOW_SIDE,
-    MAX_SHADOW_TARGETS, MAX_SPIRV_WORDS, MAX_TEXTURES, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIM,
-    MAX_TOTAL_BUFFER_BYTES, OWN_BYTES, PROTOCOL_VERSION, ROW_BYTES,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHADER_SOURCE_CACHE, CAP_SHOW, CAP_TIMESTAMPS,
+    CAP_VISBUF, DEFAULT_MRT_REMAP, ERR_SHADER_CACHE_MISS, JOINTS_BLOCK, JOINT_BYTES, MAX_BUFFERS,
+    MAX_BUFFER_BYTES, MAX_COMPILE_RESPONSE_BYTES, MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_EXTENT,
+    MAX_FRAME_BYTES, MAX_FRAME_CONSTANTS, MAX_GROUPS, MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_OWNS,
+    MAX_PIPELINES, MAX_POSES, MAX_SHADOW_SIDE, MAX_SHADOW_TARGETS, MAX_SPIRV_WORDS, MAX_TEXTURES,
+    MAX_TEXTURE_BYTES, MAX_TEXTURE_DIM, MAX_TOTAL_BUFFER_BYTES, OWN_BYTES, PROTOCOL_VERSION,
+    ROW_BYTES, SHADER_CACHE_COMPILER_VERSION,
 };
 
 use crate::device::{
@@ -250,6 +250,7 @@ pub struct NativeDevice {
     aot_index: HashMap<ShaderKey, SystemShaderId>,
     compiled_cache: HashMap<ShaderKey, (u64, CompiledShader)>,
     aot_hits: u64,
+    source_cache_hits: u64,
     runtime_compiles: u64,
     buffers: HashMap<u32, LocalBuffer>,
     total_buffer_bytes: u64,
@@ -682,6 +683,7 @@ impl NativeDevice {
                     aot_index,
                     compiled_cache: HashMap::new(),
                     aot_hits: 0,
+                    source_cache_hits: 0,
                     runtime_compiles: 0,
                     buffers: HashMap::new(),
                     total_buffer_bytes: 0,
@@ -728,6 +730,12 @@ impl NativeDevice {
     /// Number of shader stage resolutions served directly from the executor's AOT catalog.
     pub fn aot_hits(&self) -> u64 {
         self.aot_hits
+    }
+
+    /// Number of shader stage resolutions served directly from the executor's warm
+    /// source-hash disk/memory cache without spawning `atrium-shader-compile`.
+    pub fn source_cache_hits(&self) -> u64 {
+        self.source_cache_hits
     }
 
     /// Number of shader stage compilations performed via one-shot `atrium-shader-compile --stdio`.
@@ -870,7 +878,9 @@ impl NativeDevice {
         match read_response(&mut guard.stream) {
             Ok(Response::Error { code, message }) => {
                 let msg = format!("executor error ({code}): {message}");
-                if code != atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE {
+                if code != atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE
+                    && code != ERR_SHADER_CACHE_MISS
+                {
                     guard.fatal_error = Some(msg.clone());
                     guard.cached_timing = None;
                 }
@@ -879,6 +889,43 @@ impl NativeDevice {
             Ok(resp) => Ok(resp),
             Err(e) => {
                 let msg = format!("native executor read failed: {e}");
+                guard.fatal_error = Some(msg.clone());
+                guard.cached_timing = None;
+                Err(Error::Device(msg))
+            }
+        }
+    }
+
+    fn send_load_pipeline(&mut self, req: &Request) -> Result<bool> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref why) = guard.fatal_error {
+            return Err(Error::Device(why.clone()));
+        }
+        if let Err(e) = write_request(&mut guard.stream, req) {
+            let msg = format!("native executor write failed on LoadCompiledPipeline: {e}");
+            guard.fatal_error = Some(msg.clone());
+            guard.cached_timing = None;
+            return Err(Error::Device(msg));
+        }
+        match read_response(&mut guard.stream) {
+            Ok(Response::Ok) => Ok(true),
+            Ok(Response::Error { code, .. }) if code == ERR_SHADER_CACHE_MISS => Ok(false),
+            Ok(Response::Error { code, message }) => {
+                let msg = format!("executor error ({code}): {message}");
+                if code != atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE {
+                    guard.fatal_error = Some(msg.clone());
+                    guard.cached_timing = None;
+                }
+                Err(Error::Device(msg))
+            }
+            Ok(other) => {
+                let msg = format!("unexpected response to LoadCompiledPipeline: {other:?}");
+                guard.fatal_error = Some(msg.clone());
+                guard.cached_timing = None;
+                Err(Error::Device(msg))
+            }
+            Err(e) => {
+                let msg = format!("native executor read failed on LoadCompiledPipeline: {e}");
                 guard.fatal_error = Some(msg.clone());
                 guard.cached_timing = None;
                 Err(Error::Device(msg))
@@ -1230,6 +1277,32 @@ impl NativeDevice {
         Ok((key_gen, compiled))
     }
 
+    fn lookup_shader_cached(
+        &mut self,
+        stage: ShaderStage,
+        spirv_sha256: [u8; 32],
+        layout_hash: [u8; 32],
+        mrt_remap: [u8; 4],
+    ) -> Result<bool> {
+        if (self.caps_flags & CAP_SHADER_SOURCE_CACHE) == 0 || spirv_sha256 == [0u8; 32] {
+            return Ok(false);
+        }
+        match self.send_and_recv(&Request::LookupShader {
+            stage,
+            source_spirv_sha256: spirv_sha256,
+            vertex_layout_hash: layout_hash,
+            mrt_remap,
+            compiler_version: SHADER_CACHE_COMPILER_VERSION,
+        })? {
+            Response::LookupShader { hit } => Ok(hit),
+            other => {
+                let msg = format!("unexpected response to LookupShader: {other:?}");
+                self.set_fatal(msg.clone());
+                Err(Error::Device(msg))
+            }
+        }
+    }
+
     fn resolve_stage(
         &mut self,
         stage: ShaderStage,
@@ -1238,6 +1311,7 @@ impl NativeDevice {
         vertex_attrs: &[VertexAttrDesc],
         mrt_remap: [u8; 4],
         spirv_words: &[u32],
+        allow_source_cache: bool,
     ) -> Result<ShaderRef> {
         let key: ShaderKey = (stage, spirv_sha256, layout_hash, mrt_remap);
         if let Some(&sid) = self.aot_index.get(&key) {
@@ -1256,6 +1330,17 @@ impl NativeDevice {
         };
         if let Some((key_gen, cached)) = self.compiled_cache.get(&key) {
             return Ok(wrap(*key_gen, cached.clone()));
+        }
+        if allow_source_cache
+            && self.lookup_shader_cached(stage, spirv_sha256, layout_hash, mrt_remap)?
+        {
+            self.source_cache_hits = self.source_cache_hits.saturating_add(1);
+            return Ok(ShaderRef::CachedSource {
+                source_spirv_sha256: spirv_sha256,
+                vertex_layout_hash: layout_hash,
+                mrt_remap,
+                compiler_version: SHADER_CACHE_COMPILER_VERSION,
+            });
         }
         if spirv_words.is_empty() {
             return Err(Error::Device(
@@ -1287,63 +1372,80 @@ impl NativeDevice {
             return Err(Error::Invalid("too many live pipelines"));
         }
 
-        let vs_ref = self.resolve_stage(
-            ShaderStage::Vertex,
-            lp.vs_sha256,
-            lp.vs_layout_hash,
-            &lp.vertex_attrs,
-            DEFAULT_MRT_REMAP,
-            &lp.vs_words,
-        )?;
-
-        let fs_ref = match (lp.fs_sha256, lp.fs_words.as_deref()) {
-            (Some(fs_hash), fs_words_opt) => {
-                // Fragment entries in the AOT catalog always hash an empty vertex attribute slice:
-                // `vertex_layout_hash(&[])` == SHA-256(""), NOT `[0u8; 32]`.
-                let empty_layout_hash = vertex_layout_hash(&[]);
-                let sr = self.resolve_stage(
-                    ShaderStage::Fragment,
-                    fs_hash,
-                    empty_layout_hash,
-                    &[],
-                    mrt_remap,
-                    fs_words_opt.unwrap_or(&[]),
-                )?;
-                Some(sr)
-            }
-            (None, _) => None,
-        };
-
         let wire_id = self.next_wire_pipeline_id;
         let next_wire = wire_id
             .checked_add(1)
             .ok_or(Error::Invalid("wire pipeline id overflow"))?;
 
-        let create_desc = PipelineCreateDesc {
-            vertex: vs_ref,
-            fragment: fs_ref,
-            vertex_stride: lp.vertex_stride,
-            uv_offset: lp.uv_offset,
-            normal_offset: lp.normal_offset,
-            draw_constants: lp.draw_constants,
-            rows: lp.rows,
-            skin_offset: lp.skin_offset,
-            blend: lp.blend,
-            show: lp.show,
-            own: lp.own,
-            finish: lp.finish,
-            cut: lp.cut,
-            depth_only: lp.depth_only,
-            depth_equal: lp.depth_equal,
-        };
+        let mut allow_source_cache = true;
+        loop {
+            let vs_ref = self.resolve_stage(
+                ShaderStage::Vertex,
+                lp.vs_sha256,
+                lp.vs_layout_hash,
+                &lp.vertex_attrs,
+                DEFAULT_MRT_REMAP,
+                &lp.vs_words,
+                allow_source_cache,
+            )?;
 
-        self.send_expect_ok(
-            &Request::LoadCompiledPipeline {
+            let fs_ref = match (lp.fs_sha256, lp.fs_words.as_deref()) {
+                (Some(fs_hash), fs_words_opt) => {
+                    // Fragment entries in the AOT catalog always hash an empty vertex attribute slice:
+                    // `vertex_layout_hash(&[])` == SHA-256(""), NOT `[0u8; 32]`.
+                    let empty_layout_hash = vertex_layout_hash(&[]);
+                    let sr = self.resolve_stage(
+                        ShaderStage::Fragment,
+                        fs_hash,
+                        empty_layout_hash,
+                        &[],
+                        mrt_remap,
+                        fs_words_opt.unwrap_or(&[]),
+                        allow_source_cache,
+                    )?;
+                    Some(sr)
+                }
+                (None, _) => None,
+            };
+
+            let used_cached_source = matches!(vs_ref, ShaderRef::CachedSource { .. })
+                || matches!(fs_ref, Some(ShaderRef::CachedSource { .. }));
+
+            let create_desc = PipelineCreateDesc {
+                vertex: vs_ref,
+                fragment: fs_ref,
+                vertex_stride: lp.vertex_stride,
+                uv_offset: lp.uv_offset,
+                normal_offset: lp.normal_offset,
+                draw_constants: lp.draw_constants,
+                rows: lp.rows,
+                skin_offset: lp.skin_offset,
+                blend: lp.blend,
+                show: lp.show,
+                own: lp.own,
+                finish: lp.finish,
+                cut: lp.cut,
+                depth_only: lp.depth_only,
+                depth_equal: lp.depth_equal,
+            };
+
+            let loaded = self.send_load_pipeline(&Request::LoadCompiledPipeline {
                 id: wire_id,
                 desc: Box::new(create_desc),
-            },
-            "LoadCompiledPipeline",
-        )?;
+            })?;
+            if loaded {
+                break;
+            }
+            if !allow_source_cache || !used_cached_source {
+                return Err(Error::Device(
+                    "executor reported ERR_SHADER_CACHE_MISS after fresh compilation".into(),
+                ));
+            }
+            // The cached entry was evicted or invalidated between LookupShader and
+            // LoadCompiledPipeline; compile once and retry on the live session.
+            allow_source_cache = false;
+        }
+
         self.next_wire_pipeline_id = next_wire;
         if let Some(entry) = self.pipelines.get_mut(&local_id) {
             entry.wire_ids[slot] = Some(wire_id);

@@ -119,6 +119,7 @@ struct Next {
     /// Whether that wait has a deadline.
     timed: bool,
     run: Run,
+    space: Header,
     top: Header,
     time: Header,
     counted: Option<Counted>,
@@ -383,6 +384,7 @@ impl<M: Mem> Kernel<M> {
             named,
             timed,
             run,
+            space,
             top,
             time,
             counted,
@@ -747,7 +749,7 @@ impl<M: Mem> Kernel<M> {
         hw.unload_registers(&self.mem, core, Some(c.now.me.head));
         hw.load_registers(&self.mem, core, next.me.head);
         self.set_registers(block, Some(next.run.thread))?;
-        hw.load_root(&self.mem, core, Some(next.top));
+        hw.load_root(&self.mem, core, Some((next.space, next.top)));
         next.me.head.set_message(&mut self.mem, Some(message))?;
         hw.deliver(&self.mem, core, next.me.head, Ok(badge));
         next.me.head.set_message(&mut self.mem, None)?;

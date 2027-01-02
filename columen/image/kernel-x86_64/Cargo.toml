@@ -53,11 +53,14 @@ smoke-overflow = ["smoke"]
 # §4w), at every so many entries from a program and once before the
 # machine ends the run, and says how often and how long it took. Its
 # times are not those of the kernel.
-sweep = ["test", "columen-kernel/checking"]
+sweep = ["test", "columen-kernel/checking", "columen-arch-x86_64/forbid-extended"]
 smoke-sweep = ["smoke", "sweep"]
 # The same, with one bit of the first program's thread changed on the
 # way: the sweep after it must stop the machine.
 smoke-sweep-damaged = ["smoke-sweep", "columen-core/test-memory"]
+# The same kernel uses an x87 instruction at one entry: the processor
+# must stop it there (the note on vector registers, §2).
+smoke-sweep-touch = ["smoke-sweep", "columen-arch-x86_64/touch-extended"]
 # The boot core keeps the kernel's lock when it leaves for the first
 # program: the check on the way out stops the machine.
 smoke-held = ["smoke"]

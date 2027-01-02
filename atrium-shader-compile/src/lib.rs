@@ -119,7 +119,7 @@ pub fn compile_request(req: &CompileRequest) -> Result<CompiledShader, String> {
         ps_wave64: req.ps_wave64 && req.stage == ShaderStage::Fragment,
         ps_fma_mix: false,
         inline_push_constants: false,
-        robust_buffer_access: false,
+        robust_buffer_access: true,
         mrt_remap: req.mrt_remap,
         ..CompilerOptions::default()
     };
@@ -1202,6 +1202,20 @@ mod tests {
                     a.shader.manifest.abi.descriptor_table,
                     b.shader.manifest.abi.descriptor_table
                 );
+                if !a.shader.manifest.abi.vertex_attributes.is_empty() {
+                    assert!(
+                        a.shader.manifest.abi.vertex_buffer_sizes,
+                        "vertex shader {:?} must enable vertex_buffer_sizes for bounds-checked fetches",
+                        a.id
+                    );
+                }
+                if !a.shader.manifest.abi.buffers.is_empty() {
+                    assert!(
+                        a.shader.manifest.abi.buffer_sizes,
+                        "shader {:?} with buffers must enable buffer_sizes for bounds-checked loads",
+                        a.id
+                    );
+                }
                 assert_eq!(a, b);
             }
         }

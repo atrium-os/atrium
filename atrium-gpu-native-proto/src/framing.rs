@@ -33,8 +33,9 @@ pub enum Opcode {
     GetTargetBudget = 0x0015,
     SetRenderScale = 0x0016,
     SetVisbuf = 0x0017,
+    LookupShader = 0x0018,
 
-    // Responses (0x8000..=0x80FF, 12 ops)
+    // Responses (0x8000..=0x80FF, 13 ops)
     ReplyOk = 0x8000,
     ReplyHandshake = 0x8001,
     ReplyMakeReady = 0x800B,
@@ -46,6 +47,7 @@ pub enum Opcode {
     ReplySetTiming = 0x8012,
     ReplyGetTiming = 0x8013,
     ReplyTargetBudget = 0x8015,
+    ReplyLookupShader = 0x8018,
     ReplyError = 0x80FF,
 }
 
@@ -76,6 +78,7 @@ impl Opcode {
             0x0015 => Ok(Self::GetTargetBudget),
             0x0016 => Ok(Self::SetRenderScale),
             0x0017 => Ok(Self::SetVisbuf),
+            0x0018 => Ok(Self::LookupShader),
             0x8000 => Ok(Self::ReplyOk),
             0x8001 => Ok(Self::ReplyHandshake),
             0x800B => Ok(Self::ReplyMakeReady),
@@ -87,6 +90,7 @@ impl Opcode {
             0x8012 => Ok(Self::ReplySetTiming),
             0x8013 => Ok(Self::ReplyGetTiming),
             0x8015 => Ok(Self::ReplyTargetBudget),
+            0x8018 => Ok(Self::ReplyLookupShader),
             0x80FF => Ok(Self::ReplyError),
             other => Err(ProtoError::UnknownOpcode(other)),
         }

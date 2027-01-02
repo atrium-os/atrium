@@ -1,11 +1,14 @@
 //! A Tessera volume as a file system that is read
 //! (docs/spec/tessera-fs.md): the state of its last commit.
 
+use crate::commit::Desk;
+use crate::making::Making;
 use crate::packs::{blob, Hash, Roots};
+use crate::pens::{Draft, Pen};
 use crate::tree::INODES;
 use columen_files::blocks::{Blocks, Disk};
 use columen_files::calls::END;
-use columen_files::{damaged, Allowed, Facts, Kind, Run, Volume, Wrong};
+use columen_files::{damaged, Allowed, Facts, Held, How, Kind, Run, Time, Volume, Wrong};
 use core::ops::Range;
 use tessera_decode::codec::{superblock, superblock_layout};
 use tessera_decode::le::{range, u16_at, u32_at, u64_at};
@@ -15,7 +18,7 @@ use tessera_decode::manifest::{
 };
 
 /// The most levels of a directory.
-const DEEPEST: usize = 8;
+pub(crate) const DEEPEST: usize = 8;
 /// The most levels of a file, the list at the end being one.
 const DEEPEST_FILE: usize = 6;
 
@@ -23,40 +26,59 @@ const DEEPEST_FILE: usize = 6;
 const ROOT: u64 = 2;
 
 /// Where things are in the superblock (`tessera_superblock_t`).
-mod superblock_at {
+pub(crate) mod superblock_at {
     pub const MAJOR: usize = 8;
+    pub const FEATURES: usize = 16;
     pub const INCOMPATIBLE: usize = 20;
     pub const GENERATION: usize = 24;
+    pub const VOLUME: usize = 32;
+    pub const TOTAL: usize = 48;
     pub const BLOCK: usize = 56;
     pub const INODES: usize = 80;
     pub const PACKS: usize = 96;
+    pub const FREE: usize = 112;
+    pub const NEXT: usize = 144;
+    pub const SNAPSHOTS: usize = 208;
+    pub const QUOTAS: usize = 240;
+    pub const CLEAN: usize = 2328;
     pub const HASH: usize = 2332;
     pub const BLOBS: usize = 2336;
-    pub const TOTAL: usize = 48;
+    pub const DEAD: usize = 2352;
 }
 
 /// Its one incompatible feature that this knows: names are not SHA-256.
 const OTHER_HASH: u32 = 1;
 
 /// Where things are in an inode (`tessera_inode_record_t`).
-mod inode_at {
+pub(crate) mod inode_at {
     pub const NUMBER: usize = 0;
+    pub const WRITTEN: usize = 4;
     pub const MODE: usize = 8;
+    pub const PARENT: usize = 12;
+    pub const OWNER: usize = 16;
+    pub const SEEN: usize = 24;
     pub const CHANGED: usize = 32;
+    pub const TOUCHED: usize = 40;
+    pub const BORN: usize = 48;
     pub const SIZE: usize = 56;
+    pub const LINKS: usize = 64;
+    pub const FLAGS: usize = 68;
     pub const CONTENT: usize = 72;
+    /// The name of a blob with attributes.
+    pub const MORE: usize = 104;
+    pub const DOMAIN: usize = 136;
 }
 
 /// A chunk that is all noughts and nowhere on the disk.
-const HOLE: u32 = 1 << 2;
+pub(crate) const HOLE: u32 = 1 << 2;
 
 /// Something on the volume: an inode, as it was.
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
-    number: u64,
+    pub(crate) number: u64,
     /// The name of its content: noughts if it has none.
-    content: Hash,
-    facts: Facts,
+    pub(crate) content: Hash,
+    pub(crate) facts: Facts,
 }
 
 /// A place for a blob, which keeps the last one.
@@ -68,7 +90,9 @@ pub struct Slot<'m> {
 }
 
 impl<'m> Slot<'m> {
-    /// With this room: that of the largest blob ([`crate::packs::MOST_BLOB`]).
+    /// With this room: that of the largest manifest
+    /// ([`crate::packs::MOST_MANIFEST`]) or of the largest piece
+    /// ([`crate::packs::MOST_BLOB`]).
     pub fn new(bytes: &'m mut [u8]) -> Slot<'m> {
         Slot {
             name: [0; 32],
@@ -78,16 +102,16 @@ impl<'m> Slot<'m> {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         self.bytes.get(..self.length).unwrap_or(&[])
     }
 
-    fn manifest(&self) -> Result<Manifest<'_>, Wrong> {
+    pub(crate) fn manifest(&self) -> Result<Manifest<'_>, Wrong> {
         Manifest::parse(self.bytes()).map_err(|_| self.odd())
     }
 
     /// What is wrong if this blob isn't what it has to be.
-    fn odd(&self) -> Wrong {
+    pub(crate) fn odd(&self) -> Wrong {
         damaged("a manifest", short(&self.name))
     }
 }
@@ -102,13 +126,19 @@ pub const MANIFESTS: usize = 3;
 
 /// A volume.
 pub struct Tessera<'m, D> {
-    blocks: Blocks<'m, D>,
+    pub(crate) blocks: Blocks<'m, D>,
     /// What the superblock says, once it was read, and by which start of
     /// the disk's driver: nothing shows it to be wrong if that was.
-    roots: Option<(u64, (Roots, u64))>,
-    manifests: [Slot<'m>; MANIFESTS],
-    content: Slot<'m>,
+    pub(crate) roots: Option<(u64, (Roots, u64))>,
+    pub(crate) manifests: [Slot<'m>; MANIFESTS],
+    pub(crate) content: Slot<'m>,
+    /// What those have who are writing.
+    pub(crate) pens: &'m mut [Pen],
     clock: u64,
+    /// What it takes to write, if this may.
+    pub(crate) desk: Option<&'m mut Desk>,
+    /// Whether what is done now is to delete something.
+    pub(crate) deletes: bool,
 }
 
 /// Where bytes are.
@@ -140,17 +170,40 @@ impl<'m, D: Disk> Tessera<'m, D> {
             roots: None,
             manifests,
             content,
+            pens: &mut [],
             clock: 0,
+            desk: None,
+            deletes: false,
         }
+    }
+
+    /// The same, to be written too.
+    #[must_use]
+    pub fn with_desk(mut self, desk: &'m mut Desk, pens: &'m mut [Pen]) -> Tessera<'m, D> {
+        self.desk = Some(desk);
+        self.pens = pens;
+        self
     }
 
     /// What the newer superblock that is whole says, and which tree the
     /// inodes are in.
-    fn roots(&mut self) -> Result<(Roots, u64), Wrong> {
+    pub(crate) fn roots(&mut self) -> Result<(Roots, u64), Wrong> {
         let is = self.blocks.is()?;
         if let Some((_, roots)) = self.roots.filter(|(of, _)| *of == is.epoch) {
             return Ok(roots);
         }
+        let (roots, generation, _) = self.newest()?;
+        self.roots = Some((is.epoch, roots));
+        if let Some(desk) = self.desk.as_mut().filter(|desk| !desk.knows(generation)) {
+            desk.forgets();
+        }
+        Ok(roots)
+    }
+
+    /// The newer superblock that is whole: what it says, its generation,
+    /// and which of the two it is.
+    pub(crate) fn newest(&mut self) -> Result<((Roots, u64), u64, u64), Wrong> {
+        let is = self.blocks.is()?;
         let mut newest = None;
         for at in 0..2 {
             let bytes = self.blocks.block(at)?;
@@ -162,7 +215,7 @@ impl<'m, D: Disk> Tessera<'m, D> {
                 newest = Some((generation, at));
             }
         }
-        let (_, at) = newest.ok_or(damaged("no Tessera volume", 0))?;
+        let (generation, at) = newest.ok_or(damaged("no Tessera volume", 0))?;
         let bytes = self.blocks.block(at)?;
         let bad = damaged("a superblock", at);
         let word = |at| u64_at(bytes, at).ok_or(bad);
@@ -188,13 +241,12 @@ impl<'m, D: Disk> Tessera<'m, D> {
             end: word(superblock_at::TOTAL)?,
             blake3,
         };
-        let roots = (roots, word(superblock_at::INODES)?);
-        self.roots = Some((is.epoch, roots));
-        Ok(roots)
+        let inodes = word(superblock_at::INODES)?;
+        Ok(((roots, inodes), generation.ok_or(bad)?, at))
     }
 
     /// What this inode is.
-    fn inode(&mut self, number: u64) -> Result<Node, Wrong> {
+    pub(crate) fn inode(&mut self, number: u64) -> Result<Node, Wrong> {
         let bad = damaged("an inode", number);
         let (_, inodes) = self.roots()?;
         let key = u32::try_from(number).map_err(|_| bad)?;
@@ -225,7 +277,7 @@ impl<'m, D: Disk> Tessera<'m, D> {
     }
 
     /// The manifest of this name: which slot it is in.
-    fn manifest(&mut self, name: &Hash) -> Result<usize, Wrong> {
+    pub(crate) fn manifest(&mut self, name: &Hash) -> Result<usize, Wrong> {
         self.blocks.step()?;
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
@@ -243,12 +295,12 @@ impl<'m, D: Disk> Tessera<'m, D> {
         };
         let (roots, _) = self.roots()?;
         let slot = self.manifests.get_mut(index).ok_or(Wrong::Failed)?;
-        fill(&mut self.blocks, &roots, slot, name)?;
+        fill(&mut self.blocks, &roots, making(&self.desk), slot, name)?;
         slot.used = clock;
         Ok(index)
     }
 
-    fn slot(&self, index: usize) -> Result<&Slot<'m>, Wrong> {
+    pub(crate) fn slot(&self, index: usize) -> Result<&Slot<'m>, Wrong> {
         self.manifests.get(index).ok_or(Wrong::Failed)
     }
 
@@ -289,7 +341,13 @@ impl<'m, D: Disk> Tessera<'m, D> {
                     }
                     let name = chunk.first_chunk().copied().ok_or(odd)?;
                     let (roots, _) = self.roots()?;
-                    fill(&mut self.blocks, &roots, &mut self.content, &name)?;
+                    fill(
+                        &mut self.blocks,
+                        &roots,
+                        making(&self.desk),
+                        &mut self.content,
+                        &name,
+                    )?;
                     let end = usize::try_from(size).map_err(|_| odd)?;
                     if self.content.length < end {
                         return Err(damaged("a chunk is too short", short(&name)));
@@ -335,16 +393,22 @@ impl<'m, D: Disk> Tessera<'m, D> {
     }
 }
 
+/// The pack that is being written, if there is one.
+pub(crate) fn making<'a>(desk: &'a Option<&mut Desk>) -> Option<&'a Making> {
+    desk.as_ref().map(|desk| &desk.making)
+}
+
 /// Have the blob of this name in this slot.
-fn fill<D: Disk>(
+pub(crate) fn fill<D: Disk>(
     blocks: &mut Blocks<'_, D>,
     roots: &Roots,
+    making: Option<&Making>,
     slot: &mut Slot<'_>,
     name: &Hash,
 ) -> Result<(), Wrong> {
     if slot.length == 0 || slot.name != *name {
         slot.length = 0;
-        slot.length = blob(blocks, roots, name, slot.bytes)?;
+        slot.length = blob(blocks, roots, making, name, slot.bytes)?;
         slot.name = *name;
     }
     Ok(())
@@ -352,7 +416,7 @@ fn fill<D: Disk>(
 
 /// The last of so many that begins at this place or before it. They are in
 /// order, or something is found all the same.
-fn last_before(
+pub(crate) fn last_before(
     count: u32,
     at: u64,
     begins: impl Fn(u32) -> Option<u64>,
@@ -370,31 +434,46 @@ fn last_before(
 }
 
 /// An entry of a directory.
-struct Entry<'b> {
+#[derive(Clone, Copy)]
+pub(crate) struct Entry<'b> {
     /// The hash of its name, in a directory that is a tree.
-    hash: u64,
-    inode: u64,
-    name: &'b [u8],
+    pub hash: u64,
+    pub inode: u64,
+    pub name: &'b [u8],
 }
 
 /// The entries of a directory that lie behind each other.
-struct Entries<'b> {
+#[derive(Clone)]
+pub(crate) struct Entries<'b> {
     rest: &'b [u8],
     hashed: bool,
+    /// How many there are at most.
+    left: u32,
 }
 
 impl<'b> Entries<'b> {
     /// `[inode][length][name]`.
-    fn flat(rest: &'b [u8]) -> Entries<'b> {
+    pub fn flat(rest: &'b [u8]) -> Entries<'b> {
         Entries {
             rest,
             hashed: false,
+            left: u32::MAX,
         }
     }
 
     /// `[hash of the name][inode][length][name]`.
-    fn hashed(rest: &'b [u8]) -> Entries<'b> {
-        Entries { rest, hashed: true }
+    pub fn hashed(rest: &'b [u8]) -> Entries<'b> {
+        Entries {
+            rest,
+            hashed: true,
+            left: u32::MAX,
+        }
+    }
+
+    /// Only so many of them.
+    pub fn of(mut self, count: u32) -> Entries<'b> {
+        self.left = count;
+        self
     }
 
     fn first(&self) -> Option<(Entry<'b>, &'b [u8])> {
@@ -415,9 +494,10 @@ impl<'b> Iterator for Entries<'b> {
     type Item = Option<Entry<'b>>;
 
     fn next(&mut self) -> Option<Option<Entry<'b>>> {
-        if self.rest.is_empty() {
+        if self.rest.is_empty() || self.left == 0 {
             return None;
         }
+        self.left = self.left.saturating_sub(1);
         let first = self.first();
         self.rest = first.as_ref().map_or(&[], |(_, rest)| rest);
         Some(first.map(|(entry, _)| entry))
@@ -425,7 +505,7 @@ impl<'b> Iterator for Entries<'b> {
 }
 
 /// The hash of a name by which directories are in order.
-fn hash_of(name: &[u8]) -> u64 {
+pub(crate) fn hash_of(name: &[u8]) -> u64 {
     short(&columen_sha256::Sha256::of(name))
 }
 
@@ -471,25 +551,30 @@ fn way(slot: &Slot<'_>, name: &[u8], hash: u64) -> Result<Way, Wrong> {
                 return nothing;
             }
             let child = child_with(node.entries, count, hash);
-            Ok(child.map_or(Way::Nothing, |(_, name)| Way::Down(name)))
+            Ok(child.map_or(Way::Nothing, |(_, _, name)| Way::Down(name)))
         }
         _ => Err(odd),
     }
 }
 
 /// The first child of a directory's inner node whose last hash is not
-/// before this one, with that hash.
-fn child_with(entries: &[u8], count: usize, hash: u64) -> Option<(u64, Hash)> {
+/// before this one: its number, that hash, its name.
+pub(crate) fn child_with(entries: &[u8], count: usize, hash: u64) -> Option<(usize, u64, Hash)> {
     let children = entries.as_chunks::<40>().0;
-    children.iter().take(count).find_map(|child| {
-        let last = u64_at(child, 0)?;
-        let name = range(child, 8, 32)?.try_into().ok()?;
-        (last >= hash).then_some((last, name))
-    })
+    children
+        .iter()
+        .take(count)
+        .enumerate()
+        .find_map(|(n, child)| {
+            let last = u64_at(child, 0)?;
+            let name = range(child, 8, 32)?.try_into().ok()?;
+            (last >= hash).then_some((n, last, name))
+        })
 }
 
 impl<D: Disk> Volume for Tessera<'_, D> {
     type Node = Node;
+    type Draft = Draft;
 
     fn begins(&mut self, allowed: Allowed) {
         self.blocks.begins(allowed);
@@ -606,6 +691,91 @@ impl<D: Disk> Volume for Tessera<'_, D> {
             }
         }
     }
+
+    fn is_same(&self, one: &Node, other: &Node) -> bool {
+        one.number == other.number
+    }
+
+    fn pens(&self) -> usize {
+        self.pens.len()
+    }
+
+    fn drafts(&mut self, file: Option<&Node>) -> Result<Draft, Wrong> {
+        self.begins_draft(file)
+    }
+
+    fn writes(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<usize, Wrong> {
+        self.draws(pen, draft, at, bytes)
+    }
+
+    fn cuts(&mut self, pen: usize, draft: &mut Draft, size: u64) -> Result<(), Wrong> {
+        self.ends_at(pen, draft, size)
+    }
+
+    fn rests(&mut self, pen: usize, draft: &mut Draft) -> Result<Node, Wrong> {
+        self.settles(pen, draft).map(|()| draft.node())
+    }
+
+    fn drops(&mut self, pen: usize) {
+        if let Some(pen) = self.pens.get_mut(pen) {
+            pen.clears();
+        }
+    }
+
+    fn keeps(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        name: (&Node, &[u8]),
+        how: How,
+        runs: bool,
+        time: Time,
+    ) -> Result<Facts, Wrong> {
+        self.keeps_draft(pen, draft, name, how, runs, time)
+    }
+
+    fn makes_directory(&mut self, name: (&Node, &[u8]), time: Time) -> Result<(), Wrong> {
+        self.adds_directory(name, time)
+    }
+
+    fn removes(&mut self, name: (&Node, &[u8]), time: Time) -> Result<(), Wrong> {
+        self.takes_away(name, time)
+    }
+
+    fn moves(
+        &mut self,
+        name: (&Node, &[u8]),
+        new: (&Node, &[u8]),
+        how: How,
+        time: Time,
+    ) -> Result<(), Wrong> {
+        self.renames_node(name, new, how, time)
+    }
+
+    fn tends<'a>(
+        &mut self,
+        held: impl Iterator<Item = Held<'a, Node, Draft>>,
+    ) -> Result<bool, Wrong> {
+        self.collects(held)
+    }
+
+    fn frees<'a>(
+        &mut self,
+        since: Option<u64>,
+        held: impl Iterator<Item = Held<'a, Node, Draft>>,
+    ) -> Result<Option<u64>, Wrong> {
+        self.collects_for(since, held)
+    }
+
+    fn room(&self) -> u64 {
+        self.desk.as_ref().map_or(0, |desk| desk.room())
+    }
 }
 
 impl<D: Disk> Tessera<'_, D> {
@@ -631,7 +801,7 @@ impl<D: Disk> Tessera<'_, D> {
             let node = dir_btree_node(slot.bytes()).map_err(|_| odd)?;
             let count = usize::try_from(node.count).map_err(|_| odd)?;
             if !node.leaf {
-                let Some((most, child)) = child_with(node.entries, count, begin) else {
+                let Some((_, most, child)) = child_with(node.entries, count, begin) else {
                     // Behind all that this node has. What its parent has
                     // more is looked for from there.
                     break;

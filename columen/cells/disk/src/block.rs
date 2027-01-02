@@ -1,7 +1,10 @@
 //! What a virtio block device wants (virtio 1.x, "Block Device").
 
 use crate::queue::{Broken, Part, Queue, Shared, TAKES};
-use crate::{halves, long, of_device, Data, Do, Wrong};
+use crate::service::MOST_SHARED;
+use crate::{Data, Do, Wrong};
+pub use columen_virtio::Buffer;
+use columen_virtio::{halves, long, of_device};
 
 /// The kinds of request.
 const READS: u32 = 0;
@@ -17,15 +20,6 @@ const NOTHING: u32 = 0xff;
 const FINE: u32 = 0;
 const FAILED: u32 = 1;
 const UNKNOWN: u32 = 2;
-
-/// Memory for the driver and at one place for the device.
-#[derive(Clone, Copy, Debug)]
-pub struct Buffer<S> {
-    /// For the driver.
-    pub here: S,
-    /// For the device.
-    pub there: u64,
-}
 
 /// What the device reaches: a page each, nought at first.
 #[derive(Clone, Copy, Debug)]
@@ -45,9 +39,9 @@ pub struct Buffers<S> {
 pub struct Requests<S> {
     queue: Queue,
     buffers: Buffers<S>,
-    /// Where the device has the memory that is shared with the client, if
-    /// any is.
-    shared: Option<u64>,
+    /// Where the device has the memory that is shared with each client, as
+    /// far as any is.
+    shared: [Option<u64>; MOST_SHARED],
     /// How many bytes the device is to have written at the end of the one
     /// that is under way.
     writes: u32,
@@ -55,8 +49,12 @@ pub struct Requests<S> {
 
 impl<S: Shared> Requests<S> {
     /// Through this queue. `shared` is where the memory begins for the
-    /// device that is shared with the client.
-    pub const fn new(queue: Queue, buffers: Buffers<S>, shared: Option<u64>) -> Requests<S> {
+    /// device that is shared with each client.
+    pub const fn new(
+        queue: Queue,
+        buffers: Buffers<S>,
+        shared: [Option<u64>; MOST_SHARED],
+    ) -> Requests<S> {
         Requests {
             queue,
             buffers,
@@ -95,12 +93,11 @@ impl<S: Shared> Requests<S> {
             Data::Shared { bytes, .. } => *bytes,
         };
         let place = |n: usize| n.checked_mul(8);
+        let shared = |with: usize, at: u64| (*self.shared.get(with)?)?.checked_add(at);
         let (kind, data) = match (what, data) {
-            (Do::Read, Data::Shared { at, .. }) => {
-                (READS, Some((self.shared?.checked_add(*at)?, true)))
-            }
-            (Do::Write, Data::Shared { at, .. }) => {
-                (WRITES, Some((self.shared?.checked_add(*at)?, false)))
+            (Do::Read, Data::Shared { with, at, .. }) => (READS, Some((shared(*with, *at)?, true))),
+            (Do::Write, Data::Shared { with, at, .. }) => {
+                (WRITES, Some((shared(*with, *at)?, false)))
             }
             (Do::Read, Data::Here(words)) => {
                 // So that nobody gets what another one read, whatever the

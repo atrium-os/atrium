@@ -17,7 +17,7 @@ use crate::cores::CoreMemory;
 use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
 use crate::mem::{within, Fault, Mem, Phys};
-use crate::pte::KERNEL_HALF;
+use crate::pte::{Architecture, KERNEL_HALF};
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 
 /// The most capabilities above any capability in the derivation tree.
@@ -335,6 +335,11 @@ impl Groups {
         self.told_of(n)?.word(1)
     }
 
+    /// Where it says how many lines group `n` has.
+    pub(crate) fn lines_of(&self, n: u16) -> Option<Phys> {
+        self.told_of(n)?.word(3)
+    }
+
     /// Where the header of group `n` is.
     pub(crate) fn header_of(&self, n: u16) -> Option<Phys> {
         within(u64::from(n), u64::from(self.count))?
@@ -566,6 +571,8 @@ pub struct Kernel<M: Mem> {
     /// has given something to look at, a bit each. Not state: empty
     /// between steps.
     pub(crate) gained: u64,
+    /// The numbers of address spaces that are given out.
+    pub(crate) numbers: crate::numbers::Numbers,
     /// The cores whose running thread the step in progress gave a
     /// lower level, a bit each. Not state: empty between steps.
     pub(crate) lowered: u64,
@@ -818,6 +825,11 @@ impl<M: Mem> Kernel<M> {
                 ObjectType::IoPorts,
             ));
         }
+        // A processor whose kernel has a root of its own takes no half
+        // of a top table for it.
+        if b.kernel_half.is_some() && !M::Arch::KERNEL_HALF {
+            return Err(bad);
+        }
         // Everything named is apart from everything else named: what
         // a user can come to write (the memory the system is made
         // from, a device's) is not what the kernel keeps for itself
@@ -941,6 +953,7 @@ impl<M: Mem> Kernel<M> {
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
+                numbers: [0; 4],
                 lowered: 0,
                 joined: [0; 64],
                 entry: 1,
@@ -1309,6 +1322,7 @@ impl<M: Mem> Kernel<M> {
                 return Err(Fault::Corrupt(at.at()));
             }
             let parent = at.parent(&self.mem, self.keys)?;
+            self.free_number(at)?;
             at.destroy(&mut self.mem)?;
             let Some(p) = parent else {
                 return Ok(());
@@ -2404,6 +2418,9 @@ impl<M: Mem> Kernel<M> {
                 },
             )?;
             h.set_caps(&mut self.mem, 1)?;
+            if kind == ObjectType::AddressSpace {
+                self.give_number(h)?;
+            }
             at.fill(
                 &mut self.mem,
                 self.keys,

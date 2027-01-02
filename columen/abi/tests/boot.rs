@@ -10,9 +10,9 @@
 )]
 
 use columen_abi::boot::{
-    Config, Contents, Device, Entry, Error, Firmware, Function, Header, Identity, Info, Memory,
-    Object, Processor, Table, Taken, What, Why, HEADER_WORDS, MAGIC, MOST_TABLES, MOST_WORDS,
-    VERSION,
+    Config, Contents, Device, Entry, Error, Firmware, Function, Group, Header, Identity, Info,
+    Memory, Object, Processor, Table, Taken, What, Why, HEADER_WORDS, MAGIC, MOST_TABLES,
+    MOST_WORDS, VERSION,
 };
 
 const HEADER: Header = Header {
@@ -84,6 +84,23 @@ const FUNCTIONS: [Function; 2] = [
     },
 ];
 
+const GROUPS: [Group; 2] = [
+    Group {
+        number: 0x0102,
+        entries: 16,
+        lines: 3,
+        first: 0x8001_0030,
+        address: 0xfee0_0000_1234,
+    },
+    Group {
+        number: 0xffff,
+        entries: 0,
+        lines: 32,
+        first: 0,
+        address: 0,
+    },
+];
+
 const PROCESSORS: [Processor; 3] = [
     Processor {
         apic: 4,
@@ -145,6 +162,7 @@ fn contents() -> Contents<'static> {
         objects: &OBJECTS,
         firmware: &FIRMWARE,
         functions: &FUNCTIONS,
+        groups: &GROUPS,
     }
 }
 
@@ -170,9 +188,9 @@ fn all<E: Entry>(info: &Info) -> Vec<E> {
 #[test]
 fn what_is_written_is_what_is_read() {
     let words = written(&contents());
-    // 16 of header, 16 of directory, then 3*2 + 2*3 + 1*3 + 3*1 + 2*3
-    // + 2*2 + 1*3 + 2*1 words of entries.
-    assert_eq!(words.len(), 16 + 16 + 6 + 6 + 3 + 3 + 6 + 4 + 3 + 2);
+    // 16 of header, 18 of directory, then 3*2 + 2*3 + 1*3 + 3*1 + 2*3
+    // + 2*2 + 1*3 + 2*1 + 2*2 words of entries.
+    assert_eq!(words.len(), 16 + 18 + 6 + 6 + 3 + 3 + 6 + 4 + 3 + 2 + 4);
     assert_eq!(words[0].to_le_bytes(), *b"COLUMEN\0");
     assert_eq!(words[0], MAGIC);
     // The words of the header nothing uses yet are zero.
@@ -182,7 +200,7 @@ fn what_is_written_is_what_is_read() {
     frame.resize(512, 0xdead_beef);
     for words in [&words, &frame] {
         let info = Info::read(words).unwrap();
-        assert_eq!(info.words(), 65);
+        assert_eq!(info.words(), 71);
         assert_eq!(info.header(), HEADER);
         assert_eq!(all::<Memory>(&info), MEMORY);
         assert_eq!(all::<Device>(&info), DEVICES);
@@ -192,13 +210,14 @@ fn what_is_written_is_what_is_read() {
         assert_eq!(all::<Object>(&info), OBJECTS);
         assert_eq!(all::<Firmware>(&info), FIRMWARE);
         assert_eq!(all::<Function>(&info), FUNCTIONS);
+        assert_eq!(all::<Group>(&info), GROUPS);
         assert_eq!(info.count::<Memory>(), 3);
         assert_eq!(info.count::<Processor>(), 3);
     }
     // What a program asks first, with only the header mapped for
     // sure: how many words there are.
-    assert_eq!(Info::length(&words[..16]), Some(65));
-    assert_eq!(Info::length(&frame), Some(65));
+    assert_eq!(Info::length(&words[..16]), Some(71));
+    assert_eq!(Info::length(&frame), Some(71));
     assert_eq!(Info::length(&words[..15]), None);
     let mut other = words.clone();
     other[0] ^= 1;
@@ -237,6 +256,7 @@ fn every_field_is_carried_apart_from_the_others() {
         assert_eq!(all::<Object>(&info), c.objects, "{what}");
         assert_eq!(all::<Firmware>(&info), c.firmware, "{what}");
         assert_eq!(all::<Function>(&info), c.functions, "{what}");
+        assert_eq!(all::<Group>(&info), c.groups, "{what}");
         seen.push(words);
     };
     macro_rules! header {
@@ -320,6 +340,15 @@ fn every_field_is_carried_apart_from_the_others() {
         number = 0x0311,
         group = Some(0x0103)
     );
+    entry!(
+        groups,
+        GROUPS,
+        number = 0x0103,
+        entries = 8,
+        lines = 4,
+        first = 0x8001_0040,
+        address = 0xfee0_0000_1235
+    );
     let mut list = FUNCTIONS;
     list[0].group = None;
     let mut c = contents();
@@ -339,9 +368,10 @@ fn nothing_at_all_is_a_header_and_a_directory() {
         objects: &[],
         firmware: &[],
         functions: &[],
+        groups: &[],
     };
     let words = written(&c);
-    assert_eq!(words.len(), 32);
+    assert_eq!(words.len(), 34);
     let info = Info::read(&words).unwrap();
     assert_eq!(info.header(), HEADER);
     assert_eq!(info.entries::<Memory>().count(), 0);
@@ -381,7 +411,7 @@ fn too_much_is_not_written() {
     );
     assert_eq!(calls, 0);
     // The most that fits.
-    let room = (MOST_WORDS as usize) - (65 - 3);
+    let room = (MOST_WORDS as usize) - (71 - 3);
     c.processors = &many[..room];
     assert_eq!(c.words(), Some(MOST_WORDS));
     let words = written(&c);
@@ -394,7 +424,7 @@ fn words_that_are_no_boot_information_are_refused() {
     assert_eq!(Info::read(&[]).unwrap_err(), Error::Short);
     assert_eq!(Info::read(&good[..15]).unwrap_err(), Error::Short);
     // Fewer words than the header counts.
-    assert_eq!(Info::read(&good[..64]).unwrap_err(), Error::Short);
+    assert_eq!(Info::read(&good[..70]).unwrap_err(), Error::Short);
     let with = |at: usize, word: u64| {
         let mut w = good.clone();
         w[at] = word;
@@ -403,7 +433,7 @@ fn words_that_are_no_boot_information_are_refused() {
     assert_eq!(with(0, MAGIC ^ 1), Error::Magic);
     assert_eq!(with(0, 0), Error::Magic);
     let version = good[1];
-    assert_eq!(version, u64::from(VERSION) | 16 << 32 | 8 << 48);
+    assert_eq!(version, u64::from(VERSION) | 16 << 32 | 9 << 48);
     assert_eq!(with(1, version + 1), Error::Version(VERSION + 1));
     assert_eq!(with(1, version - 1), Error::Version(0));
     // A header shorter than this crate's.
@@ -417,11 +447,11 @@ fn words_that_are_no_boot_information_are_refused() {
         Error::Header
     );
     assert_eq!(
-        with(1, u64::from(VERSION) | 16 << 32 | 25 << 48),
+        with(1, u64::from(VERSION) | 16 << 32 | 28 << 48),
         Error::Header
     );
     assert_eq!(
-        with(1, u64::from(VERSION) | 64 << 32 | 1 << 48),
+        with(1, u64::from(VERSION) | 70 << 32 | 1 << 48),
         Error::Header
     );
     // One table more than a reader looks through, in words that
@@ -443,9 +473,9 @@ fn words_that_are_no_boot_information_are_refused() {
     // More words than there may be, and more than there are.
     assert_eq!(with(2, MOST_WORDS + 1), Error::Header);
     assert_eq!(with(2, u64::MAX), Error::Header);
-    assert_eq!(with(2, 66), Error::Short);
+    assert_eq!(with(2, 72), Error::Short);
     // Fewer words than the header and directory take.
-    assert_eq!(with(2, 31), Error::Header);
+    assert_eq!(with(2, 33), Error::Header);
 }
 
 /// The directory: a table that lies anywhere but inside the words
@@ -461,21 +491,21 @@ fn a_table_outside_the_words_is_refused() {
     };
     let line = |table: u64, each: u64, count: u64| table | each << 16 | count << 32;
     for table in [1, 4, 7, 0, 99, 0xffff] {
-        for l in 0..8 {
+        for l in 0..9 {
             // Inside: fine, also when it is a table nobody knows.
-            assert_eq!(with(l, line(table, 2, 3), 32), Ok(()));
-            assert_eq!(with(l, line(table, 33, 1), 32), Ok(()));
-            assert_eq!(with(l, line(table, 1, 0), 65), Ok(()));
+            assert_eq!(with(l, line(table, 2, 3), 34), Ok(()));
+            assert_eq!(with(l, line(table, 37, 1), 34), Ok(()));
+            assert_eq!(with(l, line(table, 1, 0), 71), Ok(()));
             // An empty table may say its entries have no words.
-            assert_eq!(with(l, line(table, 0, 0), 32), Ok(()));
+            assert_eq!(with(l, line(table, 0, 0), 34), Ok(()));
             let bad = Err(Error::Table(l as u16));
-            assert_eq!(with(l, line(table, 34, 1), 32), bad, "past the end");
-            assert_eq!(with(l, line(table, 1, 1), 65), bad);
-            assert_eq!(with(l, line(table, 1, 0), 66), bad);
-            assert_eq!(with(l, line(table, 2, 3), 31), bad, "over the directory");
+            assert_eq!(with(l, line(table, 38, 1), 34), bad, "past the end");
+            assert_eq!(with(l, line(table, 1, 1), 71), bad);
+            assert_eq!(with(l, line(table, 1, 0), 72), bad);
+            assert_eq!(with(l, line(table, 2, 3), 33), bad, "over the directory");
             assert_eq!(with(l, line(table, 2, 3), 0), bad, "over the header");
-            assert_eq!(with(l, line(table, 0, 5), 32), bad, "entries of no words");
-            assert_eq!(with(l, line(table, 0xffff, 0xffff_ffff), 32), bad);
+            assert_eq!(with(l, line(table, 0, 5), 34), bad, "entries of no words");
+            assert_eq!(with(l, line(table, 0xffff, 0xffff_ffff), 34), bad);
             assert_eq!(with(l, line(table, 1, 1), u64::MAX), bad);
             assert_eq!(with(l, line(table, 2, 3), u64::MAX - 5), bad);
         }
@@ -544,7 +574,7 @@ fn an_entry_that_cannot_be_is_left_out() {
     assert_eq!(info.count::<Device>(), 2);
     // The devices begin after 6 words of memory; the identity is the
     // third word of each.
-    let pci = 32 + 6 + 3 + 2;
+    let pci = 34 + 6 + 3 + 2;
     assert_eq!(good[pci], DEVICES[1].put()[2]);
     for bad in [
         1,                      // neither platform nor PCI
@@ -564,7 +594,7 @@ fn an_entry_that_cannot_be_is_left_out() {
     // A piece of configuration space smaller than a page, one that
     // does not begin at a multiple of its size, and one that runs
     // past the segment's last function.
-    let config = 32 + 6 + 6;
+    let config = 34 + 6 + 6;
     assert_eq!(good[config + 1], CONFIG[0].put()[1]);
     for (at, bad) in [
         (config + 1, (good[config + 1] & !0xff) | 11),
@@ -578,7 +608,7 @@ fn an_entry_that_cannot_be_is_left_out() {
     }
     // A function with a group and no mark of one, and a bit nobody
     // defined.
-    let function = good.len() - 2;
+    let function = good.len() - 6;
     assert_eq!(good[function], FUNCTIONS[0].put()[0]);
     for bad in [good[function] & !(1 << 48), good[function] | 1 << 49] {
         let mut w = good.clone();
@@ -586,13 +616,34 @@ fn an_entry_that_cannot_be_is_left_out() {
         let info = Info::read(&w).unwrap();
         assert_eq!(all::<Function>(&info), [FUNCTIONS[1]], "{bad:#x}");
     }
+    // A group with a count that is no power of two or too large, a
+    // number that is no multiple of it, too many lines, and an address
+    // with no entries.
+    let group = good.len() - 4;
+    assert_eq!(good[group], GROUPS[0].put()[0]);
+    let with =
+        |entries: u64, lines: u64, first: u64| 0x0102 | entries << 16 | lines << 24 | first << 32;
+    assert_eq!(good[group], with(16, 3, 0x8001_0030));
+    for bad in [
+        with(15, 3, 0),
+        with(128, 3, 0x8001_0080),
+        with(16, 3, 0x8001_0038),
+        with(16, 33, 0x8001_0030),
+        with(0, 3, 0),
+        with(0, 3, 0x30),
+    ] {
+        let mut w = good.clone();
+        w[group] = bad;
+        let info = Info::read(&w).unwrap();
+        assert_eq!(all::<Group>(&info), [GROUPS[1]], "{bad:#x}");
+    }
 }
 
 #[test]
 fn every_table_and_reason_has_its_number() {
     assert_eq!(
         Table::ALL.iter().map(|t| t.raw()).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9]
     );
     assert_eq!(
         Why::ALL.iter().map(|t| t.raw()).collect::<Vec<_>>(),
@@ -613,8 +664,9 @@ fn every_table_and_reason_has_its_number() {
             Taken::WORDS,
             Object::WORDS,
             Firmware::WORDS,
-            Function::WORDS
+            Function::WORDS,
+            Group::WORDS
         ],
-        [2, 3, 3, 1, 3, 2, 3, 1]
+        [2, 3, 3, 1, 3, 2, 3, 1, 2]
     );
 }

@@ -1,21 +1,24 @@
 //! The calls, over any file system. What a client may see and which files
 //! are its own is decided here, once for all of them.
 
-use crate::calls::{
-    place, BEGINNING, CLOSE, DAMAGED, DIRECTORY, DONE, END, FAILED, FILE, FIND, FULL, IS, LINK,
-    LIST, MAY_READ, MOST_BYTES, MOST_NAMES, MOST_PATH, NOTHING, NOT_THAT, OTHER, OWN, READ,
-    READ_TO, REFUSED, ROOM, RUNS, STALE, TOO_MUCH,
-};
+use crate::calls::*;
 use crate::names::{is_name, names};
-use crate::{damaged, words, Allowed, Damage, Facts, Kind, Run, Volume, Wrong};
+use crate::{damaged, words, Allowed, Damage, Facts, Held, How, Kind, Run, Volume, Wrong};
 use columen_rt::badge::InstanceBadge;
 
 /// How many files an instance may have open.
 pub const MOST_OPEN: usize = 32;
 /// How often a call may read from the disk.
 pub const READS_A_CALL: u32 = 1024;
+/// And one step of tending: others wait for it.
+pub const READS_A_STEP: u32 = 256;
 /// And all calls of a client in a second.
 pub const READS_A_SECOND: u32 = 4096;
+
+/// How many bytes are copied at a time on their way into a draft.
+const PART: usize = 2048;
+
+const _: () = assert!(MOST_WRITTEN <= PART);
 
 /// A request, whose words are in the same place that the answer's come to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,71 +49,110 @@ pub trait Shares {
     fn room(&self, entry: usize) -> u64;
     /// Put this there. It lies in it.
     fn put(&mut self, entry: usize, at: u64, what: Run<'_>);
+    /// Copy what is there, which lies in it: once, since the client may
+    /// change it at any time.
+    fn take(&self, entry: usize, at: u64, into: &mut [u8]);
+}
+
+/// What a number stands for.
+#[derive(Clone, Copy)]
+enum What<N, D> {
+    File(N),
+    Draft(D),
+    /// A draft of which something is lost.
+    Lost,
 }
 
 #[derive(Clone, Copy)]
-struct Open<N> {
+struct Open<N, D> {
     /// How many files had this place before: a number of one that was
     /// closed is never that of another.
     count: u64,
-    node: Option<N>,
+    what: Option<What<N, D>>,
 }
 
 /// What the store keeps for a client.
 #[derive(Clone, Copy)]
-pub struct Client<N> {
+pub struct Client<N, D> {
     /// The number of its instance.
     number: Option<u64>,
-    open: [Open<N>; MOST_OPEN],
+    open: [Open<N, D>; MOST_OPEN],
+    /// The pen that it has, and the number of the draft that it is at.
+    pen: Option<usize>,
+    writes: Option<u64>,
     /// The second at hand, and how often its calls have read from the disk
     /// in it.
     since: u64,
     spent: u32,
+    /// It was told that there are no free blocks, and what
+    /// [`Volume::frees`] gave for it.
+    full: Option<u64>,
 }
 
-impl<N: Copy> Client<N> {
+impl<N: Copy, D: Copy> Client<N, D> {
     /// A place for a client.
-    pub const NONE: Client<N> = Client {
+    pub const NONE: Client<N, D> = Client {
         number: None,
         open: [const {
             Open {
                 count: 0,
-                node: None,
+                what: None,
             }
         }; MOST_OPEN],
+        pen: None,
+        writes: None,
         since: 0,
         spent: 0,
+        full: None,
     };
 
-    /// The file of this number.
-    fn file(&self, number: u64) -> Option<&N> {
+    /// How often it may read from the disk in this second.
+    fn left(&mut self, now: u64, second: u64) -> u32 {
+        if now.saturating_sub(self.since) >= second {
+            self.since = now;
+            self.spent = 0;
+        }
+        READS_A_SECOND.saturating_sub(self.spent)
+    }
+
+    /// What it has open.
+    fn held(&self) -> impl Iterator<Item = Held<'_, N, D>> {
+        self.open.iter().filter_map(|open| match &open.what {
+            Some(What::File(node)) => Some(Held::Node(node)),
+            Some(What::Draft(draft)) => Some(Held::Draft(draft)),
+            Some(What::Lost) | None => None,
+        })
+    }
+
+    /// What has this number.
+    fn what(&mut self, number: u64) -> Option<&mut What<N, D>> {
         let index = usize::try_from(number & 0xff).ok()?.checked_sub(1)?;
-        let open = self.open.get(index)?;
+        let open = self.open.get_mut(index)?;
         let same = open.count == number >> 8;
-        open.node.as_ref().filter(|_| same)
+        open.what.as_mut().filter(|_| same)
     }
 
     /// Whether it may have one more open.
     fn has_room(&self) -> bool {
-        self.open.iter().any(|open| open.node.is_none())
+        self.open.iter().any(|open| open.what.is_none())
     }
 
     /// Open this. The answer: its number.
-    fn opens(&mut self, node: N) -> Option<u64> {
+    fn opens(&mut self, what: What<N, D>) -> Option<u64> {
         let mut places = (1u64..).zip(self.open.iter_mut());
-        let (index, open) = places.find(|(_, open)| open.node.is_none())?;
+        let (index, open) = places.find(|(_, open)| open.what.is_none())?;
         open.count = open.count.saturating_add(1);
-        open.node = Some(node);
+        open.what = Some(what);
         Some(open.count.checked_shl(8)? | index)
     }
 
     /// Whether there was one to close.
     fn closes(&mut self, number: u64) -> bool {
-        let there = self.file(number).is_some();
+        let there = self.what(number).is_some();
         let index = usize::try_from(number & 0xff).unwrap_or(0);
         let place = index.checked_sub(1).and_then(|n| self.open.get_mut(n));
         if let Some(open) = place.filter(|_| there) {
-            open.node = None;
+            open.what = None;
         }
         there
     }
@@ -131,25 +173,25 @@ impl From<Wrong> for No {
 }
 
 /// What a store keeps besides its volume.
-pub struct Service<'m, N> {
+pub struct Service<'m, N, D> {
     /// Which instance of the store this is.
     epoch: u64,
     /// The directories that clients have for their own, by the number in
     /// their badges: paths from the volume's root, which is the empty one.
     places: &'static [&'static [u8]],
-    clients: &'m mut [Client<N>],
+    clients: &'m mut [Client<N, D>],
     /// The counts of the time counter in a second.
     second: u64,
 }
 
-impl<'m, N: Copy> Service<'m, N> {
+impl<'m, N: Copy, D: Copy> Service<'m, N, D> {
     /// A store of this epoch, for as many clients as there are places for.
     pub fn new(
         epoch: u64,
         places: &'static [&'static [u8]],
-        clients: &'m mut [Client<N>],
+        clients: &'m mut [Client<N, D>],
         second: u64,
-    ) -> Service<'m, N> {
+    ) -> Service<'m, N, D> {
         Service {
             epoch,
             places,
@@ -161,7 +203,7 @@ impl<'m, N: Copy> Service<'m, N> {
     /// Do what is asked, at this time. The words of the request are the
     /// first `count` of `room`, and those of the answer the first of its
     /// count.
-    pub fn handle<V: Volume<Node = N>>(
+    pub fn handle<V: Volume<Node = N, Draft = D>>(
         &mut self,
         volume: &mut V,
         shares: &mut impl Shares,
@@ -194,6 +236,20 @@ impl<'m, N: Copy> Service<'m, N> {
             Err(No::Wrong(Wrong::NotThat)) => NOT_THAT,
             Err(No::Wrong(Wrong::Failed)) => FAILED,
             Err(No::Wrong(Wrong::TooMuch)) => TOO_MUCH,
+            Err(No::Wrong(Wrong::NoRoom | Wrong::NoBlocks)) => NO_ROOM,
+            Err(No::Wrong(Wrong::Later)) => LATER,
+            Err(No::Wrong(Wrong::Fixed)) => READ_ONLY,
+            Err(No::Wrong(Wrong::There)) => THERE,
+            Err(No::Wrong(Wrong::Changed)) => CHANGED,
+            Err(No::Wrong(Wrong::NotEmpty)) => NOT_EMPTY,
+            Err(No::Wrong(Wrong::Unsure(why))) => {
+                damage = Some(why);
+                FAILED
+            }
+            Err(No::Wrong(Wrong::ReadOnly(why))) => {
+                damage = Some(why);
+                READ_ONLY
+            }
             Err(No::Wrong(Wrong::Damaged(what))) => {
                 volume.doubts();
                 damage = Some(what);
@@ -209,11 +265,12 @@ impl<'m, N: Copy> Service<'m, N> {
     }
 
     /// Which row is this instance's. An entry has one: that of its newest
-    /// instance that has called.
-    fn row(&mut self, badge: InstanceBadge, now: u64) -> Result<&mut Client<N>, No> {
+    /// instance that has called. The answer has the pen that the one before
+    /// it had.
+    fn row(&mut self, badge: InstanceBadge, now: u64) -> Result<(usize, Option<usize>), No> {
         let number = badge.number();
         let entry = |number| InstanceBadge::from_raw(number).entry();
-        let theirs = |client: &Client<N>| {
+        let theirs = |client: &Client<N, D>| {
             let has = client.number.map(entry);
             has == Some(badge.entry())
         };
@@ -228,17 +285,21 @@ impl<'m, N: Copy> Service<'m, N> {
         if client.number.is_none() {
             client.since = now;
         }
+        let mut pen = None;
         if client.number != Some(number) {
             client.number = Some(number);
             for open in &mut client.open {
-                open.node = None;
+                open.what = None;
             }
+            client.writes = None;
+            client.full = None;
+            pen = client.pen.take();
         }
-        Ok(client)
+        Ok((index, pen))
     }
 
     /// The answer: how many words it has.
-    fn does<V: Volume<Node = N>>(
+    fn does<V: Volume<Node = N, Draft = D>>(
         &mut self,
         volume: &mut V,
         shares: &mut impl Shares,
@@ -247,18 +308,23 @@ impl<'m, N: Copy> Service<'m, N> {
         room: &mut [u64; ROOM],
     ) -> Result<usize, No> {
         let badge = InstanceBadge::from_raw(request.badge);
+        if request.label == TEND {
+            return self.tends(volume, badge, request.count, now, room);
+        }
         if !badge.may(MAY_READ) {
             return Err(No::Refused);
         }
         let place = self.places.get(place(badge.rights()));
         let place = place.ok_or(No::Refused)?;
         let (second, epoch) = (self.second, self.epoch);
-        let client = self.row(badge, now)?;
-        if now.saturating_sub(client.since) >= second {
-            client.since = now;
-            client.spent = 0;
+        let (row, left) = self.row(badge, now)?;
+        if let Some(pen) = left {
+            volume.drops(pen);
         }
-        let left = READS_A_SECOND.saturating_sub(client.spent);
+        let has = |pen: &usize| self.clients.iter().any(|client| client.pen == Some(*pen));
+        let pen = (0..volume.pens()).find(|pen| !has(pen));
+        let client = self.clients.get_mut(row).ok_or(No::Full)?;
+        let left = client.left(now, second);
         volume.begins(Allowed {
             reads: left.min(READS_A_CALL),
             until: now.saturating_add(second / 2),
@@ -267,10 +333,93 @@ impl<'m, N: Copy> Service<'m, N> {
             epoch,
             entry: badge.entry(),
             place,
+            places: self.places,
+            writes: badge.may(MAY_WRITE),
+            pen,
             client,
             volume,
         };
-        one.does(shares, request, room)
+        let done = one.does(shares, request, room);
+        match done {
+            Err(No::Wrong(Wrong::NoBlocks)) => Err(self.frees(volume, row, now)),
+            Ok(_) | Err(No::Wrong(Wrong::NoRoom)) => {
+                if let Some(client) = self.clients.get_mut(row) {
+                    client.full = None;
+                }
+                done
+            }
+            _ => done,
+        }
+    }
+
+    /// This client's call found no free blocks. It pays for one step of
+    /// freeing some, and asks again, until all is free that nobody needed
+    /// when it was first told so. The answer: what it is told.
+    fn frees<V: Volume<Node = N, Draft = D>>(
+        &mut self,
+        volume: &mut V,
+        row: usize,
+        now: u64,
+    ) -> No {
+        let second = self.second;
+        let Some(client) = self.clients.get_mut(row) else {
+            return No::Full;
+        };
+        if client.left(now, second) < READS_A_STEP {
+            return Wrong::TooMuch.into();
+        }
+        let since = client.full;
+        volume.begins(Allowed {
+            reads: READS_A_STEP,
+            until: now.saturating_add(second / 2),
+        });
+        let next = volume.frees(since, self.clients.iter().flat_map(Client::held));
+        if let Some(client) = self.clients.get_mut(row) {
+            client.spent = client.spent.saturating_add(volume.reads());
+            if let Ok(next) = next {
+                client.full = next;
+            }
+        }
+        No::Wrong(match next {
+            Ok(Some(_)) => Wrong::Later,
+            Ok(None) => Wrong::NoBlocks,
+            Err(wrong) => wrong,
+        })
+    }
+
+    /// One step of freeing what nobody has.
+    fn tends<V: Volume<Node = N, Draft = D>>(
+        &mut self,
+        volume: &mut V,
+        badge: InstanceBadge,
+        count: usize,
+        now: u64,
+        room: &mut [u64; ROOM],
+    ) -> Result<usize, No> {
+        if !badge.may(MAY_TEND) || count != 0 {
+            return Err(No::Refused);
+        }
+        let second = self.second;
+        let (row, pen) = self.row(badge, now)?;
+        if let Some(pen) = pen {
+            volume.drops(pen);
+        }
+        let client = self.clients.get_mut(row).ok_or(No::Full)?;
+        if client.left(now, second) < READS_A_STEP {
+            return Err(Wrong::TooMuch.into());
+        }
+        volume.begins(Allowed {
+            reads: READS_A_STEP,
+            until: now.saturating_add(second / 2),
+        });
+        let more = volume.tends(self.clients.iter().flat_map(Client::held));
+        if let Some(client) = self.clients.get_mut(row) {
+            client.spent = client.spent.saturating_add(volume.reads());
+        }
+        if let Some([word, free]) = room.get_mut(1..3) {
+            (*word, *free) = (more?.into(), volume.room());
+        }
+        Ok(3)
     }
 }
 
@@ -279,7 +428,12 @@ struct One<'c, V: Volume> {
     epoch: u64,
     entry: usize,
     place: &'static [u8],
-    client: &'c mut Client<V::Node>,
+    places: &'static [&'static [u8]],
+    /// Whether it may.
+    writes: bool,
+    /// A pen that nobody has.
+    pen: Option<usize>,
+    client: &'c mut Client<V::Node, V::Draft>,
     volume: &'c mut V,
 }
 
@@ -306,12 +460,7 @@ impl<V: Volume> One<'_, V> {
         match (request.label, words) {
             (FIND, [epoch, directory, length, path @ ..]) => {
                 let mut bytes = [0u8; MOST_PATH];
-                let length = usize::try_from(*length).map_err(|_| No::Refused)?;
-                let to = bytes.get_mut(..length).ok_or(No::Refused)?;
-                if path.len() != length.div_ceil(8) || !words::take(path, to) {
-                    return Err(No::Refused);
-                }
-                let names = names(to).ok_or(No::Refused)?;
+                let names = names(path_of(path, *length, &mut bytes)?).ok_or(No::Refused)?;
                 let mut node = self.node(*epoch, *directory)?;
                 if !self.client.has_room() {
                     return Err(No::Full);
@@ -320,7 +469,7 @@ impl<V: Volume> One<'_, V> {
                     node = self.child(&node, name)?;
                 }
                 let facts = self.volume.facts(&node);
-                let number = self.client.opens(node).ok_or(No::Full)?;
+                let number = self.client.opens(What::File(node)).ok_or(No::Full)?;
                 Ok(says(room, &[number], facts))
             }
             (IS, [epoch, file]) => {
@@ -371,10 +520,271 @@ impl<V: Volume> One<'_, V> {
                 if *epoch != self.epoch {
                     return Err(No::Stale);
                 }
-                self.client.closes(*file).then_some(1).ok_or(No::Refused)
+                self.closes(*file).then_some(1).ok_or(No::Refused)
+            }
+            _ if self.writes => self.changes(shares, request, room),
+            _ => Err(No::Refused),
+        }
+    }
+
+    /// The calls of those who may write.
+    fn changes(
+        &mut self,
+        shares: &impl Shares,
+        request: Request,
+        room: &mut [u64; ROOM],
+    ) -> Result<usize, No> {
+        let words = room.get(..request.count).ok_or(No::Refused)?;
+        let mut bytes = [0; PART];
+        match (request.label, words) {
+            (DRAFT, [epoch, file]) => {
+                let file = match *file {
+                    OWN => None,
+                    file => match self.what(*epoch, file)? {
+                        What::File(node) => Some(node),
+                        _ => return Err(Wrong::NotThat.into()),
+                    },
+                };
+                if !self.client.has_room() {
+                    return Err(No::Full);
+                }
+                let draft = self.volume.drafts(file.as_ref())?;
+                let number = self.client.opens(What::Draft(draft)).ok_or(No::Full)?;
+                if let Some(word) = room.get_mut(1) {
+                    *word = number;
+                }
+                Ok(2)
+            }
+            (WRITE, [epoch, draft, at, length, all @ ..]) => {
+                let length = usize::try_from(*length).map_err(|_| No::Refused)?;
+                let to = bytes.get_mut(..length).ok_or(No::Refused)?;
+                if length == 0 || all.len() != length.div_ceil(8) || !words::take(all, to) {
+                    return Err(No::Refused);
+                }
+                let (epoch, draft, at) = (*epoch, *draft, *at);
+                let (pen, mut has) = self.pen(epoch, draft)?;
+                let done = self.volume.writes(pen, &mut has, at, to);
+                self.now(draft, has);
+                if let Some(word) = room.get_mut(1) {
+                    *word = u64::try_from(done?).unwrap_or(0);
+                }
+                Ok(2)
+            }
+            (WRITE_FROM, [epoch, draft, at, count, from]) => {
+                let (at, count, from) = (*at, *count, *from);
+                let end = from.checked_add(count);
+                let good = count != 0 && at.checked_add(count).is_some();
+                if !good || end.is_none_or(|end| end > shares.room(self.entry)) {
+                    return Err(No::Refused);
+                }
+                let draft = *draft;
+                let (pen, mut has) = self.pen(*epoch, draft)?;
+                let mut done = 0u64;
+                let mut wrong = None;
+                while done < count {
+                    let left = usize::try_from(count.saturating_sub(done)).unwrap_or(PART);
+                    let part = bytes.get_mut(..left.min(PART)).ok_or(No::Refused)?;
+                    shares.take(self.entry, from.saturating_add(done), part);
+                    let at = at.saturating_add(done);
+                    match self.volume.writes(pen, &mut has, at, part) {
+                        Ok(now) if now != 0 => {
+                            done = done.saturating_add(u64::try_from(now).unwrap_or(0));
+                        }
+                        Ok(_) => wrong = Some(Wrong::Failed),
+                        Err(is) => wrong = Some(is),
+                    }
+                    if wrong.is_some() {
+                        break;
+                    }
+                }
+                self.now(draft, has);
+                // Whoever asks for the rest is told what is wrong.
+                if let Some(wrong) = wrong.filter(|_| done == 0) {
+                    return Err(wrong.into());
+                }
+                if let Some(word) = room.get_mut(1) {
+                    *word = done;
+                }
+                Ok(2)
+            }
+            (CUT, [epoch, draft, size]) => {
+                let (pen, mut has) = self.pen(*epoch, *draft)?;
+                let done = self.volume.cuts(pen, &mut has, *size);
+                self.now(*draft, has);
+                done?;
+                Ok(1)
+            }
+            (KEEP, [epoch, draft, directory, how, time, runs, length, path @ ..]) => {
+                let (how, draft) = (self::how(*how)?, *draft);
+                let runs = match *runs {
+                    0 => false,
+                    RUNS => true,
+                    _ => return Err(No::Refused),
+                };
+                let mut to = [0; MOST_PATH];
+                let path = path_of(path, *length, &mut to)?;
+                let (above, name) = self.name(*epoch, *directory, path)?;
+                let (pen, mut has) = self.pen(*epoch, draft)?;
+                let name = (&above, name);
+                let done = self.volume.keeps(pen, &mut has, name, how, runs, *time);
+                self.now(draft, has);
+                Ok(says(room, &[], done?))
+            }
+            (MAKE_DIRECTORY | REMOVE, [epoch, directory, time, length, path @ ..]) => {
+                let mut to = [0; MOST_PATH];
+                let path = path_of(path, *length, &mut to)?;
+                let (above, name) = self.name(*epoch, *directory, path)?;
+                if request.label == REMOVE {
+                    self.volume.removes((&above, name), *time)?;
+                } else {
+                    self.volume.makes_directory((&above, name), *time)?;
+                }
+                Ok(1)
+            }
+            (MOVE, [epoch, from, to, how, time, first, second, paths @ ..]) => {
+                let how = self::how(*how)?;
+                if how == How::Same {
+                    return Err(No::Refused);
+                }
+                let words = usize::try_from(first.div_ceil(8)).ok();
+                let paths = words.and_then(|words| paths.split_at_checked(words));
+                let (one, other) = paths.ok_or(No::Refused)?;
+                let (mut a, mut b) = ([0; MOST_PATH], [0; MOST_PATH]);
+                let one = path_of(one, *first, &mut a)?;
+                let other = path_of(other, *second, &mut b)?;
+                let (above, name) = self.name(*epoch, *from, one)?;
+                let (to, new) = self.name(*epoch, *to, other)?;
+                self.volume.moves((&above, name), (&to, new), how, *time)?;
+                Ok(1)
             }
             _ => Err(No::Refused),
         }
+    }
+
+    /// The directory that a path's last name is in, and that name, which is
+    /// to be changed there.
+    fn name<'p>(
+        &mut self,
+        epoch: u64,
+        directory: u64,
+        path: &'p [u8],
+    ) -> Result<(V::Node, &'p [u8]), No> {
+        let mut names = names(path).ok_or(No::Refused)?;
+        let mut node = self.node(epoch, directory)?;
+        let mut last = names.next().ok_or(No::Refused)?;
+        for name in names {
+            node = self.child(&node, last)?;
+            last = name;
+        }
+        if self.volume.facts(&node).kind != Kind::Directory {
+            return Err(Wrong::NotThat.into());
+        }
+        if self.is_on_the_way(&node, last)? {
+            return Err(No::Refused);
+        }
+        Ok((node, last))
+    }
+
+    /// Whether this name in this directory, there or not, is on the way to
+    /// anybody's own directory. Whoever changed that would have somebody
+    /// else find other files than their own.
+    fn is_on_the_way(&mut self, directory: &V::Node, name: &[u8]) -> Result<bool, No> {
+        for place in self.places.iter().filter(|place| !place.is_empty()) {
+            let mut node = self.volume.root()?;
+            for has in names(place).ok_or(No::Refused)? {
+                if self.volume.is_like(has, name) && self.volume.is_same(&node, directory) {
+                    return Ok(true);
+                }
+                if self.volume.facts(&node).kind != Kind::Directory {
+                    break;
+                }
+                node = match self.volume.child(&node, has) {
+                    Ok(node) => node,
+                    Err(Wrong::Nothing) => break,
+                    Err(wrong) => return Err(wrong.into()),
+                };
+            }
+        }
+        Ok(false)
+    }
+
+    /// The client's pen, with nothing in it but of this draft; and the
+    /// draft.
+    fn pen(&mut self, epoch: u64, number: u64) -> Result<(usize, V::Draft), No> {
+        let draft = match self.what(epoch, number)? {
+            What::Draft(draft) => draft,
+            What::File(_) => return Err(Wrong::NotThat.into()),
+            What::Lost => return Err(Wrong::Failed.into()),
+        };
+        let pen = match self.client.pen {
+            Some(pen) => pen,
+            None => self.pen.ok_or(No::Full)?,
+        };
+        if self.client.writes != Some(number) {
+            self.rests()?;
+        }
+        self.client.pen = Some(pen);
+        self.client.writes = Some(number);
+        Ok((pen, draft))
+    }
+
+    /// Have what the pen has in its draft. If that can't be, for the disk
+    /// has failed, that draft is lost and not in the way of another.
+    fn rests(&mut self) -> Result<(), No> {
+        let (Some(pen), Some(number)) = (self.client.pen, self.client.writes) else {
+            return Ok(());
+        };
+        if let Some(What::Draft(draft)) = self.client.what(number).copied() {
+            let mut draft = draft;
+            let done = self.volume.rests(pen, &mut draft);
+            self.now(number, draft);
+            match done {
+                Ok(_) => {}
+                Err(Wrong::Failed | Wrong::Unsure(_)) => {
+                    if let Some(what) = self.client.what(number) {
+                        *what = What::Lost;
+                    }
+                }
+                Err(wrong) => return Err(wrong.into()),
+            }
+        }
+        self.volume.drops(pen);
+        self.client.writes = None;
+        Ok(())
+    }
+
+    /// The draft of this number is this now.
+    fn now(&mut self, number: u64, draft: V::Draft) {
+        if let Some(what) = self.client.what(number) {
+            *what = What::Draft(draft);
+        }
+    }
+
+    /// Whether there was one to close. With the last draft goes the pen.
+    fn closes(&mut self, number: u64) -> bool {
+        if !self.client.closes(number) {
+            return false;
+        }
+        let Some(pen) = self.client.pen else {
+            return true;
+        };
+        if self.client.writes == Some(number) {
+            self.volume.drops(pen);
+            self.client.writes = None;
+        }
+        let is_draft = |open: &Open<_, _>| matches!(open.what, Some(What::Draft(_)));
+        if !self.client.open.iter().any(is_draft) {
+            self.volume.drops(pen);
+            self.client.pen = None;
+        }
+        true
+    }
+
+    fn what(&mut self, epoch: u64, number: u64) -> Result<What<V::Node, V::Draft>, No> {
+        if epoch != self.epoch {
+            return Err(No::Stale);
+        }
+        self.client.what(number).copied().ok_or(No::Refused)
     }
 
     /// What this number is of the client's.
@@ -392,10 +802,17 @@ impl<V: Volume> One<'_, V> {
                 _ => Err(Wrong::NotThat.into()),
             };
         }
-        if epoch != self.epoch {
-            return Err(No::Stale);
+        match self.what(epoch, number)? {
+            What::File(node) => Ok(node),
+            What::Lost => Err(Wrong::Failed.into()),
+            What::Draft(_) => {
+                // It is read as whoever writes it has it.
+                let (pen, mut draft) = self.pen(epoch, number)?;
+                let node = self.volume.rests(pen, &mut draft);
+                self.now(number, draft);
+                Ok(node?)
+            }
         }
-        self.client.file(number).copied().ok_or(No::Refused)
     }
 
     /// One name further. A link is no directory.
@@ -496,6 +913,23 @@ impl<V: Volume> One<'_, V> {
             *to = word;
         }
         Ok(used.div_ceil(8).saturating_add(4))
+    }
+}
+
+/// The path of so many bytes that is all of these words.
+fn path_of<'p>(words: &[u64], length: u64, to: &'p mut [u8]) -> Result<&'p [u8], No> {
+    let length = usize::try_from(length).map_err(|_| No::Refused)?;
+    let to = to.get_mut(..length).ok_or(No::Refused)?;
+    let good = words.len() == length.div_ceil(8) && words::take(words, to);
+    good.then_some(&*to).ok_or(No::Refused)
+}
+
+fn how(word: u64) -> Result<How, No> {
+    match word {
+        NEW => Ok(How::New),
+        ANY => Ok(How::Any),
+        SAME => Ok(How::Same),
+        _ => Err(No::Refused),
     }
 }
 

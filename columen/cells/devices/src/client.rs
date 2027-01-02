@@ -72,7 +72,12 @@ impl Devices {
             caps: &[],
         };
         let until = now.saturating_add(self.0.patience);
-        let answer = ipc::call(k, self.0.way, &message, until).map_err(No::Call)?;
+        let answer = ipc::call(k, self.0.way, &message, until);
+        // The slot is full now, or another's to use: no later message is
+        // to name it.
+        let nothing = Taking::new(0, false, false, 0).ok_or(No::Call(Error::TooLong))?;
+        buffer.take_into(&[], nothing).map_err(No::Call)?;
+        let answer = answer.map_err(No::Call)?;
         (answer.label == DONE)
             .then_some(answer.first)
             .ok_or(No::Refused)

@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use crate::stopping::Stopping;
+use crate::x86_64::stopping::Stopping;
 
 /// The processor's I/O ports, a byte at a time.
 pub trait Ports {

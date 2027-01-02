@@ -9,8 +9,9 @@ extern crate std;
 use crate::devices::Description;
 use crate::plan::*;
 use columen_abi::{ObjectType, Taking};
+use columen_loader::client::Named;
 use columen_rt::badge::ALL_RIGHTS;
-use columen_scheduler::{Bounds, Class, Manifest};
+use columen_scheduler::{words, Bounds, Class, Manifest};
 use std::boxed::Box;
 use std::vec::Vec;
 use std::{assert, assert_eq, vec};
@@ -26,13 +27,21 @@ const fn serves(name: &'static str) -> Option<Serves> {
         name,
         takes: TAKES,
         patience: 500,
-        alone: false,
+        most: EVERYBODY,
     })
 }
 
+const FILE: Program = Program {
+    named: Named {
+        length: 6,
+        hash: [7; 32],
+    },
+    bytes: Some(b"a file"),
+};
+
 const SERVER: Entry = Entry {
     name: "files",
-    file: b"a file",
+    file: FILE,
     limit: 4,
     slot_bits: 5,
     stack_bits: 14,
@@ -50,11 +59,14 @@ const SERVER: Entry = Entry {
     },
     serves: serves("files"),
     uses: &[],
-    again: true,
+    again: Again::Mostly,
+    fetches: false,
     devices: Devices::None,
     stops: false,
     interrupts: 0,
     transfers: false,
+    listens: None,
+    secret: false,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -206,9 +218,9 @@ fn a_plan_with_a_fault_is_none() {
 }
 
 #[test]
-fn who_serves_one_alone_has_one_client() {
-    let alone = |alone| Entry {
-        serves: SERVER.serves.map(|s| Serves { alone, ..s }),
+fn who_serves_so_many_has_no_more_clients() {
+    let most = |most| Entry {
+        serves: SERVER.serves.map(|s| Serves { most, ..s }),
         ..SERVER
     };
     // By two names of one entry it is still one.
@@ -219,16 +231,24 @@ fn who_serves_one_alone_has_one_client() {
     };
     let uses = Box::leak(Box::new([first, twice]));
     let app = Entry { uses, ..APP };
-    assert_eq!(wrong(vec![alone(true), app]), None);
-    assert_eq!(wrong(vec![app, alone(true)]), None);
+    assert_eq!(wrong(vec![most(1), app]), None);
+    assert_eq!(wrong(vec![app, most(1)]), None);
+    assert_eq!(wrong(vec![most(0), app]), Some(Wrong::Most(1)));
     let other = Entry {
         name: "other",
         ..APP
     };
-    assert_eq!(wrong(vec![alone(false), app, other]), None);
-    let is = Some(Wrong::Alone(2));
-    assert_eq!(wrong(vec![alone(true), app, other]), is);
-    assert_eq!(wrong(vec![other, app, alone(true)]), Some(Wrong::Alone(1)));
+    let third = Entry {
+        name: "third",
+        ..APP
+    };
+    assert_eq!(wrong(vec![most(EVERYBODY), app, other, third]), None);
+    assert_eq!(wrong(vec![most(1), app, other]), Some(Wrong::Most(2)));
+    assert_eq!(wrong(vec![other, app, most(1)]), Some(Wrong::Most(1)));
+    assert_eq!(wrong(vec![most(2), app, other]), None);
+    assert_eq!(wrong(vec![other, most(3), app, third]), None);
+    let is = Some(Wrong::Most(3));
+    assert_eq!(wrong(vec![most(2), app, other, third]), is);
 }
 
 #[test]
@@ -268,13 +288,14 @@ fn what_is_given_fits() {
         change(&mut entry);
         wrong(vec![entry])
     };
-    let faults: [fn(&mut Entry); 6] = [
+    let faults: [fn(&mut Entry); 7] = [
         |e| e.slot_bits = 3,
         |e| e.slot_bits = 14,
         |e| e.stack_bits = 11,
         |e| e.stack_bits = 17,
         |e| e.limit = 0,
-        |e| e.file = &[],
+        |e| e.file.named.length = 0,
+        |e| e.file.named.length = 5,
     ];
     for fault in faults {
         assert_eq!(sized(fault), Some(Wrong::Size(0)));
@@ -356,6 +377,39 @@ fn a_time_is_one_the_scheduler_gives() {
         }
     }
     assert!(given > 50, "{given}");
+}
+
+/// What a plan says holds at every rate of the counter, and takes as much
+/// of a core. (Under KVM on a machine at 4,400,018,000 the least reserve was
+/// one count under the least budget, and no service could start.)
+#[test]
+fn a_time_is_one_at_every_rate() {
+    let some = [
+        19_200_000,
+        24_000_000,
+        1_000_000_000,
+        2_999_999_999,
+        4_400_018_000,
+    ];
+    let more = (1..300).map(|n| 19_200_000 + n * 16_661_113);
+    let budgets = [
+        379, 380, 381, 500, 1_000, 2_000, 2_001, 4_000, 4_001, 20_000,
+    ];
+    let periods = [
+        379, 380, 570, 571, 2_000, 2_001, 4_000, 4_001, 10_000, 20_000, 40_000, 100_000, 100_001,
+    ];
+    for rate in some.into_iter().chain(more) {
+        let (as_said, there) = (Bounds::of(1_000_000), Bounds::of(rate));
+        for class in Class::ALL.into_iter().chain([Class::Reserve]) {
+            for budget in budgets {
+                for period in periods {
+                    let parts = there.parts_of(class, words(rate, (budget, period)));
+                    let is = as_said.parts_of(class, (budget, period));
+                    assert_eq!(parts, is, "{class:?} {budget} in {period} at {rate}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -649,6 +703,92 @@ fn what_can_not_be_shared_is_not() {
     assert_eq!(with(three), Some(Wrong::Size(0)));
 }
 
+#[test]
+fn one_client_hears_a_driver() {
+    let driver = Entry {
+        name: "disk",
+        serves: serves("files"),
+        uses: NAMES_ALONE,
+        devices: Devices::Drives(Description::Pci {
+            vendor: 1,
+            device: 2,
+            which: 0,
+        }),
+        interrupts: 1,
+        ..STORE
+    };
+    let manager = Entry {
+        name: "names",
+        serves: serves("names"),
+        devices: Devices::Manages,
+        ..STORE
+    };
+    let app = Entry {
+        listens: Some("files"),
+        ..shares(&[("names", 0), ("files", 12)])
+    };
+    let good = vec![app, driver, manager];
+    let plan = Plan::new(Box::leak(good.into_boxed_slice()), &MACHINE).unwrap();
+    let all = plan.regions();
+    let all: Vec<_> = all.map(|r| (r.bits, r.client, r.uses, r.server)).collect();
+    assert_eq!(all, [(12, 0, 1, 1), (BELL, 0, 1, 1)]);
+
+    // Who shares nothing maps nothing, and may have its account.
+    let bare = Entry {
+        account: true,
+        uses: shares(&[("files", 0)]).uses,
+        ..app
+    };
+    let plan = vec![bare, driver, manager];
+    let plan = Plan::new(Box::leak(plan.into_boxed_slice()), &MACHINE).unwrap();
+    assert!(!plan.has_space(0));
+
+    let hears = |name| Entry {
+        listens: Some(name),
+        ..app
+    };
+    // Nobody's, or not its to call, or without a device that rings.
+    let no = Some(Wrong::Listens(0));
+    assert_eq!(wrong(vec![hears("nobody"), driver, manager]), no);
+    assert_eq!(wrong(vec![hears("names"), driver, manager]), no);
+    let quiet = Entry {
+        interrupts: 0,
+        ..driver
+    };
+    assert_eq!(wrong(vec![app, quiet, manager]), no);
+    // Another client, before it or after.
+    let other = shares(&[("files", 0)]);
+    assert_eq!(wrong(vec![app, driver, manager, other]), no);
+    let second = Some(Wrong::Listens(1));
+    assert_eq!(wrong(vec![other, app, driver, manager]), second);
+    // Its record has room for 14: eight ways and the scheduler's, its
+    // memory, what it shares, its space, and a secret's halves.
+    let names = ["1", "2", "3", "4", "5", "6"];
+    let mut uses = vec![("files", 12), ("names", 0)];
+    uses.extend(names.map(|name| (name, 0)));
+    let full = Entry {
+        name: "full",
+        listens: None,
+        secret: true,
+        ..shares(&uses)
+    };
+    let with = |full| {
+        let mut all = vec![full, driver, manager];
+        all.extend(names.map(|name| Entry {
+            name,
+            serves: serves(name),
+            ..STORE
+        }));
+        wrong(all)
+    };
+    assert_eq!(with(full), None);
+    let more = Entry {
+        listens: Some("files"),
+        ..full
+    };
+    assert_eq!(with(more), Some(Wrong::TooMuch(0)));
+}
+
 /// What all rests on: whoever has every piece of what others share does not
 /// look into it.
 #[test]
@@ -671,4 +811,68 @@ fn the_supervisor_maps_nothing() {
             assert!(!source.contains(word), "{name} has {word}");
         }
     }
+}
+
+/// A program in the store needs somebody who fetches it, and whoever that
+/// one waits for, through whomever, is in the image.
+#[test]
+fn whoever_fetches_does_not_wait_for_itself() {
+    let far = Program {
+        bytes: None,
+        ..FILE
+    };
+    let uses = |name: &'static str| -> &'static [Uses] {
+        vec![Uses {
+            name,
+            number: 1,
+            rights: 0,
+            shares: 0,
+        }]
+        .leak()
+    };
+    let server = |name, to: &'static [Uses]| Entry {
+        name,
+        serves: serves(name),
+        uses: to,
+        ..SERVER
+    };
+    // The store calls the disk, which calls the log.
+    let whole = || {
+        vec![
+            server("log", &[]),
+            server("disk", uses("log")),
+            server("files", uses("disk")),
+            Entry {
+                name: "fetch",
+                uses: uses("files"),
+                fetches: true,
+                ..APP
+            },
+            Entry {
+                name: "far",
+                uses: uses("files"),
+                file: far,
+                ..APP
+            },
+        ]
+    };
+    assert_eq!(wrong(whole()), None);
+    let plan = Plan::new(whole().leak(), &MACHINE).unwrap();
+    assert_eq!(plan.fetcher(), Some(3));
+    for n in 0..4 {
+        let mut entries = whole();
+        entries[n].file = far;
+        assert_eq!(wrong(entries), Some(Wrong::Fetches(n)));
+    }
+    let mut entries = whole();
+    entries[3].fetches = false;
+    assert_eq!(wrong(entries), Some(Wrong::Fetches(4)));
+    let mut entries = whole();
+    entries[4].fetches = true;
+    entries[4].file = FILE;
+    assert_eq!(wrong(entries), Some(Wrong::Fetches(4)));
+    // Its length is within bounds too.
+    let mut entries = whole();
+    entries[4].file.named.length = 0;
+    assert_eq!(wrong(entries), Some(Wrong::Size(4)));
 }

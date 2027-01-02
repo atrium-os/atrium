@@ -1,5 +1,5 @@
 //! The way of whoever may manage to the supervisor.
-use crate::calls::{self, CUT_OFFS, EVENTS, LIST, START, STATE, STOP};
+use crate::calls::{self, CUT_OFFS, EVENTS, LIST, RESTART, START, STATE, STOP};
 use crate::events::{Event, What};
 use crate::manage::{How, MOST_NAME};
 use columen_abi::Taking;
@@ -49,8 +49,16 @@ pub struct State {
     pub epoch: u64,
     /// The number of that one.
     pub number: u64,
-    /// How often it failed within the last minute.
-    pub failures: u64,
+    /// How often it failed within the last minute that it ran, which is
+    /// longer than one by the clock for one that was started again since:
+    /// from each `READY` to the end.
+    pub failures_by_run_time: u64,
+    /// Since when it waits for its program from the store, by the time
+    /// counter, or nought.
+    pub waits: u64,
+    /// In counts, the longest that one step of the supervisor's took so
+    /// far, whichever entry it was for.
+    pub longest: u64,
 }
 
 impl Manager {
@@ -102,13 +110,15 @@ impl Manager {
     /// # Errors
     /// [`No::Refused`] if there is none.
     pub fn state<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<State, No> {
-        let [how, epoch, number, failures, ..] = self.ask(k, STATE, n, deadline)?;
+        let [how, epoch, number, failures, waits, longest] = self.ask(k, STATE, n, deadline)?;
         let how = How::ALL.into_iter().find(|h| h.raw() == how);
         Ok(State {
             how: how.ok_or(No::Answer(0))?,
             epoch,
             number,
-            failures,
+            failures_by_run_time: failures,
+            waits,
+            longest,
         })
     }
 
@@ -157,6 +167,17 @@ impl Manager {
     /// [`No::Refused`] if there is none.
     pub fn start<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<u64, No> {
         let [without, ..] = self.ask(k, START, n, deadline)?;
+        Ok(without)
+    }
+
+    /// End it and start it again, whose users keep their ways to it: by
+    /// [`Manager::stop`] and then [`Manager::start`] it can be down in
+    /// between, and they lose them. Answer as to `start`.
+    ///
+    /// # Errors
+    /// [`No::Refused`] if there is none.
+    pub fn restart<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<u64, No> {
+        let [without, ..] = self.ask(k, RESTART, n, deadline)?;
         Ok(without)
     }
 }

@@ -901,6 +901,8 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// How many groups of devices the machine has: a `Device` is
     /// issued for a group below this number, and for no other.
     pub(crate) groups: u16,
+    /// How many lines each of the first groups has.
+    pub(crate) lines: [u8; crate::irq::LINED],
     /// The groups whose path is not as it was at boot, a bit each: a
     /// fact of the machine and not of the kernel, which reads it at
     /// `attach` and at no other time.
@@ -1005,6 +1007,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             cnode_bits: CNODE_BITS,
             zero_step: ZERO_STEP,
             groups: 0,
+            lines: [0; crate::irq::LINED],
             moved: [0; 4],
             vectors: crate::irq::VECTORS,
             vector_turn: [0; crate::irq::MOST_CORES],

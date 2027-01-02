@@ -23,8 +23,7 @@ mod tests;
 pub mod writes;
 
 use calls::{CLAIM, CONFIG, DONE, INTERRUPT, MAY_CLAIM, REFUSED, REGISTERS, STRAYS};
-use columen_abi::boot::{Config, Device, Function, Identity};
-use columen_rt::arch::own::message;
+use columen_abi::boot::{Config, Device, Function, Group, Identity};
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_supervisor::devices::{
     place_of, ABSENT, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, PCI_AT, REACHES, STOPS_IT,
@@ -160,6 +159,8 @@ impl Piece {
 pub struct Found {
     at: At,
     group: u16,
+    /// How its group sends interrupts, if it does.
+    by: Option<Group>,
     /// What it says it is, or why nobody can have it.
     says: Result<pci::Function, Bad>,
     /// Its base addresses, as they are to be.
@@ -188,6 +189,7 @@ impl Found {
             number: 0,
         },
         group: 0,
+        by: None,
         says: Err(Bad::Nobody),
         bases: [0; 6],
         ranges: [None; 6],
@@ -318,6 +320,9 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
     /// Look at every function that the kernel names, and stop those that
     /// reach memory by themselves.
     ///
+    /// With each comes how its group sends its interrupts, or nothing if it
+    /// sends none.
+    ///
     /// `first`: no manager was there before this one since the machine
     /// began.
     ///
@@ -327,7 +332,7 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
     pub fn over<D: Iterator<Item = Device>>(
         mut machine: M,
         (hz, first): (u64, bool),
-        functions: impl Iterator<Item = Function>,
+        functions: impl Iterator<Item = (Function, Option<Group>)>,
         devices: impl Fn() -> D,
         rooms: Rooms<'a>,
     ) -> Result<Self, M> {
@@ -355,12 +360,12 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
     fn look<D: Iterator<Item = Device>>(
         machine: &mut M,
         first: bool,
-        functions: impl Iterator<Item = Function>,
+        functions: impl Iterator<Item = (Function, Option<Group>)>,
         devices: impl Fn() -> D,
         rows: &mut [Found],
     ) -> Option<usize> {
         let mut count = 0usize;
-        for function in functions {
+        for (function, by) in functions {
             // One in no group is the kernel's own.
             let Some(group) = function.group else {
                 continue;
@@ -395,6 +400,7 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
             *rows.get_mut(count)? = Found {
                 at,
                 group,
+                by,
                 says,
                 bases,
                 ranges,
@@ -524,7 +530,7 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
         let Ok(says) = found.says else {
             return refused;
         };
-        let count = says.interrupts.usable(held.most);
+        let count = says.interrupts.sendable(found.by, held.most);
         let Some(n) = u8::try_from(n).ok().filter(|n| u16::from(*n) < count) else {
             return refused;
         };
@@ -575,12 +581,13 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
     fn tell(&mut self, function: usize, n: u8, count: u16) -> Result<(), Bad> {
         let found = self.found.get(function).copied().ok_or(Bad::Nobody)?;
         let at = found.at;
+        let by = found.by.ok_or(Bad::Interrupts)?;
         match found.says?.interrupts {
             Interrupts::None => return Err(Bad::Interrupts),
             Interrupts::Message { .. } if found.sends => return Ok(()),
             Interrupts::Message { at: cap, wide, .. } => {
                 let many = u32::from(count).checked_ilog2().ok_or(Bad::Interrupts)?;
-                at.messages(&mut self.machine, (cap, wide), message(0), many)?;
+                at.messages(&mut self.machine, (cap, wide), (by.address, by.first), many)?;
             }
             Interrupts::Table { at: cap, count, .. } => {
                 if !found.sends {
@@ -590,8 +597,8 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
                         self.entry(&found, n, (12, 1))?;
                     }
                 }
-                let (address, word) = message(n);
-                let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
+                let word = by.first.checked_add(n.into()).ok_or(Bad::Interrupts)?;
+                let [a, b, c, d, e, f, g, h] = by.address.to_le_bytes();
                 let (low, high) = ([a, b, c, d], [e, f, g, h]);
                 let n = n.into();
                 self.entry(&found, n, (12, 1))?;

@@ -58,8 +58,8 @@ use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
 use crate::mem::{within, Fault, Mem, Phys};
 use crate::object::Irq;
 use crate::object::TrapPage;
-use crate::pte;
-use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
+use crate::pte::{self, Architecture};
+use columen_abi::{Access, ObjectType, MAX_FRAME_BITS, MAX_TABLE_LEVELS};
 
 mod stand;
 #[cfg(any(test, feature = "checking"))]
@@ -184,8 +184,12 @@ pub trait Hardware {
     /// [`Kernel::iommu_answered`] with the same number.
     fn device_wait(&mut self, serial: u64);
     /// Have the core walk from this top table from now on, or with
-    /// none from the kernel's own, which maps nothing of any cell.
-    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>);
+    /// none from the kernel's own, which maps nothing of any cell. The
+    /// table's address space comes with it, before it. What the core
+    /// remembers of other spaces may stay, by their numbers
+    /// ([`Header::space_number`]): but of number 0, which spaces share, it
+    /// forgets everything at each load of such a space.
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<(Header, Header)>);
     /// The core runs this thread now: its floating-point registers
     /// are loaded there (at once or when it first uses them).
     fn load_registers<M: Mem>(&mut self, mem: &M, core: u32, thread: Header);
@@ -235,10 +239,16 @@ pub trait Hardware {
     /// (`on`), or is refused (not `on`). Written to the table at
     /// once. What the IOMMU has read of the entries before, it may go
     /// by until it is told to forget ([`Hardware::irq_forget`]).
+    /// For one of the group's lines ([`crate::FIRST_LINE`]) it is the
+    /// line that is on, to that vector, or off; off, it holds as this
+    /// returns: the line may still be up. On, an edge of before is
+    /// not told unless it came since the line was last switched off.
+    /// A line goes off in an arrival, and then it is the one this core
+    /// is taking, or in a call that unbinds, and then it takes none.
     fn irq_set(&mut self, irq: &Irq, on: bool);
     /// Tell the IOMMU to forget what it has read of these entries of
     /// the group's interrupt table. It has when it says so, as for
-    /// [`Hardware::device_forget`].
+    /// [`Hardware::device_forget`]. Never for a line.
     fn irq_forget(&mut self, irq: &Irq);
 }
 
@@ -254,7 +264,7 @@ impl Hardware for Never {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+    fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<(Header, Header)>) {}
     fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
     fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
     fn wake(&mut self, _: u64) {}
@@ -296,6 +306,17 @@ pub(crate) struct Run {
     /// The SchedContext the thread was bound to when the core took
     /// it.
     pub(crate) sched: Option<(u64, u64)>,
+}
+
+/// Where a page table is, or was when it was taken out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Reach {
+    /// The address space or DMA domain a walk to it begins at.
+    pub(crate) space: Header,
+    /// The first address that goes through it.
+    pub(crate) vaddr: u64,
+    /// How many: `2^bits`. All of them (48 bits) for a top table.
+    pub(crate) bits: u8,
 }
 
 /// A core's record, for whoever checks the kernel from outside.
@@ -686,13 +707,17 @@ impl<M: Mem> Kernel<M> {
 
     /// A handler is unbound: the IOMMU may remember its entries, and
     /// its core takes what arrives at its vector for its, until each
-    /// has answered. The handler stays until then.
+    /// has answered. The handler stays until then. Of a line the IOMMU
+    /// knows nothing and is not asked; every core is. That holds where
+    /// a line goes past the IOMMU, as to a GIC. On x86-64 an I/O APIC's
+    /// pin goes through the group's interrupt table: were lines given
+    /// there, the IOMMU would have to be asked (C-LN-10).
     pub(crate) fn note_handler(&mut self, h: Header, irq: &Irq) -> Result<(), Fault> {
         if self.cores.is_none() {
             return Ok(());
         }
         let born = h.born(&self.mem)?;
-        let mut e = Self::bare(What::Handler, h, born, true);
+        let mut e = Self::bare(What::Handler, h, born, !irq.of_line());
         e.vaddr = irq.word().ok_or(Fault::Corrupt(h.at()))?;
         self.name(e)
     }
@@ -844,19 +869,20 @@ impl<M: Mem> Kernel<M> {
     /// it and hold the frame: a live mapping always, and one that
     /// leads nowhere any more while the record that says so is
     /// unanswered (review findings C25-1 and C26-1: whoever removes it
-    /// does the work now and is never told to come back).
+    /// does the work now and is never told to come back). Returns the
+    /// address of a live mapping, if it was looked for.
     pub(crate) fn note_mapping(
         &mut self,
         cap: &CapWord,
         r: &MapRecord,
         bits: u8,
-    ) -> Result<(), Fault> {
+    ) -> Result<Option<u64>, Fault> {
         if self.cores.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let live = self.mapping_live(r)?;
         if live.is_none() && !self.told(r)? {
-            return Ok(());
+            return Ok(None);
         }
         self.name(Entry {
             what: What::Mapping,
@@ -871,7 +897,8 @@ impl<M: Mem> Kernel<M> {
             bits,
             vaddr: live.unwrap_or(0),
             device: device_word(cap).ok_or(Fault::Corrupt(cap.object.at()))?,
-        })
+        })?;
+        Ok(live)
     }
 
     fn bare(what: What, h: Header, born: u64, dma: bool) -> Entry {
@@ -903,6 +930,99 @@ impl<M: Mem> Kernel<M> {
         self.name(Self::bare(What::Space, space, born, dma))
     }
 
+    /// Where a walk still reaches this table, by the kernel's record of
+    /// what is installed where: from which address space or DMA domain,
+    /// and which addresses go through it.
+    pub(crate) fn reached_from(&self, table: Header) -> Result<Option<Reach>, Fault> {
+        let Some(first) = table.place(&self.mem)? else {
+            return Ok(None);
+        };
+        let corrupt = Fault::Corrupt(table.at());
+        let bits = pte::table_bits(first.level).ok_or(corrupt)?;
+        let mut vaddr = 0u64;
+        let mut at = table;
+        let mut place = first;
+        for _ in 0..MAX_TABLE_LEVELS {
+            let Some(above) = Header::lookup(&self.mem, self.keys, place.above, place.above_born)?
+            else {
+                break;
+            };
+            if place.level == 1 {
+                let top = above.top(&self.mem, self.keys)?;
+                return Ok((top == Some(at)).then_some(Reach {
+                    space: above,
+                    vaddr,
+                    bits,
+                }));
+            }
+            if above.kind(&self.mem)? != ObjectType::PageTable || above.caps(&self.mem)? == 0 {
+                break;
+            }
+            vaddr |= pte::table_bits(place.level)
+                .and_then(|shift| place.index.checked_shl(u32::from(shift)))
+                .ok_or(corrupt)?;
+            let Some(next) = above.place(&self.mem)? else {
+                break;
+            };
+            at = above;
+            place = next;
+        }
+        Ok(None)
+    }
+
+    /// Whether what is to be written for these addresses (`2^bits` from
+    /// `vaddr` on) in this address space or DMA domain has to wait: an
+    /// unanswered record took something out of the same place, and a
+    /// processor that has not answered would have the old and the new
+    /// there together (kernel spec §5.5 rule 9, review finding
+    /// C-PS-1). For a processor that matters where the size changes:
+    /// some stop with a machine check. So a table waits for a table
+    /// and for a large page that were there, a large page for a table,
+    /// and a small one for nothing. An IOMMU answers in its own time
+    /// and may take no two entries for an address at all: there
+    /// everything waits for everything.
+    ///
+    /// Only the place counts. Whoever removes elsewhere in the space,
+    /// however often, holds nobody back; and a new record of the same
+    /// place is made only by whoever put something there first, which
+    /// is in the way just as well.
+    pub(crate) fn place_waits(
+        &self,
+        space: Header,
+        dma: bool,
+        table: bool,
+        (vaddr, bits): (u64, u8),
+    ) -> Result<bool, Fault> {
+        let large = |bits| bits == MAX_FRAME_BITS;
+        if !dma && !table && !large(bits) {
+            return Ok(false);
+        }
+        let (at, born) = (space.at().raw(), space.born(&self.mem)?);
+        for core in self.telling() {
+            let block = self.block(core)?;
+            if self.block_word(block, cb::WAITING)? == 0 {
+                continue;
+            }
+            for i in 0..self.entries(block)? {
+                let e = self.entry(block, i)?;
+                let counts = match e.what {
+                    What::Table => true,
+                    What::Mapping => e.placed && (dma || (table && large(e.bits))),
+                    What::Space | What::Handler => false,
+                };
+                // (An entry of no place names no space.)
+                if !counts || (e.space, e.space_born) != (at, born) {
+                    continue;
+                }
+                let both = u32::from(bits.max(e.bits));
+                if (vaddr ^ e.vaddr).checked_shr(both).unwrap_or(0) == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// A page table is about to be taken out of where it is installed
     /// (the caller has not yet changed its record of the place). If a
     /// walk from an address space still reaches it, name the space and
@@ -911,40 +1031,21 @@ impl<M: Mem> Kernel<M> {
     /// a core may still remember a pointer to it; otherwise nobody
     /// can.
     pub(crate) fn note_table(&mut self, table: Header) -> Result<(), Fault> {
-        if self.cores.is_none() {
+        if self.cores.is_none() || table.place(&self.mem)?.is_none() {
             return Ok(());
         }
-        let Some(first) = table.place(&self.mem)? else {
-            return Ok(());
-        };
         let born = table.born(&self.mem)?;
-        let mut at = table;
-        let mut place = first;
-        let mut root = None;
-        for _ in 0..MAX_TABLE_LEVELS {
-            let Some(above) = Header::lookup(&self.mem, self.keys, place.above, place.above_born)?
-            else {
-                break;
-            };
-            if place.level == 1 {
-                if above.top(&self.mem, self.keys)? == Some(at) {
-                    root = Some(above);
-                }
-                break;
-            }
-            if above.kind(&self.mem)? != ObjectType::PageTable || above.caps(&self.mem)? == 0 {
-                break;
-            }
-            let Some(next) = above.place(&self.mem)? else {
-                break;
-            };
-            at = above;
-            place = next;
-        }
+        let root = self.reached_from(table)?;
         match (root, self.above_named(table)?) {
-            (Some(space), _) => {
-                self.note_space(space)?;
-                self.name(Self::bare(What::Table, table, born, false))
+            // The place it leaves goes into the record: the addresses
+            // it stood for, which for a top table is all there are.
+            (Some(from), _) => {
+                self.note_space(from.space)?;
+                let mut e = Self::bare(What::Table, table, born, false);
+                e.space = from.space.at().raw();
+                e.space_born = from.space.born(&self.mem)?;
+                (e.vaddr, e.bits) = (from.vaddr, from.bits);
+                self.name(e)
             }
             // The record waits for the IOMMU if the one that cut the
             // table loose does: nothing tells it to forget for this
@@ -1447,7 +1548,7 @@ impl<M: Mem> Kernel<M> {
             None => hw.load_registers(&self.mem, core, thread),
         }
         self.set_registers(block, Some(me))?;
-        hw.load_root(&self.mem, core, Some(root));
+        hw.load_root(&self.mem, core, Some((space, root)));
         Ok(true)
     }
 
@@ -1664,6 +1765,56 @@ impl<M: Mem> Kernel<M> {
             (false, Some(offset)) => Trapped::Dispatch(page.address | u64::from(offset)),
             (false, None) => Trapped::Fault,
         })
+    }
+
+    /// Whether the tables of the address space the thread of `core`
+    /// runs in let the program do `access` at `address` now.
+    ///
+    /// For the fault of an architecture on which another core may
+    /// still find nothing where an entry was just written (arm64
+    /// without `FEAT_ETS2`; review finding A64-9). There a fault for
+    /// want of an entry says nothing yet: if this says yes, the
+    /// program runs its instruction again and nobody is told. A
+    /// program that faults like this for ever spends its own time.
+    /// Asked by the core that took the fault, with the kernel's lock:
+    /// what it answers is what the tables say then.
+    ///
+    /// # Errors
+    /// The core runs no thread, or the kernel found its own memory
+    /// wrong.
+    pub fn reaches_now(&self, core: u32, address: u64, access: Access) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        let corrupt = Fault::Corrupt(block);
+        let run = self.run_of(block)?.ok_or(corrupt)?;
+        let space =
+            Header::lookup(&self.mem, self.keys, run.space.0, run.space.1)?.ok_or(corrupt)?;
+        self.reached(space, address, access)
+    }
+
+    /// The same for a program that runs in `space`.
+    pub(crate) fn reached(
+        &self,
+        space: Header,
+        address: u64,
+        access: Access,
+    ) -> Result<bool, Fault> {
+        // Not the kernel's half, whose entries are no program's.
+        if address >> M::Arch::USER_BITS != 0 {
+            return Ok(false);
+        }
+        let Some(mut table) = space.top(&self.mem, self.keys)? else {
+            return Ok(false);
+        };
+        for level in 1..=MAX_TABLE_LEVELS {
+            let index = pte::index(address, level).ok_or(Fault::Corrupt(table.at()))?;
+            table = match table.below(&self.mem, index)? {
+                // No table hangs here: a page, or nothing.
+                0 => return Ok(M::Arch::allows(table.entry(&self.mem, index)?, access)),
+                raw => Header::from_link(&self.mem, self.keys, raw)?,
+            };
+        }
+        // A table beneath the last level.
+        Err(Fault::Corrupt(table.at()))
     }
 
     // ---- the calls of a core ----
@@ -1957,7 +2108,9 @@ impl<M: Mem> Kernel<M> {
                 }
                 if devices {
                     hw.irq_set(&irq, false);
-                    hw.irq_forget(&irq);
+                    if !irq.of_line() {
+                        hw.irq_forget(&irq);
+                    }
                 }
                 continue;
             }

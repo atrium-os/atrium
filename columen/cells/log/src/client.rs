@@ -43,21 +43,21 @@ impl Says {
 
     /// Say it: as much of the text as a line takes. If that does not
     /// work it is counted, for a while no other is tried, and the next
-    /// one that arrives says how many were lost.
+    /// one that arrives says how many were lost. Whether it arrived.
     pub fn say<G: Gate>(
         &mut self,
         k: &Kernel<'_, G>,
         now: impl Fn() -> u64,
         (severity, code): (Severity, u64),
         text: &str,
-    ) {
+    ) -> bool {
         let Some(log) = self.log else {
-            return;
+            return false;
         };
         let at = now();
         if at < self.quiet_until {
             self.lost = self.lost.saturating_add(1);
-            return;
+            return false;
         }
         let said = self.try_say(k, (log, at), (severity, code), text);
         if let (Some(serving), Some(buffer)) = (&self.serving, k.buffer) {
@@ -71,6 +71,7 @@ impl Says {
             let quiet = log.patience.saturating_mul(QUIET);
             self.quiet_until = now().saturating_add(quiet);
         }
+        said
     }
 
     fn try_say<G: Gate>(

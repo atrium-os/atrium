@@ -8,6 +8,7 @@
 #   STAGE1_RUNS=3               (>= 3 alternating runs per arm)
 #   STAGE1_EXTENT=1920x1080     (width x height)
 #   STAGE1_FRAMES=600           (frames per arm)
+#   STAGE1_READBACK=none        (none|shown|check; symmetric across Vulkan & Native)
 #   STAGE1_ALLOW_BUSY=0         (1 to skip quiet-load check)
 #   LUDUS_IGPU_KERNEL=...       (ATRIUM-NODEBUG kernel)
 #   LUDUS_IGPU_MODULES=...      (matching modules directory)
@@ -41,11 +42,16 @@ jobs=${LUDUS_BUILD_JOBS:-6}
 runs=${STAGE1_RUNS:-3}
 extent=${STAGE1_EXTENT:-1920x1080}
 frames=${STAGE1_FRAMES:-600}
+readback=${STAGE1_READBACK:-none}
 allow_busy=${STAGE1_ALLOW_BUSY:-0}
 
 case "$runs" in ''|*[!0-9]*) gate_abort "STAGE1_RUNS must be an integer >= 3" ;; esac
 [ "$runs" -ge 3 ] || gate_abort "STAGE1_RUNS must be >= 3 (got $runs)"
 case "$frames" in ''|*[!0-9]*|0) gate_abort "STAGE1_FRAMES must be a positive integer" ;; esac
+case "$readback" in
+    none|shown|check) ;;
+    *) gate_abort "STAGE1_READBACK must be none, shown, or check (got $readback)" ;;
+esac
 case "$extent" in
     *[!0-9x]*|''|x*|*x|*x*x*) gate_abort "STAGE1_EXTENT must be WIDTHxHEIGHT (got $extent)" ;;
     *x*) ;;
@@ -381,7 +387,7 @@ fi
 #    followed immediately by host-side pull BEFORE si_privreg triggers reset.
 # ------------------------------------------------------------------------------
 g13a_rc=0
-timeout 2400 "$root/scripts/vssh" "STAGE1_RUNS=$runs STAGE1_EXTENT=$extent STAGE1_FRAMES=$frames STAGE1_ALLOW_BUSY=$allow_busy sh -s" >"$evidence/gate13-partA.log" 2>&1 <<'GUEST_G13A' || g13a_rc=$?
+timeout 2400 "$root/scripts/vssh" "STAGE1_RUNS=$runs STAGE1_EXTENT=$extent STAGE1_FRAMES=$frames STAGE1_READBACK=$readback STAGE1_ALLOW_BUSY=$allow_busy sh -s" >"$evidence/gate13-partA.log" 2>&1 <<'GUEST_G13A' || g13a_rc=$?
 set -eu
 kit=/root/ludus-stage1/kit
 out=/root/ludus-stage1/out/gate13
@@ -468,9 +474,15 @@ read_cleans before
 run_arm() {
     tag=$1
     backend=$2
-    echo "gate13: arm $tag ($backend)"
+    echo "gate13: arm $tag ($backend, readback=$STAGE1_READBACK)"
     rc=0
+    vk_direct_map=0
+    if [ "$backend" = vulkan ] && [ "$STAGE1_READBACK" != none ]; then
+        vk_direct_map=1
+    fi
     LUDUS_BACKEND="$backend" \
+    LUDUS_READBACK="$STAGE1_READBACK" \
+    ATRIUM_VK_DIRECT_MAP="$vk_direct_map" \
     LUDUS_TIME_PARTS=1 \
     LUDUS_NATIVE_GPU_SOCK="$native_sock" \
     LUDUS_NATIVE_SOCKET="$native_sock" \

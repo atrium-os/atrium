@@ -12,12 +12,13 @@
 extern crate std;
 
 use super::*;
+use crate::areas::Areas;
 use crate::block::{Buffer, Buffers, Requests};
 use crate::calls::*;
 use crate::driver::{Disk, Machine};
 use crate::pci::{Device, Is, Lacks, Places, Registers};
 use crate::queue::{Queue, Shared};
-use crate::service::{handle, Request, With, ROOM};
+use crate::service::{handle, Clients, Request, With, MOST_SHARED, ROOM};
 use columen_rt::badge::InstanceBadge;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -511,13 +512,13 @@ fn page(model: &Rc<RefCell<Model>>, there: u64) -> Buffer<Page> {
 }
 
 fn begin_at(model: Model, caps: &[Cap]) -> Result<(Whole, Rc<RefCell<Model>>), Lacks> {
-    begin_with(model, caps, Some(REGION.start))
+    begin_with(model, caps, [Some(REGION.start), None, None, None])
 }
 
 fn begin_with(
     model: Model,
     caps: &[Cap],
-    shared: Option<u64>,
+    shared: [Option<u64>; MOST_SHARED],
 ) -> Result<(Whole, Rc<RefCell<Model>>), Lacks> {
     let model = Rc::new(RefCell::new(model));
     let buffers = Buffers {
@@ -534,6 +535,7 @@ fn begin_with(
     }
     let (device, queue, is) = begun?;
     let disk = Disk {
+        refused: false,
         device,
         requests: Requests::new(queue, buffers, shared),
         is,
@@ -610,6 +612,7 @@ fn what_is_shared_is_read_and_written_in_place() {
         model.borrow_mut().region.copy_from_slice(&must);
         model.borrow_mut().way = Way::Late(random.below(3) as u32);
         let data = Data::Shared {
+            with: 0,
             at,
             bytes: bytes as u32,
         };
@@ -630,12 +633,22 @@ fn what_is_shared_is_read_and_written_in_place() {
         assert_eq!(model.log.last(), Some(&(kind, first, bytes)));
     }
     assert!(now.len() > 900);
-    // Without such memory the device is asked for nothing.
-    let (mut disk, model) = begin_with(self::model(), &CAPS, None).unwrap();
-    let one = || Data::Shared { at: 0, bytes: 512 };
-    assert_eq!(disk.does(Do::Read, 0, one()), Err(Wrong::Broken));
-    assert_eq!(disk.does(Do::Write, 0, one()), Err(Wrong::Broken));
+    // Each is its own, and for one that isn't there the device is asked for
+    // nothing.
+    let second = [None, None, Some(REGION.start), Some(u64::MAX)];
+    let (mut disk, model) = begin_with(self::model(), &CAPS, second).unwrap();
+    let one = |with| Data::Shared {
+        with,
+        at: 512,
+        bytes: 512,
+    };
+    for with in [0, 1, 3, 4, usize::MAX] {
+        assert_eq!(disk.does(Do::Read, 0, one(with)), Err(Wrong::Broken));
+        assert_eq!(disk.does(Do::Write, 0, one(with)), Err(Wrong::Broken));
+    }
     assert_eq!(model.borrow().log, []);
+    assert_eq!(disk.does(Do::Read, 5, one(2)), Ok(()));
+    assert_eq!(model.borrow().region[512..1024], pattern(5));
 }
 
 #[test]
@@ -731,10 +744,18 @@ fn a_device_that_says_what_can_not_be_is_broken() {
             // Nobody waits for one that says that it is lost.
             let hints = if way == Way::Silent { 10 } else { 1 };
             assert_eq!(model.borrow().hints, hints);
-            // After one that only failed it goes on.
+            // After one that only failed it goes on. But no flush is good
+            // any more after one that wasn't, whatever the device says.
             if wrong == Wrong::Failed {
                 model.borrow_mut().way = Way::Right;
-                assert_eq!(disk.does(what, 7, Data::Here(&mut words)), Ok(()));
+                let mut words = vec![0; 2 * SECTOR_WORDS];
+                for now in [what, Do::Read, Do::Write, Do::Flush] {
+                    let count = if now == Do::Flush { 0 } else { words.len() };
+                    let is = disk.does(now, 7, Data::Here(&mut words[..count]));
+                    let bad = (what, now) == (Do::Flush, Do::Flush);
+                    let wanted = if bad { Err(Wrong::Failed) } else { Ok(()) };
+                    assert_eq!(is, wanted, "{now:?} after {what:?}");
+                }
             }
         }
     }
@@ -930,8 +951,8 @@ struct Array {
     read_only: bool,
     fails: Option<Wrong>,
     asked: Vec<(Do, u64, usize)>,
-    /// The same with the place in what is shared, in bytes.
-    shared: Vec<(Do, u64, u64, u32)>,
+    /// The same with which memory is shared, and the place in it in bytes.
+    shared: Vec<(Do, u64, usize, u64, u32)>,
 }
 
 impl Drive for Array {
@@ -946,8 +967,8 @@ impl Drive for Array {
     fn does(&mut self, what: Do, sector: u64, data: Data<'_>) -> Result<(), Wrong> {
         let words = match data {
             Data::Here(words) => words,
-            Data::Shared { at, bytes } => {
-                self.shared.push((what, sector, at, bytes));
+            Data::Shared { with, at, bytes } => {
+                self.shared.push((what, sector, with, at, bytes));
                 return self.fails.map_or(Ok(()), Err);
             }
         };
@@ -969,20 +990,42 @@ const EPOCH: u64 = 6;
 
 type Answers = (u16, Vec<u64>, Option<Wrong>);
 
+/// One client with memory, the entry 3.
+const CLIENTS: Clients = Clients {
+    epoch: EPOCH,
+    with: [
+        Some(With {
+            entry: 3,
+            bytes: 0x1_0000,
+        }),
+        None,
+        None,
+        None,
+    ],
+    areas: Areas::NONE,
+};
+
 fn asks(disk: &mut Array, rights: u32, label: u16, words: &[u64]) -> Answers {
+    asks_as(disk, &mut { CLIENTS }, (3, rights), label, words)
+}
+
+/// As this entry with these rights.
+fn asks_as(
+    disk: &mut Array,
+    clients: &mut Clients,
+    (entry, rights): (u64, u32),
+    label: u16,
+    words: &[u64],
+) -> Answers {
     // What was there before is not to be told.
     let mut room = [0xdead; ROOM];
     room[..words.len()].copy_from_slice(words);
     let request = Request {
-        badge: InstanceBadge::new(1 << 5 | 3, rights).unwrap().raw(),
+        badge: InstanceBadge::new(1 << 5 | entry, rights).unwrap().raw(),
         label,
         count: words.len(),
     };
-    let with = With {
-        entry: 3,
-        bytes: 0x1_0000,
-    };
-    let answer = handle(disk, (EPOCH, Some(with)), request, &mut room);
+    let answer = handle(disk, clients, request, &mut room);
     (answer.label, room[..answer.count].to_vec(), answer.ends)
 }
 
@@ -1098,7 +1141,7 @@ fn a_client_is_told_what_it_may_know() {
         count: ROOM + 1,
     };
     assert_eq!(
-        handle(&mut disk, (1, None), request, &mut [0; ROOM]).label,
+        handle(&mut disk, &mut { CLIENTS }, request, &mut [0; ROOM]).label,
         REFUSED
     );
 }
@@ -1169,7 +1212,7 @@ fn a_client_gets_whole_sectors_of_what_is_shared_and_no_others() {
                         let is = asks(&mut disk, rights, label, &[first, count, at]);
                         if fits && rights & right != 0 {
                             assert_eq!(is, good);
-                            let must = (what, first, at, count as u32 * 512);
+                            let must = (what, first, 0, at, count as u32 * 512);
                             assert_eq!(disk.shared, [must]);
                             done += 1;
                         } else {
@@ -1192,7 +1235,7 @@ fn a_client_gets_whole_sectors_of_what_is_shared_and_no_others() {
             false
         }
         fn does(&mut self, _: Do, sector: u64, data: Data<'_>) -> Result<(), Wrong> {
-            let Data::Shared { at, bytes } = data else {
+            let Data::Shared { at, bytes, .. } = data else {
                 panic!("it has words");
             };
             self.0.push((sector, at, bytes));
@@ -1208,11 +1251,7 @@ fn a_client_gets_whole_sectors_of_what_is_shared_and_no_others() {
             label: READ_TO,
             count: 3,
         };
-        let with = Some(With {
-            entry: 3,
-            bytes: 0x1_0000,
-        });
-        handle(&mut endless, (EPOCH, with), request, &mut room);
+        handle(&mut endless, &mut { CLIENTS }, request, &mut room);
     }
     assert_eq!(endless.0, [(7, 512, 512)]);
     disk.shared.clear();
@@ -1221,21 +1260,16 @@ fn a_client_gets_whole_sectors_of_what_is_shared_and_no_others() {
             assert_eq!(asks(&mut disk, 3, label, words), no);
         }
         // What is another's, or nobody's.
-        let mut room = [0; ROOM];
-        room[1] = 1;
-        let request = Request {
-            badge: InstanceBadge::new(1 << 5 | 3, 3).unwrap().raw(),
-            label,
-            count: 3,
+        let mut nobody = Clients {
+            with: [None; MOST_SHARED],
+            ..CLIENTS
         };
-        for with in [None, Some(4)] {
-            let with = with.map(|entry| With {
-                entry,
-                bytes: 0x1_0000,
-            });
-            let answer = handle(&mut disk, (EPOCH, with), request, &mut room);
-            assert_eq!((answer.label, answer.count), (REFUSED, 0));
-        }
+        let one = [0, 1, 0];
+        assert_eq!(
+            asks_as(&mut disk, &mut { CLIENTS }, (4, 3), label, &one),
+            no
+        );
+        assert_eq!(asks_as(&mut disk, &mut nobody, (3, 3), label, &one), no);
     }
     disk.read_only = true;
     assert_eq!(asks(&mut disk, 3, WRITE_FROM, &[0, 1, 0]), no);
@@ -1250,4 +1284,227 @@ fn a_client_gets_whole_sectors_of_what_is_shared_and_no_others() {
             assert_eq!(asks(&mut disk, 3, label, &[0, 1, 0]), failed);
         }
     }
+}
+
+/// Clients with places, against an array for each place: whatever they ask
+/// for, each has its own sectors and nothing else, in its own memory.
+#[test]
+fn a_client_with_a_place_reaches_that_one_and_nothing_else() {
+    const SECTORS: u64 = 100;
+    // At both ends of the disk, beside each other, one that can't be
+    // written, one that is not there, and one that nobody says.
+    let said = [
+        (1, 0, 10, 1),
+        (2, 10, 1, 1),
+        (3, 11, 20, 0),
+        (31, 95, 5, 1),
+        (4, 0, 0, 1),
+    ];
+    let mut disk = Array {
+        all: (0..SECTORS * SECTOR_WORDS as u64).collect(),
+        read_only: false,
+        fails: None,
+        asked: Vec::new(),
+        shared: Vec::new(),
+    };
+    let with = |entry, bytes| Some(With { entry, bytes });
+    let mut clients = Clients {
+        with: [with(9, 512), None, with(5, 2048), with(6, 1024)],
+        ..CLIENTS
+    };
+    for (number, first, count, writable) in said {
+        let words = [number, first, count, writable, EPOCH];
+        let is = asks_as(&mut disk, &mut clients, (1, MAY_PLACE), PLACE, &words);
+        assert_eq!(is, (DONE, vec![EPOCH], None));
+    }
+    let no = (REFUSED, vec![], None);
+    let mut model = disk.all.clone();
+    let mut random = Random(0x0bad_cafe);
+    let mut done = [0; 4];
+    for _ in 0..200_000 {
+        let number = [1, 2, 3, 31, 4, 5, 32, 0x800][random.below(8) as usize];
+        let rights = random.below(4) as u32;
+        let entry = 5 + random.below(3);
+        let area = said.iter().find(|(n, ..)| *n == number);
+        let near = [0, 0, 8, 18, SECTORS - 4, u64::MAX - 3][random.below(6) as usize];
+        let first = near.wrapping_add(random.below(6));
+        let count = [random.below(5), u64::MAX][random.below(9) as usize / 8];
+        let at = random.below(5) * 512;
+        let label = [READ, WRITE, READ_TO, WRITE_FROM, SIZE, FLUSH][random.below(6) as usize];
+        let mut words = vec![first, count];
+        match label {
+            WRITE => words.extend((0..count.min(3) * 64).map(|_| random.next())),
+            READ_TO | WRITE_FROM => words.push(at),
+            READ => {}
+            _ => words.clear(),
+        }
+        disk.asked.clear();
+        disk.shared.clear();
+        // `place`, for numbers that it does not take too.
+        let who = (entry, (number as u32) << 8 | rights);
+        let is = asks_as(&mut disk, &mut clients, who, label, &words);
+        let reads = matches!(label, READ | READ_TO);
+        let writes = matches!(label, WRITE | WRITE_FROM | FLUSH);
+        let Some(&(_, begins, has, writable)) = area else {
+            let waits = number == 5 && rights != 0;
+            let must = if waits {
+                (WAITS, vec![], None)
+            } else {
+                no.clone()
+            };
+            assert_eq!(is, must);
+            assert!(disk.asked.is_empty() && disk.shared.is_empty());
+            continue;
+        };
+        let may = rights & 1 != 0 && reads || rights & 2 != 0 && writes || label == SIZE;
+        let may = may && rights != 0 && has != 0;
+        let may = may && (writable == 1 || !matches!(label, WRITE | WRITE_FROM));
+        let end = u128::from(first) + u128::from(count);
+        let inside = count != 0 && end <= u128::from(has);
+        let memory = [2048, 1024, 0][entry as usize - 5];
+        let fits = match label {
+            READ | WRITE => inside && count <= 3,
+            READ_TO | WRITE_FROM => inside && at + count * 512 <= memory,
+            _ => true,
+        };
+        if !(may && fits) {
+            assert_eq!(is, no, "{number} {label} {first} {count}");
+            assert!(disk.asked.is_empty() && disk.shared.is_empty());
+            continue;
+        }
+        let there = (begins + first.min(SECTORS)) as usize * SECTOR_WORDS;
+        let mut must = vec![EPOCH];
+        match label {
+            SIZE => must.extend([has, 1 - writable]),
+            READ => must.extend(&model[there..][..count as usize * SECTOR_WORDS]),
+            WRITE => model[there..][..words.len() - 2].copy_from_slice(&words[2..]),
+            READ_TO | WRITE_FROM => {
+                let what = if reads { Do::Read } else { Do::Write };
+                let which = entry as usize - 3;
+                let asked = (what, begins + first, which, at, count as u32 * 512);
+                assert_eq!(disk.shared, [asked]);
+            }
+            _ => assert_eq!(disk.asked, [(Do::Flush, 0, 0)]),
+        }
+        done[match label {
+            READ | READ_TO => 0,
+            WRITE | WRITE_FROM => 1,
+            SIZE => 2,
+            _ => 3,
+        }] += 1;
+        assert_eq!(is, (DONE, must, None));
+        assert!(disk.all == model);
+    }
+    assert!(done.iter().all(|n| *n > 1_000), "{done:?}");
+    disk.read_only = true;
+    let mut last = |label, words: &[u64]| {
+        let who = (5, place(31) | 3);
+        asks_as(&mut disk, &mut clients, who, label, words)
+    };
+    assert_eq!(last(SIZE, &[]).1, [EPOCH, 5, READ_ONLY]);
+    assert_eq!(last(WRITE_FROM, &[0, 1, 0]), no);
+}
+
+#[test]
+fn a_place_is_said_once_and_meets_no_other() {
+    let mut disk = Array {
+        all: vec![7; 100 * SECTOR_WORDS],
+        read_only: false,
+        fails: None,
+        asked: Vec::new(),
+        shared: Vec::new(),
+    };
+    let mut clients = CLIENTS;
+    let no = (REFUSED, vec![], None);
+    let good = (DONE, vec![EPOCH], None);
+    let placer = MAY_PLACE | MAY_READ;
+    // As if nothing had been said at all.
+    let one = vec![EPOCH];
+    let one = [one, vec![7; SECTOR_WORDS]].concat();
+    let is = asks_as(&mut disk, &mut clients, (1, placer), READ, &[20, 1]);
+    assert_eq!(is, (DONE, one.clone(), None));
+    for (rights, words, is) in [
+        // Who may.
+        (3, &[1, 20, 10, 1, EPOCH][..], &no),
+        (place(1) | 3, &[1, 20, 10, 1, EPOCH], &no),
+        (place(1) | MAY_PLACE, &[1, 20, 10, 1, EPOCH], &no),
+        // What can't be.
+        (placer, &[0, 20, 10, 1, EPOCH], &no),
+        (placer, &[32, 20, 10, 1, EPOCH], &no),
+        (placer, &[1 << 32 | 1, 20, 10, 1, EPOCH], &no),
+        (placer, &[1, 20, 10, 2, EPOCH], &no),
+        (placer, &[1, 20, 10, 1], &no),
+        (placer, &[1, 20, 10, 1, 0, EPOCH], &no),
+        (placer, &[1, 91, 10, 1, EPOCH], &no),
+        (placer, &[1, u64::MAX, 2, 1, EPOCH], &no),
+        (placer, &[1, 2, u64::MAX, 1, EPOCH], &no),
+        // By what was so before the driver was started again.
+        (placer, &[1, 20, 10, 1, EPOCH - 1], &good),
+        (3, &[1, 20, 10, 1, EPOCH - 1], &no),
+        // Once: the one before this did nothing.
+        (placer, &[1, 21, 10, 1, EPOCH + 1], &good),
+        (placer, &[1, 20, 10, 1, EPOCH], &good),
+        (placer, &[1, 20, 10, 1, EPOCH], &good),
+        (placer, &[1, 20, 10, 0, EPOCH], &no),
+        (placer, &[1, 21, 10, 1, EPOCH], &no),
+        (placer, &[1, 20, 9, 1, EPOCH], &no),
+        (placer, &[1, 0, 0, 0, EPOCH], &no),
+        // Nothing that another one has.
+        (placer, &[2, 20, 10, 1, EPOCH], &no),
+        (placer, &[2, 10, 11, 1, EPOCH], &no),
+        (placer, &[2, 29, 1, 1, EPOCH], &no),
+        (placer, &[2, 0, 100, 1, EPOCH], &no),
+        (placer, &[2, 22, 2, 1, EPOCH], &no),
+        (placer, &[2, 30, 70, 1, EPOCH], &good),
+        (placer, &[3, 10, 10, 1, EPOCH], &good),
+        // None there is, and it stays so.
+        (placer, &[4, 0, 0, 0, EPOCH], &good),
+        (placer, &[5, 0, 0, 0, EPOCH], &good),
+        (placer, &[4, 0, 5, 0, EPOCH], &no),
+    ] {
+        let who = (1, rights);
+        assert_eq!(
+            &asks_as(&mut disk, &mut clients, who, PLACE, words),
+            is,
+            "{words:?}"
+        );
+    }
+    // Who says them reads nothing that is in one, and never writes.
+    let write = [vec![9, 1], vec![1; SECTOR_WORDS]].concat();
+    for (first, count, fine) in [(9, 1, true), (9, 2, false), (10, 1, false), (99, 1, false)] {
+        for label in [READ, READ_TO] {
+            let mut words = vec![first, count];
+            words.extend((label == READ_TO).then_some(0));
+            let is = asks_as(&mut disk, &mut clients, (3, placer), label, &words);
+            assert_eq!(is.0 == DONE, fine, "{label} {first} {count}");
+        }
+    }
+    for rights in [placer | MAY_WRITE, MAY_WRITE] {
+        let is = asks_as(&mut disk, &mut clients, (3, rights), WRITE, &write);
+        assert_eq!(is, no);
+        let is = asks_as(&mut disk, &mut clients, (3, rights), WRITE_FROM, &[9, 1, 0]);
+        assert_eq!(is, no);
+        let is = asks_as(&mut disk, &mut clients, (3, rights), SIZE, &[]);
+        assert_eq!(is.1, [EPOCH, 100, READ_ONLY]);
+    }
+    // As the only client, without places, one may.
+    let mut fresh = CLIENTS;
+    let is = asks_as(&mut disk, &mut fresh, (3, MAY_WRITE), WRITE, &write);
+    assert_eq!(is, good);
+    let is = asks_as(
+        &mut disk,
+        &mut fresh,
+        (3, placer | MAY_WRITE),
+        WRITE,
+        &write,
+    );
+    assert_eq!(is, no);
+    // The driver that begins anew knows of none.
+    let who = (3, place(1) | MAY_READ);
+    let is = asks_as(&mut disk, &mut fresh, who, READ, &[0, 1]);
+    assert_eq!(is, (WAITS, vec![], None));
+    let is = asks_as(&mut disk, &mut clients, who, READ, &[0, 1]);
+    assert_eq!(is, (DONE, one, None));
+    let is = asks_as(&mut disk, &mut clients, (3, place(4) | 3), SIZE, &[]);
+    assert_eq!(is, no);
 }

@@ -39,6 +39,7 @@ mod lend;
 mod line;
 mod mem;
 mod notify;
+mod numbers;
 mod object;
 mod ports;
 mod pte;
@@ -63,7 +64,9 @@ pub use cores::{
 };
 pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
-pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED, NO_VECTOR, REFUSED};
+pub use irq::{
+    Arrived, FIRST_LINE, IRQ_ENTRIES, MOST_LINES, MOST_SPAN, MOST_UNANSWERED, NO_VECTOR, REFUSED,
+};
 pub use kernel::{
     Boot, DeviceMemory, GroupSet, Groups, Kernel, MoreMemory, Owned, Progress, Published,
     SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, IRQ_HANDLER_BITS,
@@ -75,7 +78,7 @@ pub use layout::{
     HEADER_BYTES, HEADER_WORDS, MAX_CORES, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS,
 };
 pub use lend::MAX_LEND_DEPTH;
-pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
+pub use mem::{ArrayMem, Fault, Fenced, Mem, Order, Phys, Whose};
 pub use notify::{Signalled, Waited};
 pub use object::{Irq, IrqState, Place, TrapPage, Waiting};
 pub use rank::MOST_LEVEL;
@@ -87,9 +90,9 @@ pub use ready::{MOST_PASSED, MOST_STOOD_DOWN};
 /// A kernel image is built without them and says so by asserting
 /// that this is `false`.
 pub const FREE_DISPATCH: bool = cfg!(any(test, feature = "free-dispatch"));
-pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
+pub use pte::{Aarch64, Architecture, DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, X86_64};
 /// Whether this build can check all of its own state
-/// ([`Kernel::sweep`]). An image for a machine is built without it
+/// (`Kernel::sweep`). An image for a machine is built without it
 /// and says so by asserting that this is `false`.
 pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
 pub use short::{NotShort, Short};

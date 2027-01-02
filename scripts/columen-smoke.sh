@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 289; else gate_begin columen-smoke 283; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 297; else gate_begin columen-smoke 291; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -174,8 +174,8 @@ check "every pin of the interrupt controller and both old controllers were maske
     "$(has '^columen: 24 pins of 1 interrupt controllers masked and read back, and both old controllers$'),$(has '^columen: TEST: pins')"
 check "this machine has no IOMMU, and the smoke build says what that means" 1 \
     "$(has '^columen: NO IOMMU: a device that may start transfers writes where it likes$')"
-check "without an IOMMU the loader took bus mastering all the same, before and after the firmware" 2 \
-    "$(has '^columen-boot: \(after the firmware, \)\?bus mastering taken from [0-9][0-9]* \(more \)\?of [1-9][0-9]* functions$')"
+check "without an IOMMU the loader took bus mastering all the same, once the firmware was left" 1 \
+    "$(has '^columen-boot: after the firmware, bus mastering taken from [1-9][0-9]* of [1-9][0-9]* functions$')"
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.
@@ -277,6 +277,8 @@ check "the time counter's rate is the one the machine says" 1 \
 # kernel goes on from, once, and the first state loads after it.
 check "the extended registers are on, saved in the standard form here" 1 \
     "$(has '^columen: extended registers on: mask 0x[0-9a-f]*[37], [0-9]* bytes saved, standard form$')"
+check "programs are told what all processors can do, on alike ones all of it" 1 \
+    "$(has '^columen: all processors can do 0x[1-9a-f][0-9a-f]*, registers 0x[0-9a-f]*[37], [0-9]* bytes; the boot processor 0x0 more$')"
 check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST the processor refused a saved state: going on without it')"
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
 # A register no processor has is refused, read and written, and the
@@ -305,7 +307,7 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     sysenter user-gs-base call-with-nested-task-flag entries-with-access-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
-    same-core-yield-wait higher-thread-takes-the-core other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own port-read-back port-range-holds port-kept port-revoked wait-deadline-passed \
+    same-core-yield-wait higher-thread-takes-the-core all-registers-kept other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read processors-can rate-page-not-written rate-page-kernels-own port-read-back port-range-holds port-kept port-revoked wait-deadline-passed \
     signal-before-deadline other-core-times-out budget-ends tiny-budget-runs second-budget-goes-on other-core-budget call-answered lower-server-answers long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
     foreign-calls-reach-the-entry foreign-call-in-single-steps foreign-program-ended fault-mended fault-never-answered fault-nowhere called-by-and-for-whom fault-in-the-kernels-half-made-again fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted receive-hears-bits receive-woken-by-signal receive-unbound endpoint-deleted notification-deleted \
     last-call; do
@@ -463,7 +465,10 @@ MACHINE="--amd-iommu=pins --edu dma_mask=0xffffffff"
 # In this boot there are two of them, each in a group of its own
 # (Vaahana from PR 190 on): one storms and the other behaves.
 MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff --edu dma_mask=0xffffffff"
-EXTRA="$MACHINE_TRACED" boot "$LOADER" "$LOG.iommu"
+# And a disk the firmware writes its variables to while it is left: a
+# loader that takes bus mastering before that waits for ever (H5-2).
+python3 "$ROOT/scripts/columen-smoke-volume.py" "$RUN/volume" || gate_abort "the volume was not made"
+EXTRA="$MACHINE_TRACED --disk $RUN/volume" boot "$LOADER" "$LOG.iommu"
 traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
 # A line is `amdvi-ir unit=N device=XXXX address=0x.. data=0x..`
 # and then ` passed address=.. data=..` or ` refused code=N why=..`.
@@ -482,10 +487,14 @@ requests() {
          END { print n + 0 "," r + 0 "," p + 0 }' "$TRACE" 2>/dev/null || echo missing
 }
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
-check "the loader took bus mastering from the functions it found" 1 \
-    "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
-check "it walked again after the firmware was left, and found nothing switched back on" 1 \
-    "$(has '^columen-boot: after the firmware, bus mastering taken from 0 more of [1-9][0-9]* functions$')"
+check "the firmware wrote its variables to the disk, and the loader left it all the same" 1,1 \
+    "$(grep -a -c -i nvvars "$RUN/volume" || true),$(has '^columen-boot: leaving the firmware$')"
+check "the loader took bus mastering once the firmware was left, from the functions that had it" 1 \
+    "$(has '^columen-boot: after the firmware, bus mastering taken from [1-9][0-9]* of [1-9][0-9]* functions$')"
+check "it looked at what it had placed after that, and nothing was changed" 1 \
+    "$(has '^columen-boot: the kernel and the first program are in memory as they were placed$')"
+check "the kernel said whether the firmware claims to have guarded memory before" 1 \
+    "$(has '^columen: the firmware \(says\|does not say\) that it kept devices from memory until now$')"
 check "the kernel said where the unit is" 1 \
     "$(has "^columen: an iommu's registers are at 0x[0-9a-f]*, its table at 0x[0-9a-f]*$")"
 check "the kernel switched the IOMMU on with every device blocked, and it answered" 1 \
@@ -733,6 +742,16 @@ check "the same with one bit changed: the run ended through the exit port, stopp
 check "the sweep named the rule, and the machine stopped" 1,1 \
     "$(has '^columen: the sweep found rule 20 broken at [1-9]'),$(has "^columen: STOP the kernel's state is not whole: ")"
 
+# The same kernel has the processor refuse it every floating-point and
+# vector register while it runs, but for the save and the load; the
+# control is one that uses an x87 instruction at its first entry from
+# the program: the processor's fault 7 there, and the machine stops.
+TOUCH="$(sh "$ROOT/scripts/columen-image.sh" --smoke-sweep-touch)" || gate_abort "the images did not build"
+boot "$TOUCH" "$LOG.touch"
+check "a kernel that uses an x87 instruction: the run ended through the exit port, stopped" 35 "$code"
+check "the processor stopped it where it did" 1 \
+    "$(has '^columen: STOP kernel fault: vector 7 (device not available), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+
 # A started core stops the machine while the boot core is starting
 # the next one. The boot core is sent the interrupt nothing holds
 # back and halts: the core that stopped waits two seconds before it
@@ -761,6 +780,8 @@ check "it said why, and the boot core counted without it" 1 \
         && has "^columen: $((CORES - 1)) of $CORES processors run; " || echo 0)"
 check "the first program was told which processor does not run, and why" 1 \
     "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 6$' || echo 0)"
+check "programs are not told of what one processor says it lacks, and of nothing else less" 1 \
+    "$(has '^columen: all processors can do .*; the boot processor 0x100 more$')"
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
         && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away, for at most [1-9][0-9]* counts; core 1 answered [1-9]' || echo 0)"

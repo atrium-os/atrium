@@ -552,6 +552,19 @@ pub enum Request {
         persona: String,
     },
 
+    /// A jailed system service declaring `persona_state_dir` in its
+    /// `services.d` manifest (e.g. `atrium-gpu-broker` for compiled app shader
+    /// caches) asks portcullisd for a service-owned leaf directory inside
+    /// `uid`'s `persona` key group. The top-level dotdir name is fixed by the
+    /// caller's manifest so a service can never name another service's subtree.
+    /// Answer: `PersonaServiceDirReady`, then one open `dirfd` over SCM_RIGHTS;
+    /// or `Error` saying why the service must keep that data in memory only.
+    PersonaServiceDir {
+        uid: u32,
+        persona: String,
+        leaf: String,
+    },
+
     /// A jailed, non-root broker client (e.g. `_stoad`) asks portcullisd to
     /// exec a shell INSIDE an existing jaild-created jail on a pty — Stoa's
     /// jail-target sessions / `jexec` reimagined (stoa.md §4.5). portcullisd
@@ -1624,6 +1637,8 @@ pub enum Response {
     JailExecStarted { pid: i32, uid: u32 },
     /// The session-state directory follows (one descriptor).
     SessionStateDirReady,
+    /// The persona key-group service directory follows (one descriptor).
+    PersonaServiceDirReady,
 
     /// Persona → the caller's: `None` for Personal, else the named
     /// persona and its colour (one of portcullis-policy's

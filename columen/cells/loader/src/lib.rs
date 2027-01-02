@@ -96,6 +96,14 @@ const _: () = assert!(COPY_CHUNKS == 9 && COPY_CHUNK + 9 <= SLOTS_EACH);
 /// The first slot of a cell's CNode that is not its way to its parent.
 const FIRST: u32 = PARENT + 1;
 
+/// The machine whose programs it loads: the one it is built for. The file
+/// of another has instructions that mean something else here.
+pub const MACHINE: elf::Machine = if cfg!(target_arch = "aarch64") {
+    elf::Machine::Aarch64
+} else {
+    elf::Machine::X86_64
+};
+
 /// How many capabilities a message to the loader has at most.
 const LANDINGS: u32 = 2;
 /// The bytes placed in one call, at most a frame more.
@@ -178,6 +186,8 @@ pub struct Row {
     /// The file's length and how much of it came.
     length: u64,
     have: u64,
+    /// The hash it must have, which is on the list.
+    wanted: [u8; LENGTH],
     hash: Sha256,
     program: Option<elf::Image>,
     stack_bits: u8,
@@ -205,6 +215,7 @@ impl Row {
         sheets: None,
         length: 0,
         have: 0,
+        wanted: [0; LENGTH],
         hash: Sha256::new(),
         program: None,
         stack_bits: 0,
@@ -425,10 +436,15 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
         if request.label == BEGIN {
             let free = self.rows.iter().position(|r| r.stage == Stage::Free);
             return match (row, free, rest) {
-                (None, Some(n), [length, limit, slot_bits, stack_bits, account]) => {
+                (None, Some(n), [length, limit, slot_bits, stack_bits, account, a, b, c, d]) => {
                     let asked = [*length, *limit, *slot_bits, *stack_bits, *account];
+                    let wanted = hash_of([*a, *b, *c, *d]);
+                    if !self.own.allowed.contains(&wanted) {
+                        return Answer::of(Err(Why::NotAllowed), 0);
+                    }
                     let mut answer = self.on(n, 0, |own, at, row| {
-                        own.begin(at, row, (asker, *name), asked).map(|()| 0)
+                        own.begin(at, row, (asker, *name), asked, wanted)
+                            .map(|()| 0)
                     });
                     if let (DONE, Some(row)) = (answer.label, self.rows.get(n)) {
                         answer.words = [row.account, row.copy, 0];
@@ -645,6 +661,15 @@ const TAKEN: Option<Taking> = Taking::new(
 );
 const _: () = assert!(TAKEN.is_some() && LANDINGS == 2);
 
+/// The hash that these words are, the first byte the lowest.
+fn hash_of(words: [u64; 4]) -> [u8; LENGTH] {
+    let mut hash = [0; LENGTH];
+    for (to, word) in hash.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *to = word.to_le_bytes();
+    }
+    hash
+}
+
 /// The request a message is, out of the buffer: what is said to the
 /// memory manager next writes over it there.
 fn request<G: Gate>(k: &Kernel<'_, G>, message: &Incoming) -> Request {
@@ -723,6 +748,7 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         row: &mut Row,
         (asker, name): (u64, u64),
         [length, limit, slot_bits, stack_bits, account]: [u64; 5],
+        wanted: [u8; LENGTH],
     ) -> Result<(), Why> {
         if length == 0
             || length > MOST_FILE
@@ -741,6 +767,7 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
             asker,
             name,
             length,
+            wanted,
             stack_bits,
             end: 1u32.checked_shl(u32::from(slot_bits)).ok_or(Why::Refused)?,
             ..Row::EMPTY
@@ -829,10 +856,10 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         Ok(row.length.saturating_sub(row.have))
     }
 
-    /// The file is there: whether it is one to start, and what it is.
+    /// The file is there: whether it is the one that was named, and what
+    /// it is. That it is on the list was seen before the first of it.
     fn look_up(&mut self, row: &mut Row) -> Result<(), Why> {
-        let hash = row.hash.clone().done();
-        if !self.own.allowed.contains(&hash) {
+        if row.hash.clone().done() != row.wanted {
             return Err(Why::NotAllowed);
         }
         let sheets = row.sheets.as_ref().ok_or(Why::Refused)?;
@@ -845,7 +872,8 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
             length,
         };
         let (low, high) = ROOM;
-        let program = elf::Image::read_within(&file, low, high).map_err(|_| Why::NotAllowed)?;
+        let program =
+            elf::Image::read_for(MACHINE, &file, low, high).map_err(|_| Why::NotAllowed)?;
         let slots = 128u64
             .checked_mul(u64::from(row.end))
             .ok_or(Why::NotAllowed)?;
@@ -871,8 +899,16 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         }
         let own: Cap<CNode> = Cap::at(SlotAddr::root(at.saturating_add(OWN)));
         let number = match (what, caps) {
-            (Given::Serves | Given::Service | Given::Shared, 1) => {
+            (Given::Serves | Given::Service | Given::Shared | Given::Rings, 1) => {
                 let landing = SlotAddr::root(self.own.landing);
+                own.move_in(&self.k, landing, row.next)?;
+                number
+            }
+            (Given::Listens, 1) if !row.has(Given::Listens) => {
+                let making = row.making.as_ref().ok_or(Why::Refused)?;
+                let landing = SlotAddr::root(self.own.landing);
+                let thread = making.thread;
+                thread.bind_notification(&self.k, Some(Cap::at(landing)))?;
                 own.move_in(&self.k, landing, row.next)?;
                 number
             }
@@ -887,6 +923,8 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
                 own.copy(&self.k, making.space.cap().slot(), row.next, change)?;
                 0
             }
+            // Its slot stays empty.
+            (Given::Secret, 0) => number,
             _ => return Err(Why::Refused),
         };
         row.name((what, row.next, number)).ok_or(Error::NoSlot)?;

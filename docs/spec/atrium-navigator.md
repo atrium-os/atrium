@@ -95,6 +95,13 @@ A navigated app runs in one of two places, both already supported by Atrium piec
 > "vendor-hosted web access") and streaming the resulting Fresco scene graph. The JS is
 > *relocated to the server*, not run on your machine. The client stays a pure native
 > Fresco renderer + jail, for everything.
+>
+> **Amended 2026-12-31 (D0, [atrium-webview.md](atrium-webview.md) §0.1; [navigator-islands.md](navigator-islands.md)):**
+> Client-side JavaScript is permitted in **two bounded compatibility lanes only**:
+> (1) Navigator's per-origin jailed live islands (JIT off, explicit user press/marking), and
+> (2) installed, signed third-party `web-view` compatibility apps running bundled-only code
+> inside a zero-capability, JIT-off `org.atrium.webview.engine` jail with no remote scripts.
+> First-party apps and new native Atrium apps remain JS-free end-to-end.
 
 ### 3.2 JS and dynamic languages as Atrium apps (the secondary lane)
 
@@ -108,7 +115,10 @@ embed V8 and not to port a browser engine. Two goals must stay separate:
   which only reaches cooperating sites — a bank will not host Servo for us. For arbitrary
   sites the realistic placements are a localhost jail or a machine the user controls; see
   atrium-navigator-legacy-web.md §11.9.3 for the placement matrix and the rule that an
-  operator-run rendering proxy is never a default.)*
+  operator-run rendering proxy is never a default.)* *(Amended 2026-12-31, D0: existing
+  HTML/CSS/JS apps packaged as signed `.insula` bundles may also run offline with
+  manifest-gated local capabilities in the bounded `web-view` compatibility lane; see
+  [atrium-webview.md](atrium-webview.md).)*
 - **Let JS/TS developers write *Atrium* apps** → the secondary on-ramp (§3): the
   language compiles to **WASM-IR → AOT (Cranelift) → native jailed binary** (insula.md
   §3.3), binding to the **scene graph / Pergola, not a DOM**. The result is a
@@ -120,8 +130,10 @@ Two properties make this only-possible-on-Atrium, and they're the point:
    Spectre mitigations, and RWX JIT pages all exist to run untrusted code
    *in-process*. The jail makes them redundant. An Atrium JS runtime is a fraction of
    the size, and **AOT (no JIT) → W^X holds → Capsicum-clean → tiny TCB**.
-2. **No DOM.** The DOM is the web's retained-tree+CSS artifact; Atrium has a better
-   native one (Fresco scene graph + Pergola). New apps bind to it directly.
+2. **No DOM (for new Atrium apps).** The DOM is the web's retained-tree+CSS artifact;
+   Atrium has a better native one (Fresco scene graph + Pergola). New apps bind to it
+   directly; the D0 `web-view` exception ([atrium-webview.md](atrium-webview.md)) is
+   strictly a compatibility lane for existing web code.
 
 Honest caveat: JS is the *hard* AOT case (dynamically typed, prototypes, `eval`) —
 unlike the typed/structured SPIR-V and WASM that Tier-2/Cranelift AOT cleanly. What

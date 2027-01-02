@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --test-cells | --test-cells-sweep | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged]
+# Usage: sh scripts/columen-image.sh [--test | --test-cells | --test-cells-sweep | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged | --smoke-sweep-touch]
 #   --test-cells  the same without the lines a core says at every
 #            turn of a thread, one of them on that thread's time: for
 #            programs with budgets of their own.
@@ -83,7 +83,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged | --smoke-sweep-touch)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -120,7 +120,7 @@ for arg in "$@"; do
             FEATURES="--features no-iommu,turns"
             NAME="test-no-iommu"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --test-cells | --test-cells-sweep | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-cells | --test-cells-sweep | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged | --smoke-sweep-touch]" >&2; exit 2 ;;
     esac
 done
 
@@ -216,7 +216,7 @@ esac
 # Only an image that is for it checks its own state (core design §4w).
 swept=$(grep -a -c "the kernel's state is not whole" "$KERNEL" || true)
 case "$NAME" in
-    *-sweep | *-sweep-damaged) want_swept=1 ;;
+    *-sweep | *-sweep-damaged | *-sweep-touch) want_swept=1 ;;
     *) want_swept=0 ;;
 esac
 if [ "$( [ "$swept" = 0 ] && echo 0 || echo 1 )" != "$want_swept" ]; then
@@ -252,7 +252,7 @@ done
 
 # The code another processor begins in is copied to a page and never
 # run where it is linked: it lies among what is only read, it fits
-# before the words the page ends with (columen_hal::start::TABLE),
+# before the words the page ends with (columen_hal::x86_64::start::TABLE),
 # and it reaches its 64-bit part (LONG).
 python3 - "$KERNEL" >&2 <<'PY' || exit 1
 import subprocess, sys
@@ -291,6 +291,17 @@ python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" >&2 || {
 for planted in frame cycle move pointer gap; do
     if python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" --planted "$planted" >/dev/null 2>&1; then
         echo "the check of stack frames did not find a planted fault: $planted" >&2; exit 1
+    fi
+done
+
+# The kernel uses no floating-point or vector register but where it
+# saves, loads and sets them up (docs/spec/columen-vectors.md §2), and
+# the look for that finds each fault put into what it read. The image
+# that uses one on purpose is refused but for that one place.
+python3 "$ROOT/scripts/columen-vectors.py" "$KERNEL" ${NAME:+--kind "$NAME"} >&2 || exit 1
+for planted in function bytes section gap cr0 cr4 middle; do
+    if python3 "$ROOT/scripts/columen-vectors.py" "$KERNEL" --planted "$planted" ${NAME:+--kind "$NAME"} >/dev/null 2>&1; then
+        echo "the look for vector registers did not find a planted fault: $planted" >&2; exit 1
     fi
 done
 

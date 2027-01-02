@@ -4,7 +4,7 @@
 //! the tour by a root task that is built to measure; nothing here is
 //! right or wrong.
 
-use crate::tour::{Noted, PROBE_FILE};
+use crate::tour::{Noted, PROBE_FILE, PROBE_FILE_NAMED};
 use crate::Root;
 use columen_abi::{Rights, FOREVER};
 use columen_loader::client::{New, PART};
@@ -162,7 +162,7 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
             .map_err(|_| wrong(12))?;
         begin
             .call(n, || {
-                asker.begin(&k, LOADED, PROBE_FILE.len(), &new, soon())
+                asker.begin(&k, LOADED, &PROBE_FILE_NAMED, &new, soon())
             })
             .map_err(|_| wrong(13))?;
         let mut before = 0u64;

@@ -62,7 +62,7 @@ impl Region {
     /// Whether the firmware calls this reserved and says no more: not
     /// memory to use, and not a device's registers by its word. Some
     /// firmware keeps its tables there; the kernel reads them through
-    /// a window of its own ([`crate::paging::map_window`]) and maps
+    /// a window of its own ([`crate::x86_64::paging::map_window`]) and maps
     /// nothing else of it.
     #[must_use]
     pub const fn reserved(&self) -> bool {

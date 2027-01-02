@@ -132,10 +132,12 @@ pub mod fault {
     pub const ADDRESS: usize = 1;
     /// The processor's error code, where it gives one, else 0. For a
     /// page fault at an address no program has, a fixed value
-    /// ([`crate::x86_64::OUTSIDE_ERROR`]): what the kernel has mapped
+    /// ([`crate::x86_64::OUTSIDE_ERROR`],
+    /// [`crate::aarch64::OUTSIDE_ERROR`]): what the kernel has mapped
     /// there is not told.
     pub const ERROR: usize = 2;
-    /// The processor's number for what it raised; 0 for a trap.
+    /// The processor's number for what it raised; 0 for a trap. On
+    /// arm64 the exception class and [`crate::aarch64::CAUSE`].
     pub const CAUSE: usize = 3;
     /// How many faults the thread has had, this one included: it
     /// stops at the largest number and does not wrap.
@@ -1423,9 +1425,11 @@ pub mod pair {
     pub const SECOND: u64 = 2;
 }
 
+pub mod aarch64;
 pub mod arguments;
 pub mod boot;
 pub mod ports;
+pub mod processors;
 pub mod rate;
 
 /// What a test image's kernel and its first program share, and no
@@ -1522,6 +1526,91 @@ pub mod x86_64 {
     pub const TRAP_PAGE_FILL: u8 = 0xcc;
     /// Where in the page the one `SYSCALL` is.
     pub const TRAP_PAGE_CALL: u64 = 0;
+
+    numbered! {
+        /// What processors can do beyond what every x86-64 processor
+        /// can, by the bit in [`crate::processors::Processors::can`].
+        /// New ones are added at the end.
+        pub enum Can: u32 {
+            /// `SSE3`, the processor maker's name for it.
+            Sse3 = 0, "SSE3";
+            /// `PCLMULQDQ`, the processor maker's name for it.
+            CarrylessMultiply = 1, "PCLMULQDQ";
+            /// `SSSE3`, the processor maker's name for it.
+            Ssse3 = 2, "SSSE3";
+            /// `FMA`, the processor maker's name for it.
+            FusedMultiplyAdd = 3, "FMA";
+            /// `SSE4.1`, the processor maker's name for it.
+            Sse41 = 4, "SSE4.1";
+            /// `SSE4.2`, the processor maker's name for it.
+            Sse42 = 5, "SSE4.2";
+            /// `MOVBE`, the processor maker's name for it.
+            MoveBigEndian = 6, "MOVBE";
+            /// `POPCNT`, the processor maker's name for it.
+            CountOnes = 7, "POPCNT";
+            /// `AES`, the processor maker's name for it.
+            Aes = 8, "AES";
+            /// `AVX`, the processor maker's name for it.
+            Avx = 9, "AVX";
+            /// `F16C`, the processor maker's name for it.
+            HalfFloats = 10, "F16C";
+            /// `BMI1`, the processor maker's name for it.
+            Bits1 = 11, "BMI1";
+            /// `AVX2`, the processor maker's name for it.
+            Avx2 = 12, "AVX2";
+            /// `BMI2`, the processor maker's name for it.
+            Bits2 = 13, "BMI2";
+            /// `AVX512F`, the processor maker's name for it.
+            Avx512 = 14, "AVX512F";
+            /// `AVX512DQ`, the processor maker's name for it.
+            Avx512Dq = 15, "AVX512DQ";
+            /// `ADX`, the processor maker's name for it.
+            LongCarry = 16, "ADX";
+            /// `AVX512IFMA`, the processor maker's name for it.
+            Avx512Ifma = 17, "AVX512IFMA";
+            /// `AVX512CD`, the processor maker's name for it.
+            Avx512Cd = 18, "AVX512CD";
+            /// `SHA`, the processor maker's name for it.
+            Sha256 = 19, "SHA";
+            /// `AVX512BW`, the processor maker's name for it.
+            Avx512Bw = 20, "AVX512BW";
+            /// `AVX512VL`, the processor maker's name for it.
+            Avx512Vl = 21, "AVX512VL";
+            /// `AVX512VBMI`, the processor maker's name for it.
+            Avx512Vbmi = 22, "AVX512VBMI";
+            /// `AVX512VBMI2`, the processor maker's name for it.
+            Avx512Vbmi2 = 23, "AVX512VBMI2";
+            /// `GFNI`, the processor maker's name for it.
+            GaloisField = 24, "GFNI";
+            /// `VAES`, the processor maker's name for it.
+            WideAes = 25, "VAES";
+            /// `VPCLMULQDQ`, the processor maker's name for it.
+            WideCarrylessMultiply = 26, "VPCLMULQDQ";
+            /// `AVX512VNNI`, the processor maker's name for it.
+            Avx512Vnni = 27, "AVX512VNNI";
+            /// `AVX512BITALG`, the processor maker's name for it.
+            Avx512Bitalg = 28, "AVX512BITALG";
+            /// `AVX512VPOPCNTDQ`, the processor maker's name for it.
+            Avx512CountOnes = 29, "AVX512VPOPCNTDQ";
+            /// `SHA512`, the processor maker's name for it.
+            Sha512 = 30, "SHA512";
+            /// `AVX-VNNI`, the processor maker's name for it.
+            AvxVnni = 31, "AVX-VNNI";
+            /// `AVX-IFMA`, the processor maker's name for it.
+            AvxIfma = 32, "AVX-IFMA";
+            /// `LZCNT`, the processor maker's name for it.
+            CountZeros = 33, "LZCNT";
+        }
+    }
+
+    impl Can {
+        /// The bit.
+        #[must_use]
+        pub const fn bit(self) -> u64 {
+            // The numbers are below 64: `every_bit_fits` in the tests.
+            1u64.wrapping_shl(self.raw())
+        }
+    }
 
     numbered! {
         /// The general registers, by their number in an instruction's

@@ -6,7 +6,7 @@
 //! zero where the processor pushes no error code, pushes its vector,
 //! and jumps to the one piece of code that saves the registers and
 //! calls `columen_trap` with the address of what was saved
-//! (`columen_hal::descriptors::Frame`). When that returns, the
+//! (`columen_hal::x86_64::descriptors::Frame`). When that returns, the
 //! registers are restored from the same words and `IRETQ` goes back.
 //! Which vectors have an error code is one number from the hardware
 //! layer, the same its tests look at.
@@ -24,14 +24,23 @@
 //! image defines.
 
 use crate::{Core, Io};
-use columen_hal::descriptors::{
+use columen_hal::x86_64::descriptors::{
     Frame, FRAME_BYTES, FRAME_CS, FRAME_WORDS, GDT_WORDS, KERNEL_CODE, KERNEL_DATA, TASK,
     USER_CODE, USER_DATA, VECTORS, WITH_ERROR_CODE,
 };
-use columen_hal::paging::{core_at, Stacks, CALL_TOP, KEPT_ABOVE, MOST_CORES, OWN_EACH};
-use columen_hal::registers::canonical;
-use columen_hal::syscall::{Entries, CALL, CALL_32, FMASK, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT};
+#[cfg(feature = "forbid-extended")]
+use columen_hal::x86_64::features::control::Registers;
+use columen_hal::x86_64::paging::{core_at, Stacks, CALL_TOP, KEPT_ABOVE, MOST_CORES, OWN_EACH};
+use columen_hal::x86_64::registers::canonical;
+use columen_hal::x86_64::syscall::{
+    Entries, CALL, CALL_32, FMASK, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT,
+};
 use core::arch::{asm, global_asm};
+
+/// The bit of CR0 that says the floating-point and vector registers are
+/// another task's: an instruction that uses one is fault 7.
+#[cfg(feature = "forbid-extended")]
+const TASK_SWITCHED: u64 = 1 << 3;
 
 /// How far apart the stubs are.
 pub const STUB_BYTES: u64 = 16;
@@ -453,7 +462,7 @@ impl Entered {
     }
 
     /// Whether the interrupt table the processor has loaded is the
-    /// kernel's own (`columen_hal::paging::INTERRUPT_TABLE`) and not
+    /// kernel's own (`columen_hal::x86_64::paging::INTERRUPT_TABLE`) and not
     /// the first one of the boot. The boot maps the page of the
     /// stop's word in the same step as that table, so where this is
     /// true the word can be reached, whatever stack the entry is on.
@@ -474,7 +483,7 @@ impl Entered {
         let limit = u16::from_le_bytes([said[0], said[1]]);
         // Both words: the limit is the one this module loads with
         // that table.
-        u64::from_le_bytes(base) == columen_hal::paging::INTERRUPT_TABLE
+        u64::from_le_bytes(base) == columen_hal::x86_64::paging::INTERRUPT_TABLE
             && usize::from(limit) == VECTORS * 16 - 1
     }
 
@@ -487,7 +496,7 @@ impl Entered {
         // the controller in the mode that has it as a register
         // before any interrupt could be taken.
         unsafe {
-            asm!("wrmsr", in("ecx") columen_hal::apic::msr::END, in("eax") 0u32, in("edx") 0u32,
+            asm!("wrmsr", in("ecx") columen_hal::x86_64::apic::msr::END, in("eax") 0u32, in("edx") 0u32,
                  options(nomem, nostack, preserves_flags));
         }
     }
@@ -566,7 +575,7 @@ impl Core {
     /// from `frame` and go where it says.
     ///
     /// # Safety
-    /// `frame` is what `columen_hal::registers::leave` made, so that
+    /// `frame` is what `columen_hal::x86_64::registers::leave` made, so that
     /// the processor takes it and what runs is a program; the tables
     /// loaded map that program; and the caller's stack holds nothing
     /// that is used again but through
@@ -601,7 +610,7 @@ impl Core {
     }
 
     /// Tell the processor of its tables: the segment table at
-    /// `segments`, whose words are `columen_hal::descriptors::gdt`'s,
+    /// `segments`, whose words are `columen_hal::x86_64::descriptors::gdt`'s,
     /// and the interrupt table at `interrupts`. The segment
     /// registers are loaded from the new table, and the task
     /// register with its task state segment.
@@ -618,7 +627,7 @@ impl Core {
         // after it wrote both tables with the hardware layer's words
         // and looked at the mapping of every page they name; and the
         // image's first lines, with the tables of
-        // `columen_hal::descriptors::Early`, filled for the address
+        // `columen_hal::x86_64::descriptors::Early`, filled for the address
         // they are at, in memory of the loader's stack that is
         // mapped writable and kept for good. In both: the code
         // segment is 64-bit code for ring 0, as the one running; the
@@ -687,7 +696,43 @@ impl Core {
         if end > self.direct() || !area.is_multiple_of(64) {
             return None;
         }
-        columen_hal::paging::DIRECT.checked_add(area)
+        columen_hal::x86_64::paging::DIRECT.checked_add(area)
+    }
+
+    /// From here on an instruction that uses a floating-point or
+    /// vector register is a fault (the bit in CR0 for a task whose
+    /// registers are not loaded): the kernel uses none, and a kernel
+    /// that checks itself has the processor hold it to that. Not in
+    /// a kernel to run, which would write the register twice at each
+    /// entry.
+    #[cfg(feature = "forbid-extended")]
+    #[inline(never)]
+    pub fn forbid_extended(&mut self) {
+        let now = self.cr0();
+        self.set_cr0(now | TASK_SWITCHED);
+    }
+
+    /// The opposite, for the save, the load and the way out to a
+    /// program. Says whether they were forbidden.
+    #[cfg(feature = "forbid-extended")]
+    #[inline(never)]
+    pub fn allow_extended(&mut self) -> bool {
+        let now = self.cr0();
+        self.set_cr0(now & !TASK_SWITCHED);
+        now & TASK_SWITCHED != 0
+    }
+
+    /// Use the registers the kernel must not use, for a smoke image
+    /// that shows the processor refuses it.
+    #[cfg(feature = "touch-extended")]
+    #[inline(never)]
+    pub fn touch_extended(&mut self) {
+        // SAFETY: the instruction forgets which x87 exceptions are
+        // pending and changes nothing else. A smoke image runs it to
+        // be stopped at it.
+        unsafe {
+            asm!("fnclex", options(nomem, nostack, preserves_flags));
+        }
     }
 
     /// Save the extended registers `mask` names into the page at
@@ -695,6 +740,8 @@ impl Core {
     /// under the direct map.
     pub fn save(&mut self, area: u64, mask: u64) {
         let Some(at) = self.area(area) else { return };
+        #[cfg(feature = "forbid-extended")]
+        let forbidden = self.allow_extended();
         let (low, high) = ((mask & 0xffff_ffff) as u32, (mask >> 32) as u32);
         // SAFETY: the instruction writes at most a page at `at`,
         // which `area` found to be inside the direct map. The caller
@@ -711,6 +758,10 @@ impl Core {
         unsafe {
             asm!("xsave64 [{}]", in(reg) at, in("eax") low, in("edx") high, options(nostack));
         }
+        #[cfg(feature = "forbid-extended")]
+        if forbidden {
+            self.forbid_extended();
+        }
     }
 
     /// Load the extended registers `mask` names from the page at
@@ -722,6 +773,8 @@ impl Core {
             return false;
         };
         let (low, high) = ((mask & 0xffff_ffff) as u32, (mask >> 32) as u32);
+        #[cfg(feature = "forbid-extended")]
+        let forbidden = self.allow_extended();
         // SAFETY: the instruction reads at most a page at `at`,
         // inside the direct map. It changes only the registers the
         // kernel itself never uses (the kernel is built without
@@ -729,6 +782,10 @@ impl Core {
         // general protection fault at `columen_restore_at`, which
         // the handler turns into the function's other return.
         let loaded = unsafe { columen_restore(at, low, high) };
+        #[cfg(feature = "forbid-extended")]
+        if forbidden {
+            self.forbid_extended();
+        }
         loaded == 1
     }
 
@@ -757,11 +814,11 @@ impl Core {
     /// by its number.
     pub fn set_msr_if_taken(
         &mut self,
-        which: columen_hal::features::Refusable,
+        which: columen_hal::x86_64::features::Refusable,
         value: u64,
     ) -> bool {
         // SAFETY: the register is one of
-        // `columen_hal::features::Refusable`, none of which any
+        // `columen_hal::x86_64::features::Refusable`, none of which any
         // entry into the kernel or any table of its rests on: a
         // setting of how one instruction orders, and for a test
         // image a number no processor has. If the processor refuses
@@ -838,7 +895,7 @@ impl columen_hal::x86_64::Cpu for Core {
         // The hardware layer's machine reads the registers of the
         // local interrupt controller that say what is in service,
         // which the controller has in the mode the boot put it in.
-        columen_hal::features::control::Registers::msr(self, msr)
+        columen_hal::x86_64::features::control::Registers::msr(self, msr)
     }
 
     fn time(&self) -> u64 {
@@ -858,7 +915,7 @@ impl columen_hal::x86_64::Cpu for Core {
         // which the boot found the processor has and which takes
         // any count; and the image,
         // which writes that same command to start another
-        // processor (`columen_hal::apic::start`). Neither changes
+        // processor (`columen_hal::x86_64::apic::start`). Neither changes
         // what memory or a register of this code holds.
         unsafe {
             asm!("wrmsr", in("ecx") msr, in("eax") low, in("edx") high,

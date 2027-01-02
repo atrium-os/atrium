@@ -6,7 +6,7 @@
 
 use crate::loader::Loader;
 use crate::scheduler::Scheduler;
-use crate::tour::{Noted, PROBE_FILE};
+use crate::tour::{Noted, PROBE_FILE, PROBE_FILE_NAMED};
 use crate::{Event, Root};
 use columen_abi::{Rights, SlotAddr, FOREVER};
 use columen_loader::client::New;
@@ -188,7 +188,7 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
         let forced = way.forced || probe;
         let slice = span.counts(slice.saturating_mul(u64::from(thread.weight)));
         let (class, words) = if audio {
-            let words = (span.counts(AUDIO_BUDGET), span.counts(AUDIO_PERIOD));
+            let words = columen_scheduler::words(span.rate, (AUDIO_BUDGET, AUDIO_PERIOD));
             (Class::Deadline, words)
         } else if forced {
             let some = span.counts(1_000);
@@ -221,7 +221,7 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
         let endpoint = root.endpoint.slot();
         root.own.root.mint(&k, endpoint, at, ask, cell)?;
         let started = asker
-            .begin(&k, cell, PROBE_FILE.len(), &NEW, until())
+            .begin(&k, cell, &PROBE_FILE_NAMED, &NEW, until())
             .and_then(|_| asker.file(&k, cell, PROBE_FILE, until))
             .and_then(|()| {
                 let nobody = (bench.nobody.slot(), Rights::WRITE);

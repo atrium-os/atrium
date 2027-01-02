@@ -463,6 +463,15 @@ rdna2_turn_run(struct rdna2_softc *sc)
 
 	if (!sc->turns)
 		return;
+	/*
+	 * Nothing waits: GFX is not woken for it. This runs every 100 ms while a
+	 * queue is open. A job queued after this look wakes the task again.
+	 */
+	mtx_lock(&sc->hq_mtx);
+	turn_look(sc, &v);
+	mtx_unlock(&sc->hq_mtx);
+	if (!v.waiting)
+		return;
 	sx_slock(&sc->reset_sx);
 	rdna2_gfx_get(sc);
 	mtx_lock(&sc->hq_mtx);

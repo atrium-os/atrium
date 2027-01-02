@@ -38,11 +38,13 @@ Both go away with memory that belongs to neither and outlives both ([columen-sha
 
 **What a client can rely on.** `Write` is answered when the device has it, and it is on the disk for certain when a `Flush` after it was answered. If the device says that it has no such cache, `Flush` has nothing to do. **The epoch is in every answer:** it is another one after the driver was started again, and what was written and not flushed before that may be gone, since the device was reset. Whoever writes keeps what it wrote until its `Flush` was answered with the same epoch.
 
+Once the device has refused a `Flush`, every `Flush` fails until the driver was started again. A disk may forget what it couldn't keep and say yes the next time, and whoever asked may have waited no longer or be another client. So a client whose `Flush` had no answer in time may ask again and believe what it hears.
+
 A request that failed has done an unknown part of its work: of a `Write` of three sectors some may be the new ones and some the old. That is said, and not tried again by the driver. Whoever needs all or nothing has to keep the old ones elsewhere until a `Flush` was answered.
 
 ## 3. One request at a time
 
-The driver has one thread and serves on its callers' time. It gives the device a request, waits for its interrupt, and answers. While it waits it uses no time, and the next caller waits. So a caller at a high level can wait for the request of one at a low level: for one request, at most the time limit of §5. That is enough for one store that is its only client, and **the plan refuses a second one**: a service can say that it serves one entry `alone`, and a plan in which two entries call it does not build. That goes when there are more requests at a time. More at a time comes when it is measured to be too slow; the kernel can wake a server for a message or a notification, whichever comes first, so it needs nothing new.
+The driver has one thread and serves on its callers' time. It gives the device a request, waits for its interrupt, and answers. While it waits it uses no time, and the next caller waits. So a caller at a high level can wait for the request of one at a low level: for one request, at most the time limit of §5. That is enough for one store that is its only client, and **the plan refuses more clients than it says**: a service says how many entries may call it (`most`), and a plan in which more do does not build. A disk with partitions has several, each with its own ([columen-partitions.md](columen-partitions.md) §2). That goes when there are more requests at a time. More at a time comes when it is measured to be too slow; the kernel can wake a server for a message or a notification, whichever comes first, so it needs nothing new.
 
 ## 4. What the device reaches
 

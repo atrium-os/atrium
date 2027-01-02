@@ -7,8 +7,8 @@ use columen_abi::ports::Width;
 use columen_abi::x86_64::{CAPABILITY, INFO as HEADER, TRAP};
 use columen_abi::{Error, MessageInfo, Method, ObjectType, SlotAddr, Trap};
 use columen_core::{Hardware, Header, Mem};
-use columen_hal::ports::Kept;
-use columen_hal::registers;
+use columen_hal::x86_64::ports::Kept;
+use columen_hal::x86_64::registers;
 use columen_hal::x86_64::{Cpu, Setup, TopTable};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
@@ -130,9 +130,9 @@ impl Hardware for Loads {
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &columen_core::GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<(Header, Header)>) {
         self.roots
-            .push((core, root.map(|r| r.body(mem).unwrap().raw())));
+            .push((core, root.map(|(_, r)| r.body(mem).unwrap().raw())));
     }
     fn load_registers<M: Mem>(&mut self, _: &M, core: u32, thread: Header) {
         self.registers.push((core, thread.at().raw()));

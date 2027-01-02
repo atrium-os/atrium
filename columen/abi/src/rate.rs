@@ -25,7 +25,8 @@
 
 /// How many nanoseconds a second has.
 pub const SECOND: u64 = 1_000_000_000;
-/// How many words of the page are used; the others are zero.
+/// How many words of the page say the rate. After them comes what the
+/// processors can do ([`crate::processors`]); the others are zero.
 pub const WORDS: usize = 5;
 /// The largest shift a page has.
 pub const MOST_SHIFT: u32 = 97;
@@ -39,6 +40,11 @@ mod at {
     pub const SHIFT: usize = 2;
     pub const OFFSET: usize = 3;
     pub const HZ: usize = 4;
+}
+
+/// Where the version is, for the other words under it.
+pub(crate) const fn version_at() -> usize {
+    at::VERSION
 }
 
 /// What the page says.
@@ -111,6 +117,10 @@ impl Rate {
     /// What the page says, by whatever loads its word `n`: nothing
     /// if the kernel was writing it at each of [`MOST_READS`]
     /// readings, or if its words are none a kernel writes.
+    ///
+    /// Each load must keep every later one after it (`Acquire`): on a
+    /// processor that reads ahead, the second reading of the version
+    /// could else be older than the words before it.
     pub fn read(mut load: impl FnMut(usize) -> u64) -> Option<Rate> {
         for _ in 0..MOST_READS {
             let version = load(at::VERSION);

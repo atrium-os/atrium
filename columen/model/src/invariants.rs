@@ -841,6 +841,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     || irq.of_refusals() != (irq.vector == crate::irq::NO_VECTOR)
                     || (irq.vector >= self.vectors && !irq.of_refusals())
                     || !irq.count.is_power_of_two()
+                    || irq.of_line() && !self.is_line(irq.group, irq.index)
                     || o.caps == 0
                 {
                     return bad;
@@ -854,7 +855,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if (o.stormed || o.arrivals != 0) && !o.pending {
             return bad;
         }
-        if o.stormed != (o.arrivals >= crate::irq::MOST_UNANSWERED) {
+        let line = o.irq.is_some_and(|i| i.of_line());
+        if line && (o.arrivals != 0 || o.stormed != o.pending)
+            || !line && o.stormed != (o.arrivals >= crate::irq::MOST_UNANSWERED)
+        {
             return bad;
         }
         if let Some(irq) = o.irq {

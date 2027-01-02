@@ -701,6 +701,25 @@ priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* flush_fail (root): 1, the next flush of a client's VMID times out. */
+static int
+flush_fail_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (v != 1)
+		return (EINVAL);
+	atomic_set_int(&sc->inject, RDNA2_INJECT_HUB_WEDGE);
+	return (0);
+}
+
 static int
 priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -1002,6 +1021,46 @@ rdna2_attach(device_t dev)
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "vmids_dead", CTLFLAG_RD, &sc->vmids_dead, 0,
+	    "VMIDs kept until a GPU reset: their last flush failed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "cq_parked", CTLFLAG_RD, &sc->cq_nparked, 0,
+	    "copy queues' windows kept until a GPU reset");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_pings", CTLFLAG_RD, &sc->allow_pings, 0,
+	    "times the KIQ answered before GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_ping_fails", CTLFLAG_RD, &sc->allow_ping_fails, 0,
+	    "times it did not: a GPU reset was owed instead");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_ms", CTLFLAG_RD, &sc->gfxoff_ms, 0,
+	    "ms GFXOFF was allowed, up to the last wake (not proof it was off)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dis_last_us", CTLFLAG_RD, &sc->dis_last_us, 0,
+	    "us the SMU took to answer the last wake's DisallowGfxOff");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ping_last_us", CTLFLAG_RD, &sc->ping_last_us, 0,
+	    "us the KIQ took to answer the last wake's ping");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "off_last_us", CTLFLAG_RD, &sc->off_last_us, 0,
+	    "us from the allow to the last wake");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_ping_skips", CTLFLAG_RD, &sc->allow_ping_skips, 0,
+	    "times it could not be asked (tried again each second)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_found", CTLFLAG_RD, &sc->pg_found, 0,
+	    "wakes that found RLC power gating on (cleared; should be 0)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,
 	    "wakes after which the KIQ answered");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
@@ -1230,6 +1289,11 @@ rdna2_attach(device_t dev)
 	    "write (root may)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_fail", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    flush_fail_sysctl, "IU", "test: 1, the next client TLB flush times "
+	    "out, and a GPU reset follows");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
 	    0, priv_canary_reg_sysctl, "IU", "its absolute dword offset");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
@@ -1392,11 +1456,11 @@ rdna2_attach(device_t dev)
 					    "hw.atrium_rdna2.client", &client);
 					if (err == 0 && client) {
 						copy_detect(sc);
-						int gfxoff = 0;
+						int gfxoff = 1;
 
 						err = rdna2_fe_start(sc);
 						gmc = 1;	/* no self-tests */
-						/* kenv hw.atrium_rdna2.gfxoff=1. */
+						/* kenv hw.atrium_rdna2.gfxoff=0: off. */
 						TUNABLE_INT_FETCH(
 						    "hw.atrium_rdna2.gfxoff",
 						    &gfxoff);

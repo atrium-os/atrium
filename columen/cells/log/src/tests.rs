@@ -531,3 +531,35 @@ fn a_badge_is_taken_apart_in_one_place() {
     assert_eq!((count("m.badge"), count(".badge")), (1, 1));
     assert_eq!(count(".raw()") - count("about.raw()"), 0);
 }
+
+#[test]
+fn a_line_is_owed_until_it_arrives() {
+    use crate::owes::Owes;
+    let mut owes: Owes<2> = Owes::new();
+    assert_eq!(owes.next(), None);
+    let line = |code, text| ((Severity::Note, code), text);
+    for (code, text) in [(1, "a"), (2, "b"), (3, "a"), (4, "c")] {
+        owes.owes(line(code, text));
+    }
+    assert_eq!(owes.next(), Some(0));
+    // The log takes none, and then one, and then both.
+    for (now, takes, tried) in [
+        (10, 0, vec![line(3, "a")]),
+        (109, 9, vec![]),
+        (110, 1, vec![line(3, "a"), line(2, "b")]),
+        (210, 9, vec![line(2, "b")]),
+        (211, 9, vec![]),
+    ] {
+        let mut all = vec![];
+        owes.says(now, 100, |line| {
+            all.push(*line);
+            all.len() <= takes
+        });
+        assert_eq!(all, tried, "{now}");
+        let next = [(10, Some(110)), (109, Some(110)), (110, Some(210))];
+        let next = next.iter().find(|(at, _)| *at == now);
+        assert_eq!(owes.next(), next.and_then(|(_, next)| *next));
+    }
+    owes.owes(line(5, "c"));
+    assert_eq!(owes.next(), Some(210));
+}

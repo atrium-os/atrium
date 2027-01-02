@@ -17,16 +17,16 @@ use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
 use columen_core::{Fault, Header};
-use columen_hal::alike::Likeness;
-use columen_hal::apic;
-use columen_hal::descriptors::{flag, vector, Early, Frame};
-use columen_hal::features::control::Registers;
 use columen_hal::lock::{Lost, Patience};
-use columen_hal::registers;
-use columen_hal::stopping::{Step, Stopping};
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
+use columen_hal::x86_64::alike::Likeness;
+use columen_hal::x86_64::apic;
+use columen_hal::x86_64::descriptors::{flag, vector, Early, Frame};
+use columen_hal::x86_64::features::control::Registers;
+use columen_hal::x86_64::registers;
+use columen_hal::x86_64::stopping::{Step, Stopping};
 use columen_hal::x86_64::{Cpu, Depart, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
@@ -71,7 +71,7 @@ impl Registers for Machine {
     }
 }
 
-impl columen_hal::extended::Extended for Machine {
+impl columen_hal::x86_64::extended::Extended for Machine {
     fn extended(&self) -> u64 {
         self.core.extended()
     }
@@ -108,20 +108,46 @@ impl Platform for Machine {
     fn without_iommu(&self) -> bool {
         cfg!(feature = "no-iommu")
     }
-    fn old_controllers(&mut self) -> [u8; 2] {
-        columen_hal::legacy::quiet(&mut self.core.io())
-    }
     fn interrupts_on(&self) -> bool {
         self.core.interrupts_on()
-    }
-    fn opened_pins(&self) -> Option<u8> {
-        cfg!(feature = "pins").then_some(PIN_VECTOR)
     }
     fn direct(&self) -> u64 {
         self.core.direct()
     }
+    fn random(&mut self) -> Option<u64> {
+        self.core.random()
+    }
+    fn reload_root(&mut self) {
+        self.core.reload_root();
+    }
+    fn seed(&mut self) -> Option<u64> {
+        self.core.seed()
+    }
+    fn time(&self) -> u64 {
+        self.core.time()
+    }
+    fn spare(&self) -> bool {
+        cfg!(feature = "test")
+    }
+    fn state(&self) -> (u64, u64) {
+        (SHARED_PAGES, LOCAL_PAGES)
+    }
+    fn counter(&mut self) -> u64 {
+        self.core.time()
+    }
+}
+impl columen_kernel::x86_64::Platform for Machine {
     fn through_window(&self, at: u64) -> u64 {
         self.core.through_window(at)
+    }
+    fn entry(&self, vector: u8) -> u64 {
+        self.core.entry(vector)
+    }
+    fn old_controllers(&mut self) -> [u8; 2] {
+        columen_hal::x86_64::legacy::quiet(&mut self.core.io())
+    }
+    fn opened_pins(&self) -> Option<u8> {
+        cfg!(feature = "pins").then_some(PIN_VECTOR)
     }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let said = self.core.cpuid(leaf, subleaf);
@@ -132,26 +158,11 @@ impl Platform for Machine {
         }
         said
     }
-    fn random(&mut self) -> Option<u64> {
-        self.core.random()
-    }
-    fn reload_root(&mut self) {
-        self.core.reload_root();
-    }
-    fn entry(&self, vector: u8) -> u64 {
-        self.core.entry(vector)
-    }
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         self.core.load_tables(segments, interrupts);
     }
-    fn calls(&self) -> columen_hal::syscall::Entries {
+    fn calls(&self) -> columen_hal::x86_64::syscall::Entries {
         self.core.calls()
-    }
-    fn seed(&mut self) -> Option<u64> {
-        self.core.seed()
-    }
-    fn time(&self) -> u64 {
-        self.core.time()
     }
     fn order_otherwise(&mut self) {
         self.core.order_by_rdtscp();
@@ -159,24 +170,19 @@ impl Platform for Machine {
     fn msr_if_there(&self, number: u32) -> Option<u64> {
         self.core.msr_if_there(number)
     }
-    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+    fn set_msr_if_taken(
+        &mut self,
+        which: columen_hal::x86_64::features::Refusable,
+        value: u64,
+    ) -> bool {
         self.core.set_msr_if_taken(which, value)
     }
     #[cfg(feature = "smoke")]
-    fn waived(&self) -> &'static [columen_hal::features::Feature] {
-        &columen_hal::features::SMOKE_WAIVED
-    }
-    fn spare(&self) -> bool {
-        cfg!(feature = "test")
-    }
-    fn state(&self) -> (u64, u64) {
-        (SHARED_PAGES, LOCAL_PAGES)
+    fn waived(&self) -> &'static [columen_hal::x86_64::features::Feature] {
+        &columen_hal::x86_64::features::SMOKE_WAIVED
     }
     fn power_timer(&mut self, port: u16) -> Option<u32> {
         Some(self.core.io().read_word(port))
-    }
-    fn counter(&mut self) -> u64 {
-        self.core.time()
     }
     fn flush_caches(&mut self) {
         self.core.flush_caches();
@@ -195,7 +201,7 @@ mod emulator {
 /// which goes on writing after the boot, the port that ends the run
 /// and the serial line's, but for that one's last, which the kernel
 /// never touches and a program under test does.
-fn kept(facts: &columen_kernel::Facts) -> columen_hal::ports::Kept {
+fn kept(facts: &columen_kernel::Facts) -> columen_hal::x86_64::ports::Kept {
     #[cfg_attr(not(feature = "test"), allow(unused_mut))]
     let mut ports = facts.ports;
     #[cfg(feature = "test")]
@@ -221,8 +227,8 @@ const SHARED_PAGES: u64 = if cfg!(feature = "sweep") { 6 } else { 5 };
 // One that outgrows its pages is refused as the kernel boots; here it
 // does not build.
 const _: () =
-    assert!(size_of::<Locked<Shared>>() as u64 <= SHARED_PAGES * columen_hal::paging::PAGE);
-const _: () = assert!(size_of::<Local>() as u64 <= OWN_PAGES * columen_hal::paging::PAGE);
+    assert!(size_of::<Locked<Shared>>() as u64 <= SHARED_PAGES * columen_hal::x86_64::paging::PAGE);
+const _: () = assert!(size_of::<Local>() as u64 <= OWN_PAGES * columen_hal::x86_64::paging::PAGE);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -251,6 +257,10 @@ struct Shared {
     /// The most interrupts of one core's timer that a host took back.
     #[cfg(feature = "test")]
     taken_back: u64,
+    /// The first interrupt of a timer that came much too early: what
+    /// its core had done with the timer (review finding C-T-20).
+    #[cfg(feature = "test")]
+    hasty: Option<Hasty>,
     /// The most accesses to ports the kernel keeps that programs asked
     /// for on one core.
     #[cfg(feature = "test")]
@@ -428,6 +438,9 @@ impl Local {
         if self.shared.held_by(self.number) {
             return false;
         }
+        // The program may use them; the kernel's timer is still last.
+        #[cfg(feature = "sweep")]
+        let _ = self.hw.cpu_mut().allow_extended();
         self.hw.leaves();
         true
     }
@@ -454,6 +467,9 @@ struct Wake {
     /// Why it is left out, if it is, as the boot information says
     /// it (`columen_abi::boot::left`), written before it says so.
     why: AtomicU32,
+    /// What it can do of what programs are told
+    /// (`columen_hal::x86_64::common`), written before it says that it runs.
+    can: AtomicU64,
     /// The exchange of time counters (`others::Apart`): the started
     /// processor counts `asks` up, the core that started it writes
     /// its own count into `theirs` and then the same number into
@@ -658,23 +674,25 @@ fn split((step, nothing): (u64, u64), zeroed: u64, held: u64) -> (u64, u64) {
 /// other, and wait for each to say that it runs or is left out.
 /// While one is being started this core writes nothing to the
 /// serial line: the line is the started processor's, under the
-/// lock.
-fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
+/// lock. Gives back what all that run can do
+/// (`columen_hal::x86_64::common`).
+fn start_others(local: &mut Local, serial: &mut Serial<Io>) -> u64 {
     let facts = local.facts;
+    let mut common = facts.can;
     // Nothing comes from the old interrupt controllers: their pin
     // is masked at this core's controller, and every line at their
     // own since the boot, after a set-up that puts the one interrupt
     // they can still raise where the kernel knows it.
     if facts.processors <= 1 {
-        return;
+        return common;
     }
     // Why not, if not, the boot said.
     let Some((page, root)) = facts.start else {
-        return;
+        return common;
     };
     let Some((hz, _)) = facts.time else {
         serial.text("columen: no other processor is started: the time counter's rate is not known, and the waits of a start cannot be kept\n");
-        return;
+        return common;
     };
     let alike = match Likeness::read(local.hw.cpu_mut(), |core, leaf, subleaf| {
         core.cpuid(leaf, subleaf)
@@ -686,7 +704,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                 "columen: no other processor is started: {} memory type ranges are more than are compared",
                 many.0
             );
-            return;
+            return common;
         }
     };
     let mut ids = [0u32; 64];
@@ -713,8 +731,9 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
     if let Some(own_id) = own_id {
         stopping().runs(local.number, own_id);
     }
-    let hosted =
-        columen_hal::features::hypervisor(|leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf));
+    let hosted = columen_hal::x86_64::features::hypervisor(|leaf, subleaf| {
+        local.hw.cpu().cpuid(leaf, subleaf)
+    });
     let code = start::code();
     let mut memory = local.hw.cpu().memory();
     let kernel_root = local.hw.cpu().root();
@@ -734,10 +753,11 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
         };
         let own = u64::from(number)
             .checked_mul(LOCAL_PAGES)
-            .and_then(|pages| pages.checked_mul(columen_hal::paging::PAGE))
+            .and_then(|pages| pages.checked_mul(columen_hal::x86_64::paging::PAGE))
             .and_then(|bytes| facts.locals.checked_add(bytes))
             .filter(|_| facts.locals != 0);
-        let after = own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::paging::PAGE));
+        let after =
+            own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::x86_64::paging::PAGE));
         let (Some(own), Some(after)) = (own, after) else {
             continue;
         };
@@ -753,6 +773,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                 Wake {
                     said: AtomicU32::new(0),
                     why: AtomicU32::new(0),
+                    can: AtomicU64::new(0),
                     asks: AtomicU32::new(0),
                     answers: AtomicU32::new(0),
                     theirs: AtomicU64::new(0),
@@ -777,9 +798,10 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
         };
         let wake: &'static Wake = wake;
         let argument = u64::try_from(core::ptr::from_ref(wake).addr()).unwrap_or(0);
-        let stack = columen_hal::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
+        let stack =
+            columen_hal::x86_64::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
         let Some(stack) = stack else { continue };
-        let begin = columen_hal::start::Start {
+        let begin = columen_hal::x86_64::start::Start {
             page,
             root,
             stack,
@@ -811,6 +833,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                     match wake.said.load(Ordering::Acquire) {
                         said::RUNS => {
                             running = running.saturating_add(1);
+                            common &= wake.can.load(Ordering::Acquire);
                             note(left::RUNS);
                             break;
                         }
@@ -835,6 +858,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                     // It asks what this core's time counter says,
                     // to set its own beside it.
                     let asked = wake.asks.load(Ordering::Acquire);
+                    // Relaxed: only this core writes that word.
                     if asked != wake.answers.load(Ordering::Relaxed) {
                         wake.theirs.store(local.hw.cpu().time(), Ordering::Release);
                         wake.answers.store(asked, Ordering::Release);
@@ -887,6 +911,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
         serial,
         "columen: {running} of {count} processors run; processors that share a core are started like any other"
     );
+    common
 }
 
 /// Has the core watch the register for its time counter's
@@ -900,11 +925,12 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
 /// forward watch all the same, to show the stop.
 // The register no processor has is among those this kernel may write
 // in a test image and in no other (review finding C-K-3).
-const _: () = assert!(columen_hal::features::REFUSABLE_TEST == cfg!(feature = "test"));
+const _: () = assert!(columen_hal::x86_64::features::REFUSABLE_TEST == cfg!(feature = "test"));
 
 fn watch(hw: &mut Hw) -> Watch {
     let [_, has, ..] = hw.cpu().cpuid(7, 0);
-    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let hosted =
+        columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let forced = cfg!(any(
         feature = "smoke-forward",
         feature = "smoke-forward-adjust"
@@ -1102,8 +1128,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
     // The line is this processor's while it starts: the core that
     // started it waits, and writes nothing.
     let lock = |core: &Core| take_lock(wake.shared, wake.number, &wake.patience, core);
-    let ranges_given = match arrived {
-        Some(Ok(arrived)) => arrived.ranges_given,
+    let arrived = match arrived {
+        Some(Ok(arrived)) => arrived,
         left => {
             if let Ok(shared) = lock(&machine.core) {
                 let _ = writeln!(
@@ -1178,8 +1204,11 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                 serial.text(" runs, number ");
                 serial.hex(u64::from(wake.id));
                 serial.text(" at its interrupt controller");
-                if ranges_given {
+                if arrived.ranges_given {
                     serial.text("; its memory type ranges were not the boot processor's and were written as those");
+                }
+                if arrived.timing == columen_kernel::Timing::Refused {
+                    serial.text("; it did not take the setting that keeps secrets out of its instructions' times");
                 }
                 serial.text("\n");
             }
@@ -1206,6 +1235,18 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             serial.ports_mut().halt();
         }
     }
+    // A smoke image has the second processor say that it lacks the
+    // instructions for AES, to show that no program is told of what
+    // one processor cannot do.
+    #[cfg(feature = "smoke-left")]
+    let can = if wake.number == 1 {
+        arrived.can & !columen_abi::x86_64::Can::Aes.bit()
+    } else {
+        arrived.can
+    };
+    #[cfg(not(feature = "smoke-left"))]
+    let can = arrived.can;
+    wake.can.store(can, Ordering::Release);
     wake.said.store(said::RUNS, Ordering::Release);
     // Nothing has been asked of this core yet, and the boot core
     // may hold the lock for long while it builds the first cell: so
@@ -1260,7 +1301,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     if local.number == 1 {
         let back = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
         let now = local.hw.cpu().time();
-        columen_hal::features::control::Registers::set_msr(
+        columen_hal::x86_64::features::control::Registers::set_msr(
             local.hw.cpu_mut(),
             0x10,
             now.saturating_sub(back),
@@ -1281,7 +1322,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     if local.number == 1 {
         let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
         let now = local.hw.cpu().time();
-        columen_hal::features::control::Registers::set_msr(
+        columen_hal::x86_64::features::control::Registers::set_msr(
             local.hw.cpu_mut(),
             0x10,
             now.saturating_add(on),
@@ -1289,7 +1330,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     }
     #[cfg(feature = "smoke-forward-adjust")]
     if local.number == 1 {
-        use columen_hal::features::control::Registers;
+        use columen_hal::x86_64::features::control::Registers;
         let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
         let had = Registers::msr(local.hw.cpu(), columen_hal::x86_64::COUNTER_ADJUST);
         Registers::set_msr(
@@ -1362,6 +1403,8 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 } else {
                     Ok(())
                 };
+                #[cfg(feature = "sweep")]
+                local.hw.cpu_mut().forbid_extended();
                 let (arrived, strayed) = devices(local, &mut shared);
                 let arrived = timed.and(arrived);
                 stray = strayed;
@@ -1631,7 +1674,7 @@ fn spin(serial: &mut Serial<Io>) -> ! {
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     // SAFETY: the loader's contract (`columen_arch_x86_64::enter`,
-    // and the tables `columen_hal::paging` makes): ring 0, 64-bit
+    // and the tables `columen_hal::x86_64::paging` makes): ring 0, 64-bit
     // mode, interrupts off, this the only core running, `direct`
     // bytes of physical memory mapped at the direct map's address.
     // The writers through the direct map are `columen-kernel`,
@@ -1746,7 +1789,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
-    if columen_hal::features::REFUSABLE_TEST {
+    if columen_hal::x86_64::features::REFUSABLE_TEST {
         serial.text("columen: TEST this kernel may write a register no processor has\n");
     }
     let _ = writeln!(
@@ -1761,7 +1804,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 "a write of the time counter is not watched for: the processor has no register for it",
         }
     );
-    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let hosted =
+        columen_hal::x86_64::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let patience = Patience::new(
         match booted.told.time_hz {
             0 => None,
@@ -1802,6 +1846,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 taken_back: 0,
                 #[cfg(feature = "test")]
+                hasty: None,
+                #[cfg(feature = "test")]
                 kept_asked: 0,
                 #[cfg(feature = "test")]
                 traps: [[0, 0, u64::MAX]; 7],
@@ -1820,7 +1866,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     };
     let own = u64::from(facts.core)
         .checked_mul(LOCAL_PAGES)
-        .and_then(|pages| pages.checked_mul(columen_hal::paging::PAGE))
+        .and_then(|pages| pages.checked_mul(columen_hal::x86_64::paging::PAGE))
         .and_then(|bytes| facts.locals.checked_add(bytes))
         .filter(|_| facts.locals != 0)
         .unwrap_or(0);
@@ -1886,7 +1932,37 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     // Before any other processor is started: from here on every
     // line of this core's goes out whole, with the line's turn.
     serial.in_turn(stopping(), local.number);
-    start_others(local, &mut serial);
+    let common = start_others(local, &mut serial);
+    // Now that every processor that will run does: what they have in
+    // common, for the programs.
+    {
+        let told = match local.lock() {
+            Ok(mut shared) => columen_kernel::tell_processors(
+                &mut shared.booted,
+                |leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf),
+                common,
+            )
+            .map_err(|_| "the rate page could not be written"),
+            Err(why) => Err(lost(&mut serial, why, local.number)),
+        };
+        match told {
+            Ok(told) => {
+                let _ = writeln!(
+                    serial,
+                    "columen: all processors can do {:#x}, registers {:#x}, {} bytes; the boot processor {:#x} more",
+                    told.can,
+                    told.registers,
+                    told.saved,
+                    local.facts.can & !told.can
+                );
+            }
+            Err(why) => {
+                claim_stop(&mut serial, Some(local.number));
+                let _ = writeln!(serial, "columen: STOP {why}");
+                stopped(local.hw.cpu_mut(), &mut serial)
+            }
+        }
+    }
     // The first cell is built here, on the loader's stack: the
     // builder keeps lists of what it made, more than a core's own
     // stack is for. The others wait meanwhile; nothing the builder
@@ -1963,13 +2039,13 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
     // refused, and the kernel goes on from both.
     #[cfg(feature = "test")]
     {
-        use columen_hal::features::Refusable;
+        use columen_hal::x86_64::features::Refusable;
         let read = local.hw.cpu().msr_if_there(Refusable::Absent.number());
         let wrote = local.hw.cpu_mut().set_msr_if_taken(Refusable::Absent, 0);
         let there = local
             .hw
             .cpu()
-            .msr_if_there(columen_hal::features::control::EFER);
+            .msr_if_there(columen_hal::x86_64::features::control::EFER);
         // That a processor refuses a register it does not have is
         // the rule; that no hypervisor answers for this number is
         // not: one that does is said, and fails nothing.
@@ -2140,7 +2216,7 @@ fn leave(local: &mut Local, serial: &mut Serial<Io>, frame: &Frame) -> ! {
         stopped(local.hw.cpu_mut(), serial)
     };
     let kept = stack
-        .wrapping_add(columen_hal::paging::CALL_PAGES * columen_hal::paging::PAGE)
+        .wrapping_add(columen_hal::x86_64::paging::CALL_PAGES * columen_hal::x86_64::paging::PAGE)
         .wrapping_sub(8);
     let address = core::ptr::from_mut(local).expose_provenance();
     local
@@ -2209,6 +2285,20 @@ fn user(
     exchanged: u64,
     serial: &mut Serial<Io>,
 ) -> Result<(), &'static str> {
+    // A kernel that checks itself uses no register of a program's from
+    // here to the way out, or the processor stops it.
+    // Every way out to a program allows them again (`Local::leaves`):
+    // nothing else makes a program's use of them this fault.
+    #[cfg(feature = "sweep")]
+    if matches!(entry, Entry::Fault { vector: 7, .. }) {
+        return Err("a program was left with its floating-point and vector registers forbidden");
+    }
+    #[cfg(feature = "sweep")]
+    local.hw.cpu_mut().forbid_extended();
+    #[cfg(feature = "smoke-sweep-touch")]
+    if local.number == 0 {
+        local.hw.cpu_mut().touch_extended();
+    }
     // The kernel got here without the base of GS, and its own is
     // where the call entry looks for it, whatever the program
     // loaded.
@@ -2360,6 +2450,10 @@ fn user(
     };
     #[cfg(feature = "test")]
     let done_at = local.hw.cpu().time();
+    #[cfg(feature = "test")]
+    if matches!(entry, Entry::Interrupt(columen_hal::x86_64::TIMER_VECTOR)) {
+        keep_hasty(local, &mut shared, came);
+    }
     #[cfg(feature = "test")]
     let straight = !matches!(went, Ok(Went::Waiting(_)));
     #[cfg(feature = "test")]
@@ -2528,7 +2622,7 @@ fn user(
         let mut last = None;
         let count = local
             .hw
-            .events(columen_hal::iommu::MOST_EVENTS, |_, event| {
+            .events(columen_hal::x86_64::iommu::MOST_EVENTS, |_, event| {
                 last = Some(event)
             });
         if local.hw.broken().is_some() {
@@ -2691,6 +2785,82 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
     waiting(local, serial)
 }
 
+/// An interrupt of a timer that came long before its count.
+#[cfg(feature = "test")]
+#[derive(Clone, Copy)]
+struct Hasty {
+    core: u32,
+    /// When it was taken, by the processor's counter.
+    came: u64,
+    by: u64,
+    /// What the timer's register said then.
+    register: Option<u64>,
+    doings: columen_hal::x86_64::Doings,
+}
+
+/// Keep what this core did with its timer, if the interrupt it took
+/// at `came` is the first that came long before its count. A frame of
+/// its own: the record is large.
+#[cfg(feature = "test")]
+#[inline(never)]
+fn keep_hasty(local: &Local, shared: &mut Shared, came: u64) {
+    let much = local.facts.time.map_or(0, |(hz, _)| hz / 50_000);
+    let by = shared.booted.kernel.early_far(local.number).unwrap_or(0);
+    if by > much && shared.hasty.is_none() {
+        shared.hasty = Some(Hasty {
+            core: local.number,
+            came,
+            by,
+            register: local.hw.timer_register(),
+            doings: local.hw.doings(),
+        });
+    }
+}
+
+#[cfg(feature = "test")]
+impl Hasty {
+    /// One line for each thing the core did, the oldest first.
+    fn say(&self, serial: &mut Serial<Io>) {
+        serial.text("columen: TEST the first such came on core ");
+        serial.decimal(self.core.into());
+        serial.text(" at ");
+        serial.decimal(self.came);
+        serial.text(", early by ");
+        serial.decimal(self.by);
+        if let Some(register) = self.register {
+            serial.text(", the register held ");
+            serial.decimal(register);
+        }
+        serial.text("\n");
+        let (newer, older) = self
+            .doings
+            .last
+            .split_at_checked(self.doings.next)
+            .unwrap_or_default();
+        for &(now, at) in older.iter().chain(newer).filter(|(now, _)| *now != 0) {
+            use columen_hal::x86_64::Doings;
+            let (said, set) = match at {
+                Doings::HANDLED => ("columen: TEST  another interrupt was handled at ", false),
+                Doings::FIRED => (
+                    "columen: TEST  the timer's interrupt was handled at ",
+                    false,
+                ),
+                _ => ("columen: TEST  the timer was set at ", true),
+            };
+            serial.text(said);
+            serial.decimal(now & !Doings::WAITS);
+            if set {
+                serial.text(" for ");
+                serial.decimal(at);
+            }
+            if now & Doings::WAITS != 0 {
+                serial.text(", and one of the timer's waited");
+            }
+            serial.text("\n");
+        }
+    }
+}
+
 /// The first program has left the core for good.
 fn finish(local: &mut Local) -> ! {
     let mut serial = local.serial();
@@ -2705,15 +2875,25 @@ fn finish(local: &mut Local) -> ! {
             stopped(local.hw.cpu_mut(), &mut serial)
         }
     }
+    #[cfg(feature = "test")]
+    counted(local, &mut serial);
+    serial.text("columen: the first program left the core\n");
+    idle(local, &mut serial)
+}
+
+/// What a test image counted, said when the first program has left the
+/// core. A function of its own: what it holds is on the stack while it
+/// speaks, and not under everything the core does afterwards.
+#[cfg(feature = "test")]
+#[inline(never)]
+fn counted(local: &mut Local, serial: &mut Serial<Io>) {
     // What the other cores did for this one's calls, read before the
     // line's turn is taken: no lock is waited for with the turn. No
     // call of the program is under way, so nothing is asked of them
     // now.
-    #[cfg(feature = "test")]
     let answered = local.lock().ok().map(|shared| shared.answered);
     // How many SchedContexts have time without an end on each core:
     // each is a core that can be kept for good.
-    #[cfg(feature = "test")]
     let endless = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
@@ -2729,19 +2909,16 @@ fn finish(local: &mut Local) -> ! {
     // since they started: every count is read under the kernel's
     // lock, so none lies below an earlier one on a machine whose
     // counters are in step.
-    #[cfg(feature = "test")]
     let back = local
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
-    #[cfg(feature = "test")]
     let kinds = local
         .lock()
         .ok()
         .map(|shared| (shared.kinds, shared.traps, shared.ways));
     // What was run past budgets and is owed by nobody, on all cores,
     // and the most of one such run that is owed.
-    #[cfg(feature = "test")]
     let forgiven = local.lock().ok().map(|shared| {
         let k = &shared.booted.kernel;
         let cores = u32::try_from(local.facts.processors).unwrap_or(0);
@@ -2751,21 +2928,18 @@ fn finish(local: &mut Local) -> ! {
         (sum, k.most_owed())
     });
     // How many calls met a server of a lower level than their own.
-    #[cfg(feature = "test")]
     let below = local
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.met_below());
     // How many interrupts of a timer a host took back.
-    #[cfg(feature = "test")]
     let taken_back = local.lock().ok().map(|shared| shared.taken_back);
     // And how often a program asked for a port the kernel keeps.
-    #[cfg(feature = "test")]
     let kept_asked = local.lock().ok().map(|shared| shared.kept_asked);
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
-    #[cfg(feature = "test")]
+    let hasty = local.lock().ok().and_then(|shared| shared.hasty);
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
@@ -2786,9 +2960,8 @@ fn finish(local: &mut Local) -> ! {
             )
         })
     };
-    #[cfg(feature = "test")]
     {
-        use columen_hal::paging::{CALL_PAGES, PAGE, STACK_FILL};
+        use columen_hal::x86_64::paging::{CALL_PAGES, PAGE, STACK_FILL};
         let facts = local.facts;
         let words = CALL_PAGES * PAGE / 8;
         let unused = (0..words)
@@ -2846,7 +3019,7 @@ fn finish(local: &mut Local) -> ! {
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
         serial.text("columen: TEST that entry was ");
-        local.held_by.say(&mut serial);
+        local.held_by.say(serial);
         serial.text("\n");
         serial.text("columen: TEST for that entry the kernel had zeroed ");
         serial.decimal(local.held_work.0.saturating_mul(8));
@@ -2885,7 +3058,7 @@ fn finish(local: &mut Local) -> ! {
             serial.text("columen: TEST ");
             serial.text(what);
             serial.text(": ");
-            by.say(&mut serial);
+            by.say(serial);
             serial.text(", ");
             serial.decimal(*touched);
             serial.text(" accesses in ");
@@ -2895,7 +3068,7 @@ fn finish(local: &mut Local) -> ! {
             serial.text("\n");
         }
         serial.text("columen: TEST the one that zeroed nothing was ");
-        local.held_idle_by.say(&mut serial);
+        local.held_idle_by.say(serial);
         serial.text("\n");
         serial.text("columen: TEST no entry from the program had the kernel zero more than ");
         serial.decimal(local.most_zeroed.saturating_mul(8));
@@ -3009,6 +3182,9 @@ fn finish(local: &mut Local) -> ! {
                 serial.text("columen: TEST FAILED a timer came early by ");
                 serial.decimal(far);
                 serial.text(" counts, more than a 1024th of its wait\n");
+                if let Some(hasty) = hasty {
+                    hasty.say(serial);
+                }
             } else {
                 serial.text(
                     "columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second\n",
@@ -3023,8 +3199,6 @@ fn finish(local: &mut Local) -> ! {
         serial.decimal(waited);
         serial.text(" looks\n");
     }
-    serial.text("columen: the first program left the core\n");
-    idle(local, &mut serial)
 }
 
 /// The extended registers, as a thread's are loaded and saved: the
@@ -3335,7 +3509,10 @@ fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
     // No processor loads this: in the compacted form the word lacks
     // its mark, in the standard form it must be zero.
     let mut memory = core.memory();
-    memory.store(spare.wrapping_add(columen_hal::extended::FORMAT_WORD), 1);
+    memory.store(
+        spare.wrapping_add(columen_hal::x86_64::extended::FORMAT_WORD),
+        1,
+    );
     let refused = !core.restore(spare, mask);
     let after = core.restore(facts.first_state, mask);
     first && again && refused && after
@@ -3405,7 +3582,7 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
             entered.halt();
         }
     };
-    let core = columen_hal::paging::core_at(own, columen_hal::paging::MOST_CORES);
+    let core = columen_hal::x86_64::paging::core_at(own, columen_hal::x86_64::paging::MOST_CORES);
     let number = core.and_then(|n| u32::try_from(n).ok());
     let own_tables = entered.own_tables();
     match trap(
@@ -3497,9 +3674,9 @@ mod test {
     use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
     use columen_core::{Kernel, Mem, SlotName};
-    use columen_hal::descriptors::flag;
-    use columen_hal::registers::Registers;
     use columen_hal::uart::{Log, Serial};
+    use columen_hal::x86_64::descriptors::flag;
+    use columen_hal::x86_64::registers::Registers;
     use columen_kernel::call::Why;
     use columen_kernel::given;
 
@@ -3833,7 +4010,7 @@ mod test {
 
     /// What a look at the units' logs found, into the registers of
     /// the program that asked (`columen_abi::test_image::EVENTS`).
-    pub fn looked(r: &mut Registers, count: u32, last: Option<columen_hal::amdvi::Event>) {
+    pub fn looked(r: &mut Registers, count: u32, last: Option<columen_hal::x86_64::amdvi::Event>) {
         let (code, device, address) = last.map_or((0, 0, 0), |e| {
             (u64::from(e.code), u64::from(e.device), e.address)
         });

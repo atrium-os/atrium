@@ -587,6 +587,7 @@ fn full_cpu_pipeline_rows_skin_prepass_blend_show_and_export_share() {
                     | CAP_EXPORT_SHARE
                     | CAP_DYNAMIC_RENDER_SCALE
                     | CAP_VISBUF
+                    | atrium_gpu_native_proto::CAP_SHADER_SOURCE_CACHE
             );
             assert_eq!(adapter_name, "atrium-native-cpu");
         }
@@ -4207,6 +4208,1500 @@ fn visbuf_forward_parity_all_classes_and_trailing_draws() {
     };
     run_fail_closed(true, "depth_prepass");
     run_fail_closed(false, "depth_equal");
+}
+
+#[test]
+fn source_hash_warm_disk_cache_hits_with_zero_compiles_and_heals_on_tamper() {
+    use atrium_gpu_native_proto::{
+        vertex_layout_hash, CAP_SHADER_SOURCE_CACHE, DEFAULT_MRT_REMAP, ERR_SHADER_CACHE_MISS,
+        SHADER_CACHE_COMPILER_VERSION,
+    };
+
+    let tmp_root = unique_tmp_dir("source_hash_cache_e2e");
+    let cache_dir = tmp_root.join("cache");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let pipe_desc = scene_pipeline_desc(
+        ShaderTarget::Gfx1036,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        888,
+    );
+    let (vs_sha, vs_vhash) = match &pipe_desc.vertex {
+        ShaderRef::Compiled(cs) => (
+            cs.manifest.source_spirv_sha256,
+            vertex_layout_hash(&cs.manifest.abi.vertex_attributes),
+        ),
+        other => panic!("expected Compiled VS, got {other:?}"),
+    };
+    let (fs_sha, fs_vhash) = match pipe_desc.fragment.as_ref().unwrap() {
+        ShaderRef::Compiled(cs) => (cs.manifest.source_spirv_sha256, vertex_layout_hash(&[])),
+        other => panic!("expected Compiled FS, got {other:?}"),
+    };
+
+    let cached_desc = PipelineCreateDesc {
+        vertex: ShaderRef::CachedSource {
+            source_spirv_sha256: vs_sha,
+            vertex_layout_hash: vs_vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: SHADER_CACHE_COMPILER_VERSION,
+        },
+        fragment: Some(ShaderRef::CachedSource {
+            source_spirv_sha256: fs_sha,
+            vertex_layout_hash: fs_vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: SHADER_CACHE_COMPILER_VERSION,
+        }),
+        ..pipe_desc.clone()
+    };
+
+    let spawn_exec = || {
+        Command::new(executor_bin())
+            .args(["--backend", "cpu", "--transport", "stdin", "--cache-dir"])
+            .arg(&cache_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn executor")
+    };
+
+    // 1. Cold session: LookupShader misses, CachedSource returns non-fatal ERR_SHADER_CACHE_MISS
+    //    without poisoning the live session, and Compiled populates the disk cache.
+    {
+        let mut child = spawn_exec();
+        let mut sin = child.stdin.take().unwrap();
+        let mut sout = child.stdout.take().unwrap();
+
+        write_request(
+            &mut sin,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 8,
+                height: 8,
+                flags: 0,
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        match read_response(&mut sout).unwrap() {
+            Response::Handshake { caps_flags, .. } => {
+                assert_ne!(caps_flags & CAP_SHADER_SOURCE_CACHE, 0);
+            }
+            other => panic!("expected Handshake, got {other:?}"),
+        }
+
+        write_request(
+            &mut sin,
+            &Request::LookupShader {
+                stage: ShaderStage::Vertex,
+                source_spirv_sha256: vs_sha,
+                vertex_layout_hash: vs_vhash,
+                mrt_remap: DEFAULT_MRT_REMAP,
+                compiler_version: SHADER_CACHE_COMPILER_VERSION,
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert_eq!(
+            read_response(&mut sout).unwrap(),
+            Response::LookupShader { hit: false }
+        );
+
+        // Non-fatal miss on LoadCompiledPipeline(CachedSource): session stays alive and
+        // rolls back pipeline id 1 so the retry with Compiled succeeds on the same id 1.
+        write_request(
+            &mut sin,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(cached_desc.clone()),
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        match read_response(&mut sout).unwrap() {
+            Response::Error { code, .. } => assert_eq!(code, ERR_SHADER_CACHE_MISS),
+            other => panic!("expected ERR_SHADER_CACHE_MISS, got {other:?}"),
+        }
+
+        write_request(
+            &mut sin,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(pipe_desc.clone()),
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+
+        write_request(&mut sin, &Request::Shutdown).unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+        drop(sin);
+        drop(sout);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "cold stderr={}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // 2. Warm session (brand-new process): LookupShader hits both VS and FS from disk,
+    //    and LoadCompiledPipeline(CachedSource) succeeds with 0 compiles and 0 stores.
+    {
+        let mut child = spawn_exec();
+        let mut sin = child.stdin.take().unwrap();
+        let mut sout = child.stdout.take().unwrap();
+
+        write_request(
+            &mut sin,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 8,
+                height: 8,
+                flags: 0,
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert!(matches!(read_response(&mut sout).unwrap(), Response::Handshake { .. }));
+
+        for (stage, sha, vhash) in [
+            (ShaderStage::Vertex, vs_sha, vs_vhash),
+            (ShaderStage::Fragment, fs_sha, fs_vhash),
+        ] {
+            write_request(
+                &mut sin,
+                &Request::LookupShader {
+                    stage,
+                    source_spirv_sha256: sha,
+                    vertex_layout_hash: vhash,
+                    mrt_remap: DEFAULT_MRT_REMAP,
+                    compiler_version: SHADER_CACHE_COMPILER_VERSION,
+                },
+            )
+            .unwrap();
+            sin.flush().unwrap();
+            assert_eq!(
+                read_response(&mut sout).unwrap(),
+                Response::LookupShader { hit: true }
+            );
+        }
+
+        write_request(
+            &mut sin,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(cached_desc.clone()),
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+
+        write_request(&mut sin, &Request::Shutdown).unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+        drop(sin);
+        drop(sout);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "warm stderr={stderr}");
+        assert!(
+            stderr.contains("hits_disk=2 misses=0 compiles=0 rejects=0 stores=0"),
+            "expected warm source-hash disk hits with zero compiles: {stderr}"
+        );
+    }
+
+    // 2b. Warm session from an app built against a different tree/SDK (different non-zero
+    //     compiler_version on the wire) still hits the executor's own disk cache with 0 compiles.
+    {
+        let mut child = spawn_exec();
+        let mut sin = child.stdin.take().unwrap();
+        let mut sout = child.stdout.take().unwrap();
+
+        let other_sdk_version = (SHADER_CACHE_COMPILER_VERSION ^ 0x1234_5678).max(1);
+        assert_ne!(other_sdk_version, SHADER_CACHE_COMPILER_VERSION);
+
+        write_request(
+            &mut sin,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 8,
+                height: 8,
+                flags: 0,
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert!(matches!(read_response(&mut sout).unwrap(), Response::Handshake { .. }));
+
+        for (stage, sha, vhash) in [
+            (ShaderStage::Vertex, vs_sha, vs_vhash),
+            (ShaderStage::Fragment, fs_sha, fs_vhash),
+        ] {
+            write_request(
+                &mut sin,
+                &Request::LookupShader {
+                    stage,
+                    source_spirv_sha256: sha,
+                    vertex_layout_hash: vhash,
+                    mrt_remap: DEFAULT_MRT_REMAP,
+                    compiler_version: other_sdk_version,
+                },
+            )
+            .unwrap();
+            sin.flush().unwrap();
+            assert_eq!(
+                read_response(&mut sout).unwrap(),
+                Response::LookupShader { hit: true },
+                "app from another SDK/tree must still hit executor disk cache"
+            );
+        }
+
+        let mut other_sdk_desc = cached_desc.clone();
+        other_sdk_desc.vertex = ShaderRef::CachedSource {
+            source_spirv_sha256: vs_sha,
+            vertex_layout_hash: vs_vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: other_sdk_version,
+        };
+        other_sdk_desc.fragment = Some(ShaderRef::CachedSource {
+            source_spirv_sha256: fs_sha,
+            vertex_layout_hash: fs_vhash,
+            mrt_remap: DEFAULT_MRT_REMAP,
+            compiler_version: other_sdk_version,
+        });
+        write_request(
+            &mut sin,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(other_sdk_desc),
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+
+        write_request(&mut sin, &Request::Shutdown).unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+        drop(sin);
+        drop(sout);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "cross-tree warm stderr={stderr}");
+        assert!(
+            stderr.contains("hits_disk=2 misses=0 compiles=0 rejects=0 stores=0"),
+            "cross-tree app must get warm disk hits with zero compiles: {stderr}"
+        );
+    }
+
+    // 3. Tamper one cached `.bin` on disk -> LookupShader rejects (hit=false, rejects=1)
+    //    so a client falls back to compiling fresh rather than trusting corrupted disk state.
+    let mut tampered = false;
+    for entry in fs::read_dir(&cache_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("bin") {
+            let mut bytes = fs::read(&p).unwrap();
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 0xff;
+            }
+            fs::write(&p, &bytes).unwrap();
+            tampered = true;
+            break;
+        }
+    }
+    assert!(tampered, "expected at least one .bin file in cache dir");
+
+    {
+        let mut child = spawn_exec();
+        let mut sin = child.stdin.take().unwrap();
+        let mut sout = child.stdout.take().unwrap();
+        write_request(
+            &mut sin,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 8,
+                height: 8,
+                flags: 0,
+            },
+        )
+        .unwrap();
+        sin.flush().unwrap();
+        assert!(matches!(read_response(&mut sout).unwrap(), Response::Handshake { .. }));
+
+        let mut hits = 0usize;
+        for (stage, sha, vhash) in [
+            (ShaderStage::Vertex, vs_sha, vs_vhash),
+            (ShaderStage::Fragment, fs_sha, fs_vhash),
+        ] {
+            write_request(
+                &mut sin,
+                &Request::LookupShader {
+                    stage,
+                    source_spirv_sha256: sha,
+                    vertex_layout_hash: vhash,
+                    mrt_remap: DEFAULT_MRT_REMAP,
+                    compiler_version: SHADER_CACHE_COMPILER_VERSION,
+                },
+            )
+            .unwrap();
+            sin.flush().unwrap();
+            if read_response(&mut sout).unwrap() == (Response::LookupShader { hit: true }) {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 1, "tampered stage must miss LookupShader");
+
+        write_request(&mut sin, &Request::Shutdown).unwrap();
+        sin.flush().unwrap();
+        assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+        drop(sin);
+        drop(sout);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "tamper stderr={stderr}");
+        assert!(
+            stderr.contains("rejects=1"),
+            "expected tamper rejection in LookupShader: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+/// Host-compiled mock GPU backend exercising the exact same `pm4::*` layout,
+/// descriptor-table, user-SGPR, pipeline-state, and PM4 subpass emission paths
+/// as `gpu_backend.rs` under hostile multi-message wire sessions on Linux/macOS.
+struct Pm4HostBackend {
+    target: ShaderTarget,
+    width: u32,
+    height: u32,
+    render_width: u32,
+    render_height: u32,
+    readback: ReadbackMode,
+    visbuf: bool,
+    timing: bool,
+    next_va: u64,
+    buffers: std::collections::HashMap<u32, (BufferUse, u64, u64)>,
+    textures: std::collections::HashMap<
+        u32,
+        (
+            bool,
+            u64,
+            atrium_gpu_native_executor::pm4::LinearMipLayout,
+            Vec<u8>,
+        ),
+    >,
+    groups: std::collections::HashMap<u32, [Option<u32>; 5]>,
+    shadows: std::collections::HashMap<u32, (u32, u64)>,
+    pipelines: std::collections::HashMap<u32, atrium_gpu_native_executor::ResolvedPipeline>,
+    pipelines_made: u64,
+    last_scene_us: Option<u64>,
+    emitted_pm4_subpasses: u64,
+    emitted_pm4_dwords: u64,
+}
+
+impl Pm4HostBackend {
+    fn new(target: ShaderTarget) -> Self {
+        Self {
+            target,
+            width: 0,
+            height: 0,
+            render_width: 0,
+            render_height: 0,
+            readback: ReadbackMode::Check,
+            visbuf: false,
+            timing: false,
+            next_va: 0x0001_0000_0000,
+            buffers: std::collections::HashMap::new(),
+            textures: std::collections::HashMap::new(),
+            groups: std::collections::HashMap::new(),
+            shadows: std::collections::HashMap::new(),
+            pipelines: std::collections::HashMap::new(),
+            pipelines_made: 0,
+            last_scene_us: None,
+            emitted_pm4_subpasses: 0,
+            emitted_pm4_dwords: 0,
+        }
+    }
+
+    fn alloc_va(&mut self, bytes: u64) -> u64 {
+        let va = self.next_va;
+        let aligned = bytes.max(4096).next_multiple_of(4096);
+        self.next_va = self.next_va.saturating_add(aligned);
+        va
+    }
+}
+
+impl atrium_gpu_native_executor::Backend for Pm4HostBackend {
+    fn shader_target(&self) -> ShaderTarget {
+        self.target
+    }
+
+    fn caps_flags(&self, transport_supports_fdpass: bool) -> u32 {
+        let mut flags = CAP_SHOW | CAP_TIMESTAMPS | CAP_DYNAMIC_RENDER_SCALE | CAP_VISBUF;
+        if transport_supports_fdpass {
+            flags |= CAP_EXPORT_SHARE;
+        }
+        flags
+    }
+
+    fn adapter_name(&self) -> &str {
+        "atrium-native-pm4-host-mock"
+    }
+
+    fn timestamp_info(&self) -> Option<atrium_gpu_native_proto::GpuTimestampInfo> {
+        Some(atrium_gpu_native_proto::GpuTimestampInfo {
+            valid_bits: 64,
+            period_ns: 10.0,
+            calibration_ratio: Some(1.0),
+        })
+    }
+
+    fn init_surface(&mut self, width: u32, height: u32) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.width = width;
+        self.height = height;
+        self.render_width = width;
+        self.render_height = height;
+        Ok(())
+    }
+
+    fn create_buffer(
+        &mut self,
+        id: u32,
+        usage: BufferUse,
+        total_bytes: u64,
+        _data: &[u8],
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        let va = self.alloc_va(total_bytes);
+        self.buffers.insert(id, (usage, total_bytes, va));
+        Ok(())
+    }
+
+    fn write_buffer(
+        &mut self,
+        id: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        let (_, total, _) = self
+            .buffers
+            .get(&id)
+            .copied()
+            .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown buffer"))?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("write overflow"))?;
+        if end > total {
+            return Err(atrium_gpu_native_executor::BackendError::invalid("write out of bounds"));
+        }
+        Ok(())
+    }
+
+    fn destroy_buffer(&mut self, id: u32) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.buffers
+            .remove(&id)
+            .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown buffer"))?;
+        Ok(())
+    }
+
+    fn create_texture(
+        &mut self,
+        id: u32,
+        plain: bool,
+        levels: &[(u32, u32)],
+        data: &[u8],
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        let &(w0, h0) = levels
+            .first()
+            .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("empty levels"))?;
+        let layout = atrium_gpu_native_executor::pm4::compute_linear_mip_layout(
+            w0,
+            h0,
+            4,
+            levels.len() as u32,
+            self.target.is_gfx10(),
+        )
+        .map_err(atrium_gpu_native_executor::BackendError::invalid)?;
+        let va = self.alloc_va(layout.total_bytes);
+        let total_usize = usize::try_from(layout.total_bytes)
+            .map_err(|_| atrium_gpu_native_executor::BackendError::invalid("texture too large"))?;
+        let mut backing = vec![0u8; total_usize];
+        let packed_bytes: usize = levels
+            .iter()
+            .map(|&(w, h)| (w as usize) * (h as usize) * 4)
+            .sum();
+        if data.len() == packed_bytes {
+            atrium_gpu_native_executor::pm4::scatter_rgba8_mips(data, levels, &layout, &mut backing)
+                .map_err(atrium_gpu_native_executor::BackendError::invalid)?;
+        }
+        self.textures.insert(id, (plain, va, layout, backing));
+        Ok(())
+    }
+
+    fn upload_texture_chunk(
+        &mut self,
+        id: u32,
+        _offset: u64,
+        _data: &[u8],
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        if !self.textures.contains_key(&id) {
+            return Err(atrium_gpu_native_executor::BackendError::invalid("unknown texture"));
+        }
+        Ok(())
+    }
+
+    fn create_texture_group(
+        &mut self,
+        id: u32,
+        members: [Option<u32>; 5],
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.groups.insert(id, members);
+        Ok(())
+    }
+
+    fn destroy_texture(&mut self, id: u32) -> atrium_gpu_native_executor::BackendResult<()> {
+        let removed_tex = self.textures.remove(&id).is_some();
+        let removed_grp = self.groups.remove(&id).is_some();
+        if !removed_tex && !removed_grp {
+            return Err(atrium_gpu_native_executor::BackendError::invalid("unknown texture/group"));
+        }
+        if removed_tex {
+            for members in self.groups.values_mut() {
+                for slot in members.iter_mut() {
+                    if *slot == Some(id) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_shadow_target(
+        &mut self,
+        id: u32,
+        side: u32,
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        let bytes = u64::from(side) * u64::from(side) * 4;
+        let va = self.alloc_va(bytes);
+        self.shadows.insert(id, (side, va));
+        Ok(())
+    }
+
+    fn load_pipeline(
+        &mut self,
+        id: u32,
+        resolved: atrium_gpu_native_executor::ResolvedPipeline,
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.pipelines.insert(id, resolved);
+        Ok(())
+    }
+
+    fn make_ready(
+        &mut self,
+        pipelines: &[u32],
+        _showing: bool,
+    ) -> atrium_gpu_native_executor::BackendResult<u64> {
+        for pid in pipelines {
+            if !self.pipelines.contains_key(pid) {
+                return Err(atrium_gpu_native_executor::BackendError::invalid("unknown pipeline"));
+            }
+        }
+        self.pipelines_made = self.pipelines_made.saturating_add(pipelines.len() as u64);
+        Ok(self.pipelines_made)
+    }
+
+    fn set_readback(
+        &mut self,
+        mode: ReadbackMode,
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.readback = mode;
+        Ok(())
+    }
+
+    fn render_pass(
+        &mut self,
+        pass: &PassDesc,
+    ) -> atrium_gpu_native_executor::BackendResult<(Option<u64>, u64)> {
+        use atrium_gpu_native_executor::pm4::{
+            build_descriptor_table, build_graphics_pipeline_state, build_target_image_descriptor,
+            build_target_sampler_descriptor, d32_depth_attachment, depth_clear_op,
+            emit_subpass_pm4, material_sampler_params, nearest_clamp_sampler_params,
+            pack_ps_user_sgprs, pack_vs_user_sgprs, rgba8_texture_image_params,
+            scene_color_attachments, shadow_image_params, DescriptorTableBindings, EncodedDraw,
+            PsUserSgprInputs, SubpassKind, SubpassPm4Spec, VsUserSgprInputs,
+        };
+        use atrium_gpu_native_executor::Kept;
+
+        let kept = Kept::for_mode(self.readback, pass.show.is_some());
+        let is_shadow_pass = self
+            .pipelines
+            .get(&pass.pipeline)
+            .map(|p| !p.desc.depth_only && (p.desc.fragment.is_none() || p.desc.cut))
+            .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown pass pipeline"))?;
+
+        let (subpass, w, h) = if is_shadow_pass {
+            let (side, _) = self
+                .shadows
+                .get(&pass.shadow)
+                .copied()
+                .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown shadow"))?;
+            (SubpassKind::Shadow, side, side)
+        } else {
+            (
+                SubpassKind::SceneColour {
+                    kept,
+                    lean_shown_remapped: false,
+                },
+                self.width,
+                self.height,
+            )
+        };
+
+        let mut encoded_draws = Vec::with_capacity(pass.draws.len());
+        let frame_ubo_va = 0x0000_8000_0000u64;
+        let lamps_ubo_va = 0x0000_8010_0000u64;
+        let rings_va = 0x0000_9000_0000u64;
+        let fallback_img = build_target_image_descriptor(
+            self.target,
+            &rgba8_texture_image_params(0x0000_8020_0000, 1, 1, 1, true, 256),
+        )
+        .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+        let mat_samp = build_target_sampler_descriptor(
+            self.target,
+            &material_sampler_params(self.target, 1),
+        )
+        .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+        let sh_samp =
+            build_target_sampler_descriptor(self.target, &nearest_clamp_sampler_params())
+                .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+
+        for draw in &pass.draws {
+            let pid = draw.pipeline.unwrap_or(pass.pipeline);
+            let pipe = self
+                .pipelines
+                .get(&pid)
+                .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown draw pipeline"))?;
+            let (_, _, vb_va) = self
+                .buffers
+                .get(&draw.vertices)
+                .copied()
+                .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown vb"))?;
+            let (_, ib_bytes, ib_va) = self
+                .buffers
+                .get(&draw.indices)
+                .copied()
+                .ok_or_else(|| atrium_gpu_native_executor::BackendError::invalid("unknown ib"))?;
+
+            let buf_fn = |set: u32, binding: u32| -> Result<(u64, u32), &'static str> {
+                match (set, binding) {
+                    (0, 0) => Ok((frame_ubo_va, atrium_gpu_native_proto::MAX_FRAME_CONSTANTS as u32)),
+                    (0, 2) => Ok((lamps_ubo_va, atrium_gpu_native_proto::MAX_LIGHT_TABLE as u32)),
+                    (2, 0) => {
+                        let jid = draw.joints.ok_or("missing joints")?;
+                        let (_, sz, va) = self.buffers.get(&jid).copied().ok_or("unknown joints")?;
+                        Ok((va, u32::try_from(sz).unwrap_or(u32::MAX)))
+                    }
+                    (3, 0) => {
+                        let oid = draw.own.ok_or("missing own")?;
+                        let (_, sz, va) = self.buffers.get(&oid).copied().ok_or("unknown own")?;
+                        Ok((va, u32::try_from(sz).unwrap_or(u32::MAX)))
+                    }
+                    _ => Err("unsupported UBO binding"),
+                }
+            };
+            let img_fn = |set: u32, binding: u32| -> Result<[u32; 8], &'static str> {
+                match (set, binding) {
+                    (0, 1 | 4..=9) => {
+                        let (side, va) = self.shadows.get(&pass.shadow).copied().unwrap_or((64, 0x8030_0000));
+                        let sz = u64::from(side) * u64::from(side) * 4;
+                        build_target_image_descriptor(
+                            self.target,
+                            &shadow_image_params(va, side, sz, None),
+                        )
+                    }
+                    (0, 3) | (1, 0..=4) => Ok(fallback_img),
+                    _ => Err("unsupported image binding"),
+                }
+            };
+            let samp_fn = |set: u32, binding: u32| -> Result<[u32; 4], &'static str> {
+                match (set, binding) {
+                    (0, 1 | 3 | 4..=9) => Ok(sh_samp),
+                    (1, 0..=4) => Ok(mat_samp),
+                    _ => Err("unsupported sampler binding"),
+                }
+            };
+
+            let vs_desc_va = if pipe.vertex.manifest.abi.descriptor_table {
+                let _tbl = build_descriptor_table(
+                    &pipe.vertex.manifest.abi,
+                    &DescriptorTableBindings {
+                        buffer: &buf_fn,
+                        image: &img_fn,
+                        sampler: &samp_fn,
+                    },
+                )
+                .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+                0x0000_A000_0000
+            } else {
+                0
+            };
+            let vs_sgprs = pack_vs_user_sgprs(&VsUserSgprInputs {
+                abi: &pipe.vertex.manifest.abi,
+                rings_va,
+                base_vertex: 0,
+                base_instance: draw.rows.map_or(0, |r| r.first),
+                desc_table_va: vs_desc_va,
+                direct_buffer_vas: &[],
+                push_va: 0x0000_B000_0000,
+                push_bytes: &draw.constants,
+                vertex_ptr_va: vb_va,
+            })
+            .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+
+            let ps_sgprs = if let Some(ref fs) = pipe.fragment {
+                let ps_desc_va = if fs.manifest.abi.descriptor_table {
+                    let _tbl = build_descriptor_table(
+                        &fs.manifest.abi,
+                        &DescriptorTableBindings {
+                            buffer: &buf_fn,
+                            image: &img_fn,
+                            sampler: &samp_fn,
+                        },
+                    )
+                    .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+                    0x0000_A000_1000
+                } else {
+                    0
+                };
+                pack_ps_user_sgprs(&PsUserSgprInputs {
+                    abi: &fs.manifest.abi,
+                    desc_table_va: ps_desc_va,
+                    direct_buffer_vas: &[],
+                    push_va: 0x0000_B000_0000,
+                    push_bytes: &draw.constants,
+                })
+                .map_err(atrium_gpu_native_executor::BackendError::runtime)?
+            } else {
+                Vec::new()
+            };
+
+            let state = build_graphics_pipeline_state(
+                self.target,
+                subpass,
+                &pipe.desc,
+                &pipe.vertex,
+                pipe.fragment.as_ref(),
+                0x0000_C000_0000,
+                0x0000_C001_0000,
+                vs_sgprs,
+                ps_sgprs,
+            )
+            .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+
+            encoded_draws.push(EncodedDraw {
+                pipeline: state,
+                index_va: ib_va,
+                index_count: draw.index_count,
+                max_index_count: u32::try_from(ib_bytes / 4).unwrap_or(u32::MAX),
+                instance_count: draw.rows.map_or(1, |r| r.count),
+                first_instance: draw.rows.map_or(0, |r| r.first),
+                non_indexed: false,
+            });
+        }
+
+        let colour_pitch = w.saturating_mul(16).next_multiple_of(256);
+        let shown_pitch = w.saturating_mul(4).next_multiple_of(256);
+        let vis_pitch = w.saturating_mul(8).next_multiple_of(256);
+        let color_attachments = if is_shadow_pass {
+            Vec::new()
+        } else {
+            scene_color_attachments(
+                kept,
+                w,
+                h,
+                0x0000_D000_0000,
+                colour_pitch,
+                0x0000_D100_0000,
+                shown_pitch,
+                0x0000_D200_0000,
+                vis_pitch,
+                false,
+            )
+        };
+        let z_va = 0x0000_E000_0000u64;
+        let z_bytes = u64::from(w.saturating_mul(4).next_multiple_of(256)) * u64::from(h);
+        let pm4 = emit_subpass_pm4(&SubpassPm4Spec {
+            target: self.target,
+            rings_va,
+            width: w,
+            height: h,
+            viewport: if is_shadow_pass {
+                None
+            } else {
+                Some((self.render_width, self.render_height))
+            },
+            color_attachments,
+            depth_stencil: Some(d32_depth_attachment(z_va, w, h)),
+            depth_htile: None,
+            pre_clears: vec![depth_clear_op(self.target, z_va, z_bytes, None, 0.0)],
+            draws: encoded_draws,
+            timestamps: None,
+        })
+        .map_err(atrium_gpu_native_executor::BackendError::runtime)?;
+
+        assert!(!pm4.is_empty(), "emitted PM4 stream must be non-empty");
+        assert_eq!(pm4.len() % 8, 0, "emitted PM4 stream must be 8-dword aligned");
+        self.emitted_pm4_subpasses = self.emitted_pm4_subpasses.saturating_add(1);
+        self.emitted_pm4_dwords = self.emitted_pm4_dwords.saturating_add(pm4.len() as u64);
+        if !is_shadow_pass {
+            self.last_scene_us = Some(100);
+        }
+        Ok((self.last_scene_us, self.pipelines_made))
+    }
+
+    fn read_colour(
+        &mut self,
+        start_row: u32,
+        row_count: u32,
+    ) -> atrium_gpu_native_executor::BackendResult<atrium_gpu_native_executor::ReadbackStripe> {
+        let stride = self.width.saturating_mul(16);
+        Ok(atrium_gpu_native_executor::ReadbackStripe {
+            start_row,
+            row_count,
+            row_stride_bytes: stride,
+            data: vec![0u8; (stride as usize).saturating_mul(row_count as usize)],
+        })
+    }
+
+    fn read_visibility(
+        &mut self,
+        start_row: u32,
+        row_count: u32,
+    ) -> atrium_gpu_native_executor::BackendResult<atrium_gpu_native_executor::ReadbackStripe> {
+        let stride = self.width.saturating_mul(8);
+        Ok(atrium_gpu_native_executor::ReadbackStripe {
+            start_row,
+            row_count,
+            row_stride_bytes: stride,
+            data: vec![0u8; (stride as usize).saturating_mul(row_count as usize)],
+        })
+    }
+
+    fn read_shown(
+        &mut self,
+        start_row: u32,
+        row_count: u32,
+    ) -> atrium_gpu_native_executor::BackendResult<atrium_gpu_native_executor::ReadbackStripe> {
+        let stride = self.width.saturating_mul(4);
+        Ok(atrium_gpu_native_executor::ReadbackStripe {
+            start_row,
+            row_count,
+            row_stride_bytes: stride,
+            data: vec![0u8; (stride as usize).saturating_mul(row_count as usize)],
+        })
+    }
+
+    fn export_share(
+        &mut self,
+        target: ShareTarget,
+        _transport_supports_fdpass: bool,
+    ) -> atrium_gpu_native_executor::BackendResult<atrium_gpu_native_executor::ShareExport> {
+        let (format, bpp) = match target {
+            ShareTarget::Colour => (ShareFormat::Rgba32F, 16u32),
+            ShareTarget::Shown => (ShareFormat::Rgba8Unorm, 4u32),
+        };
+        let stride = self.width.saturating_mul(bpp);
+        Ok(atrium_gpu_native_executor::ShareExport {
+            width: self.width,
+            height: self.height,
+            stride_bytes: stride,
+            size_bytes: u64::from(stride) * u64::from(self.height),
+            format,
+            fd: None,
+        })
+    }
+
+    fn set_timing(
+        &mut self,
+        enabled: bool,
+        _calibrate_gpu: bool,
+    ) -> atrium_gpu_native_executor::BackendResult<Option<atrium_gpu_native_proto::GpuTimestampInfo>> {
+        self.timing = enabled;
+        Ok(self.timestamp_info())
+    }
+
+    fn get_timing(&self) -> atrium_gpu_native_executor::TimingSnapshot {
+        atrium_gpu_native_executor::TimingSnapshot {
+            cpu_parts: None,
+            gpu_parts: None,
+            timestamp_info: self.timestamp_info(),
+            last_scene_us: self.last_scene_us,
+            pipelines_made: self.pipelines_made,
+        }
+    }
+
+    fn set_render_scale(
+        &mut self,
+        render_width: u32,
+        render_height: u32,
+    ) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.render_width = render_width;
+        self.render_height = render_height;
+        Ok(())
+    }
+
+    fn set_visbuf(&mut self, enabled: bool) -> atrium_gpu_native_executor::BackendResult<()> {
+        self.visbuf = enabled;
+        Ok(())
+    }
+}
+
+#[test]
+fn stateful_multi_message_wire_fuzz_both_cpu_and_pm4_gpu_backends() {
+    let seed = std::env::var("ATRIUM_FUZZ_SEED")
+        .ok()
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(0x57A7_EF01_F022_C0DE);
+    let sessions_per_backend = std::env::var("ATRIUM_FUZZ_ITERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(200);
+    eprintln!(
+        "stateful_wire_fuzz: ATRIUM_FUZZ_SEED={seed:#018x} ATRIUM_FUZZ_ITERS={sessions_per_backend}"
+    );
+
+    let aot_1036 = build_test_aot(ShaderTarget::Gfx1036);
+    let aot_12 = build_test_aot(ShaderTarget::Gfx12);
+    let cache = ExecutorShaderCache::new();
+    cache.disable_path_fallback();
+
+    // Positive control: run a complete valid scene+shadow render on Pm4HostBackend for BOTH
+    // Gfx1036 and Gfx12, proving real PM4 packets are emitted and verified.
+    for (target, aot) in [
+        (ShaderTarget::Gfx1036, &aot_1036),
+        (ShaderTarget::Gfx12, &aot_12),
+    ] {
+        let ctx = SessionContext {
+            aot: Some(aot),
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+        let mut wire = Vec::new();
+        write_request(
+            &mut wire,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 16,
+                height: 16,
+                flags: 0,
+            },
+        )
+        .unwrap();
+        write_request(&mut wire, &Request::CreateShadowTarget { id: 1, side: 16 }).unwrap();
+        let vb = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.5);
+        let ib = pack_quad_indices();
+        write_request(
+            &mut wire,
+            &Request::CreateBuffer {
+                id: 1,
+                usage: BufferUse::Vertex,
+                total_bytes: vb.len() as u64,
+                data: vb,
+            },
+        )
+        .unwrap();
+        write_request(
+            &mut wire,
+            &Request::CreateBuffer {
+                id: 2,
+                usage: BufferUse::Index,
+                total_bytes: ib.len() as u64,
+                data: ib,
+            },
+        )
+        .unwrap();
+        write_request(
+            &mut wire,
+            &Request::CreateTexture {
+                id: 1,
+                plain: true,
+                levels: vec![(4, 4), (2, 2), (1, 1)],
+                data: vec![0x80u8; (16 + 4 + 1) * 4],
+            },
+        )
+        .unwrap();
+        let sh_pipe = shadow_pipeline_desc(target, false, 11);
+        let sc_pipe = scene_pipeline_desc(target, false, false, false, false, false, false, 12);
+        write_request(
+            &mut wire,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(sh_pipe),
+            },
+        )
+        .unwrap();
+        write_request(
+            &mut wire,
+            &Request::LoadCompiledPipeline {
+                id: 2,
+                desc: Box::new(sc_pipe),
+            },
+        )
+        .unwrap();
+        let draw = DrawDesc {
+            vertices: 1,
+            indices: 2,
+            index_count: 6,
+            constants: vec![0u8; 64],
+            texture: None,
+            pipeline: None,
+            rows: None,
+            joints: None,
+            own: None,
+        };
+        let shadow_pass = PassDesc {
+            pipeline: 1,
+            shadow: 1,
+            clear: [0.0, 0.0, 0.0, 1.0],
+            frame_constants: vec![],
+            draws: vec![draw.clone()],
+            show: None,
+            lights: None,
+            far_shadows: [None, None],
+            depth_prepass: vec![],
+        };
+        write_request(
+            &mut wire,
+            &Request::RenderPass {
+                pass: Box::new(shadow_pass),
+            },
+        )
+        .unwrap();
+        let mut sc_draw = draw;
+        sc_draw.constants = vec![0u8; 128];
+        sc_draw.texture = Some(1);
+        let scene_pass = PassDesc {
+            pipeline: 2,
+            shadow: 1,
+            clear: [0.1, 0.2, 0.3, 1.0],
+            frame_constants: vec![0u8; 128],
+            draws: vec![sc_draw],
+            show: None,
+            lights: None,
+            far_shadows: [None, None],
+            depth_prepass: vec![],
+        };
+        write_request(
+            &mut wire,
+            &Request::RenderPass {
+                pass: Box::new(scene_pass),
+            },
+        )
+        .unwrap();
+        write_request(&mut wire, &Request::Shutdown).unwrap();
+
+        let mut backend = Pm4HostBackend::new(target);
+        let mut r = Cursor::new(wire);
+        let mut w = Vec::new();
+        let out = serve_rw(&mut r, &mut w, None, &mut backend, &ctx);
+        assert_eq!(out, SessionOutcome::CleanExit, "target {target:?} valid PM4 session failed");
+        assert_eq!(backend.emitted_pm4_subpasses, 2);
+        assert!(backend.emitted_pm4_dwords >= 16);
+    }
+
+    // Stateful multi-message fuzzing against BOTH CpuBackend and Pm4HostBackend
+    // across both Gfx1036 (RDNA2) and Gfx12 (RDNA4).
+    let mut rng = SplitMix64(seed);
+    let vb_bytes = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.5);
+    let ib_bytes = pack_quad_indices();
+    let sc_pipe_1036 = scene_pipeline_desc(
+        ShaderTarget::Gfx1036,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        77,
+    );
+    let sh_pipe_1036 = shadow_pipeline_desc(ShaderTarget::Gfx1036, false, 78);
+    let sc_pipe_12 = scene_pipeline_desc(
+        ShaderTarget::Gfx12,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        79,
+    );
+    let sh_pipe_12 = shadow_pipeline_desc(ShaderTarget::Gfx12, false, 80);
+
+    let mut total_fuzz_pm4_subpasses = 0u64;
+    let mut total_fuzz_pm4_dwords = 0u64;
+
+    for iter in 0..sessions_per_backend {
+        let (target, aot, sc_pipe, sh_pipe) = if (iter & 2) == 0 {
+            (ShaderTarget::Gfx1036, &aot_1036, &sc_pipe_1036, &sh_pipe_1036)
+        } else {
+            (ShaderTarget::Gfx12, &aot_12, &sc_pipe_12, &sh_pipe_12)
+        };
+        let ctx = SessionContext {
+            aot: Some(aot),
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+
+        let mut stream = Vec::new();
+        write_request(
+            &mut stream,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 16,
+                height: 16,
+                flags: 0,
+            },
+        )
+        .unwrap();
+
+        let mut next_buf = 1u32;
+        let mut next_tex = 1u32;
+        let mut next_sh = 1u32;
+        let mut next_pipe = 1u32;
+        let mut live_vbs = Vec::new();
+        let mut live_ibs = Vec::new();
+        let mut live_texs = Vec::new();
+        let mut live_shadows = Vec::new();
+        let mut live_scene_pipes = Vec::new();
+        let mut live_shadow_pipes = Vec::new();
+
+        // Even sessions bootstrap a valid scene setup first so stateful fuzzing reaches
+        // live PM4 RenderPass emission before injecting adversarial mutations; odd sessions
+        // start completely unbootstrapped to fuzz arbitrary out-of-order streams from byte 0.
+        let bootstrapped = (iter & 1) == 0;
+        if bootstrapped {
+            write_request(&mut stream, &Request::CreateShadowTarget { id: 1, side: 16 }).unwrap();
+            live_shadows.push(1);
+            next_sh = 2;
+            write_request(
+                &mut stream,
+                &Request::CreateBuffer {
+                    id: 1,
+                    usage: BufferUse::Vertex,
+                    total_bytes: vb_bytes.len() as u64,
+                    data: vb_bytes.clone(),
+                },
+            )
+            .unwrap();
+            live_vbs.push(1);
+            write_request(
+                &mut stream,
+                &Request::CreateBuffer {
+                    id: 2,
+                    usage: BufferUse::Index,
+                    total_bytes: ib_bytes.len() as u64,
+                    data: ib_bytes.clone(),
+                },
+            )
+            .unwrap();
+            live_ibs.push(2);
+            next_buf = 3;
+            write_request(
+                &mut stream,
+                &Request::CreateTexture {
+                    id: 1,
+                    plain: true,
+                    levels: vec![(2, 2), (1, 1)],
+                    data: vec![0xaa; 20],
+                },
+            )
+            .unwrap();
+            live_texs.push(1);
+            next_tex = 2;
+            write_request(
+                &mut stream,
+                &Request::LoadCompiledPipeline {
+                    id: 1,
+                    desc: Box::new(sh_pipe.clone()),
+                },
+            )
+            .unwrap();
+            live_shadow_pipes.push(1);
+            write_request(
+                &mut stream,
+                &Request::LoadCompiledPipeline {
+                    id: 2,
+                    desc: Box::new(sc_pipe.clone()),
+                },
+            )
+            .unwrap();
+            live_scene_pipes.push(2);
+            next_pipe = 3;
+            // Mark shadow target 1 drawn via a valid shadow pass so subsequent scene
+            // RenderPasses pass SessionValidator and exercise live PM4 emission.
+            write_request(
+                &mut stream,
+                &Request::RenderPass {
+                    pass: Box::new(PassDesc {
+                        pipeline: 1,
+                        shadow: 1,
+                        clear: [0.0, 0.0, 0.0, 1.0],
+                        frame_constants: vec![],
+                        draws: vec![DrawDesc {
+                            vertices: 1,
+                            indices: 2,
+                            index_count: 6,
+                            constants: vec![0u8; 64],
+                            texture: None,
+                            pipeline: None,
+                            rows: None,
+                            joints: None,
+                            own: None,
+                        }],
+                        show: None,
+                        lights: None,
+                        far_shadows: [None, None],
+                        depth_prepass: vec![],
+                    }),
+                },
+            )
+            .unwrap();
+        }
+
+        let msg_count = 4 + (rng.next_u64() % 14) as usize;
+        let fault_step = if bootstrapped {
+            // Let at least 2 valid/stateful steps (often RenderPass / SetRenderScale / SetVisbuf)
+            // run on Pm4HostBackend before injecting the fault.
+            2 + (rng.next_u64() as usize) % (msg_count.saturating_sub(2).max(1))
+        } else {
+            (rng.next_u64() as usize) % msg_count
+        };
+
+        for step in 0..msg_count {
+            let choice = if bootstrapped && step == 0 {
+                // Force an early RenderPass on bootstrapped sessions so stateful PM4 emission
+                // is actively exercised under randomized preceding/following state transitions.
+                10
+            } else {
+                rng.next_u64() % 12
+            };
+            let mut frame = match choice {
+                0 => {
+                    let id = next_buf;
+                    next_buf += 1;
+                    live_vbs.push(id);
+                    Request::CreateBuffer {
+                        id,
+                        usage: BufferUse::Vertex,
+                        total_bytes: vb_bytes.len() as u64,
+                        data: vb_bytes.clone(),
+                    }
+                    .encode_frame()
+                    .unwrap()
+                }
+                1 => {
+                    let id = next_buf;
+                    next_buf += 1;
+                    live_ibs.push(id);
+                    Request::CreateBuffer {
+                        id,
+                        usage: BufferUse::Index,
+                        total_bytes: ib_bytes.len() as u64,
+                        data: ib_bytes.clone(),
+                    }
+                    .encode_frame()
+                    .unwrap()
+                }
+                2 => {
+                    let id = next_tex;
+                    next_tex += 1;
+                    live_texs.push(id);
+                    Request::CreateTexture {
+                        id,
+                        plain: (rng.next_u64() & 1) == 0,
+                        levels: vec![(2, 2), (1, 1)],
+                        data: vec![0xaa; 20],
+                    }
+                    .encode_frame()
+                    .unwrap()
+                }
+                3 => {
+                    let id = next_sh;
+                    next_sh += 1;
+                    live_shadows.push(id);
+                    Request::CreateShadowTarget { id, side: 16 }
+                        .encode_frame()
+                        .unwrap()
+                }
+                4 => {
+                    let id = next_pipe;
+                    next_pipe += 1;
+                    live_shadow_pipes.push(id);
+                    Request::LoadCompiledPipeline {
+                        id,
+                        desc: Box::new(sh_pipe.clone()),
+                    }
+                    .encode_frame()
+                    .unwrap()
+                }
+                5 => {
+                    let id = next_pipe;
+                    next_pipe += 1;
+                    live_scene_pipes.push(id);
+                    Request::LoadCompiledPipeline {
+                        id,
+                        desc: Box::new(sc_pipe.clone()),
+                    }
+                    .encode_frame()
+                    .unwrap()
+                }
+                6 => Request::SetRenderScale {
+                    render_width: 4 + ((rng.next_u64() % 13) as u32),
+                    render_height: 4 + ((rng.next_u64() % 13) as u32),
+                }
+                .encode_frame()
+                .unwrap(),
+                7 => Request::SetVisbuf {
+                    enabled: (rng.next_u64() & 1) == 0,
+                }
+                .encode_frame()
+                .unwrap(),
+                8 => {
+                    let id = live_vbs.pop().unwrap_or(99);
+                    Request::DestroyBuffer { id }.encode_frame().unwrap()
+                }
+                9 => {
+                    let id = live_texs.pop().unwrap_or(99);
+                    Request::DestroyTexture { id }.encode_frame().unwrap()
+                }
+                10 => {
+                    let vb = live_vbs.first().copied().unwrap_or(1);
+                    let ib = live_ibs.first().copied().unwrap_or(2);
+                    let sh = live_shadows.first().copied().unwrap_or(1);
+                    let p = live_scene_pipes
+                        .first()
+                        .copied()
+                        .or_else(|| live_shadow_pipes.first().copied())
+                        .unwrap_or(1);
+                    Request::RenderPass {
+                        pass: Box::new(PassDesc {
+                            pipeline: p,
+                            shadow: sh,
+                            clear: [0.0, 0.0, 0.0, 1.0],
+                            frame_constants: vec![0u8; 128],
+                            draws: vec![DrawDesc {
+                                vertices: vb,
+                                indices: ib,
+                                index_count: 6,
+                                constants: vec![0u8; 128],
+                                texture: live_texs.first().copied(),
+                                pipeline: None,
+                                rows: None,
+                                joints: None,
+                                own: None,
+                            }],
+                            show: None,
+                            lights: None,
+                            far_shadows: [None, None],
+                            depth_prepass: vec![],
+                        }),
+                    }
+                    .encode_frame()
+                    .unwrap()
+                }
+                _ => Request::LookupShader {
+                    stage: ShaderStage::Vertex,
+                    source_spirv_sha256: [iter as u8; 32],
+                    vertex_layout_hash: [0x55u8; 32],
+                    mrt_remap: DEFAULT_MRT_REMAP,
+                    compiler_version: atrium_gpu_native_proto::SHADER_CACHE_COMPILER_VERSION,
+                }
+                .encode_frame()
+                .unwrap(),
+            };
+
+            if step == fault_step && !frame.is_empty() {
+                match rng.next_u64() % 4 {
+                    0 => {
+                        let idx = (rng.next_u64() as usize) % frame.len();
+                        frame[idx] ^= 1u8 << (rng.next_u64() % 8);
+                    }
+                    1 => {
+                        let cut = (rng.next_u64() as usize) % frame.len();
+                        frame.truncate(cut);
+                    }
+                    2 => {
+                        // Reuse already-allocated buffer ID 1 (monotonic violation).
+                        frame = Request::CreateBuffer {
+                            id: 1,
+                            usage: BufferUse::Vertex,
+                            total_bytes: 16,
+                            data: vec![0u8; 16],
+                        }
+                        .encode_frame()
+                        .unwrap();
+                    }
+                    _ => {
+                        // Out-of-bounds WriteBuffer offset.
+                        frame = Request::WriteBuffer {
+                            id: live_vbs.first().copied().unwrap_or(1),
+                            offset: u64::MAX - 4,
+                            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                        }
+                        .encode_frame()
+                        .unwrap();
+                    }
+                }
+            }
+            stream.extend_from_slice(&frame);
+        }
+        write_request(&mut stream, &Request::GetTiming).unwrap();
+
+        // Run the exact same hostile multi-message stream through BOTH backends.
+        {
+            let mut r = Cursor::new(&stream);
+            let mut w = Vec::new();
+            let mut cpu = CpuBackend::new(target);
+            let _ = serve_rw(&mut r, &mut w, None, &mut cpu, &ctx);
+        }
+        {
+            let mut r = Cursor::new(&stream);
+            let mut w = Vec::new();
+            let mut pm4 = Pm4HostBackend::new(target);
+            let _ = serve_rw(&mut r, &mut w, None, &mut pm4, &ctx);
+            total_fuzz_pm4_subpasses += pm4.emitted_pm4_subpasses;
+            total_fuzz_pm4_dwords += pm4.emitted_pm4_dwords;
+        }
+    }
+    eprintln!(
+        "stateful_wire_fuzz: completed sessions_per_backend={sessions_per_backend} fuzz_pm4_subpasses={total_fuzz_pm4_subpasses} fuzz_pm4_dwords={total_fuzz_pm4_dwords}"
+    );
+    if sessions_per_backend >= 2 {
+        assert!(
+            total_fuzz_pm4_subpasses > 0 && total_fuzz_pm4_dwords > 0,
+            "stateful fuzz must exercise live PM4 subpass emission (got subpasses={total_fuzz_pm4_subpasses}, dwords={total_fuzz_pm4_dwords})"
+        );
+    }
 }
 
 

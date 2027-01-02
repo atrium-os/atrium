@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "capsa-fat"
+version = "0.1.0"
+
+[[package]]
 name = "columen-abi"
 version = "0.0.1"
 
@@ -30,6 +34,7 @@ dependencies = [
  "columen-log",
  "columen-rt",
  "columen-supervisor",
+ "columen-virtio",
 ]
 
 [[package]]
@@ -37,11 +42,46 @@ name = "columen-elf"
 version = "0.0.1"
 
 [[package]]
+name = "columen-fat"
+version = "0.0.1"
+dependencies = [
+ "capsa-fat",
+ "columen-files",
+ "columen-rt",
+]
+
+[[package]]
+name = "columen-fetch"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-files",
+ "columen-loader",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
 name = "columen-files"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-disk",
+ "columen-log",
  "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
+name = "columen-filter"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-log",
+ "columen-net",
+ "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -84,6 +124,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-net"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-devices",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+ "columen-virtio",
+]
+
+[[package]]
+name = "columen-parts"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-disk",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
 name = "columen-place"
 version = "0.0.1"
 dependencies = [
@@ -99,10 +162,13 @@ dependencies = [
  "columen-devices",
  "columen-disk",
  "columen-files",
+ "columen-filter",
  "columen-log",
  "columen-memory",
+ "columen-net",
  "columen-rt",
  "columen-scheduler",
+ "columen-sha256",
  "columen-supervisor",
 ]
 
@@ -171,15 +237,32 @@ dependencies = [
 name = "columen-tessera"
 version = "0.0.1"
 dependencies = [
- "columen-abi",
  "columen-blake3",
- "columen-disk",
  "columen-files",
- "columen-log",
  "columen-rt",
  "columen-sha256",
- "columen-supervisor",
  "tessera-decode",
+]
+
+[[package]]
+name = "columen-uplink"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-filter",
+ "columen-log",
+ "columen-net",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
+name = "columen-virtio"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-devices",
+ "columen-rt",
 ]
 
 [[package]]

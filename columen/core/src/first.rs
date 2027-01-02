@@ -271,7 +271,7 @@ mod tests {
         fn device_forget_domain<N: Mem>(&mut self, _: &N, _: Header, _: &crate::GroupSet) {}
         fn device_set<N: Mem>(&mut self, _: &N, _: u16, _: Option<(Header, Header)>) {}
         fn device_wait(&mut self, _: u64) {}
-        fn load_root<N: Mem>(&mut self, _: &N, _: u32, _: Option<Header>) {}
+        fn load_root<N: Mem>(&mut self, _: &N, _: u32, _: Option<(Header, Header)>) {}
         fn load_registers<N: Mem>(&mut self, _: &N, _: u32, _: Header) {}
         fn unload_registers<N: Mem>(&mut self, _: &N, _: u32, _: Option<Header>) {}
         fn wake(&mut self, _: u64) {}
@@ -497,6 +497,77 @@ mod tests {
         // Sealed: for good.
         w.k.seal(frame).unwrap();
         refused(&mut w, frame, Error::Sealed);
+    }
+
+    /// What a fault for want of an entry is held against (review
+    /// finding A64-9): the tables as they are at that moment, for that
+    /// access and that page alone.
+    #[test]
+    fn a_program_reaches_what_is_mapped_now_and_as_it_is_mapped() {
+        const ALL: [Access; 3] = [Access::Read, Access::Write, Access::Exec];
+        let mut w = world();
+        let (frame, space) = (w.name(FRAME), w.name(SPACE));
+        let of = w.object(SPACE);
+        let can = |w: &World, at: u64| ALL.map(|a| w.k.reached(of, at, a).unwrap());
+        for (access, wanted) in [
+            (Access::Read, [true, false, false]),
+            (Access::Write, [true, true, false]),
+        ] {
+            // The tables are there and the page is not.
+            assert_eq!(can(&w, AT), [false; 3]);
+            w.k.map(frame, space, AT, access, None).unwrap();
+            assert_eq!(can(&w, AT), wanted);
+            assert_eq!(can(&w, AT + 0xfff), wanted);
+            // The pages beside it, places without a table at each
+            // level, and what is no program's.
+            for other in [
+                AT - 1,
+                AT + 0x1000,
+                AT + (1 << 21),
+                AT + (1 << 30),
+                AT + (1 << 39),
+                AT + (1 << 47),
+                AT + (1 << 48),
+                u64::MAX,
+            ] {
+                assert_eq!(can(&w, other), [false; 3], "{other:#x}");
+            }
+            w.k.unmap(frame).unwrap();
+        }
+        assert_eq!(can(&w, AT), [false; 3]);
+        // Nobody asks: no core runs anything.
+        assert!(w.k.reaches_now(0, AT, Access::Read).is_err());
+    }
+
+    /// An entry in use is never made another, not even one with more
+    /// rights to the same page (review of be9afe21c): that a fault for
+    /// want of a right says so of the entry that is there now rests on
+    /// it. It is taken out, or it stays.
+    #[test]
+    fn an_entry_in_use_never_becomes_another() {
+        use crate::pte::{index, Format};
+        use crate::Fault;
+        type Arch = <M as Mem>::Arch;
+        let mut w = world();
+        let (frame, space) = (w.name(FRAME), w.name(SPACE));
+        w.k.map(frame, space, AT, Access::Read, None).unwrap();
+        let mut table = w.object(SPACE).top(w.k.mem(), w.k.keys).unwrap().unwrap();
+        let mut last = index(AT, 1).unwrap();
+        for level in 2..=4 {
+            let raw = table.below(w.k.mem(), last).unwrap();
+            table = Header::from_link(w.k.mem(), w.k.keys, raw).unwrap();
+            last = index(AT, level).unwrap();
+        }
+        let reads = table.entry(w.k.mem(), last).unwrap();
+        let page = w.object(FRAME).body(w.k.mem()).unwrap().raw();
+        let writes = Format::Cpu.leaf_entry::<Arch>(page, 4, true, false, false);
+        let corrupt = Err(Fault::Corrupt(table.at()));
+        for entry in [writes, reads] {
+            assert_eq!(table.set_entry(&mut w.k.mem, last, entry, 0), corrupt);
+            assert_eq!(table.entry(w.k.mem(), last), Ok(reads));
+        }
+        assert_eq!(table.set_entry(&mut w.k.mem, last, 0, 0), Ok(()));
+        assert_eq!(table.set_entry(&mut w.k.mem, last, writes, 0), Ok(()));
     }
 
     #[test]

@@ -39,6 +39,21 @@ pub const IRQ_ENTRIES: u8 = 64;
 /// signal ([`Kernel::refused`]). So it has no vector, and its core is
 /// given as nought.
 pub const REFUSED: u8 = IRQ_ENTRIES;
+/// The first index that means a line: `FIRST_LINE + n` is the `n`th of
+/// the group's own wires to the interrupt controller, as the platform
+/// description lists them ([`Kernel::give_lines`]; lines design, L-3).
+/// No caller names a line of the machine's, so none can name one that
+/// is not its device's.
+///
+/// A line stays up until the driver has seen to the device. So it has
+/// one arrival for each `Ack`: the first switches it off, as a storm
+/// does a message's entries, and `Ack` switches it on (L-4). It is off
+/// when [`Hardware::irq_set`] returns, before the interrupt
+/// controller is told that the interrupt is over (L-5).
+pub const FIRST_LINE: u8 = 96;
+/// The most lines a group has.
+pub const MOST_LINES: u8 = 32;
+const _: () = assert!(REFUSED < FIRST_LINE && FIRST_LINE + MOST_LINES == 128);
 /// The vector of a handler that has none.
 pub const NO_VECTOR: u8 = u8::MAX;
 /// The most entries one handler is bound to.
@@ -77,6 +92,39 @@ impl<M: Mem> Kernel<M> {
         Ok(h.irq(&self.mem)?
             .filter(|i| u32::from(i.core) == core && i.vector == vector)
             .map(|i| (h, i)))
+    }
+
+    /// The platform description says that group `n` has `count` lines
+    /// of its own. For the boot, once for a group that has any, before
+    /// the first thread runs.
+    ///
+    /// # Errors
+    /// A fault for a group the machine does not have, for none or more
+    /// than [`MOST_LINES`], and if the group has lines already.
+    pub fn give_lines(&mut self, n: u16, count: u8) -> Result<(), Fault> {
+        let at = self
+            .groups
+            .and_then(|g| g.lines_of(n))
+            .ok_or(Fault::BadAddress(0))?;
+        if count == 0 || count > MOST_LINES || self.mem.load(at)? != 0 {
+            return Err(Fault::Corrupt(at));
+        }
+        self.mem.store(at, u64::from(count))
+    }
+
+    /// Whether `index` is one of the group's lines.
+    pub(crate) fn is_line(&self, group: u16, index: u8) -> Result<bool, Fault> {
+        let (Some(n), Some(at)) = (
+            index.checked_sub(FIRST_LINE),
+            self.groups.and_then(|g| g.lines_of(group)),
+        ) else {
+            return Ok(false);
+        };
+        let count = self.mem.load(at)?;
+        if count > u64::from(MOST_LINES) {
+            return Err(Fault::Corrupt(at));
+        }
+        Ok(u64::from(n) < count)
     }
 
     /// The vector the next handler on `core` gets: the first from
@@ -161,8 +209,9 @@ impl<M: Mem> Kernel<M> {
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `BadArgument` for a span that is no power of two up to
     /// [`MOST_SPAN`], an index that is no multiple of it, a span
-    /// beyond the table, or a core the machine does not have, and for
-    /// [`REFUSED`] any count but one and any core but nought;
+    /// beyond the table that is not one of the group's lines, or a core
+    /// the machine does not have, and for [`REFUSED`] any count but one
+    /// and any core but nought;
     /// `AlreadyBound` if a handler has one of the entries; `NoVector`
     /// if the core has none left; `RevokeInProgress` and `TooDeep` if
     /// the device's capability cannot be copied; `Busy` while the
@@ -188,7 +237,8 @@ impl<M: Mem> Kernel<M> {
             && count <= MOST_SPAN
             && index.checked_rem(count) == Some(0)
             && u16::from(index).saturating_add(u16::from(count)) <= u16::from(IRQ_ENTRIES);
-        if !in_table && (index, count, core) != (REFUSED, 1, 0) {
+        let line = count == 1 && self.is_line(group, index)?;
+        if !in_table && !line && (index, count, core) != (REFUSED, 1, 0) {
             return Err(Error::BadArgument.into());
         }
         let mut irq = Irq {
@@ -300,8 +350,9 @@ impl<M: Mem> Kernel<M> {
 
     /// `IRQHandler.Ack`: the driver has seen to its device; the next
     /// arrival signals again. Returns whether the entries had been
-    /// switched off for want of this and are on again. Needs the
-    /// write right.
+    /// switched off for want of this and are on again; for a line,
+    /// which every arrival switches off, it says no. Needs the write
+    /// right.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
@@ -314,7 +365,7 @@ impl<M: Mem> Kernel<M> {
         if was && self.delivers(h)? {
             hw.irq_set(&irq, true);
         }
-        Ok(was)
+        Ok(was && !irq.of_line())
     }
 
     /// One of a handler's own slots is being emptied: without the
@@ -560,7 +611,12 @@ impl<M: Mem> Kernel<M> {
             Err(Stop::Fault(fault)) => return Err(fault),
         };
         state.pending = true;
+        // A line is still up: off until `Ack`.
+        state.stormed = irq.of_line();
         h.set_irq_state(&mut self.mem, state)?;
+        if state.stormed {
+            hw.irq_set(irq, false);
+        }
         Ok(Arrived::Delivered(h, signalled))
     }
 }

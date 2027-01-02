@@ -1,0 +1,103 @@
+[package]
+name = "columen-image-kernel-aarch64"
+description = "Columen's kernel image for arm64, first steps: the entry, the step from EL2, the control registers the review made rules of (A64-1), PSCI checked by calling it, the counter and timer checked. The kernel proper comes in once its Platform is made of the architecture crate's primitives."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-kernel-aarch64"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# A test image: it ends the run through Vaahana's test exit with the
+# status of what it found. It says what it is, and the image script
+# refuses it as a kernel.
+test = ["columen-arch-aarch64/vector-guard"]
+# A plant: the kernel runs a vector instruction at its first call from
+# a program; the checking build must stop there.
+kernel-vector = ["test"]
+# A test image that runs its stack over on purpose once the kernel has
+# booted: it must stop on the fault stack and say so (A64-12).
+overflow = ["test"]
+# A test image that reads an unmapped address of the kernel's once it
+# has booted: the fault's whole line, and how deep it went.
+fault = ["test"]
+# A test image whose third core reads its counter a hundredth of a
+# second ahead of what it says (as x86-64's `smoke-left`): its exchange
+# with the boot core finds it out of step, and the boot stops, naming
+# it (C-T-14).
+skew = ["test"]
+# Plants for the unmap: translations forgotten on the core that unmaps
+# alone, or with a last barrier that waits for it alone, which the boot
+# check must stop; or on none, which the second thread's windows must
+# see.
+local-forget = ["test", "columen-arch-aarch64/plant-local-forget"]
+nsh = ["test", "columen-hal/plant-nsh"]
+# With a plant above: the boot's check of what an unmap forgets says
+# what it found and goes on, so that the second thread's windows run
+# against the plant (for a KVM host or a board, where they can see it).
+tell-check = ["test"]
+# A plant: a thread's vector registers are not saved when it leaves the
+# core, so the next thread there sees them and its own come back as
+# nought; the first program's check of two threads on one core must
+# fail.
+no-vector-save = ["test"]
+# A plant: only q0 to q15 are saved; the same check must fail.
+half-vector-save = ["test", "columen-arch-aarch64/plant-half-vector-save"]
+# A test image for QEMU's `virt` machine under TCG (a reference only):
+# its serial line, and the end said and then `SYSTEM_OFF`, as QEMU has
+# no test exit.
+qemu = ["test", "columen-hal/qemu-virt"]
+# A probe of the GIC at boot: whether `EOImode = 1` is honoured (the end
+# a priority drop only, `ICC_DIR_EL1` the deactivation), and whether a
+# write of the redistributor's `GICR_ICACTIVER0` deactivates.
+gic-probe = ["test", "columen-arch-aarch64/gic-probe"]
+no-forget = ["test", "columen-arch-aarch64/plant-no-forget"]
+# A plant: TCR_EL1.AS read as clear, which the boot must refuse where
+# the ASIDs have sixteen bits.
+narrow-asid = ["test"]
+# A plant: a space that shares ASID 0 loaded with the number forgotten
+# first, while the old root is in; the boot must refuse it.
+forget-first = ["test", "columen-arch-aarch64/plant-forget-first"]
+# Every space loaded and forgotten as the shared number 0.
+all-shared = ["test", "columen-hal/all-shared"]
+# Plants: the table writer forgets the number after the space's, or a
+# cut table or a block by one page; the second thread's windows must
+# see either.
+wrong-number = ["test", "columen-hal/plant-wrong-number"]
+table-by-page = ["test", "columen-hal/plant-table-by-page"]
+# A test image with one group of a device that masters nothing and has
+# a line of its own: Vaahana's second PL011 (`--uart2`), with no IOMMU
+# (columen-lines.md §2). Never in a kernel that ships: main Columen has
+# no device that is not behind an IOMMU until it drives the SMMU.
+line-device = ["test"]
+# With it, a plant: `Ack` deactivates nothing (`plant-ack-kept`).
+ack-kept = ["line-device", "columen-hal/plant-ack-kept"]
+# With it, delays of a fiftieth of a second for the line's interrupt,
+# so that another core's unbinding and binding come in between: after
+# it is taken and before the lock (`late-take`, review C-LN-7), or
+# before it is taken at all (`late-read`, C-LN-11).
+late-take = ["line-device"]
+late-read = ["line-device"]
+# With it, an interrupt that no line has left pending at the boot: it
+# is off, and must never come (C-LN-11).
+pend-ungiven = ["line-device"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }
+columen-core = { path = "../../core" }
+columen-arch-aarch64 = { path = "../../arch-aarch64", features = ["entry"] }
+columen-hal = { path = "../../hal" }
+columen-kernel = { path = "../../kernel" }

@@ -3,7 +3,7 @@
 //!
 //! The loader decides nothing (review finding C-H1-4). It passes on
 //! the firmware's memory map as the firmware gave it, where the ACPI
-//! tables begin, the page tables it made from [`crate::paging`], and
+//! tables begin, the page tables it made from [`crate::x86_64::paging`], and
 //! random bytes if the firmware had any. The kernel reads all of it
 //! through the direct map with the checks here, and stops if one
 //! fails.
@@ -13,7 +13,7 @@
 
 use crate::acpi::Bytes;
 use crate::memory::Region;
-use crate::paging::{HUGE, MOST_DIRECT, PAGE};
+use crate::x86_64::paging::{HUGE, MOST_DIRECT, PAGE};
 
 /// The first word: "COLUMEN1".
 pub const MAGIC: u64 = u64::from_le_bytes(*b"COLUMEN1");

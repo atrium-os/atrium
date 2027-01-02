@@ -9,16 +9,19 @@
     clippy::as_conversions
 )]
 
-use crate::blocks::{Blocks, Disk, Held, Is, BLOCK, MOST_STEPS, SECTOR};
+use crate::blocks::{Blocks, Disk, Flushed, Held, Is, BLOCK, MOST_STEPS, SECTOR};
 use crate::calls::*;
 use crate::names::{is_name, names};
 use crate::service::{
     Answer, Client, Request, Service, Shares, MOST_OPEN, READS_A_CALL, READS_A_SECOND,
 };
-use crate::{damaged, words, Allowed, Facts, Kind, Run, Volume, Wrong};
+use crate::{damaged, words, Allowed, Facts, How, Kind, Run, Time, Volume, Wrong};
 use columen_rt::badge::InstanceBadge;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+
+mod asking;
+mod writing;
 
 struct Random(u64);
 
@@ -184,7 +187,24 @@ impl Disk for &mut Rubble {
         Some(Is {
             sectors: (self.bytes.len() / SECTOR) as u64,
             epoch: self.epoch,
+            writes: true,
         })
+    }
+    fn put(&mut self, at: usize, from: &[u8]) -> bool {
+        let mut memory = self.memory.borrow_mut();
+        let Some(to) = memory.get_mut(at..at + from.len()) else {
+            return false;
+        };
+        to.copy_from_slice(from);
+        true
+    }
+    fn write(&mut self, first: u64, count: u64) -> Option<u64> {
+        let (at, length) = (first as usize * SECTOR, count as usize * SECTOR);
+        self.bytes[at..at + length].copy_from_slice(&self.memory.borrow()[..length]);
+        Some(self.epoch)
+    }
+    fn flush(&mut self) -> Flushed {
+        Flushed::By(self.epoch)
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()
@@ -466,6 +486,25 @@ struct Tree {
     doubts: u32,
     /// It says that there is more, and gives nothing.
     stuck: bool,
+    /// What each pen has: whose, and all the bytes of that.
+    pens: Vec<Option<(u64, Vec<u8>)>>,
+    drafts: u64,
+    /// What the next change is answered with.
+    wrong: Option<Wrong>,
+    /// What somebody had at the last step of tidying up: files and drafts.
+    held: (Vec<usize>, Vec<u64>),
+    /// What whoever found no room gets, the next one last, and what they
+    /// came with.
+    frees: Vec<Result<Option<u64>, Wrong>>,
+    since: Vec<Option<u64>>,
+}
+
+/// Of something in the tree, or of nothing.
+#[derive(Clone, Copy)]
+struct Draft {
+    number: u64,
+    is: Option<usize>,
+    began: Option<usize>,
 }
 
 const DAMAGE: Wrong = damaged("on purpose", 7);
@@ -486,6 +525,12 @@ impl Tree {
             reads: 0,
             doubts: 0,
             stuck: false,
+            pens: vec![None; 2],
+            drafts: 0,
+            wrong: None,
+            held: (vec![], vec![]),
+            frees: vec![],
+            since: vec![],
         };
         // /own is what the first place names, and /secret is beside it.
         let own = tree.add(0, "own", thing(Kind::Directory));
@@ -550,8 +595,206 @@ impl Tree {
     }
 }
 
+impl Tree {
+    fn fails(&mut self) -> Result<(), Wrong> {
+        self.costs()?;
+        self.wrong.take().map_or(Ok(()), Err)
+    }
+
+    /// What this pen has, which is of this draft or of none.
+    fn pen(&mut self, pen: usize, draft: &Draft) -> &mut Vec<u8> {
+        let bytes = draft.is.map(|is| self.things[is].bytes.clone());
+        let has = self.pens[pen].get_or_insert((draft.number, bytes.unwrap_or_default()));
+        assert_eq!(has.0, draft.number, "a pen with two drafts");
+        &mut has.1
+    }
+
+    /// The place of a name in its directory.
+    fn place(&self, (directory, name): (&usize, &[u8])) -> Option<usize> {
+        assert!(is_name(name));
+        assert_eq!(self.things[*directory].kind, Kind::Directory);
+        let names = &self.things[*directory].names;
+        names.iter().position(|has| has.0 == name)
+    }
+
+    fn puts_name(&mut self, name: (&usize, &[u8]), is: usize) {
+        let place = self.place(name);
+        let names = &mut self.things[*name.0].names;
+        match place {
+            Some(place) => names[place].1 = is,
+            None => names.push((name.1.to_vec(), is)),
+        }
+    }
+
+    fn new_thing(&mut self, kind: Kind, bytes: Vec<u8>) -> usize {
+        self.things.push(Thing {
+            kind,
+            bytes,
+            names: Vec::new(),
+            good: usize::MAX,
+        });
+        self.things.len() - 1
+    }
+}
+
 impl Volume for Tree {
     type Node = usize;
+    type Draft = Draft;
+
+    fn is_same(&self, one: &usize, other: &usize) -> bool {
+        one == other
+    }
+    fn pens(&self) -> usize {
+        self.pens.len()
+    }
+    fn drafts(&mut self, file: Option<&usize>) -> Result<Draft, Wrong> {
+        self.fails()?;
+        if file.is_some_and(|file| self.things[*file].kind != Kind::File) {
+            return Err(Wrong::NotThat);
+        }
+        self.drafts += 1;
+        Ok(Draft {
+            number: self.drafts,
+            is: file.copied(),
+            began: file.copied(),
+        })
+    }
+    fn writes(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<usize, Wrong> {
+        self.fails()?;
+        assert!(!bytes.is_empty());
+        if at > 1 << 20 {
+            return Err(Wrong::NoRoom);
+        }
+        let now = 1 + self.random.below(bytes.len() as u64) as usize;
+        let (at, end) = (at as usize, at as usize + now);
+        let has = self.pen(pen, draft);
+        has.resize(has.len().max(end), 0);
+        has[at..end].copy_from_slice(&bytes[..now]);
+        Ok(now)
+    }
+    fn cuts(&mut self, pen: usize, draft: &mut Draft, size: u64) -> Result<(), Wrong> {
+        self.fails()?;
+        if size > 1 << 20 {
+            return Err(Wrong::NoRoom);
+        }
+        self.pen(pen, draft).resize(size as usize, 0);
+        Ok(())
+    }
+    fn rests(&mut self, pen: usize, draft: &mut Draft) -> Result<usize, Wrong> {
+        self.fails()?;
+        let bytes = self.pen(pen, draft).clone();
+        self.pens[pen] = None;
+        let is = self.new_thing(Kind::File, bytes);
+        draft.is = Some(is);
+        Ok(is)
+    }
+    fn drops(&mut self, pen: usize) {
+        self.pens[pen] = None;
+    }
+    fn keeps(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        name: (&usize, &[u8]),
+        how: How,
+        _runs: bool,
+        _time: Time,
+    ) -> Result<Facts, Wrong> {
+        self.fails()?;
+        let there = self.place(name).map(|at| self.things[*name.0].names[at].1);
+        match (there, how) {
+            (Some(_), How::New) => return Err(Wrong::There),
+            (there, How::Same) if there.is_none() || there != draft.began => {
+                return Err(Wrong::Changed)
+            }
+            (Some(there), _) if self.things[there].kind != Kind::File => {
+                return Err(Wrong::NotThat)
+            }
+            _ => {}
+        }
+        let is = self.rests(pen, draft)?;
+        self.puts_name(name, is);
+        draft.began = Some(is);
+        Ok(self.facts(&is))
+    }
+    fn makes_directory(&mut self, name: (&usize, &[u8]), _time: Time) -> Result<(), Wrong> {
+        self.fails()?;
+        if self.place(name).is_some() {
+            return Err(Wrong::There);
+        }
+        let is = self.new_thing(Kind::Directory, Vec::new());
+        self.puts_name(name, is);
+        Ok(())
+    }
+    fn removes(&mut self, name: (&usize, &[u8]), _time: Time) -> Result<(), Wrong> {
+        self.fails()?;
+        let at = self.place(name).ok_or(Wrong::Nothing)?;
+        let is = self.things[*name.0].names[at].1;
+        if !self.things[is].names.is_empty() {
+            return Err(Wrong::NotEmpty);
+        }
+        self.things[*name.0].names.remove(at);
+        Ok(())
+    }
+    fn moves(
+        &mut self,
+        name: (&usize, &[u8]),
+        new: (&usize, &[u8]),
+        how: How,
+        _time: Time,
+    ) -> Result<(), Wrong> {
+        self.fails()?;
+        assert!(how != How::Same);
+        let at = self.place(name).ok_or(Wrong::Nothing)?;
+        let is = self.things[*name.0].names[at].1;
+        if self.place(new).is_some_and(|_| how == How::New) {
+            return Err(Wrong::There);
+        }
+        if self.things[is].kind == Kind::Directory || self.place(new).is_some() {
+            // The file systems have their own tests of these.
+            return Err(Wrong::NotThat);
+        }
+        self.things[*name.0].names.remove(at);
+        self.puts_name(new, is);
+        Ok(())
+    }
+
+    fn tends<'a>(
+        &mut self,
+        held: impl Iterator<Item = crate::Held<'a, usize, Draft>>,
+    ) -> Result<bool, Wrong> {
+        self.held = (vec![], vec![]);
+        for one in held {
+            match one {
+                crate::Held::Node(node) => self.held.0.push(*node),
+                crate::Held::Draft(draft) => self.held.1.push(draft.number),
+            }
+        }
+        self.fails()?;
+        Ok(self.held.0.len() > 1)
+    }
+
+    fn frees<'a>(
+        &mut self,
+        since: Option<u64>,
+        held: impl Iterator<Item = crate::Held<'a, usize, Draft>>,
+    ) -> Result<Option<u64>, Wrong> {
+        self.since.push(since);
+        let gives = self.frees.pop().unwrap();
+        self.reads += 4 * self.cost;
+        let _ = self.tends(held);
+        gives
+    }
+
+    fn room(&self) -> u64 {
+        77
+    }
 
     fn begins(&mut self, allowed: Allowed) {
         self.allowed = allowed;
@@ -595,8 +838,9 @@ impl Volume for Tree {
         let end = thing.bytes.len().min(from + most).min(thing.good);
         let run = &thing.bytes[from..end];
         if run.iter().all(|byte| *byte == 0) {
-            // More than there are: whoever asks is to cut it.
-            return Ok(Run::Noughts(run.len() as u64 + 3));
+            // At the end more than there are: whoever asks is to cut it.
+            let more = if end == thing.bytes.len() { 3 } else { 0 };
+            return Ok(Run::Noughts(run.len() as u64 + more));
         }
         Ok(Run::Bytes(run))
     }
@@ -638,6 +882,9 @@ impl Shares for Memory {
             Run::Noughts(count) => to[..count as usize].fill(0),
         }
     }
+    fn take(&self, entry: usize, at: u64, into: &mut [u8]) {
+        into.copy_from_slice(&self.0[&entry][at as usize..][..into.len()]);
+    }
 }
 
 const SECOND: u64 = 1000;
@@ -654,7 +901,7 @@ const PLACES: &[&[u8]] = &[
 struct Store {
     tree: Tree,
     memory: Memory,
-    service: Service<'static, usize>,
+    service: Service<'static, usize, Draft>,
     now: u64,
 }
 
@@ -685,7 +932,7 @@ impl Store {
         if answer.label != REFUSED {
             assert_eq!(words[0], EPOCH);
         }
-        assert_eq!(answer.damage.is_some(), answer.label == DAMAGED);
+        assert!(answer.damage.is_some() || answer.label != DAMAGED);
         (answer, words)
     }
 
@@ -1061,16 +1308,17 @@ fn whatever_is_asked_is_answered() {
     for _ in 0..200_000 {
         store.now += random.below(30);
         let entry = 3 + random.below(4);
-        let badge = who(
-            entry,
-            1,
-            [0, 0, 0, 0, 1, 2, 3, 4, 5, 6][random.below(10) as usize],
-        );
+        let place = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6][random.below(10) as usize];
+        let badge = if random.below(4) == 0 {
+            who(entry, 1, place)
+        } else {
+            writing::writer(entry, 1, place)
+        };
         let numbers = &mut all[entry as usize - 3];
-        let label = random.below(8) as u16;
-        let right = [3, 4, 2, 4, 5, 4, 2, 0][label as usize];
+        let label = random.below(17) as u16;
+        let right = [3, 4, 2, 4, 5, 4, 2, 2, 5, 5, 3, 8, 5, 5, 9, 0, 1][label as usize];
         let count = if random.below(9) == 0 {
-            random.below(9)
+            random.below(11)
         } else {
             right
         };
@@ -1094,7 +1342,7 @@ fn whatever_is_asked_is_answered() {
         }
         let (answer, back) = store.call(badge, label, &words);
         *said.entry(answer.label).or_default() += 1;
-        if answer.label == DONE && label == FIND {
+        if answer.label == DONE && matches!(label, FIND | DRAFT) {
             numbers.push(back[1]);
             if numbers.len() > 60 {
                 numbers.remove(1 + random.below(59) as usize);
@@ -1111,5 +1359,5 @@ fn whatever_is_asked_is_answered() {
             "{label}: {said:?}"
         );
     }
-    assert!((DONE..=TOO_MUCH).contains(said.keys().last().unwrap()));
+    assert!((DONE..=NOT_EMPTY).contains(said.keys().last().unwrap()));
 }

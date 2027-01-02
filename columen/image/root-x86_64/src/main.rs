@@ -309,12 +309,28 @@ fn stop() -> ! {
 mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
-    use columen_abi::boot::{Config, Device, Function, Identity, Info, Memory, Processor, What};
+    use columen_abi::boot::{Config, Device, Function, Group, Identity, Info, Memory, Processor, What};
+    use columen_abi::processors::Processors;
     use columen_abi::rate::{Rate, SECOND};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
+    use columen_abi::x86_64::Can;
     use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap, ANSWER_LOST};
     use core::arch::asm;
+    use core::arch::x86_64::__cpuid_count;
     use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// The registers that are on, as the processor has them.
+    fn extended_on() -> u32 {
+        let low: u32;
+        // SAFETY: XGETBV of register nought only reads it, into EAX
+        // and EDX; the kernel turned the instruction on for programs
+        // before it ran any.
+        unsafe {
+            asm!("xgetbv", in("ecx") 0u32, out("eax") low, out("edx") _,
+                options(nomem, nostack, preserves_flags));
+        }
+        low
+    }
 
     // What a second thread of this program runs, on another core:
     // it counts in the word its stack register points at, for as
@@ -424,6 +440,168 @@ mod test {
         "pause",
         "jmp 3b",
     );
+    // And one that writes every floating-point and vector register and
+    // both their control words, from the saved form the fifth word
+    // points at, waits as many counts as the fourth word says, saves
+    // them all where the sixth word points, counts one, and does it
+    // again. This program is built without those registers: what is
+    // in them is only what is loaded here.
+    core::arch::global_asm!(
+        ".global columen_test_fills",
+        "columen_test_fills:",
+        "2:",
+        "mov eax, -1",
+        "mov edx, -1",
+        "mov rcx, [rsp + 32]",
+        "xrstor64 [rcx]",
+        "rdtsc",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "add rax, [rsp + 24]",
+        "mov r10, rax",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "call qword ptr [rsp]",
+        "mov eax, -1",
+        "mov edx, -1",
+        "mov rcx, [rsp + 40]",
+        "xsave64 [rcx]",
+        "mov rcx, [rsp + 16]",
+        "lock inc qword ptr [rcx]",
+        "jmp 2b",
+    );
+    // What this program's own thread does beside it, a function that
+    // is given the words it needs: the saved forms to load, to write
+    // after a trap, to write after the other thread has counted so
+    // far, and to load at the end; the page of trap stubs; the word
+    // the other counts in and how far; and how many turns of a loop
+    // to wait for that at the most. Between a load and the save after
+    // it there is one trap (a yield nobody takes up), and then no
+    // call at all: only the timer takes the core away.
+    core::arch::global_asm!(
+        ".global columen_test_keeps",
+        "columen_test_keeps:",
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rbx, rdi",
+        "mov eax, -1",
+        "mov edx, -1",
+        "mov rcx, [rbx]",
+        "xrstor64 [rcx]",
+        "mov eax, 6",
+        "xor edi, edi",
+        "xor esi, esi",
+        "call qword ptr [rbx + 32]",
+        "mov eax, -1",
+        "mov edx, -1",
+        "mov rcx, [rbx + 8]",
+        "xsave64 [rcx]",
+        "mov rcx, [rbx]",
+        "xrstor64 [rcx]",
+        "mov rsi, [rbx + 40]",
+        "mov rdi, [rbx + 48]",
+        "mov rcx, [rbx + 56]",
+        "2:",
+        "pause",
+        "dec rcx",
+        "jz 3f",
+        "cmp qword ptr [rsi], rdi",
+        "jb 2b",
+        "3:",
+        "mov rcx, [rbx + 16]",
+        "xsave64 [rcx]",
+        "mov rcx, [rbx + 24]",
+        "xrstor64 [rcx]",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+    );
+    extern "sysv64" {
+        fn columen_test_keeps(words: *const u64);
+    }
+
+    /// A place for the registers in the standard form, as far as
+    /// AVX-512's reach.
+    #[repr(C, align(64))]
+    struct Saved([u64; 344]);
+
+    /// Where in that form a part of it is, in words.
+    type Part = (usize, usize);
+
+    impl Saved {
+        /// The registers as a program finds them: the header says
+        /// that none was used, and MXCSR is read all the same.
+        fn new() -> Saved {
+            let mut words = [0; 344];
+            if let Some(mxcsr) = words.get_mut(3) {
+                *mxcsr = 0x1f80;
+            }
+            Saved(words)
+        }
+
+        /// The parts beyond the first that are on: the halves, the
+        /// masks and the registers above the sixteenth.
+        fn parts(on: u64) -> [Part; 4] {
+            [2u32, 5, 6, 7].map(|part| {
+                if on >> part & 1 == 0 {
+                    return (0, 0);
+                }
+                let said = __cpuid_count(0xd, part);
+                ((said.ebx / 8) as usize, (said.eax / 8) as usize)
+            })
+        }
+
+        /// Every register and both control words, by `seed`: numbers
+        /// the older registers hold as they are, rounding that is not
+        /// the usual and no exception that is let through.
+        fn fill(&mut self, seed: u64, on: u64) {
+            let round = seed % 3 + 1;
+            let pattern = |n: usize| (n as u64 + 1).wrapping_mul(seed | 1);
+            let parts = Self::parts(on);
+            for (n, word) in self.0.iter_mut().enumerate() {
+                *word = match n {
+                    0 => 0xff_4100_0000 | 0x027f | round << 10,
+                    3 => 0x9f80 | round << 13,
+                    4..=19 if n % 2 == 0 => pattern(n) | 1 << 63,
+                    4..=19 => 0x4000 | n as u64,
+                    20..=51 => pattern(n),
+                    64 => on,
+                    _ if parts.iter().any(|(at, many)| (*at..at + many).contains(&n)) => pattern(n),
+                    _ => 0,
+                };
+            }
+        }
+
+        /// How many words differ from `other`'s of those that say
+        /// what a register holds.
+        fn differs(&self, other: &Saved, on: u64) -> u64 {
+            let parts = Self::parts(on);
+            let mut many = 0;
+            for (n, (a, b)) in self.0.iter().zip(&other.0).enumerate() {
+                let compared = match n {
+                    0 => 0xff_ffff_ffff,
+                    3 => 0xffff_ffff,
+                    4..=19 if n % 2 == 1 => 0xffff,
+                    4..=51 => u64::MAX,
+                    64 => on,
+                    _ if parts.iter().any(|(at, many)| (*at..at + many).contains(&n)) => u64::MAX,
+                    _ => 0,
+                };
+                many += u64::from((a ^ b) & compared != 0);
+            }
+            many
+        }
+    }
+
     // And one that serves: where the others find a notification
     // it finds an endpoint, and in the fourth word a Reply object.
     // It receives, counts the call, answers with the sum of the
@@ -594,6 +772,7 @@ mod test {
         fn columen_test_waits();
         fn columen_test_signals();
         fn columen_test_times_out();
+        fn columen_test_fills();
         fn columen_test_serves();
         fn columen_test_faults();
         fn columen_test_jumps();
@@ -1352,6 +1531,12 @@ mod test {
                     if word & 0xffff_ffff != 0 {
                         break word;
                     }
+                    // A log the storm has filled takes no more, and
+                    // what it lost is told as lost: then it is this
+                    // device's to be refused again.
+                    if word & LOST != 0 {
+                        self.refused_write(other)?;
+                    }
                     looks += 1;
                     if looks == STORM_LOOKS {
                         return Err((104, word));
@@ -1816,6 +2001,20 @@ mod test {
             let [Some((function, group)), other] = found else {
                 return Ok(false);
             };
+            // How its messages go is said once for its group.
+            let mut said = info
+                .entries::<Group>()
+                .filter(|g| g.number == group);
+            let as_here = Group {
+                number: group,
+                entries: 64,
+                lines: 0,
+                first: 0,
+                address: MESSAGES_AT,
+            };
+            if (said.next(), said.next()) != (Some(as_here), None) {
+                return Err((111, u64::from(group)));
+            }
             let was = self.open(info, function, config_at, registers)?;
             let command = config_at.wrapping_add(4);
 
@@ -2646,6 +2845,60 @@ mod test {
                 && [at_once, ready, woken] == [1, 1, 2],
             [at_once, ready, woken],
         );
+        // Every floating-point and vector register and both control
+        // words (the note on vector registers, §3): this thread has
+        // its own in them over a trap, and then over ten times that
+        // the timer gives the core to a thread of a higher level
+        // that writes them all; that one finds its own again too.
+        let on = u64::from(extended_on());
+        let (mut mine, mut others) = (Saved::new(), Saved::new());
+        mine.fill(0x9e37_79b9_7f4a_7c15, on);
+        others.fill(0xc2b2_ae3d_27d4_eb4f, on);
+        let (mut over_trap, mut over_switch, mut theirs, mut usual) =
+            (Saved::new(), Saved::new(), Saved::new(), Saved::new());
+        let address = |s: &mut Saved| core::ptr::from_mut(s).expose_provenance() as u64;
+        count.store(0, Ordering::Relaxed);
+        let words = block_of(info.header().time_hz / 1000);
+        for (n, saved) in [(12, &mut others), (13, &mut theirs)] {
+            if let Some(word) = words.get(n) {
+                word.store(address(saved), Ordering::Relaxed);
+            }
+        }
+        let begun = begin(kernel, here, begins_at(columen_test_fills), &words);
+        let raised = level(kernel, 1);
+        let table = [
+            address(&mut mine),
+            address(&mut over_trap),
+            address(&mut over_switch),
+            address(&mut usual),
+            kernel.page,
+            core::ptr::from_ref(&count).expose_provenance() as u64,
+            count.load(Ordering::Relaxed) + 10,
+            1 << 30,
+        ];
+        // SAFETY: the function reads the table and the two forms to
+        // load, and writes the two it is given to write, which are
+        // of the size and at the boundary the instructions ask for
+        // (checked against what the processor says below, and the
+        // kernel turned on nothing larger); it keeps the registers a
+        // function keeps, and this program is built without the
+        // others.
+        unsafe { columen_test_keeps(table.as_ptr()) };
+        let turns = count.load(Ordering::Relaxed);
+        let ended = end(kernel);
+        let lost = [
+            mine.differs(&over_trap, on),
+            mine.differs(&over_switch, on),
+            others.differs(&theirs, on),
+        ];
+        result(
+            kernel,
+            "all-registers-kept",
+            begun && ended && raised == 0 && turns >= 10 && lost == [0; 3]
+                // The two patterns are told apart in every part.
+                && mine.differs(&others, on) > 48,
+            [turns, lost[0] << 32 | lost[1], lost[2]],
+        );
         if let Some(core) = other {
             // This thread runs on, with no call and no clock, and one
             // of a higher level waits on its core. A thread on
@@ -2749,6 +3002,38 @@ mod test {
                 && (SECOND - 1..=SECOND).contains(&second)
                 && (SECOND / 50 - 1..SECOND).contains(&waited),
             [second, waited, rate.map_or(0, |r| r.multiplier)],
+        );
+        // What all processors can do, in the same page: nothing this
+        // one cannot, and the registers and their size as it has
+        // them. Asked here of the processor itself.
+        let told = Processors::read(|n| read(page.wrapping_add((n as u64).wrapping_mul(8))));
+        let (on, size): (u32, u32) = (extended_on(), __cpuid_count(0xd, 0).ebx);
+        let (first, seventh, more) = (
+            __cpuid_count(1, 0),
+            __cpuid_count(7, 0),
+            __cpuid_count(0x8000_0001, 0),
+        );
+        let own = [
+            (Can::Aes, first.ecx, 25),
+            (Can::CountOnes, first.ecx, 23),
+            (Can::Avx, first.ecx, 28),
+            (Can::Avx2, seventh.ebx, 5),
+            (Can::Avx512, seventh.ebx, 16),
+            (Can::Sha256, seventh.ebx, 29),
+            (Can::CountZeros, more.ecx, 5),
+        ];
+        let can = told.map_or(0, |t| t.can);
+        let lies = own
+            .iter()
+            .filter(|(can_do, word, bit)| can & can_do.bit() != 0 && word >> bit & 1 == 0)
+            .count();
+        result(
+            kernel,
+            "processors-can",
+            told.is_some_and(|t| {
+                t.can != 0 && t.registers == u64::from(on) && t.saved == u64::from(size)
+            }) && lies == 0,
+            [can, u64::from(on), u64::from(size)],
         );
         let fault = probe!(kernel, ["mov [{at}], rcx"], at = page);
         result(

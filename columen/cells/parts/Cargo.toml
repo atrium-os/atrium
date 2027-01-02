@@ -1,0 +1,38 @@
+[package]
+name = "columen-parts"
+description = "Reads a disk's table of partitions, and says to its driver where they are."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-parts"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-disk = { path = "../disk" }
+
+# It is an empty program anywhere else.
+[target.'cfg(target_os = "none")'.dependencies]
+columen-abi = { path = "../../abi" }
+columen-log = { path = "../log" }
+columen-rt = { path = "../rt" }
+columen-supervisor = { path = "../supervisor" }

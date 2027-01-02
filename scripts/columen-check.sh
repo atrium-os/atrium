@@ -123,6 +123,15 @@ cp "$WORK/out.log" "$WORK/all.log"
 run "the model's cores test, alone and one test at a time" \
     cargo test --manifest-path "$MANIFEST" -p columen-model --test cores -- --test-threads=1
 cat "$WORK/out.log" >>"$WORK/all.log"
+# The kernel proper over arm64's translation tables, in the worlds that
+# map, unmap and take tables out. (All of the crate runs that way with
+# the same feature; it takes ten minutes.)
+arm_tables() {
+    cargo test --manifest-path "$MANIFEST" -p columen-lockstep --features aarch64 --test lockstep -- \
+        page_tables executable a_table_goes three_cores_remove free::programs || return 1
+    grep -q '^test result: ok. [1-9][0-9]* passed' "$WORK/out.log"
+}
+run "the kernel over arm64's tables" arm_tables
 
 # A green run can hide tests that never ran. Every function marked #[test]
 # in the sources must show up by name as passed.
@@ -131,21 +140,21 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 1351 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 1755 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes
-# them, except the four that may hold unsafe code (the architecture
-# crate, the two images and the first program), which must instead
+# them, except the seven that may hold unsafe code (the two architecture
+# crates, the three images and the two first programs), which must instead
 # refuse an unsafe block
 # without its reason and one that does two things.
 # The cells' three are the same, and are no part of the kernel's trusted
 # base: a wrong line there harms the cell it runs in.
 CELLS_UNSAFE="cells/probe cells/root cells/rt"
-UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64 image/root-x86_64"
+UNSAFE_CRATES="arch-aarch64 arch-x86_64 image/boot-x86_64 image/kernel-aarch64 image/kernel-x86_64 image/root-aarch64 image/root-x86_64"
 : >"$WORK/lint.log"
 for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
     crate=${toml#"$ROOT/columen/"}
@@ -175,7 +184,7 @@ if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
     bad "a crate is outside the safety lints"
 else
-    ok "every crate takes the safety lints; the four of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
+    ok "every crate takes the safety lints; the seven of the kernel and the three of the cells with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -259,12 +268,34 @@ writers() {
 first=$(writers "$KERNEL/src" "$HAL/src" "$ROOT/columen/arch-x86_64/src" "$ROOT/columen/image")
 mkdir -p "$WORK/planted/src" && echo 'fn f(k: K) { k.write_frame(); }' >"$WORK/planted/src/trap.rs"
 planted_writer=$(writers "$WORK/planted" | wc -l | tr -d ' ')
+# Every read of a time counter by the kernel is ordered, for the
+# processor (LFENCE, or RDTSCP with one after it; ISB) and for the
+# compiler (never `nomem`): it is set beside a lock, or a word another
+# core wrote (review findings C-T-14, C-T-15).
+clocks() {
+    grep -rnE --include='*.rs' '"[^"]*(rdtsc|cntvct_el0|cntpct_el0)|[^y]_rdtscp?\(' "$@" \
+        | grep -vE '^[^:]*:[0-9]+: *//' \
+        | grep -vE 'asm!\(("lfence", "rdtsc"|"rdtscp"), "lfence", |asm!\("isb", "mrs \{\}, cntvct_el0", ' \
+        || true
+    grep -rnE --include='*.rs' 'asm!.*(rdtsc|cntvct_el0).*nomem' "$@" || true
+}
+clock=$(clocks "$ROOT/columen/arch-x86_64/src" "$ROOT/columen/arch-aarch64/src" \
+    "$ROOT/columen/image/kernel-x86_64/src" "$ROOT/columen/image/kernel-aarch64/src" "$KERNEL/src")
+cat >"$WORK/planted/src/clock.rs" <<'EOF'
+asm!("rdtsc", "lfence", out("eax") low, options(nostack));
+asm!("lfence", "rdtsc", "lfence", out("eax") low, options(nomem, nostack));
+asm!("mrs {}, cntvct_el0", out(reg) value, options(nostack));
+asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack));
+EOF
+planted_clock=$(clocks "$WORK/planted" | wc -l | tr -d ' ')
 if [ -z "$found" ] && [ "$deps" = 3 ] && [ "$with" = 1 ] && [ "$without" = 0 ] \
     && [ -z "$first" ] && [ "$planted_writer" = 1 ] \
+    && [ -z "$clock" ] && [ "$planted_clock" = 4 ] \
     && grep -q '^#!\[no_std\]' "$KERNEL/src/lib.rs"; then
-    ok "columen-kernel: no allocation, no writable statics, no std, no unsafe, three dependencies, never boots without the cores' memory, writes frames only where the first cell is built"
+    ok "columen-kernel: no allocation, no writable statics, no std, no unsafe, three dependencies, never boots without the cores' memory, writes frames only where the first cell is built, reads no time counter unordered"
 else
     [ -z "$found" ] || echo "$found"
+    [ -z "$clock" ] || echo "a counter read without its order: $clock"
     [ -z "$first" ] || echo "writes frames outside kernel/src/first.rs: $first"
     bad "columen-kernel breaks a rule (dependencies $deps, boots with cores $with, without $without, planted writer found $planted_writer of 1)"
 fi
@@ -293,7 +324,7 @@ done
 everywhere=$(unsafe_in "$ROOT/columen")
 planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
 if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
-    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's four crates, $((total - kernels)) in the cells' three, none elsewhere)"
+    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's seven crates, $((total - kernels)) in the cells' three, none elsewhere)"
 else
     [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
     bad "unsafe code differs from columen/TRUSTED.md (in the named crates $total, in all of columen $everywhere, planted $planted of 2)"

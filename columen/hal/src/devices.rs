@@ -14,9 +14,9 @@
 //! of each, and no more of its page.
 
 use crate::acpi::{self, ConfigSpaces, IoApic, Iommus, MAX_IOMMUS, MAX_IO_APICS, MAX_SEGMENTS};
-use crate::ioapic;
-use crate::paging::PAGE;
 use crate::pci::{self, Config};
+use crate::x86_64::ioapic;
+use crate::x86_64::paging::PAGE;
 
 /// One access to registers at a physical address. Made by the code
 /// that touches hardware, through the device region; called by
@@ -164,6 +164,10 @@ fn within((base, long): (u64, u64), at: u64, bytes: u64) -> bool {
             .zip(base.checked_add(long))
             .is_some_and(|(end, last)| end <= last)
 }
+
+/// Where a device writes its messages on a PC: the processors'
+/// interrupt controllers take what comes there, an IOMMU before them.
+pub const MESSAGES: u32 = message::CONTROLLERS;
 
 /// The capability of a PCI function to interrupt by a message, as far
 /// as a unit's own is set (PCI Local Bus Specification 3.0, 6.8.1).
@@ -549,7 +553,7 @@ mod tests {
     /// page.
     #[test]
     fn an_interrupt_controller_is_reached_by_its_two_registers_alone() {
-        use crate::ioapic::Pins;
+        use crate::x86_64::ioapic::Pins;
         const PINS: u64 = 0xfec0_0000;
         let controllers = [
             IoApic {

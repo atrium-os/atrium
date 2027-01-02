@@ -7,6 +7,7 @@
 
 use crate::devices::Description;
 use columen_abi::Taking;
+use columen_loader::client::Named;
 use columen_loader::{CELL_SLOT_BITS, MOST_ENTRIES as MOST_GIVEN, MOST_FILE, STACK_BITS};
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest, MOST_DEADLINE};
@@ -54,6 +55,9 @@ pub struct Time {
     pub period: u32,
 }
 
+/// For [`Serves::most`]: as many as there are.
+pub const EVERYBODY: u32 = u32::MAX;
+
 /// The name a cell receives on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Serves {
@@ -65,9 +69,9 @@ pub struct Serves {
     /// How long its clients wait for an answer at most, in
     /// milliseconds: they stand in its queue while it is started again.
     pub patience: u32,
-    /// Only one entry may call it: it does one thing at a time, and that
-    /// may take so long that another one is not to wait for it.
-    pub alone: bool,
+    /// How many entries may call it, or [`EVERYBODY`]: it does one thing at
+    /// a time, and where that takes long, each waits for all the others.
+    pub most: u32,
 }
 
 /// A name a cell may call.
@@ -89,7 +93,12 @@ pub struct Uses {
     pub shares: u8,
 }
 
-/// Memory that a client and a server share.
+/// What a [`Region`] has for its size that is no memory but the
+/// notification that the server's device rings and the client hears
+/// ([`Entry::listens`]).
+pub const BELL: u8 = 0;
+
+/// Memory that a client and a server share, or [`BELL`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Region {
     /// The entry that uses the service.
@@ -126,13 +135,39 @@ impl Devices {
     }
 }
 
+/// Whether a cell is started again when it stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Again {
+    /// It is not: it is done then, or has failed.
+    Never,
+    /// Unless it fails too often in the time that it ran: then it stays
+    /// down until somebody starts it.
+    Mostly,
+    /// However often it fails. What fails too often waits a minute, and is
+    /// counted anew. For who can be made to fail by somebody from outside,
+    /// who could have it down for good otherwise.
+    Always,
+}
+
+/// A cell's program (docs/spec/columen-store-programs.md §2). The build
+/// writes it down from the file.
+#[derive(Clone, Copy, Debug)]
+pub struct Program {
+    /// How long its file is and which hash it has: no other one is started
+    /// for it.
+    pub named: Named,
+    /// Its bytes; or nothing if they are in the store, in the file whose
+    /// name is the hash.
+    pub bytes: Option<&'static [u8]>,
+}
+
 /// One service or app.
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
     /// What it is called where somebody reads it.
     pub name: &'static str,
-    /// Its program's file.
-    pub file: &'static [u8],
+    /// Its program.
+    pub file: Program,
     /// The most chunks its account is to have.
     pub limit: u32,
     /// The slots of its CNode, as a power of two.
@@ -158,7 +193,10 @@ pub struct Entry {
     /// The names it may call.
     pub uses: &'static [Uses],
     /// Whether it is started again when it stops.
-    pub again: bool,
+    pub again: Again,
+    /// Whether it brings the programs that are in the store. Then it, and
+    /// whatever its calls can lead to, has to be in the image itself.
+    pub fetches: bool,
     /// What it has to do with devices.
     pub devices: Devices,
     /// A driver begins by stopping whatever its device still does, through
@@ -171,6 +209,12 @@ pub struct Entry {
     /// Whether a driver may have its device reach memory: what it maps for
     /// it of its own.
     pub transfers: bool,
+    /// Of which of the services that it uses it hears the device, where it
+    /// receives: one that has an interrupt and no other client.
+    pub listens: Option<&'static str>,
+    /// Whether it gets a secret, the same for each of its instances until
+    /// the machine starts again.
+    pub secret: bool,
 }
 
 /// The machine a plan is made for, at least.
@@ -208,8 +252,8 @@ pub enum Wrong {
     Circle(usize),
     /// It is to receive, and has no memory for what that takes.
     Memory(usize),
-    /// It would call whoever serves one entry alone, which another does.
-    Alone(usize),
+    /// It would call whoever serves so many entries at most, and as many do.
+    Most(usize),
     /// Its clients would not wait for an answer.
     Patience(usize),
     /// No core has room for its time.
@@ -218,6 +262,9 @@ pub enum Wrong {
     /// driver that has no way to whoever does, or whose device is another
     /// entry's too.
     Devices(usize),
+    /// Its program is in the store and nobody fetches it, or whoever does
+    /// can't without this one; or it is a second one that does.
+    Fetches(usize),
     /// It may have its device reach memory, and has no device or no
     /// memory.
     Transfers(usize),
@@ -225,6 +272,9 @@ pub enum Wrong {
     /// or one of the two maps nothing itself, or has no memory to; or it is
     /// too much, all up to it.
     Shares(usize),
+    /// It hears the device of a service that it does not use, that has no
+    /// interrupt or that another uses too; or there is no room for one more.
+    Listens(usize),
     /// It may have interrupts and drives nothing, or it is too many of
     /// them, its own or all up to it.
     Interrupts(usize),
@@ -240,6 +290,8 @@ pub struct Plan {
     leads: [u32; MOST_ENTRIES],
     /// Who manages the devices.
     manager: Option<usize>,
+    /// Who fetches programs from the store.
+    fetcher: Option<usize>,
     /// What is shared, the largest first: so nothing is lost between two.
     regions: [Option<Region>; MOST_REGIONS],
 }
@@ -265,6 +317,7 @@ impl Plan {
             servers: [[0; MOST_USES]; MOST_ENTRIES],
             leads: [0; MOST_ENTRIES],
             manager: None,
+            fetcher: None,
             regions: [None; MOST_REGIONS],
         };
         let mut n = 0;
@@ -307,6 +360,9 @@ impl Plan {
         }
         plan.leads = closed(plan.leads);
         waits = closed(waits);
+        if let Err(wrong) = plan.fetches(&waits) {
+            return Err(wrong);
+        }
         let mut n = 0;
         while n < entries.len() {
             if waits[n] >> n & 1 == 1 {
@@ -318,6 +374,34 @@ impl Plan {
             Ok(()) => Ok(plan),
             Err(wrong) => Err(wrong),
         }
+    }
+
+    /// Look up who fetches programs from the store. Whoever it has to wait
+    /// for, in whichever way, can't be one of those.
+    const fn fetches(&mut self, waits: &[u32; MOST_ENTRIES]) -> Result<(), Wrong> {
+        let entries = self.entries;
+        let mut n = 0;
+        while n < entries.len() {
+            if entries[n].fetches {
+                if self.fetcher.is_some() {
+                    return Err(Wrong::Fetches(n));
+                }
+                self.fetcher = Some(n);
+            }
+            n += 1;
+        }
+        let mut n = 0;
+        while n < entries.len() {
+            let may = match self.fetcher {
+                Some(f) => n != f && waits[f] >> n & 1 == 0,
+                None => false,
+            };
+            if entries[n].file.bytes.is_none() && !may {
+                return Err(Wrong::Fetches(n));
+            }
+            n += 1;
+        }
+        Ok(())
     }
 
     /// Look up what is shared.
@@ -368,14 +452,17 @@ impl Plan {
             }
             n += 1;
         }
+        if let Err(wrong) = self.bells(count, bytes) {
+            return Err(wrong);
+        }
         let mut n = 0;
         while n < entries.len() {
             let entry = &entries[n];
-            let of = self.regions_of(n);
+            let (of, bells) = self.regions_of(n);
             if of != 0 && (entry.account || !entry.memory) {
                 return Err(Wrong::Shares(n));
             }
-            let gives = entry.gives() + entry.account as usize + of + (of != 0) as usize;
+            let gives = entry.gives() + entry.account as usize + of + (of != 0) as usize + bells;
             if gives > MOST_GIVEN - 2 || gives > (1usize << entry.slot_bits) - 2 {
                 return Err(Wrong::TooMuch(n));
             }
@@ -384,16 +471,70 @@ impl Plan {
         Ok(())
     }
 
-    /// How many pieces of memory entry `n` shares, as either of the two.
-    const fn regions_of(&self, n: usize) -> usize {
-        let (mut r, mut of) = (0, 0);
+    /// How many pieces of memory entry `n` shares, as either of the two, and
+    /// how many bells.
+    const fn regions_of(&self, n: usize) -> (usize, usize) {
+        let (mut r, mut of, mut bells) = (0, 0, 0);
         while r < MOST_REGIONS {
             if let Some(region) = self.regions[r] {
-                of += (region.client == n || region.server == n) as usize;
+                let its = (region.client == n || region.server == n) as usize;
+                if region.bits == BELL {
+                    bells += its;
+                } else {
+                    of += its;
+                }
             }
             r += 1;
         }
-        of
+        (of, bells)
+    }
+
+    /// Look up who hears whose device. What is shared with `count` and
+    /// `bytes` is there, and larger.
+    const fn bells(&mut self, mut count: usize, mut bytes: u64) -> Result<(), Wrong> {
+        let entries = self.entries;
+        let mut n = 0;
+        while n < entries.len() {
+            let Some(name) = entries[n].listens else {
+                n += 1;
+                continue;
+            };
+            let mut uses = 0;
+            while uses < entries[n].uses.len() && !same(entries[n].uses[uses].name, name) {
+                uses += 1;
+            }
+            if uses == entries[n].uses.len() {
+                return Err(Wrong::Listens(n));
+            }
+            let server = self.servers[n][uses] as usize;
+            // Whoever else uses it would be rung for nothing, and there is
+            // one notification.
+            let mut other = 0;
+            while other < entries.len() {
+                let mut i = 0;
+                while i < entries[other].uses.len() {
+                    if other != n && self.servers[other][i] as usize == server {
+                        return Err(Wrong::Listens(n));
+                    }
+                    i += 1;
+                }
+                other += 1;
+            }
+            bytes += 1 + HEADER;
+            let room = count < MOST_REGIONS && bytes <= 1 << REGIONS_BITS;
+            if entries[server].interrupts == 0 || !room {
+                return Err(Wrong::Listens(n));
+            }
+            self.regions[count] = Some(Region {
+                client: n,
+                uses,
+                server,
+                bits: BELL,
+            });
+            count += 1;
+            n += 1;
+        }
+        Ok(())
     }
 
     /// Look up who manages the devices, and who has which.
@@ -494,13 +635,19 @@ impl Plan {
             let Some(to) = server(self.entries, name) else {
                 return Err(Wrong::Nobody(n));
             };
-            let alone = matches!(&self.entries[to].serves, Some(serves) if serves.alone);
+            let most = match &self.entries[to].serves {
+                Some(serves) => serves.most,
+                None => 0,
+            };
+            // With this one, and each entry once.
+            let mut clients = 1;
             let mut other = 0;
-            while alone && other < n {
-                if self.leads[other] >> to & 1 == 1 {
-                    return Err(Wrong::Alone(n));
-                }
+            while other < n {
+                clients += self.leads[other] >> to & 1;
                 other += 1;
+            }
+            if clients > most {
+                return Err(Wrong::Most(n));
             }
             self.servers[n][i] = to as u8;
             self.leads[n] |= 1 << to;
@@ -603,7 +750,8 @@ impl Plan {
         self.entries
     }
 
-    /// The memory that is shared, in the order that it is made in.
+    /// The memory that is shared, in the order that it is made in, and the
+    /// bells after it.
     pub fn regions(&self) -> impl Iterator<Item = &Region> {
         self.regions.iter().flatten()
     }
@@ -613,7 +761,8 @@ impl Plan {
     /// space is the memory manager's to map in.
     #[must_use]
     pub fn has_space(&self, n: usize) -> bool {
-        let shares = self.regions().any(|r| r.client == n || r.server == n);
+        let its = |r: &Region| r.bits != BELL && (r.client == n || r.server == n);
+        let shares = self.regions().any(its);
         shares || self.entries.get(n).is_some_and(Entry::has_space)
     }
 
@@ -621,6 +770,12 @@ impl Plan {
     #[must_use]
     pub const fn manager(&self) -> Option<usize> {
         self.manager
+    }
+
+    /// Which entry fetches programs from the store.
+    #[must_use]
+    pub const fn fetcher(&self) -> Option<usize> {
+        self.fetcher
     }
 
     /// Who serves the `i`th name that entry `n` uses.
@@ -696,6 +851,7 @@ impl Entry {
             + self.memory as usize
             + self.has_scheduler() as usize
             + self.has_space() as usize
+            + 2 * self.secret as usize
             // The box.
             + matches!(self.devices, Devices::Manages) as usize
     }
@@ -744,7 +900,11 @@ impl Entry {
             && *STACK_BITS.start() <= stack
             && stack <= *STACK_BITS.end()
             && self.limit != 0
-            && !self.file.is_empty()
-            && self.file.len() as u64 <= MOST_FILE
+            && self.file.named.length != 0
+            && self.file.named.length as u64 <= MOST_FILE
+            && match self.file.bytes {
+                Some(bytes) => bytes.len() == self.file.named.length,
+                None => true,
+            }
     }
 }

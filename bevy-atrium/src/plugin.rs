@@ -91,6 +91,9 @@ pub struct AtriumNativeConfig {
     pub quality_auto: bool,
     /// Optional explicit §5 [`TargetBudget`] applied directly (useful for host DRS tests).
     pub target_budget_override: Option<TargetBudget>,
+    /// Optional display refresh rate override in Hz (`MatchDisplay` DRS target);
+    /// when `None`, queried automatically from `frescod` when presenting.
+    pub display_refresh_hz: Option<u32>,
     /// Keep the latest `shown` RGBA8 frame buffer in [`AtriumFrameStats::last_shown_rgba`]
     /// on every frame (`Readback::Shown`). When `false` and `present` is `None`,
     /// renders with `Readback::None` (zero per-frame GPU→CPU pixel readback);
@@ -117,6 +120,7 @@ impl AtriumNativeConfig {
             auto_batch: true,
             quality_auto: false,
             target_budget_override: None,
+            display_refresh_hz: None,
             keep_last_frame: true,
             time_parts: true,
             present: AtriumPresentTarget::None,
@@ -235,7 +239,7 @@ fn init_native_renderer(cfg: &AtriumNativeConfig) -> Result<NativeRendererState,
     let shaders = ShaderFiles::read(&cfg.shaders_dir)
         .map_err(|e| format!("read shaders from {}: {e}", cfg.shaders_dir.display()))?;
 
-    let display = match &cfg.present {
+    let mut display = match &cfg.present {
         AtriumPresentTarget::None => None,
         AtriumPresentTarget::FrescoDefault { title } => Some(
             FrescoDisplay::open_default_toplevel(cfg.width, cfg.height, title)
@@ -282,6 +286,12 @@ fn init_native_renderer(cfg: &AtriumNativeConfig) -> Result<NativeRendererState,
 
     let mut renderer = Renderer::new(device, &shaders.shaders(), shadow_side)
         .map_err(|e| format!("Renderer::new: {e}"))?;
+    if let Some(hz) = cfg
+        .display_refresh_hz
+        .or_else(|| display.as_mut().and_then(|d| d.query_refresh_hz()))
+    {
+        renderer.set_display_refresh_hz(hz);
+    }
     let readback = if display.is_some() || cfg.keep_last_frame {
         Readback::Shown
     } else {

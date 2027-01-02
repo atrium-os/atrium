@@ -12,7 +12,7 @@
 
 use columen_model::{
     Error, Fired, Irq, Kind, ObjId, Progress, Rights, Signalled, SlotRef, State, ENTRIES,
-    MOST_UNANSWERED,
+    FIRST_LINE, MOST_LINES, MOST_UNANSWERED,
 };
 
 type S = State<24, 16>;
@@ -293,6 +293,29 @@ fn a_storm_switches_the_entry_off_until_the_driver_answers() {
     assert_eq!(w.s.handler_for(0, 3), Some(h));
     assert!(matches!(w.s.fire(0, 3), Ok(Fired::Delivered(..))));
     w.s.check().unwrap();
+}
+
+#[test]
+fn a_line_arrives_once_for_each_ack() {
+    let mut w = world();
+    let line = FIRST_LINE + 1;
+    assert_eq!(w.issue(line, 1, HANDLER), Err(Error::BadArgument));
+    w.s = w.s.with_lines(0, 2).unwrap();
+    assert!(w.s.clone().with_lines(0, MOST_LINES + 1).is_err());
+    assert_eq!(w.issue(line + 1, 1, HANDLER), Err(Error::BadArgument));
+    ok(w.issue(line, 1, HANDLER));
+    let (h, n) = (w.at(HANDLER), w.at(BADGED));
+    ok(w.s.set_notification(h, n));
+    let handler = w.handler(HANDLER);
+    for _ in 0..3 {
+        assert!(matches!(w.s.fire(0, line), Ok(Fired::Delivered(..))));
+        assert_eq!(w.s.irq_state(handler), Some((true, 0, true)));
+        w.s.check().unwrap();
+        assert_eq!(w.s.fire(0, line), Ok(Fired::Refused));
+        // Off as after every arrival, and so no storm.
+        assert_eq!(w.s.ack(h), Ok(false));
+        w.s.check().unwrap();
+    }
 }
 
 #[test]

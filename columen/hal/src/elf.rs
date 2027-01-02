@@ -1,9 +1,9 @@
 //! The kernel's image as the loader finds it: `columen_elf` with the
 //! kernel's room for it.
 
-pub use columen_elf::{Error, File, Image, Segment, Use, MAX_SEGMENTS};
+pub use columen_elf::{Error, File, Image, Machine, Segment, Use, MAX_SEGMENTS};
 
-use crate::paging::{IMAGE, IMAGE_END, PAGE};
+use crate::x86_64::paging::{IMAGE, IMAGE_END, PAGE};
 
 const _: () = assert!(PAGE == columen_elf::PAGE);
 

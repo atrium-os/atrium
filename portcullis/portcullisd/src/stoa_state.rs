@@ -18,7 +18,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Under the persona's apps folder.
 const DIR: &str = ".stoa";
@@ -73,30 +73,6 @@ fn open_parent(home: &Path, persona: &str, owner: u32) -> Result<OwnedFd, String
     Ok(fd)
 }
 
-/// The folder `name` in the one open on `dir`, made if missing (owned by
-/// `uid`, `mode`), opened without following a link and checked on what was
-/// opened: `uid`'s with exactly `mode`.
-fn dir_at(dir: &OwnedFd, name: &str, uid: u32, mode: u32) -> Result<OwnedFd, String> {
-    let c = cstr(name)?;
-    // SAFETY: a live directory descriptor and a NUL-terminated name.
-    if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) } == 0 {
-        // SAFETY: as above; AT_SYMLINK_NOFOLLOW so a link swapped in is not followed.
-        if unsafe { libc::fchownat(dir.as_raw_fd(), c.as_ptr(), uid, uid, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            return Err(format!("chown {name}: {}", io::Error::last_os_error()));
-        }
-    } else {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(format!("create {name}: {e}"));
-        }
-    }
-    let fd = open_at(dir, name)?;
-    if stat_fd(&fd)? != (uid, mode) {
-        return Err(format!("{name} has an unexpected owner or mode"));
-    }
-    Ok(fd)
-}
-
 /// Is the folder open on `fd` in a key group that is open now?
 #[cfg(target_os = "freebsd")]
 fn sealed(fd: &OwnedFd) -> Result<(), String> {
@@ -127,25 +103,129 @@ fn sealed(_fd: &OwnedFd) -> Result<(), String> {
     Err("no encrypted volumes here".into())
 }
 
+/// (owner, group, mode) of what is open on `fd`.
+fn stat_fd_full(fd: &OwnedFd) -> Result<(u32, u32, u32), String> {
+    let m = fs::File::from(fd.try_clone().map_err(|e| e.to_string())?)
+        .metadata()
+        .map_err(|e| e.to_string())?;
+    Ok((m.uid(), m.gid(), m.mode() & 0o7777))
+}
+
+/// The folder `name` in the one open on `dir`, made if missing (owned by
+/// `(uid, gid)`, `mode`), opened without following a link and checked on what
+/// was opened.
+fn dir_at_owner(dir: &OwnedFd, name: &str, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String> {
+    let c = cstr(name)?;
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), (mode & 0o777) as libc::mode_t) } == 0 {
+        // SAFETY: as above; AT_SYMLINK_NOFOLLOW so a link swapped in is not followed.
+        if unsafe { libc::fchownat(dir.as_raw_fd(), c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(format!("chown {name}: {}", io::Error::last_os_error()));
+        }
+        // Apply exact mode (including setgid bit 02000 when requested) via fchmod on the opened fd.
+        let fd = open_at(dir, name)?;
+        // SAFETY: `fd` is a valid directory descriptor owned by this scope.
+        if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err(format!("fchmod {name}: {}", io::Error::last_os_error()));
+        }
+        if stat_fd_full(&fd)? != (uid, gid, mode) {
+            return Err(format!("{name} has an unexpected owner or mode"));
+        }
+        return Ok(fd);
+    } else {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(format!("create {name}: {e}"));
+        }
+    }
+    let fd = open_at(dir, name)?;
+    if stat_fd_full(&fd)? != (uid, gid, mode) {
+        return Err(format!("{name} has an unexpected owner or mode"));
+    }
+    Ok(fd)
+}
+
 /// The open `sessions` folder of `uid`'s `persona`, for the stoad running
 /// as `stoad_uid`. `Err` says why the session is kept in memory only.
 pub fn dir_for(stoad_uid: u32, uid: u32, person: &str, persona: &str) -> Result<OwnedFd, String> {
+    service_dir_for(stoad_uid, stoad_uid, uid, person, persona, DIR, SESSIONS, false)
+}
+
+/// Open (creating if absent) `<persona apps dir>/<top_dir>/<leaf>` strictly
+/// inside an open encrypted Tessera key group for `uid`'s `persona`.
+/// `Err` explains why the calling service must keep this state in memory only.
+#[allow(clippy::too_many_arguments)]
+pub fn service_dir_for(
+    service_uid: u32,
+    service_gid: u32,
+    uid: u32,
+    person: &str,
+    persona: &str,
+    top_dir: &str,
+    leaf: &str,
+    group_rw: bool,
+) -> Result<OwnedFd, String> {
     if uid < 1000 || !portcullis_overlay::plain_segment(person) {
         return Err(format!("uid {uid} is not a person"));
     }
     if persona != "personal" && !portcullis_peer::valid_person_persona(persona) {
         return Err(format!("{persona:?} is not a persona"));
     }
+    if !top_dir.starts_with('.')
+        || top_dir.len() < 2
+        || top_dir.len() > 64
+        || !portcullis_overlay::plain_segment(&top_dir[1..])
+    {
+        return Err(format!("invalid service top_dir {top_dir:?}"));
+    }
+    if leaf.is_empty() || leaf.len() > 64 || !portcullis_overlay::plain_segment(leaf) {
+        return Err(format!("invalid service leaf {leaf:?}"));
+    }
     let home = portcullis_overlay::home_of(person).ok_or_else(|| format!("{person} has no home"))?;
     let home = fs::canonicalize(&home).map_err(|e| format!("{}: {e}", home.display()))?;
-    let parent = open_parent(&home, persona, 0)?;
+    service_dir_in_home(
+        &home,
+        0,
+        0,
+        service_uid,
+        service_gid,
+        person,
+        persona,
+        top_dir,
+        leaf,
+        group_rw,
+        sealed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn service_dir_in_home<F>(
+    home: &Path,
+    parent_uid: u32,
+    parent_gid: u32,
+    service_uid: u32,
+    service_gid: u32,
+    person: &str,
+    persona: &str,
+    top_dir: &str,
+    leaf: &str,
+    group_rw: bool,
+    mut check_sealed: F,
+) -> Result<OwnedFd, String>
+where
+    F: FnMut(&OwnedFd) -> Result<(), String>,
+{
+    let parent = open_parent(home, persona, parent_uid)?;
     // Nothing is made in a folder outside an open key group: asked first,
     // and again on what was made.
-    sealed(&parent)?;
-    let top = dir_at(&parent, DIR, 0, 0o700)?;
-    let fd = dir_at(&top, SESSIONS, stoad_uid, 0o700)?;
-    sealed(&fd)?;
-    eprintln!("portcullisd: Stoa sessions of {person} ({persona}) are kept in their key group");
+    check_sealed(&parent)?;
+    let top = dir_at_owner(&parent, top_dir, parent_uid, parent_gid, 0o700)?;
+    let mode = if group_rw { 0o2770 } else { 0o700 };
+    let fd = dir_at_owner(&top, leaf, service_uid, service_gid, mode)?;
+    check_sealed(&fd)?;
+    eprintln!(
+        "portcullisd: {top_dir}/{leaf} of {person} ({persona}) is kept in their key group"
+    );
     Ok(fd)
 }
 
@@ -153,6 +233,7 @@ pub fn dir_for(stoad_uid: u32, uid: u32, person: &str, persona: &str) -> Result<
 mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
 
     fn base(tag: &str) -> PathBuf {
         let b = std::env::temp_dir().join(format!("stoa-state-{}-{tag}", std::process::id()));
@@ -168,14 +249,17 @@ mod tests {
     #[test]
     fn a_folder_with_the_wrong_mode_is_refused() {
         let b = base("mode");
-        // SAFETY: `getuid()` has no preconditions and cannot fail.
-        let me = unsafe { libc::getuid() };
+        // SAFETY: `getuid()` / `getgid()` have no preconditions and cannot fail.
+        let (me, my_gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let d = open_at(&fs::File::open(&b).unwrap().into(), ".").unwrap();
-        dir_at(&d, "x", me, 0o700).unwrap();
-        dir_at(&d, "x", me, 0o700).unwrap();
-        assert!(dir_at(&d, "x", me, 0o755).is_err(), "an existing folder with another mode");
+        dir_at_owner(&d, "x", me, my_gid, 0o700).unwrap();
+        dir_at_owner(&d, "x", me, my_gid, 0o700).unwrap();
+        assert!(
+            dir_at_owner(&d, "x", me, my_gid, 0o755).is_err(),
+            "an existing folder with another mode"
+        );
         std::os::unix::fs::symlink(b.join("x"), b.join("l")).unwrap();
-        assert!(dir_at(&d, "l", me, 0o700).is_err(), "a link");
+        assert!(dir_at_owner(&d, "l", me, my_gid, 0o700).is_err(), "a link");
         let _ = fs::remove_dir_all(&b);
     }
 
@@ -202,6 +286,172 @@ mod tests {
         mkdirs(&home.join(".atrium/persona-apps/work"));
         fs::set_permissions(home.join(".atrium/persona-apps"), fs::Permissions::from_mode(0o775)).unwrap();
         assert!(open_parent(&home, "work", me).is_err(), "a group-writable folder on the way");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn service_dir_for_validates_inputs_and_fails_closed() {
+        assert!(service_dir_for(65014, 65014, 0, "alice", "personal", ".gpu-cache", "leaf", true).is_err());
+        assert!(service_dir_for(65014, 65014, 999, "alice", "personal", ".gpu-cache", "leaf", true).is_err());
+        assert!(service_dir_for(65014, 65014, 1001, "../etc", "personal", ".gpu-cache", "leaf", true).is_err());
+        assert!(service_dir_for(65014, 65014, 1001, "alice", "../work", ".gpu-cache", "leaf", true).is_err());
+        for bad_top in ["", ".", "gpu-cache", "../x", ".a/b", &format!(".{}", "a".repeat(64))] {
+            assert!(
+                service_dir_for(65014, 65014, 1001, "alice", "personal", bad_top, "leaf", true).is_err(),
+                "bad top_dir {bad_top:?} must fail"
+            );
+        }
+        for bad_leaf in ["", "..", "../x", "a/b", &format!("a{}", "b".repeat(64))] {
+            assert!(
+                service_dir_for(65014, 65014, 1001, "alice", "personal", ".gpu-cache", bad_leaf, true).is_err(),
+                "bad leaf {bad_leaf:?} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn service_dir_in_home_enforces_seal_before_and_after_and_exact_modes() {
+        let b = base("service-dir");
+        // SAFETY: `getuid()` / `getgid()` have no preconditions and cannot fail.
+        let (me, my_gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let home = b.join("home");
+        mkdirs(&home.join(".atrium/apps"));
+        mkdirs(&home.join(".atrium/persona-apps/work"));
+
+        // Locked key group (pre-create seal failure) must refuse WITHOUT creating `.gpu-cache`.
+        let err = service_dir_in_home(
+            &home,
+            me,
+            my_gid,
+            me,
+            my_gid,
+            "alice",
+            "personal",
+            ".gpu-cache",
+            "deadbeef",
+            true,
+            |_| Err("its key group 7 is not open".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("not open"), "unexpected err: {err}");
+        assert!(
+            !home.join(".atrium/apps/.gpu-cache").exists(),
+            "locked key group must never create .gpu-cache"
+        );
+
+        // Open key group creates `.gpu-cache` (0700) and leaf (02770) and checks seal twice.
+        let mut seal_calls = 0usize;
+        let fd = service_dir_in_home(
+            &home,
+            me,
+            my_gid,
+            me,
+            my_gid,
+            "alice",
+            "personal",
+            ".gpu-cache",
+            "deadbeef",
+            true,
+            |_| {
+                seal_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("open personal .gpu-cache leaf");
+        assert_eq!(seal_calls, 2, "must verify key group both before and after creation");
+        assert_eq!(stat_fd_full(&fd).unwrap(), (me, my_gid, 0o2770));
+        assert_eq!(
+            fs::metadata(home.join(".atrium/apps/.gpu-cache"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        drop(fd);
+
+        // Idempotent second open succeeds.
+        let fd2 = service_dir_in_home(
+            &home,
+            me,
+            my_gid,
+            me,
+            my_gid,
+            "alice",
+            "personal",
+            ".gpu-cache",
+            "deadbeef",
+            true,
+            |_| Ok(()),
+        )
+        .expect("idempotent re-open");
+        assert_eq!(stat_fd_full(&fd2).unwrap(), (me, my_gid, 0o2770));
+        drop(fd2);
+
+        // Post-creation lock race (second seal check fails) refuses to hand out the fd.
+        let mut race_calls = 0usize;
+        assert!(service_dir_in_home(
+            &home,
+            me,
+            my_gid,
+            me,
+            my_gid,
+            "alice",
+            "work",
+            ".gpu-cache",
+            "cafebabe",
+            true,
+            |_| {
+                race_calls += 1;
+                if race_calls == 1 {
+                    Ok(())
+                } else {
+                    Err("locked mid-creation".into())
+                }
+            },
+        )
+        .is_err());
+        assert_eq!(race_calls, 2);
+
+        // Tampering with leaf mode or swapping leaf for a symlink fails closed.
+        fs::set_permissions(
+            home.join(".atrium/apps/.gpu-cache/deadbeef"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(service_dir_in_home(
+            &home,
+            me,
+            my_gid,
+            me,
+            my_gid,
+            "alice",
+            "personal",
+            ".gpu-cache",
+            "deadbeef",
+            true,
+            |_| Ok(()),
+        )
+        .is_err());
+
+        let evil = b.join("evil");
+        mkdirs(&evil);
+        std::os::unix::fs::symlink(&evil, home.join(".atrium/apps/.gpu-cache/symleaf")).unwrap();
+        assert!(service_dir_in_home(
+            &home,
+            me,
+            my_gid,
+            me,
+            my_gid,
+            "alice",
+            "personal",
+            ".gpu-cache",
+            "symleaf",
+            true,
+            |_| Ok(()),
+        )
+        .is_err());
+
         let _ = fs::remove_dir_all(&b);
     }
 }

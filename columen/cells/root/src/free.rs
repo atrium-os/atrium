@@ -5,7 +5,7 @@
 //! goes: what is asked is that no sweep finds a fault, that every cell
 //! can be taken down whatever it did, and that nothing of it is left.
 
-use crate::starting::{Plan, Time};
+use crate::starting::Plan;
 use crate::tour::{Noted, PROBE};
 use crate::{Event, Root};
 use columen_abi::{Rights, SlotAddr};
@@ -76,7 +76,7 @@ impl Dice {
         (self.word() >> 16).checked_rem(of).unwrap_or(0)
     }
 
-    /// A budget and a period, in counts: from most of a core to very
+    /// A budget and a period, in nanoseconds: from most of a core to very
     /// little.
     fn time(&mut self) -> (u64, u64) {
         let period = 1u64 << (18u64.saturating_add(self.below(5)));
@@ -262,14 +262,18 @@ fn begin<G: Gate>(
     number: u64,
 ) {
     let time = dice.time();
-    let given = [(Given::Service, has::PEERS, dice.word())];
+    // The second says what a millisecond is there.
+    let given = [
+        (Given::Service, has::PEERS, dice.word()),
+        (Given::Patience, has::PEERS, root.nanos(1_000_000)),
+    ];
     let plan = Plan {
         number,
         image: &PROBE,
         memory_bits: 20,
         stack_bits: 14,
         slot_bits: 6,
-        time: Time::Own(time.0, time.1),
+        time: root.own_time(time),
         given: &given,
     };
     let other = FIRST.saturating_add(dice.below(CELLS));
@@ -283,7 +287,7 @@ fn begin<G: Gate>(
         // First, while there is a block of its size.
         let _: Cap<Untyped> = new.memory.make_at(&k, place(has::MEMORY)?, 17)?;
         let spare: Cap<Sched> = new.memory.make(&k, &mut new.slots, 0)?;
-        root.give_time_on(spare, (1 << 18, 1 << 20), spare_core)?;
+        root.give_time_on(spare, root.pair((1 << 18, 1 << 20)), spare_core)?;
         to.copy_owner(&k, own, has::ROOT, all)?;
         to.copy(&k, new.thread.slot(), has::THREAD, all)?;
         to.copy(&k, new.space.cap().slot(), has::SPACE, all)?;
@@ -306,7 +310,7 @@ fn begin<G: Gate>(
                 let own = cell.cnode;
                 let to = Cap::<columen_rt::cap::CNode>::at(SlotAddr::root(own));
                 let _ = to.copy(&k, cell.sched.slot(), has::TIME, Rights::ALL);
-                let _ = root.give_time_on(cell.sched, time, first_core);
+                let _ = root.give_time_on(cell.sched, root.pair(time), first_core);
                 ranks(root, dice, seen, cell.sched);
             }
         }
@@ -381,7 +385,7 @@ fn meddle<G: Gate>(
             let core = root.core_after(dice.core());
             let second = shared.second.1;
             for sched in [cell.sched, second] {
-                let _ = root.give_time_on(sched, dice.time(), core);
+                let _ = root.give_time_on(sched, root.pair(dice.time()), core);
             }
             if let Some(control) = root.control.as_ref() {
                 for n in 0..CELLS {
@@ -406,7 +410,7 @@ fn meddle<G: Gate>(
         }
         5..9 => {
             let core = root.core_after(dice.core());
-            let _ = root.give_time_on(cell.sched, dice.time(), core);
+            let _ = root.give_time_on(cell.sched, root.pair(dice.time()), core);
         }
         9 => {
             let _ = cell.sched.unbind(&k);
@@ -439,7 +443,7 @@ fn meddle<G: Gate>(
         }
         _ => {
             // As a cell calls: on the root task's time, for a moment.
-            let until = counter().saturating_add(1 << 18);
+            let until = counter().saturating_add(root.nanos(1 << 18));
             let _ = ipc::call(&k, shared.peers.1, &Message::empty(3), until);
         }
     }

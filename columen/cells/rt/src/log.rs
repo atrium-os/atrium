@@ -3,9 +3,9 @@
 //! kernel: the feature `test-kernel`. To any other the trap is a
 //! fault.
 
+use crate::arch::own::abi::{self, Register};
 use crate::{Gate, Registers};
 use columen_abi::test_image::{SAY, SAY_BYTES};
-use columen_abi::x86_64::{self, Register};
 
 /// The bytes of a line.
 const BYTES: usize = 48;
@@ -71,7 +71,7 @@ impl Line {
             timeout: 0,
             words: [0; 6],
         };
-        for (register, eight) in x86_64::SAY.iter().zip(self.bytes.as_chunks::<8>().0) {
+        for (register, eight) in abi::SAY.iter().zip(self.bytes.as_chunks::<8>().0) {
             let word = u64::from_le_bytes(*eight);
             if let Some(place) = field(&mut r, *register) {
                 *place = word;
@@ -83,15 +83,15 @@ impl Line {
 
 /// The field of a trap's registers that is this register.
 fn field(r: &mut Registers, register: Register) -> Option<&mut u64> {
-    if register == x86_64::INFO {
+    if register == abi::INFO {
         return Some(&mut r.info);
     }
-    if register == x86_64::SECOND {
+    if register == abi::SECOND {
         return Some(&mut r.second);
     }
-    if register == x86_64::TIMEOUT {
+    if register == abi::TIMEOUT {
         return Some(&mut r.timeout);
     }
-    let place = x86_64::WORDS.iter().position(|w| *w == register)?;
+    let place = abi::WORDS.iter().position(|w| *w == register)?;
     r.words.get_mut(place)
 }
