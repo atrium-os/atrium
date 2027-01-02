@@ -294,7 +294,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         sh -c '. /etc/rc.subr; load_rc_config devfs; devfs_init_rulesets' >"$kit/devfs-rules.log" 2>&1 || true
         # Asked of the kernel: an unloaded ruleset hides nothing.
         devfs rule -s 38 show >"$kit/devfs-ruleset-38.txt" 2>&1 || true
-        grep -q 'atrium-gpu0ctl' "$kit/devfs-ruleset-38.txt" ||
+        grep -Fq 'atrium-gpu[0-9]*ctl' "$kit/devfs-ruleset-38.txt" ||
             gate_abort "devfs ruleset 38 is not loaded in the kernel (see devfs-rules.log)"
         jaild_bin=$(command -v atrium-jaild || echo /usr/local/bin/atrium-jaild)
         service atrium-jaild stop >"$kit/restart-jaild.log" 2>&1 || true
