@@ -1,0 +1,45 @@
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 272 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+si_leftover turncomporder: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.pg_found: 0
+dev.atrium_gpu_amd_rdna2.0.allow_pings: 1
+dev.atrium_gpu_amd_rdna2.0.allow_ping_fails: 0
+dev.atrium_gpu_amd_rdna2.0.allow_ping_skips: 0
+dev.atrium_gpu_amd_rdna2.0.off_last_us: 903664
+dev.atrium_gpu_amd_rdna2.0.gfxoff_ms: 903
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.cleans: 73
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allows: 1
+dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes: 1
+dev.atrium_gpu_amd_rdna2.0.gfxoff_allow_skips: 0
+dev.atrium_gpu_amd_rdna2.0.pings: 1
+dev.atrium_gpu_amd_rdna2.0.ping_max_us: 13
+dev.atrium_gpu_amd_rdna2.0.gfx_refused: 0
+dev.atrium_gpu_amd_rdna2.0.hq_maps: 16
+dev.atrium_gpu_amd_rdna2.0.hq_map_us: 1147
+dev.atrium_gpu_amd_rdna2.0.hq_unmaps: 15
+dev.atrium_gpu_amd_rdna2.0.hq_unmap_us: 31
+dev.atrium_gpu_amd_rdna2.0.copy_charges: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 1
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 0
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 0
+dev.atrium_gpu_amd_rdna2.0.spared_jobs: 0
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 73
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 99
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 295
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+dev.atrium_gpu_amd_rdna2.0.switches: 73
+dev.atrium_gpu_amd_rdna2.0.switch_hangs: 0
+dev.atrium_gpu_amd_rdna2.0.me_cntl: 0
+dev.atrium_gpu_amd_rdna2.0.clean_us_last: 98
+dev.atrium_gpu_amd_rdna2.0.clean_us_max: 293
+dev.atrium_gpu_amd_rdna2.0.gds_zero_failed: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word: 0
+dev.atrium_gpu_amd_rdna2.0.gds_word_reg: 4294967295

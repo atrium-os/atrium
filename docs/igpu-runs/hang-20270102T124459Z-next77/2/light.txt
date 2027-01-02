@@ -1,0 +1,41 @@
+the guest's clock less the host's: -0.4, +0.1 s
+arm x0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm y0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm a1: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b1: gfxoff_ms 120386 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a2: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b2: gfxoff_ms 120410 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a3: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b3: gfxoff_ms 120369 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a4: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b4: gfxoff_ms 120362 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a5: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b5: gfxoff_ms 120361 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm x8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm y8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm x9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm y9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+busiest programs, mean cores: hostrec 0.01, localsearch-3 0.00, gnome-shell 0.00, cp 0.00, whoopsie 0.00, localsearch-ext 0.00
+package less cores:
+round 0: x 20.25 W (11 of 11 windows), y 20.00 W (11 of 11 windows); x less y +0.24
+round 8: y 20.13 W (11 of 11 windows), x 19.96 W (11 of 11 windows); x less y -0.16
+round 9: x 20.08 W (11 of 11 windows), y 20.07 W (11 of 11 windows); x less y +0.01
+round 1: a 20.11 W (11 of 11 windows), b 18.61 W (11 of 11 windows); b less a -1.50
+round 2: b 18.58 W (11 of 11 windows), a 20.04 W (11 of 11 windows); b less a -1.46
+round 3: a 20.09 W (11 of 11 windows), b 18.95 W (11 of 11 windows); b less a -1.13
+round 4: b 18.82 W (11 of 11 windows), a 20.60 W (11 of 11 windows); b less a -1.79
+round 5: a 20.07 W (11 of 11 windows), b 18.69 W (11 of 11 windows); b less a -1.38
+on less off, package less cores: median -1.46 W over 5 rounds (-1.79 to -1.13), 0 over 0.5 W
+A/A pairs, off less off: +0.24, -0.16, +0.01 W
+whole package:
+round 0: x 20.30 W (11 of 11 windows), y 20.06 W (11 of 11 windows); x less y +0.25
+round 8: y 20.18 W (11 of 11 windows), x 20.02 W (11 of 11 windows); x less y -0.16
+round 9: x 20.13 W (11 of 11 windows), y 20.12 W (11 of 11 windows); x less y +0.01
+round 1: a 20.16 W (11 of 11 windows), b 18.66 W (11 of 11 windows); b less a -1.50
+round 2: b 18.63 W (11 of 11 windows), a 20.09 W (11 of 11 windows); b less a -1.46
+round 3: a 20.14 W (11 of 11 windows), b 19.02 W (11 of 11 windows); b less a -1.12
+round 4: b 18.88 W (11 of 11 windows), a 20.68 W (11 of 11 windows); b less a -1.80
+round 5: a 20.14 W (11 of 11 windows), b 18.75 W (11 of 11 windows); b less a -1.39
+on less off, whole package: median -1.46 W over 5 rounds (-1.80 to -1.12), 0 over 0.5 W
+A/A pairs, off less off: +0.25, -0.16, +0.01 W
+LIGHT: PASSES (package less cores: PASSES; whole package: PASSES)

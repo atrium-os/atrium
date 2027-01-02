@@ -1,0 +1,105 @@
+12:45:59.620 no app open
+12:45:59.639 firmware: 11 files, md5 of the list 3a0f95ae8da34c69e8789935ab25dd62
+12:45:59.648 guest 1: soak: start
+12:46:26.778 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+12:46:27.557 guest 1: reboot into the atrium kernel
+12:46:52.991 guest 1: the run
+REPORT wakes of this module: 1329 in       12 runs, slowest ping 974 us, slowest map 7941 us
+REPORT soak ws1: RESULT: wakesoak: from 100 us after the allow: 0 of 59 lost
+REPORT soak ws1: RESULT: wakesoak: from 300 us after the allow: 0 of 56 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000 us after the allow: 0 of 61 lost
+REPORT soak ws1: RESULT: wakesoak: from 3000 us after the allow: 0 of 39 lost
+REPORT soak ws1: RESULT: wakesoak: from 10000 us after the allow: 0 of 41 lost
+REPORT soak ws1: RESULT: wakesoak: from 30000 us after the allow: 0 of 100 lost
+REPORT soak ws1: RESULT: wakesoak: from 100000 us after the allow: 0 of 152 lost
+REPORT soak ws1: RESULT: wakesoak: from 300000 us after the allow: 0 of 44 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000000 us after the allow: 0 of 48 lost
+REPORT soak ws1: RESULT: wakesoak: SMU's OK after 252 us (27 to 880), ping 13 us (12 to 974)
+REPORT soak ws1: RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+REPORT soak ws2: RESULT: wakesoak: from 100 us after the allow: 0 of 41 lost
+REPORT soak ws2: RESULT: wakesoak: from 300 us after the allow: 0 of 47 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000 us after the allow: 0 of 58 lost
+REPORT soak ws2: RESULT: wakesoak: from 3000 us after the allow: 0 of 60 lost
+REPORT soak ws2: RESULT: wakesoak: from 10000 us after the allow: 0 of 52 lost
+REPORT soak ws2: RESULT: wakesoak: from 30000 us after the allow: 0 of 101 lost
+REPORT soak ws2: RESULT: wakesoak: from 100000 us after the allow: 0 of 152 lost
+REPORT soak ws2: RESULT: wakesoak: from 300000 us after the allow: 0 of 47 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000000 us after the allow: 0 of 42 lost
+REPORT soak ws2: RESULT: wakesoak: SMU's OK after 240 us (28 to 894), ping 13 us (12 to 19)
+REPORT soak ws2: RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+REPORT soak ac1: wakesoak: lost (5): wake 130, 10584 us after the allow, SMU 9861 us, ping 53 us, wakes 1
+REPORT soak ac1: RESULT: wakesoak: from 100 us after the allow: 1 of 38 lost
+REPORT soak ac1: RESULT: wakesoak: from 300 us after the allow: 0 of 45 lost
+REPORT soak ac1: RESULT: wakesoak: from 1000 us after the allow: 0 of 48 lost
+REPORT soak ac1: RESULT: wakesoak: SMU's OK after 9201 us (1098 to 10421), ping 10 us (10 to 53)
+REPORT soak ac1: RESULT: wakesoak: 1 lost, 131 wakes of ours, 0 left out, setup 0
+REPORT use td1: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use td2: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use td3: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use ts1: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 282 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use ts2: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 281 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use ts3: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 274 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use tc1: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 273 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tc2: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 278 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tc3: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 272 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tp1: RESULT: gfxpace: 117 jobs, one each 500000 us, 59 samples (0)
+VGQ soak: PASS, 7 of 7 checks ran, 0 failed
+12:56:20.647 guest 1: soak: rc 0
+12:56:20.660 guest 1: its results are on disk (82 files)
+12:56:27.934 down; iGPU driver: vfio-pci
+12:56:27.948 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+12:56:27.960 host healthy after guest 1
+12:57:27.987 quiet: 0.01 cores in use over 60 s: hostrec[11376] 0.02, python3[10626] 0.00, localsearch-3[6113] 0.00, kworker/u96:0-mt76[14544] 0.00
+12:57:27.994 guest 2: light: start
+12:57:54.738 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+12:57:55.508 guest 2: reboot into the atrium kernel
+12:58:20.925 guest 2: the run
+REPORT wakes of this module: 1460 in       16 runs, slowest ping 65 us, slowest map 4492 us
+VGQ light: PASS, 3 of 3 checks ran, 0 failed
+13:39:21.847 guest 2: light: rc 0
+the guest's clock less the host's: -0.4, +0.1 s
+arm x0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm y0: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm a1: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b1: gfxoff_ms 120386 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a2: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b2: gfxoff_ms 120410 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a3: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b3: gfxoff_ms 120369 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a4: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b4: gfxoff_ms 120362 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm a5: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm b5: gfxoff_ms 120361 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+arm x8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm y8: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm x9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+arm y9: gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+busiest programs, mean cores: hostrec 0.01, localsearch-3 0.00, gnome-shell 0.00, cp 0.00, whoopsie 0.00, localsearch-ext 0.00
+package less cores:
+round 0: x 20.25 W (11 of 11 windows), y 20.00 W (11 of 11 windows); x less y +0.24
+round 8: y 20.13 W (11 of 11 windows), x 19.96 W (11 of 11 windows); x less y -0.16
+round 9: x 20.08 W (11 of 11 windows), y 20.07 W (11 of 11 windows); x less y +0.01
+round 1: a 20.11 W (11 of 11 windows), b 18.61 W (11 of 11 windows); b less a -1.50
+round 2: b 18.58 W (11 of 11 windows), a 20.04 W (11 of 11 windows); b less a -1.46
+round 3: a 20.09 W (11 of 11 windows), b 18.95 W (11 of 11 windows); b less a -1.13
+round 4: b 18.82 W (11 of 11 windows), a 20.60 W (11 of 11 windows); b less a -1.79
+round 5: a 20.07 W (11 of 11 windows), b 18.69 W (11 of 11 windows); b less a -1.38
+on less off, package less cores: median -1.46 W over 5 rounds (-1.79 to -1.13), 0 over 0.5 W
+A/A pairs, off less off: +0.24, -0.16, +0.01 W
+whole package:
+round 0: x 20.30 W (11 of 11 windows), y 20.06 W (11 of 11 windows); x less y +0.25
+round 8: y 20.18 W (11 of 11 windows), x 20.02 W (11 of 11 windows); x less y -0.16
+round 9: x 20.13 W (11 of 11 windows), y 20.12 W (11 of 11 windows); x less y +0.01
+round 1: a 20.16 W (11 of 11 windows), b 18.66 W (11 of 11 windows); b less a -1.50
+round 2: b 18.63 W (11 of 11 windows), a 20.09 W (11 of 11 windows); b less a -1.46
+round 3: a 20.14 W (11 of 11 windows), b 19.02 W (11 of 11 windows); b less a -1.12
+round 4: b 18.88 W (11 of 11 windows), a 20.68 W (11 of 11 windows); b less a -1.80
+round 5: a 20.14 W (11 of 11 windows), b 18.75 W (11 of 11 windows); b less a -1.39
+on less off, whole package: median -1.46 W over 5 rounds (-1.80 to -1.12), 0 over 0.5 W
+A/A pairs, off less off: +0.25, -0.16, +0.01 W
+LIGHT: PASSES (package less cores: PASSES; whole package: PASSES)
+13:39:21.892 guest 2: its results are on disk (138 files)
+13:39:29.574 down; iGPU driver: vfio-pci
+13:39:29.942 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+13:39:29.107 host healthy after guest 2
+13:39:29.111 finished and the host did not freeze; cold boot 3: every part passed; LIGHT: PASSES (package less cores: PASSES; whole package: PASSES)

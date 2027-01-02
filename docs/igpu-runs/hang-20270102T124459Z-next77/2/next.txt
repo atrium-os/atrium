@@ -1,0 +1,168 @@
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- qx0
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q x 0 1798894702 1798894852 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qy0
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q y 0 1798894855 1798895005 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qa1
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q a 1 1798895009 1798895159 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qb1
+RESULT: gfxpace: 291 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q b 1 1798895162 1798895312 gfxoff_ms 120386 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+-- qb2
+RESULT: gfxpace: 291 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q b 2 1798895316 1798895466 gfxoff_ms 120410 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+-- qa2
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q a 2 1798895469 1798895619 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qy8
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q y 8 1798895623 1798895773 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qx8
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q x 8 1798895776 1798895926 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qa3
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q a 3 1798895930 1798896080 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qb3
+RESULT: gfxpace: 291 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q b 3 1798896084 1798896234 gfxoff_ms 120369 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+-- qb4
+RESULT: gfxpace: 291 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q b 4 1798896237 1798896387 gfxoff_ms 120362 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+-- qa4
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q a 4 1798896391 1798896541 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qa5
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q a 5 1798896545 1798896695 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qb5
+RESULT: gfxpace: 291 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q b 5 1798896699 1798896849 gfxoff_ms 120361 allows 292 wakes 292 pg_found 0 gfxpace: 291 jobs
+-- qx9
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q x 9 1798896853 1798897003 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+-- qy9
+RESULT: gfxpace: 292 jobs, one each 500000 us, 149 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+ARM q y 9 1798897007 1798897157 gfxoff_ms 0 allows 0 wakes 0 pg_found 0 gfxpace: 292 jobs
+REPORT wakes of this module: 1460 in       16 runs, slowest ping 65 us, slowest map 4492 us
+gate ok: every arm what it says: off for 60 % of the time and woken for 8 of 10 jobs in b, never off in the others, gating never found on, every job ran
+gate ok: witness: no reversal, sleep under a mutex, assert or panic
+gate ok: all 16 runs finished
+VGQ light: PASS, 3 of 3 checks ran, 0 failed
+next.sh done

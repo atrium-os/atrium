@@ -1,0 +1,211 @@
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- ws1
+RESULT: wakesoak: from 100 us after the allow: 0 of 59 lost
+RESULT: wakesoak: from 300 us after the allow: 0 of 56 lost
+RESULT: wakesoak: from 1000 us after the allow: 0 of 61 lost
+RESULT: wakesoak: from 3000 us after the allow: 0 of 39 lost
+RESULT: wakesoak: from 10000 us after the allow: 0 of 41 lost
+RESULT: wakesoak: from 30000 us after the allow: 0 of 100 lost
+RESULT: wakesoak: from 100000 us after the allow: 0 of 152 lost
+RESULT: wakesoak: from 300000 us after the allow: 0 of 44 lost
+RESULT: wakesoak: from 1000000 us after the allow: 0 of 48 lost
+RESULT: wakesoak: SMU's OK after 252 us (27 to 880), ping 13 us (12 to 974)
+RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+GATE wakesoak-ran PASS
+GATE wakesoak PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ws2
+RESULT: wakesoak: from 100 us after the allow: 0 of 41 lost
+RESULT: wakesoak: from 300 us after the allow: 0 of 47 lost
+RESULT: wakesoak: from 1000 us after the allow: 0 of 58 lost
+RESULT: wakesoak: from 3000 us after the allow: 0 of 60 lost
+RESULT: wakesoak: from 10000 us after the allow: 0 of 52 lost
+RESULT: wakesoak: from 30000 us after the allow: 0 of 101 lost
+RESULT: wakesoak: from 100000 us after the allow: 0 of 152 lost
+RESULT: wakesoak: from 300000 us after the allow: 0 of 47 lost
+RESULT: wakesoak: from 1000000 us after the allow: 0 of 42 lost
+RESULT: wakesoak: SMU's OK after 240 us (28 to 894), ping 13 us (12 to 19)
+RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+GATE wakesoak-ran PASS
+GATE wakesoak PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 250
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- td1
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 129
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ts1
+RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 282 ms; at most 0 from level at any step; the driver's log in order -1
+PASS: timed turnshare: two clients of one uid share one place in the round (0 from level, want 3 at most; log -1, want -1)
+GATE turnshare PASS
+GATE turnshare-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 218
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- tc1
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 273 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 209
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- td2
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 108
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ts2
+RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 281 ms; at most 0 from level at any step; the driver's log in order -1
+PASS: timed turnshare: two clients of one uid share one place in the round (0 from level, want 3 at most; log -1, want -1)
+GATE turnshare PASS
+GATE turnshare-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 624
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- tc2
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 278 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 211
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- td3
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 111
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ts3
+RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 274 ms; at most 0 from level at any step; the driver's log in order -1
+PASS: timed turnshare: two clients of one uid share one place in the round (0 from level, want 3 at most; log -1, want -1)
+GATE turnshare PASS
+GATE turnshare-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 235
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- tc3
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 272 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 295
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- tp1
+RESULT: gfxpace: 117 jobs, one each 500000 us, 59 samples (0)
+PASS: gpr gfxpace: every job ran
+GATE gfxpace PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 141
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+REPORT wakes of this module: 1329 in       12 runs, slowest ping 974 us, slowest map 7941 us
+module: mod-armed.ko 90d7ca08ee8d8edb3d6291b15cd4bf04
+-- ac1
+RESULT: wakesoak: from 100 us after the allow: 1 of 38 lost
+RESULT: wakesoak: from 300 us after the allow: 0 of 45 lost
+RESULT: wakesoak: from 1000 us after the allow: 0 of 48 lost
+RESULT: wakesoak: SMU's OK after 9201 us (1098 to 10421), ping 10 us (10 to 53)
+RESULT: wakesoak: 1 lost, 131 wakes of ours, 0 left out, setup 0
+GATE wakesoak-ran PASS
+GATE wakesoak FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-vgq.ko 3cbe2bb02e6b4dd200511452aa1ee3d9
+REPORT soak ws1: RESULT: wakesoak: from 100 us after the allow: 0 of 59 lost
+REPORT soak ws1: RESULT: wakesoak: from 300 us after the allow: 0 of 56 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000 us after the allow: 0 of 61 lost
+REPORT soak ws1: RESULT: wakesoak: from 3000 us after the allow: 0 of 39 lost
+REPORT soak ws1: RESULT: wakesoak: from 10000 us after the allow: 0 of 41 lost
+REPORT soak ws1: RESULT: wakesoak: from 30000 us after the allow: 0 of 100 lost
+REPORT soak ws1: RESULT: wakesoak: from 100000 us after the allow: 0 of 152 lost
+REPORT soak ws1: RESULT: wakesoak: from 300000 us after the allow: 0 of 44 lost
+REPORT soak ws1: RESULT: wakesoak: from 1000000 us after the allow: 0 of 48 lost
+REPORT soak ws1: RESULT: wakesoak: SMU's OK after 252 us (27 to 880), ping 13 us (12 to 974)
+REPORT soak ws1: RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+REPORT soak ws2: RESULT: wakesoak: from 100 us after the allow: 0 of 41 lost
+REPORT soak ws2: RESULT: wakesoak: from 300 us after the allow: 0 of 47 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000 us after the allow: 0 of 58 lost
+REPORT soak ws2: RESULT: wakesoak: from 3000 us after the allow: 0 of 60 lost
+REPORT soak ws2: RESULT: wakesoak: from 10000 us after the allow: 0 of 52 lost
+REPORT soak ws2: RESULT: wakesoak: from 30000 us after the allow: 0 of 101 lost
+REPORT soak ws2: RESULT: wakesoak: from 100000 us after the allow: 0 of 152 lost
+REPORT soak ws2: RESULT: wakesoak: from 300000 us after the allow: 0 of 47 lost
+REPORT soak ws2: RESULT: wakesoak: from 1000000 us after the allow: 0 of 42 lost
+REPORT soak ws2: RESULT: wakesoak: SMU's OK after 240 us (28 to 894), ping 13 us (12 to 19)
+REPORT soak ws2: RESULT: wakesoak: 0 lost, 600 wakes of ours, 0 left out, setup 0
+REPORT soak ac1: wakesoak: lost (5): wake 130, 10584 us after the allow, SMU 9861 us, ping 53 us, wakes 1
+REPORT soak ac1: RESULT: wakesoak: from 100 us after the allow: 1 of 38 lost
+REPORT soak ac1: RESULT: wakesoak: from 300 us after the allow: 0 of 45 lost
+REPORT soak ac1: RESULT: wakesoak: from 1000 us after the allow: 0 of 48 lost
+REPORT soak ac1: RESULT: wakesoak: SMU's OK after 9201 us (1098 to 10421), ping 10 us (10 to 53)
+REPORT soak ac1: RESULT: wakesoak: 1 lost, 131 wakes of ours, 0 left out, setup 0
+REPORT use td1: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use td2: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use td3: RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+REPORT use ts1: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 282 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use ts2: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 281 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use ts3: RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 274 ms; at most 0 from level at any step; the driver's log in order -1
+REPORT use tc1: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 273 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tc2: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 278 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tc3: RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 272 ms; at most 1 from level at any step; the driver's log in order -1
+REPORT use tp1: RESULT: gfxpace: 117 jobs, one each 500000 us, 59 samples (0)
+gate ok: the soak: 1200 wakes, none lost, no give-up, no reset, every ping before an allow answered, gating never found on, turns off and on
+gate ok: use by turns: every draw exact, both kinds shared in order, no reset, 3 of 3
+gate ok: an app that draws twice a second: every job ran, each after a wake (at least 8 of 10)
+gate ok: power saving was on in all 12: GFX let off and woken, every wake answered
+gate ok: the control: with gating set for each allow a first job is lost
+gate ok: all 13 runs finished, none refused by its guard, each after 12 slots took a queue
+gate ok: witness: no reversal, sleep under a mutex, assert or panic
+VGQ soak: PASS, 7 of 7 checks ran, 0 failed
+next.sh done

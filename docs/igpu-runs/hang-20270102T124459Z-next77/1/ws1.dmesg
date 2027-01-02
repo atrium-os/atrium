@@ -1,0 +1,6 @@
+atrium_gpu_amd_rdna20: gfxoff: attach: DisallowGfxOff: response 0x1 (0)
+atrium_gpu_amd_rdna20: power gating: attach: RLC_PG_CNTL 0 -> 0, RLC_CGCG_CGLS_CTRL 0x1003c
+atrium_gpu_amd_rdna20: hq: the KIQ took SET_RESOURCES, queue mask 0xf0f0f00
+atrium_gpu_amd_rdna20: gds: attach: zeroed (0); its first word was 0xacf25896
+atrium_gpu_amd_rdna20: gfxoff: SMU features 0x0006ff37a15fefbf (0); GFXOFF enabled; RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3
+atrium_gpu_amd_rdna20: gfxoff: on; RLC power gating off (RLC_PG_CNTL 0 RLC_SRM_CNTL 0x3); clock gating on (RLC_CGTT_MGCG_OVERRIDE 0xfffefe01 RLC_CGCG_CGLS_CTRL 0x363f)
