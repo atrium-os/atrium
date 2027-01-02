@@ -64,6 +64,9 @@ struct Stack {
     open: BTreeMap<u64, Address>,
     ever: u64,
     empty: VecDeque<u8>,
+    /// The slots of what was sent that are not back, and how many it keeps.
+    sent: VecDeque<u8>,
+    keeps: usize,
 }
 
 impl Slots for Stack {
@@ -147,6 +150,8 @@ impl Rig {
                 open: BTreeMap::new(),
                 ever: 0,
                 empty: VecDeque::new(),
+                sent: VecDeque::new(),
+                keeps: 0,
             },
             now: 0,
         }
@@ -216,7 +221,12 @@ impl Rig {
             assert_eq!(head.port, 53);
             let bytes = bytes[HEAD..].to_vec();
             sent.push(Sent { head, bytes });
-            self.back(*slot, Done::Sent).unwrap();
+            self.stack.sent.push_back(*slot);
+        }
+        // Some are back a while later.
+        while self.stack.sent.len() > self.stack.keeps {
+            let slot = self.stack.sent.pop_front().unwrap();
+            self.back(slot, Done::Sent).unwrap();
         }
         sent
     }
@@ -580,6 +590,7 @@ fn whatever_the_network_does() {
                 assert_eq!(rig.ask(who, HEAR, &[EPOCH]), Answer::Later(app));
             }
         }
+        rig.stack.keeps = chance.below(9) as usize;
         for sent in rig.sends() {
             let first = std::string::String::from_utf8(sent.first()).unwrap();
             let (host, app) = first[1..].split_once('-').unwrap();

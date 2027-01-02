@@ -235,6 +235,29 @@ fn nobody_answers() {
     }
 }
 
+/// While nothing can be sent, a question's turn to be asked again waits, and
+/// does not come twice; its time goes on.
+#[test]
+fn what_cannot_be_sent_waits() {
+    let mut rig = Rig::new(THREE);
+    rig.look(0).unwrap();
+    let first = rig.one();
+    rig.now = HZ;
+    for _ in 0..100 {
+        rig.all.is_late(rig.now);
+        assert!(!rig.has_told(0));
+        assert_eq!(rig.all.next(false), 8 * HZ);
+    }
+    assert!(rig.all.next(true) <= rig.now);
+    let again = rig.one();
+    assert_eq!((again.to, again.bytes), (first.to, first.bytes));
+    rig.now = 3 * HZ;
+    rig.all.is_late(rig.now);
+    rig.now = 8 * HZ;
+    rig.all.is_late(rig.now);
+    assert!(matches!(rig.told(0), Some((_, Told::Nobody))));
+}
+
 /// Who can't help is passed over at once, and nobody is asked twice for it.
 /// There is always an end, and never a time to do something that is past.
 #[test]

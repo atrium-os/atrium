@@ -50,6 +50,8 @@ enum Stands {
     Waits(u64),
     /// It went by this socket, and is given this long.
     Went(usize, u64),
+    /// It is to go by this socket once more as it is.
+    Again(usize),
     /// It is over, and the app hasn't heard of it.
     Over(Told),
 }
@@ -248,7 +250,7 @@ impl Questions {
             return;
         };
         let (stands, number) = (open.stands, open.asks.number);
-        if let Stands::Went(socket, _) = stands {
+        if let Stands::Went(socket, _) | Stands::Again(socket) = stands {
             if let Some(Some(socket)) = self.sockets.get_mut(socket) {
                 (socket.holds, socket.last) = (None, Some(number));
             }
@@ -435,7 +437,12 @@ impl Questions {
             }
             if now >= open.ends {
                 self.becomes(app, which, Stands::Over(Told::Nobody));
-            } else if matches!(open.stands, Stands::Went(_, until) if now >= until) {
+                continue;
+            }
+            let Stands::Went(socket, until) = open.stands else {
+                continue;
+            };
+            if now >= until {
                 open.at = open.at.saturating_add(1);
                 let (was, is) = (open.at.saturating_sub(1), open.at);
                 if is >= TRIES.len() {
@@ -445,6 +452,9 @@ impl Questions {
                 if self.server(was) == self.server(is) {
                     // The same question, as who repeats it with another number
                     // gives somebody who guesses two to hit.
+                    if let Some(open) = self.open(app, which) {
+                        open.stands = Stands::Again(socket);
+                    }
                     continue;
                 }
                 self.becomes(app, which, Stands::Waits(now));
@@ -486,8 +496,7 @@ impl Questions {
         let until = self.after(now, *seconds);
         let n = self.server(open.at);
         let (socket, asks) = match open.stands {
-            // The same again.
-            Stands::Went(socket, was) if now >= was => (socket, open.asks),
+            Stands::Again(socket) => (socket, open.asks),
             Stands::Waits(from) if now >= from => {
                 let n = n.filter(|n| self.servers.get(*n).is_some());
                 let Some(socket) = n.and_then(|n| self.socket(n, sockets)) else {
@@ -580,7 +589,8 @@ impl Questions {
         let all = self.open.iter().flatten().flatten();
         let when = all.filter_map(|open| match open.stands {
             Stands::Waits(at) | Stands::Went(_, at) if can_send => Some(at.min(open.ends)),
-            Stands::Waits(_) | Stands::Went(..) => Some(open.ends),
+            Stands::Again(_) if can_send => Some(0),
+            Stands::Waits(_) | Stands::Went(..) | Stands::Again(_) => Some(open.ends),
             Stands::Over(_) => None,
         });
         when.min().unwrap_or(u64::MAX)
