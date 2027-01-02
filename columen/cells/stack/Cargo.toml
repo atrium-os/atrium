@@ -1,0 +1,27 @@
+[package]
+name = "columen-stack"
+description = "The network stack of one persona: gives its apps ports, and brings each packet to the one that it is for."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-filter = { path = "../filter" }
+columen-net = { path = "../net" }
+columen-rt = { path = "../rt" }

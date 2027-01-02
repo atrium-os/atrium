@@ -220,6 +220,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-stack"
+version = "0.0.1"
+dependencies = [
+ "columen-filter",
+ "columen-net",
+ "columen-rt",
+]
+
+[[package]]
 name = "columen-supervisor"
 version = "0.0.1"
 dependencies = [
