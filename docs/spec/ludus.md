@@ -4451,6 +4451,54 @@ emulated processor, no real GPU) 68 and 19 of 19 at f5bcbf8c5. The renderer is u
 **Left out.** The panel changes the leading thing alone. A piece is not dragged out of the list into the
 picture. Levels are not renamed, moved in their order or removed in Artifex: that is done to their files.
 
+### 9.53 The guest gate on `gpu-brokerd`
+
+Two things kept a jailed game on Atrium's own driver from starting on main, found 2027-01-02:
+
+- **The broker itself was refused.** Since 18379c850 (2026-12-31) its service file mounts the store of
+  shipped shaders read-only, and jaild's policy allowed that directory only for a writable mount
+  (`mount.source.not_in_ro`), so the service never started and every door stayed unanswered. The policy now
+  names the directory. `portcullisd`'s test
+  `the_gpu_control_node_is_shown_to_the_gpu_broker_alone` fails on the old policy and passes on the new one;
+  it builds for FreeBSD and macOS only, so a Linux host does not see it.
+- **The gate started the old broker**, as follows.
+
+On 2026-12-29 (84cfbf691) the GPU broker a system ships became
+`atrium-gpu-brokerd` ([gpu-brokerd.md](gpu-brokerd.md)) in the jail
+`atrium-gpu-broker`, and jaild's policy moved the control node's ruleset to
+that jail. `scripts/ludus-jail-gate.sh` still started the old broker and so
+stopped before its first game. It now installs and starts the shipped one the
+way `scripts/aqueduct-gpu-bundle.sh` does: its service file, its users, its
+four control directories, and its manifest in `/etc/atrium/services.d`, by
+which portcullisd tells it whose door a client came through. §9.10 and §9.12
+describe the old broker; the doors, the executor per client and who is shown
+the control node are as they say, with the new names.
+
+- **What the broker logs.** One line each for a door given and closed, a
+  caller refused and at whose door, a client minted and its limits, and which
+  worker jail serves which client. The gate reads these.
+- **Two games on the CPU executor beside a GPU.** The new broker has no switch
+  for it. For that stage its jail gets the plain jail ruleset, so it finds no
+  GPU.
+- **Compiled shaders** are kept only in the person's open key group. The
+  gate's person has none, so the iGPU stage now expects both plays to compile
+  and no file to be left; a warm start is
+  `scripts/gpu-brokerd-persona-cache-vm-check.sh`'s to show.
+- **Descriptors the gate mints itself** are minted as the broker's user in the
+  broker's jail: the driver takes no other caller while the lease is set.
+
+**Seen so far** (2027-01-02, a disposable guest in the cloud on an emulated processor, no GPU): with both
+repairs the broker runs as its own user in its jail and holds the doors; two supervised games and one
+launched the ordinary way each got an executor jail of their own through it and said they draw on
+`atrium-vk-icd (software:2)`. The plays were not finished: a frame that takes 0.3 s on that machine
+natively takes minutes under its emulated processor, past every limit of the gate. **Not run:** the whole
+gate on a machine with KVM, and anything of the iGPU stage.
+
+**Also open.** On FreeBSD `ludus-worker` draws with the native backend unless it is told `vulkan`, and the
+broker refuses the native protocol where no GPU is proven, so there a scene worker with neither ends
+instead of drawing on the CPU. The gate says `vulkan` in the worker's bundle; an installed system would need
+the same, or the worker a fallback. Read in the code, not run.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

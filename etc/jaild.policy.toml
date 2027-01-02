@@ -120,6 +120,9 @@ ro_paths = [
     "/var/run/atrium/moderamen-power",  # session components / curia read-only nullfs reach to moderamend-power.sock
     "/var/run/atrium/fresco-stats",     # forum-wm / atrium-stutter read-only frame stutter telemetry
     "/var/run/atrium/gpu-broker-status", # opifexd / forum-bar read-only GPU broker status subscriber
+    # Shaders a system ships compiled, read by the GPU broker alone: its
+    # directory is 0700 _gpu-broker (docs/spec/gpu-brokerd.md §5).
+    "/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache",
 ]
 rw_paths = [
     # Aqueduct service-socket directory (all jails that talk to
