@@ -854,6 +854,7 @@ fn another_network_ends_what_was_open() {
         changes: 1,
         networks: 1,
         four: Some(OURS),
+        bits: 24,
         names: [[1; 4], [0; 4], [0; 4]],
         longest: 1472,
         is_in: true,

@@ -127,8 +127,13 @@ dependencies = [
 name = "columen-names"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
  "columen-filter",
+ "columen-log",
+ "columen-net",
  "columen-rt",
+ "columen-stack",
+ "columen-supervisor",
 ]
 
 [[package]]

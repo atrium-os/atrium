@@ -93,6 +93,20 @@ const fn within(port: u16, (first, last): (u16, u16)) -> bool {
     first <= port && port <= last
 }
 
+/// Whether nobody else can be there for a machine that has these addresses:
+/// it is one of them, all, or nobody's.
+pub fn is_nobody<'o, I: Iterator<Item = &'o Own>>(own: impl Fn() -> I, address: Address) -> bool {
+    let is = |a: Address| own().any(|own| own.address == a || own.near.is_all(a));
+    address.is_nobody() || is(address) || address.inner().is_some_and(is)
+}
+
+/// Whether a machine that has these addresses reaches it without the router,
+/// or it is private.
+pub fn is_around<'o, I: Iterator<Item = &'o Own>>(own: impl Fn() -> I, address: Address) -> bool {
+    let near = |a: Address| own().any(|own| own.near.has(a));
+    address.is_private() || near(address) || address.inner().is_some_and(near)
+}
+
 impl World {
     /// Nothing is known, and nothing allowed.
     pub const NONE: World = World {
@@ -116,18 +130,13 @@ impl World {
     /// Whether nobody else can be there: it is ours, all, or nobody's.
     #[must_use]
     pub fn is_nobody(&self, address: Address) -> bool {
-        let is = |a: Address| {
-            let mut own = self.own.iter().flatten();
-            own.any(|own| own.address == a || own.near.is_all(a))
-        };
-        address.is_nobody() || is(address) || address.inner().is_some_and(is)
+        is_nobody(|| self.own.iter().flatten(), address)
     }
 
     /// Whether it is reached without the router, or private.
     #[must_use]
     pub fn is_around(&self, address: Address) -> bool {
-        let near = |a: Address| self.own.iter().flatten().any(|own| own.near.has(a));
-        address.is_private() || near(address) || address.inner().is_some_and(near)
+        is_around(|| self.own.iter().flatten(), address)
     }
 
     fn is(&self, remote: Remote, address: Address) -> bool {

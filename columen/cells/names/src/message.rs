@@ -153,6 +153,22 @@ pub struct Addresses {
 }
 
 impl Addresses {
+    /// These, in their order, to be kept for so many seconds. Nothing if there
+    /// are none, or too many.
+    #[must_use]
+    pub fn of(all: impl Iterator<Item = Address>, seconds: u32) -> Option<Addresses> {
+        let mut these = Addresses {
+            all: [Address(0); MOST_ADDRESSES],
+            count: 0,
+            seconds,
+        };
+        for address in all {
+            *these.all.get_mut(these.count)? = address;
+            these.count = these.count.saturating_add(1);
+        }
+        (these.count != 0).then_some(these)
+    }
+
     /// In the order of the server. One at least.
     #[must_use]
     pub fn all(&self) -> &[Address] {

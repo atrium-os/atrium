@@ -113,7 +113,7 @@ impl Rig {
     fn new(servers: [Option<Address>; 3]) -> Rig {
         let table = Box::leak(Box::new([[None; MOST_OPEN]; MOST_APPS]));
         let mut all = Questions::new(table, Secret([3, 4]), 0, HZ);
-        all.network(servers, 0);
+        all.network(servers, true, 0);
         let sockets = Opened {
             most: SOCKETS,
             ..Opened::default()
@@ -128,6 +128,16 @@ impl Rig {
     fn look(&mut self, app: usize) -> Option<u64> {
         let name = Name::of(b"www.example.com").unwrap();
         self.all.look(app, name, Kind::Four, self.now)
+    }
+
+    fn has_told(&self, app: usize) -> bool {
+        self.all.is_over(app).is_some()
+    }
+
+    fn told(&mut self, app: usize) -> Option<(u64, Told)> {
+        let told = self.all.is_over(app)?;
+        self.all.heard(app, told.0);
+        Some(told)
     }
 
     /// All that is to be sent now. Each goes to whom its socket is for.
@@ -152,7 +162,7 @@ impl Rig {
 
     /// On to when there is something to do.
     fn wait(&mut self) {
-        let next = self.all.next();
+        let next = self.all.next(true);
         assert!(next > self.now && next < u64::MAX, "{next} at {}", self.now);
         self.now = next;
     }
@@ -170,9 +180,9 @@ fn has(told: Option<(u64, Told)>, number: u64) -> bool {
 #[test]
 fn an_answer_is_told_to_who_asked() {
     let mut rig = Rig::new(THREE);
-    assert_eq!(rig.all.next(), u64::MAX);
+    assert_eq!(rig.all.next(true), u64::MAX);
     let (one, two) = (rig.look(3).unwrap(), rig.look(5).unwrap());
-    assert_eq!(rig.all.next(), 0);
+    assert_eq!(rig.all.next(true), 0);
     let sent = rig.sends();
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|sent| sent.to.server == FIRST));
@@ -180,15 +190,15 @@ fn an_answer_is_told_to_who_asked() {
     assert!(rig.sends().is_empty());
     // One's answer is nothing to the other.
     rig.came(&sent[1], &sent[0].good());
-    assert!(!rig.all.has_told(3) && !rig.all.has_told(5));
+    assert!(!rig.has_told(3) && !rig.has_told(5));
     rig.came(&sent[0], &sent[0].good());
-    assert!(rig.all.has_told(3) && !rig.all.has_told(5));
-    assert_eq!(rig.all.told(5), None);
-    assert!(has(rig.all.told(3), one));
-    assert_eq!(rig.all.told(3), None);
+    assert!(rig.has_told(3) && !rig.has_told(5));
+    assert_eq!(rig.told(5), None);
+    assert!(has(rig.told(3), one));
+    assert_eq!(rig.told(3), None);
     rig.came(&sent[1], &sent[1].answer(3, None, (false, false)));
-    assert!(matches!(rig.all.told(5), Some((n, Told::Nothing(_))) if n == two));
-    assert_eq!(rig.all.next(), u64::MAX);
+    assert!(matches!(rig.told(5), Some((n, Told::Nothing(_))) if n == two));
+    assert_eq!(rig.all.next(true), u64::MAX);
 }
 
 /// When each is asked, if nobody answers: with three servers, and with one.
@@ -215,13 +225,13 @@ fn nobody_answers() {
                 assert_eq!((before.to, before.bytes), (sent.to, sent.bytes.clone()));
             }
             before = Some(sent);
-            assert!(!rig.all.has_told(0));
+            assert!(!rig.has_told(0));
             rig.wait();
         }
         assert_eq!(rig.now, 8 * HZ);
         assert!(rig.sends().is_empty());
-        assert_eq!(rig.all.told(0), Some((number, Told::Nobody)));
-        assert_eq!(rig.all.next(), u64::MAX);
+        assert_eq!(rig.told(0), Some((number, Told::Nobody)));
+        assert_eq!(rig.all.next(true), u64::MAX);
     }
 }
 
@@ -242,7 +252,7 @@ fn who_cannot_help_is_passed_over() {
             }
         }
         assert!(rig.sends().is_empty());
-        assert_eq!(rig.all.told(0), Some((number, Told::Nobody)));
+        assert_eq!(rig.told(0), Some((number, Told::Nobody)));
     }
     // Two can't help, and the others say nothing.
     let mut rig = Rig::new(THREE);
@@ -256,8 +266,8 @@ fn who_cannot_help_is_passed_over() {
     assert_eq!(rig.one().to.server, FIRST);
     rig.wait();
     assert!(rig.sends().is_empty());
-    assert_eq!((rig.now, rig.all.next()), (3 * HZ, u64::MAX));
-    assert!(matches!(rig.all.told(0), Some((_, Told::Nobody))));
+    assert_eq!((rig.now, rig.all.next(true)), (3 * HZ, u64::MAX));
+    assert!(matches!(rig.told(0), Some((_, Told::Nobody))));
 }
 
 /// Somebody who guesses has so many tries at a question, and no more.
@@ -268,14 +278,14 @@ fn a_question_that_is_guessed_at_is_given_up() {
     let sent = rig.one();
     let mut guess = sent.good();
     for nth in 0..4u8 {
-        assert!(!rig.all.has_told(0));
+        assert!(!rig.has_told(0));
         guess[1] = sent.bytes[1] ^ (nth + 1);
         rig.came(&sent, &guess);
     }
-    assert_eq!(rig.all.told(0), Some((number, Told::Strange)));
+    assert_eq!(rig.told(0), Some((number, Told::Strange)));
     assert_eq!(rig.all.strange, 1);
     rig.came(&sent, &sent.good());
-    assert!(!rig.all.has_told(0));
+    assert!(!rig.has_told(0));
 }
 
 /// An answer that is late, to what was on that socket before, is no guess.
@@ -287,16 +297,16 @@ fn a_late_answer_is_no_guess() {
     rig.look(0).unwrap();
     let before = rig.one();
     rig.came(&before, &before.good());
-    assert!(rig.all.told(0).is_some());
+    assert!(rig.told(0).is_some());
     let number = rig.look(0).unwrap();
     let sent = rig.one();
     assert_eq!(sent.to.socket, before.to.socket);
     for _ in 0..9 {
         rig.came(&sent, &before.good());
     }
-    assert!(!rig.all.has_told(0));
+    assert!(!rig.has_told(0));
     rig.came(&sent, &sent.good());
-    assert!(has(rig.all.told(0), number));
+    assert!(has(rig.told(0), number));
 }
 
 /// A server that doesn't repeat which letters are large is believed the second
@@ -311,17 +321,16 @@ fn small_letters_twice() {
             assert_eq!(sent.to.server, FIRST);
             let small = sent.answer(0, Some([1, 2, 3, 4]), (true, false));
             rig.came(&sent, &small);
-            assert_eq!(rig.all.has_told(0), nth == times);
+            assert_eq!(rig.has_told(0), nth == times);
         }
-        assert!(has(rig.all.told(0), number));
+        assert!(has(rig.told(0), number));
         assert_eq!(rig.all.less, less);
     }
-    rig.all.network(THREE, rig.now);
-    rig.sockets.open.clear();
+    rig.all.network(THREE, false, rig.now);
     rig.look(0).unwrap();
     let sent = rig.one();
     rig.came(&sent, &sent.answer(0, Some([1, 2, 3, 4]), (true, false)));
-    assert!(!rig.all.has_told(0));
+    assert!(!rig.has_told(0));
     // By another number: who guessed the first has to guess again.
     assert_ne!(rig.one().number(), sent.number());
 }
@@ -334,11 +343,11 @@ fn a_cookie_that_is_forgotten() {
     let ask = |rig: &mut Rig, cookies: &[bool]| {
         let number = rig.look(0).unwrap();
         for (nth, cookie) in cookies.iter().enumerate() {
-            assert!(!rig.all.has_told(0), "{nth}");
+            assert!(!rig.has_told(0), "{nth}");
             let sent = rig.one();
             rig.came(&sent, &sent.answer(0, Some([1, 2, 3, 4]), (false, *cookie)));
         }
-        assert!(has(rig.all.told(0), number));
+        assert!(has(rig.told(0), number));
     };
     ask(&mut rig, &[false]);
     ask(&mut rig, &[true]);
@@ -382,7 +391,7 @@ fn a_socket_serves_eight() {
         *uses.entry(sent.to.socket).or_default() += 1;
         order.push(sent.to.socket);
         rig.came(&sent, &sent.good());
-        rig.all.told(0).unwrap();
+        rig.told(0).unwrap();
         assert!(rig.sockets.open.len() <= 4);
     }
     assert!(numbers.len() > 780 && letters.len() > 700);
@@ -414,7 +423,7 @@ fn all_ask_at_once() {
         rig.came(sent, &sent.good());
     }
     // Each app had one of its own among them.
-    assert!((0..MOST_APPS).all(|app| rig.all.has_told(app)));
+    assert!((0..MOST_APPS).all(|app| rig.has_told(app)));
     let mut answered = sent.len();
     while answered < MOST_OPEN + MOST_APPS - 1 {
         rig.wait();
@@ -424,7 +433,7 @@ fn all_ask_at_once() {
         }
     }
     assert!(rig.now < HZ, "{}", rig.now);
-    let told = (0..MOST_APPS).map(|app| core::iter::from_fn(|| rig.all.told(app)).count());
+    let told = (0..MOST_APPS).map(|app| core::iter::from_fn(|| rig.told(app)).count());
     let told: Vec<usize> = told.collect();
     assert_eq!(told[0], MOST_OPEN);
     assert!(told[1..].iter().all(|told| *told == 1));
@@ -438,23 +447,24 @@ fn another_network_is_asked_anew() {
     let number = rig.look(0).unwrap();
     let before = rig.one();
     rig.now = HZ / 2;
-    rig.all.network([Some(THIRD), None, None], rig.now);
-    rig.sockets.open.clear();
+    rig.all.network([Some(THIRD), None, None], false, rig.now);
     rig.came(&before, &before.good());
-    assert!(!rig.all.has_told(0));
+    assert!(!rig.has_told(0));
     let sent = rig.one();
     assert_eq!(sent.to.server, THIRD);
+    // Those of the network before are closed by now.
+    assert!(rig.sockets.open.values().all(|server| *server == THIRD));
     rig.came(&sent, &sent.good());
-    assert!(has(rig.all.told(0), number));
+    assert!(has(rig.told(0), number));
     // None at all: it ends all the same, and looks seldom.
-    rig.all.network([None; 3], rig.now);
+    rig.all.network([None; 3], true, rig.now);
     rig.sockets.open.clear();
     let asked = rig.now;
     rig.look(0).unwrap();
     let mut looks = 0;
-    while !rig.all.has_told(0) {
+    while !rig.has_told(0) {
         assert!(rig.sends().is_empty());
-        if !rig.all.has_told(0) {
+        if !rig.has_told(0) {
             rig.wait();
         }
         looks += 1;
@@ -475,8 +485,8 @@ fn another_instance_has_none() {
     for sent in &sent {
         rig.came(sent, &sent.good());
     }
-    assert!(!rig.all.has_told(0) && rig.all.has_told(1));
+    assert!(!rig.has_told(0) && rig.has_told(1));
     let sent = rig.one();
     rig.came(&sent, &sent.good());
-    assert!(has(rig.all.told(0), two));
+    assert!(has(rig.told(0), two));
 }

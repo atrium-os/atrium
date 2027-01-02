@@ -137,6 +137,8 @@ pub struct Questions {
     drawn: u64,
     /// The counts in a second.
     hz: u64,
+    /// How many ended as [`Told::Nobody`].
+    pub nobody: u64,
     /// How many were given up as [`Told::Strange`].
     pub strange: u64,
     /// How often a server was found to do with less.
@@ -156,6 +158,7 @@ impl Questions {
             secret,
             drawn,
             hz,
+            nobody: 0,
             strange: 0,
             less: 0,
         }
@@ -200,24 +203,24 @@ impl Questions {
         Some(*number)
     }
 
-    /// One of its questions that is over. It has room for another then.
-    pub fn told(&mut self, app: usize) -> Option<(u64, Told)> {
-        let over = |open: &Open| matches!(open.stands, Stands::Over(_));
-        let mut all = self.open.get_mut(app)?.iter_mut();
-        let one = all.find(|open| open.as_ref().is_some_and(over))?;
-        let open = one.take()?;
-        match open.stands {
+    /// One of its questions that is over, and how it ended.
+    #[must_use]
+    pub fn is_over(&self, app: usize) -> Option<(u64, Told)> {
+        let mut all = self.open.get(app)?.iter().flatten();
+        all.find_map(|open| match open.stands {
             Stands::Over(told) => Some((open.number, told)),
             _ => None,
-        }
+        })
     }
 
-    /// Whether it has one that is over.
-    #[must_use]
-    pub fn has_told(&self, app: usize) -> bool {
-        let over = |open: &Open| matches!(open.stands, Stands::Over(_));
-        let all = self.open.get(app).into_iter().flatten().flatten();
-        all.into_iter().any(over)
+    /// It has heard of this one, which was over, and has room for another.
+    pub fn heard(&mut self, app: usize, number: u64) {
+        let is = |open: &Open| open.number == number && matches!(open.stands, Stands::Over(_));
+        for one in self.open.get_mut(app).into_iter().flatten() {
+            if one.as_ref().is_some_and(is) {
+                *one = None;
+            }
+        }
     }
 
     /// Another instance of this app begins: what the one before asked is
@@ -255,6 +258,9 @@ impl Questions {
     /// It stands so from now on, and not where it was.
     fn becomes(&mut self, app: usize, which: usize, stands: Stands) {
         self.leaves(app, which);
+        if matches!(stands, Stands::Over(Told::Nobody)) {
+            self.nobody = self.nobody.saturating_add(1);
+        }
         if let Some(open) = self.open(app, which) {
             open.stands = stands;
         }
@@ -262,11 +268,17 @@ impl Questions {
 
     // --- What the network says. ---
 
-    /// There is another network, or another stack, with these servers in their
-    /// order: no socket is ours any more, and who is asked already is asked
-    /// anew, in the time that it has left.
-    pub fn network(&mut self, servers: [Option<Address>; SERVERS], now: u64) {
-        self.sockets = [None; SOCKETS];
+    /// There is another network with these servers in their order: no socket is
+    /// of use any more, and who is asked already is asked anew, in the time
+    /// that it has left. The sockets are closed when others are opened, but
+    /// not if the stack has ended and took them with it.
+    pub fn network(&mut self, servers: [Option<Address>; SERVERS], ended: bool, now: u64) {
+        if ended {
+            self.sockets = [None; SOCKETS];
+        }
+        for socket in self.sockets.iter_mut().flatten() {
+            (socket.uses, socket.holds) = (0, None);
+        }
         self.servers = [None; SERVERS];
         let mut free = 0usize;
         for address in servers.into_iter().flatten() {
@@ -561,12 +573,14 @@ impl Questions {
         Some(place)
     }
 
-    /// When there is something to do next if nothing comes.
+    /// When there is something to do next if nothing comes. While nothing can
+    /// be sent, that is only when one has had its time.
     #[must_use]
-    pub fn next(&self) -> u64 {
+    pub fn next(&self, can_send: bool) -> u64 {
         let all = self.open.iter().flatten().flatten();
         let when = all.filter_map(|open| match open.stands {
-            Stands::Waits(at) | Stands::Went(_, at) => Some(at.min(open.ends)),
+            Stands::Waits(at) | Stands::Went(_, at) if can_send => Some(at.min(open.ends)),
+            Stands::Waits(_) | Stands::Went(..) => Some(open.ends),
             Stands::Over(_) => None,
         });
         when.min().unwrap_or(u64::MAX)

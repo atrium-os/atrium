@@ -84,6 +84,9 @@ const WAS_REFUSED: u64 = 2;
 const TOO_LONG: u64 = 3;
 const UNREACHABLE: u64 = 4;
 
+const IN_AT: u32 = 16;
+const BITS_AT: u32 = 24;
+
 /// The word for a slot that comes back.
 #[must_use]
 pub fn back(slot: u8, how: Done) -> u64 {
@@ -124,6 +127,8 @@ pub struct About {
     pub networks: u64,
     /// The machine's address, if there is a network.
     pub four: Option<[u8; 4]>,
+    /// How many bits of it are the network's.
+    pub bits: u8,
     /// Who knows names. Nought is none.
     pub names: [[u8; 4]; 3],
     /// The longest datagram that can be sent from here.
@@ -138,7 +143,8 @@ impl About {
     pub fn words(&self) -> [u64; ABOUT_WORDS] {
         let word = |address: [u8; 4]| u64::from(u32::from_be_bytes(address));
         let [a, b, c] = self.names.map(word);
-        let link = u64::from(self.longest) | u64::from(self.is_in) << 16;
+        let link = u64::from(self.longest) | u64::from(self.is_in) << IN_AT;
+        let link = link | u64::from(self.bits) << BITS_AT;
         let four = word(self.four.unwrap_or([0; 4]));
         [self.changes, self.networks, four, a, b, c, link]
     }
@@ -153,7 +159,8 @@ impl About {
             four: Some(address(four)).filter(|four| *four != [0; 4]),
             names: [a, b, c].map(address),
             longest: u16::try_from(link & 0xffff).unwrap_or(0),
-            is_in: link >> 16 & 1 != 0,
+            is_in: link >> IN_AT & 1 != 0,
+            bits: u8::try_from(link >> BITS_AT & 0xff).unwrap_or(0),
         }
     }
 }
