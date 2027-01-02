@@ -351,7 +351,7 @@ struct rdna2_softc {
 	u_long			gl2_parked_pages;
 	u_int			gpu_resets_ok;
 	/*
-	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
+	 * GFXOFF (rdna2_gfxoff.c; kenv hw.atrium_rdna2.gfxoff=0: off). While
 	 * gfx_holds is 0 the SMU may power GFX down; every path that touches
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
 	 */
@@ -361,7 +361,7 @@ struct rdna2_softc {
 	u_int			hq_maps, hq_map_us;	/* by the KIQ; slowest */
 	u_int			hq_unmaps, hq_unmap_us;
 	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
-	bool			kiq_mute;	/* TURN_TEST_KIQ: its doorbell skipped */
+	bool			kiq_mute;	/* TURN_TEST_KIQ, _IDLE: no doorbell */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
@@ -377,14 +377,16 @@ struct rdna2_softc {
 	struct sx		gfx_sx;
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
+	u_int			allow_pings;	/* the KIQ answered before one */
+	sbintime_t		allowed_at;	/* the last allow; gfx_sx */
+	u_int			off_last_us;	/* the last wake: since the allow */
+	u_int			dis_last_us;	/* its DisallowGfxOff's answer */
+	u_int			ping_last_us;	/* and its ping's */
+	u_int			pg_found;	/* wakes that found RLC power gating on */
+	u_int			gfxoff_ms;	/* from allows to wakes, summed */
+	u_int			allow_ping_skips;	/* it could not be asked */
+	u_int			allow_ping_fails;	/* or not: a reset owed */
 	u_int			gfxoff_allow_skips;	/* a reset was owed */
-	/*
-	 * RLC power gating only while GFX may go off: set just before each
-	 * AllowGfxOff, cleared after each wake's ping (rdna2_gfx_get). gfx_sx.
-	 */
-	bool			pg_hold;	/* kenv pg_hold, default 1 */
-	bool			gating_on;	/* rdna2_gfxoff_rlc put it on */
-	u_int			pg_ons, pg_offs;
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every
@@ -598,7 +600,8 @@ struct rdna2_softc {
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
-/* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping). */
+/* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping).
+ * The ping before an allow, with GFX up, is not touched. */
 #define RDNA2_INJECT_PING_LOST	0x80000000u
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
@@ -639,6 +642,7 @@ bool	rdna2_reg(const struct rdna2_ip_ver *v, u_int seg, uint32_t reg,
 	    uint64_t *byte);				/* rdna2_pci.c */
 bool	rdna2_read_any(struct rdna2_softc *sc, uint64_t byte, uint32_t *v);
 bool	rdna2_write_any(struct rdna2_softc *sc, uint64_t byte, uint32_t v);
+#define PPSMC_MSG_DisallowGfxOff	23
 int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    uint32_t *resp);				/* rdna2_smu.c */
 bool	rdna2_rlc_running(struct rdna2_softc *sc);
@@ -659,6 +663,7 @@ uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
 void	rdna2_gfx_put(struct rdna2_softc *sc);
 bool	rdna2_gfx_is_held(struct rdna2_softc *sc);
+void	rdna2_gfxoff_say(struct rdna2_softc *sc);
 int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
 int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */
@@ -819,6 +824,8 @@ void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
 int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
 int	rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us);
+void	rdna2_hq_kiq_bad(struct rdna2_softc *sc);
+void	rdna2_hq_kiq_mute(struct rdna2_softc *sc);
 void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -865,6 +872,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_CE_HALT	0x4000	/* the constant engine stays halted */
 #define RDNA2_TURN_TEST_CE_IB	0x8000	/* clients' graphics IBs go to it */
 #define RDNA2_TURN_TEST_KIQ	0x10000	/* one app's unmap: the KIQ is silent */
+#define RDNA2_TURN_TEST_KIQ_IDLE 0x20000 /* silent from an allow to a GPU reset */
 int	rdna2_ce_prepare(struct rdna2_softc *sc);
 u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
 int	rdna2_switch_prepare(struct rdna2_softc *sc);

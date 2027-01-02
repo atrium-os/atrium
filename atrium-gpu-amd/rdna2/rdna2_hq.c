@@ -1102,7 +1102,8 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q, bool ping)
 	if (sc->db_on) {
 		wmb();
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0 &&
-		    !(ping && (sc->inject & RDNA2_INJECT_PING_LOST) != 0) &&
+		    !(ping && sc->gfx_off &&
+		    (sc->inject & RDNA2_INJECT_PING_LOST) != 0) &&
 		    !(q->kiq && sc->kiq_mute))
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
@@ -1232,6 +1233,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->safe_depth = 0;		/* the RLC started afresh */
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
+	sc->kiq_mute = false;
 	sc->gq_bad = false;
 	sc->gq_valid = false;		/* the ring's state is gone */
 	sc->gq_blame = 0;
@@ -1963,6 +1965,28 @@ rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us)
 	return (err);
 }
 
+/* The KIQ did not answer with GFX up: a GPU reset is owed, no one's fault. */
+void
+rdna2_hq_kiq_bad(struct rdna2_softc *sc)
+{
+	mtx_lock(&sc->hq_mtx);
+	if (sc->kiq != NULL && sc->kiq->live)
+		hq_mark_bad(sc, sc->kiq, "(the KIQ) is silent", false);
+	mtx_unlock(&sc->hq_mtx);
+}
+
+/* turns_test RDNA2_TURN_TEST_KIQ_IDLE, once: silent until the GPU reset. */
+void
+rdna2_hq_kiq_mute(struct rdna2_softc *sc)
+{
+	mtx_lock(&sc->hq_mtx);
+	sc->turn_test &= ~RDNA2_TURN_TEST_KIQ_IDLE;
+	sc->kiq_mute = true;
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "hq: turns_test: the KIQ is silent until a GPU "
+	    "reset\n");
+}
+
 /*
  * ACQUIRE_MEM over all memory with ACQUIRE_MEM_GCR_ALL
  * (gfx_v10_0_emit_mem_sync): ACQUIRE_MEM_DW dwords at p.
@@ -2107,6 +2131,7 @@ hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	sbintime_t t0 = sbinuptime();
 	uint32_t p[6];
+	bool muted = sc->kiq_mute;
 	int err, us;
 
 	p[0] = PACKET3(PACKET3_UNMAP_QUEUES, 4);
@@ -2120,7 +2145,7 @@ hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    "this unmap\n");
 	}
 	err = kiq_send(sc, p, nitems(p));
-	sc->kiq_mute = false;
+	sc->kiq_mute = muted;
 	if (err != 0) {
 		if (err == ETIMEDOUT) {
 			uint32_t act, deq, st;
@@ -2327,6 +2352,7 @@ gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	    "%#x CP_STALLED_STAT1 %#x GRBM_STATUS %#x ME header %#x PFP "
 	    "header %#x\n", v[0], v[1], v[2], v[3], v[11], v[4], v[5], v[6],
 	    v[7], v[8], v[9], v[10]);
+	rdna2_gfxoff_say(sc);
 }
 
 /*
