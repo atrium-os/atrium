@@ -1029,12 +1029,36 @@ rdna2_attach(device_t dev)
 	    "copy queues' windows kept until a GPU reset");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0,
-	    "times RLC power gating was set before GFXOFF was allowed");
+	    "allow_pings", CTLFLAG_RD, &sc->allow_pings, 0,
+	    "times the KIQ answered before GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "pg_offs", CTLFLAG_RD, &sc->pg_offs, 0,
-	    "times RLC power gating was cleared after a wake");
+	    "allow_ping_fails", CTLFLAG_RD, &sc->allow_ping_fails, 0,
+	    "times it did not: a GPU reset was owed instead");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_ms", CTLFLAG_RD, &sc->gfxoff_ms, 0,
+	    "ms GFXOFF was allowed, up to the last wake (not proof it was off)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dis_last_us", CTLFLAG_RD, &sc->dis_last_us, 0,
+	    "us the SMU took to answer the last wake's DisallowGfxOff");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ping_last_us", CTLFLAG_RD, &sc->ping_last_us, 0,
+	    "us the KIQ took to answer the last wake's ping");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "off_last_us", CTLFLAG_RD, &sc->off_last_us, 0,
+	    "us from the allow to the last wake");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "allow_ping_skips", CTLFLAG_RD, &sc->allow_ping_skips, 0,
+	    "times it could not be asked (tried again each second)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_found", CTLFLAG_RD, &sc->pg_found, 0,
+	    "wakes that found RLC power gating on (cleared; should be 0)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,
@@ -1432,11 +1456,11 @@ rdna2_attach(device_t dev)
 					    "hw.atrium_rdna2.client", &client);
 					if (err == 0 && client) {
 						copy_detect(sc);
-						int gfxoff = 0;
+						int gfxoff = 1;
 
 						err = rdna2_fe_start(sc);
 						gmc = 1;	/* no self-tests */
-						/* kenv hw.atrium_rdna2.gfxoff=1. */
+						/* kenv hw.atrium_rdna2.gfxoff=0: off. */
 						TUNABLE_INT_FETCH(
 						    "hw.atrium_rdna2.gfxoff",
 						    &gfxoff);

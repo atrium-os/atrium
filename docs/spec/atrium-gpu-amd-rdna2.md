@@ -718,8 +718,8 @@ Checks on the iGPU (`contain.sh`; log
 
 Still open from the RDNA4 list:
 - reset blame per uid (9e337339);
-- power: GC idles at its lowest clock (below); GFXOFF exists but is
-  opt-in (`hw.atrium_rdna2.gfxoff=1`, "GFXOFF" below; rule A3.7 in
+- power: GC idles at its lowest clock (below), and GFXOFF is on by
+  default (`hw.atrium_rdna2.gfxoff=0` turns it off, "GFXOFF" below; rule A3.7 in
   [gpu-power-management.md](gpu-power-management.md));
 - a WITNESS kernel run.
 
@@ -758,8 +758,8 @@ at once (6 pairs), the SDMA, CP and queue checks, and frescod's GPU check
 (8/8 ×3, the same GPU times as before) still pass. Log:
 [idle-power.txt](../igpu-runs/igpu-20261221T081000Z/idle-power.txt).
 
-GFXOFF (powering GC down between jobs) came later, opt-in: see "GFXOFF"
-below.
+GFXOFF (powering GC down between jobs) came later and is on by default:
+see "GFXOFF" below.
 
 ### Copy queues for clients (2026-12-21)
 
@@ -1063,41 +1063,43 @@ kept tables go back once bus mastering is off (`rdna2_cp_free`).
 
 ### GFXOFF (2026-12-25)
 
-**A graphics queue's first job was lost with `gfxoff=1`** (kits next59 to next67,
-2026-12-31, `docs/igpu-runs` on branch `rdna2-hang-trail`). It takes clock gating and RLC
-power gating together. The first job of a queue just made is lost when it comes while GFX
-is clock-gated and power gating is due but not done, about 100 to 330 us after the
-clear-state preamble, later with a longer `RLC_PG_DELAY_3`. The CP takes the
-INDIRECT_BUFFER packet, no fetch of the IB is under way, and only a GPU reset helps. A
-queue that has run a job lost none of 8400 more, after gaps of 0 to 3 ms. Why only the
-first job is not known. No TLB flush or context rewrite cures it (next63).
+**RLC power gating is never on, GFXOFF or not** (since 2026-12-31). amdgpu sets
+`RLC_PG_CNTL.GFX_PG_ENABLE` once and leaves it on; this driver clears it at attach, after a
+GPU reset and at detach, and looks after each wake that it is still off (`pg_found` counts
+the wakes that found it on; it should be 0). GFXOFF itself is the SMU's and needs only clock
+gating and the RLC-SMU handshake.
 
-The cure (`pg_hold`): RLC power gating only while GFX may go off. `gfx_pg` sets
-`GFX_PG_ENABLE` just before each `AllowGfxOff` (100 ms after the last hold) and clears it
-after each wake's ping, so that while GFX is in use the RLC never gates it. If the bit
-can't be set, no allow goes out; if it can't be cleared, GFX is taken as lost. In next67 0
-of 546 first jobs were lost with it, at the times where without it each run lost its
-first. What it gives up is power gating between jobs less than 100 ms apart. kenv
-`pg_hold=0` is the old way (the negative control); sysctls `pg_ons`, `pg_offs`. With
-`gfxoff=0` nothing changes.
+Why: with it on, a new graphics queue's first job can be lost (kits next59 to next73,
+`docs/igpu-runs` on branch `rdna2-hang-trail`). The RLC gates GFX once it has been idle for
+`RLC_PG_DELAY_3` (200 us). When the first job of a new queue comes then, the CP takes the
+INDIRECT_BUFFER packet, no fetch of the IB is under way, and only a GPU reset helps. A queue
+that has run a job lost none of 8400 more; why only the first is not known.
+- Setting the bit just before each allow and clearing it after each wake (`pg_hold`,
+  2026-12-31, on main for a day) was not enough: 2 of 1123 wakes lost their job in next71,
+  9 of 1239 in next72, 3 of 1000 in next73. The loss follows the RLC's own idle time
+  (next72): with 200 us the bit cleared 304 to 559 us after the SMU's OK lost 6 of 6 and up
+  to 136 us 0 of 4; with 655 us it was 763 to 937 us, 3 of 3, and up to 541 us 0 of 3. The
+  likely reason: GFX is up and idle before the SMU answers, so the clear can always come too
+  late. A longer delay with a finer poll of the SMU did not help (9 of 1365), nor did a wait
+  between the allow and the wake.
+- Never set, 0 of 3600 first jobs were lost (next73), half of them with 300 us of idle after
+  the wake: below 0.083 % with 95 % confidence. The SMU then takes 0.25 to 0.3 ms to answer
+  a wake and with the bit set 0.06 ms (medians), so GFX does go down without it.
 
-Run on the iGPU (kit next68, 2026-12-31, no freeze). With the cure 0 of 2100 first jobs
-were lost: 540 on queues made by the call that woke GFX and 1560 back to back, sent at
-once, 100 us and 150 us after the queue was made, turns off and on. With `pg_hold=0` the
-new queue's first job was lost 3 of 3. The hang, kill, reset and turns modes passed with
-`gfxoff=1`, and so did a soak of 25 attaches of 10 wakes: 1329 wakes in that guest. The
-power with one queue and a small job each 16 or 500 ms was too noisy (GFX 1.5 to 7.8 W) to
-show what the cure costs.
-The merged driver, with the fix for memory after a failed flush, passed the full set with
-`gfxoff=0` (kit next69: 5, 3 and 55 checks).
+What it costs: GFX is not power gated in idle times shorter than the 100 ms before an allow,
+nor with `gfxoff=0`. The driver looks for the SMU's answer to `DisallowGfxOff` each 10 us for
+the first ms: with a pause between looks a wake took 10 ms.
 
-What did not work (branch `rdna2-gq-first`): the bit cleared only while a queue starts, and
-an empty kernel IB run on it before the bit is set again. That IB itself never landed, 30
-of 30. It came within microseconds of the bit's change and of the preamble; which of the
-two matters is not known, so `si_leftover wakenew` makes queues in the very call that
-wakes GFX.
+Tests: `si_leftover wakesoak` (wakes 0.1 ms to 3 s after the allow, each by a new queue whose
+first job is sent at once), `wakeat` (set times) and `wakenew`. A stuck graphics queue's report
+ends with its last wake's times (`rdna2_gfxoff_say`).
 
-Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
+With `turns=1` GFX was never off for more than about 1 ms while a
+queue was open: `rdna2_turn_run`, which runs with the service task every 100 ms, held GFX
+before it looked whether any job waits. It looks first now.
+
+On by default; **the way out is `kenv hw.atrium_rdna2.gfxoff=0`** before
+attach. It needs the client
 node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:
 `rdna2/rdna2_gfxoff.c`.
@@ -1113,7 +1115,8 @@ below about 0.4 %):
 - after each wake `gfx_ping` asks the KIQ for a fence, through memory and a
   doorbell, before any GC register is touched (the slowest took 1.0 ms). With no
   answer in 100 ms GFX is taken as lost: no GC register is touched again until the
-  host is power cycled. Inject 0x80000000 loses the ping. sysctls `pings`,
+  host is power cycled. Inject 0x80000000 loses that ping, and only that one: the ping
+  before an allow is asked with GFX up and still goes out. sysctls `pings`,
   `ping_max_us`. A KIQ that goes silent later, under a hold, is a GPU hang with GFX
   up, so a GPU reset (`turns_test` 0x10000 makes it silent for one app's unmap), and
   GFXOFF is not allowed while a reset is owed, or its wake would ask that KIQ: the
@@ -1123,6 +1126,24 @@ Which of the two keeps the freeze away was not separated. This code itself then 
 1367 wakes with no freeze and no lost first job (kit next58, 2026-12-31; the rate is
 below 0.22 %, 95 %); the slowest ping took 80 us, the slowest map 10.1 ms.
 
+Before each allow the KIQ is asked too (`gfx_ping_allow`), so that one that hung
+unnoticed is found while GFX is still up. With no answer in 100 ms there is no allow,
+`allow_ping_fails` counts it (`allow_ping_skips`: it could not be asked), and a GPU reset is owed that no one is charged for; the
+allow is asked for again each second and goes out once that reset is done. Before, the
+next wake's ping was lost and the device with it. `turns_test` 0x20000 makes the KIQ
+silent from an allow until the reset. sysctls `allow_pings`, and `gfxoff_ms`: how long
+GFXOFF was allowed, up to the last wake (the SMU doesn't say when GFX was really off).
+Both ran on the iGPU (kit next70, 2026-12-31).
+
+A KIQ silent at every allow costs three GPU resets, then the device: each reset brings
+the KIQ back, the next allow finds it silent again, and at the fourth within 60 s the
+driver gives up and client work fails until detach (`gpu_dead` 1, `gpu_resets` 3, no
+wake). Seen in next74, whose lost-ping guest lost this ping by mistake (2026-12-31).
+
+next74 (one warm boot, `2ecbfa010`): 4363 wakes, no freeze, no first job lost, 1700 of
+them in the soak against 1 lost of 257 in the armed control. The change to the
+injection since then does nothing unless `inject` is set.
+
 After a GPU reset the gating goes back on only once a graphics queue has read its
 preamble (`recover_gating`): put on before that, the CP never read the preamble, and
 nothing revived it. With this order draws after a reset passed 3 of 3 (next59). With
@@ -1131,13 +1152,23 @@ no graphics queue at all the gating stays off, and that is logged.
 The driver has no suspend method. One added later must first hold GFX on
 (`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
 
-Before `gfxoff=1` can be the default (review, 2026-12-30), still owed after the full run with the cure above:
-- several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
-  over several cold boots, with crash recording on;
-- the idle power it saves, measured, less what `pg_hold` gives up between jobs: without
-  that there is no reason to switch;
-- the case left open closed: a KIQ that was wedged, unnoticed, before GFX went off
-  costs the device at the next wake. A KIQ ping before each allow would find it.
+**Why it is the default** (kits next74 to next77, 2026-12-31 to 2027-01-02, each run's
+README in `docs/igpu-runs` on branch `rdna2-hang-trail`; host kernel 7.3.0-27 from next75 on):
+- No first job lost and no freeze in 10190 wakes: 4363 in next74 (`2ecbfa010`, a warm boot)
+  and 5827 on the shipping module (`39ea88a8f`) over three cold boots, each after a full
+  power-off. That bounds the rate below 0.03 % at 95 %. In each cold boot the armed control
+  (gating set for each allow, `97f075343`) lost one within 190 wakes. `allow_ping_fails`,
+  `pg_found` and `gpu_resets` stayed 0. The slowest ping took 0.97 ms of its 100.
+- Idle, the package less its cores takes 1.49 W less (median of 7 rounds, +1.43 to +1.88;
+  off against off +0.08, +0.19, -0.31; next75).
+- An app that draws each 500 ms saves too, where the wakes might have cost more: 1.46 W
+  (median of 5 rounds, 1.13 to 1.79; off against off +0.24, -0.16, +0.01; next77). GFX was
+  off 120 of each 150 s.
+- Three accounts drawing by turns stayed exact, the full set passed on `2ecbfa010` (next74),
+  and the lost-ping test on the shipping module (next75): the device is given up, no reset.
+
+Not covered: days of everyday use, and Ludus with GFXOFF on. Watts are compared within
+one run only, never across runs or kernels.
 
 **RLC power gating is made sure of, not assumed.** It needs no SMU message, and
 the iGPU gets no full power cycle between guests, so an earlier guest or the
@@ -1160,9 +1191,8 @@ What it turns on, following amdgpu for GC 10.3.6 / SMU 13.0.5 (MIT):
   with RLC and CP memory light sleep, 3D and coarse grain CGCG/CGLS with
   idle threshold 0x36, `CP_RB_WPTR_POLL_CNTL` idle count), the CP's GUI
   idle signals (`CP_INT_CNTL_RING0/1` CMP_BUSY, CNTX_BUSY, CNTX_EMPTY,
-  GFX_IDLE), then the save-restore machine, `RLC_PG_CNTL.GFX_PG_ENABLE`
-  with the RLC-SMU handshake left on (bit 23 clear) and a CGPG hysteresis
-  of 0x4E20 refclks in `RLC_PG_DELAY_3` (`gfx_v10_cntl_power_gating`).
+  GFX_IDLE), then the save-restore machine, with the RLC-SMU handshake left
+  on (`RLC_PG_CNTL` bit 23 clear). Not `GFX_PG_ENABLE`, see above.
   `hw.atrium_rdna2.gfxoff_cg=0` leaves the clock gating out.
 
 The rule that keeps it safe: GC registers are touched only while GFX is

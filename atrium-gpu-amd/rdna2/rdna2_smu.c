@@ -26,6 +26,7 @@
 #define MODE2_SETTLE_MS			150	/* after a mode-2 reset's answer */
 #define PPSMC_RESULT_OK			1
 #define SMU_WAIT_MS			3000
+#define SMU_SPIN_US			1000	/* before the first pause */
 
 static bool
 smu_regs(struct rdna2_softc *sc, uint64_t *msg, uint64_t *arg, uint64_t *resp)
@@ -40,17 +41,28 @@ smu_regs(struct rdna2_softc *sc, uint64_t *msg, uint64_t *arg, uint64_t *resp)
 	    rdna2_reg(mp1, 0, MP1_1305_C2PMSG_33, resp));
 }
 
-/* Poll the response register until non-zero, for at most SMU_WAIT_MS. */
+/*
+ * Poll the response register until non-zero, for at most SMU_WAIT_MS. spin: each
+ * 10 us for the first ms, for DisallowGfxOff: work waits for that answer, which
+ * took at most 0.94 ms in 3600 wakes, and 10 ms when looked for between pauses.
+ */
 static int
-smu_wait(struct rdna2_softc *sc, uint64_t resp, uint32_t *v)
+smu_wait(struct rdna2_softc *sc, uint64_t resp, uint32_t *v, bool spin)
 {
-	int i;
+	int i, us;
 
 	for (i = 0; i < SMU_WAIT_MS; i++) {
 		if (!rdna2_read_any(sc, resp, v))
 			return (ENXIO);
 		if (*v != 0)
 			return (0);
+		for (us = 0; spin && i == 0 && us < SMU_SPIN_US; us += 10) {
+			DELAY(10);
+			if (!rdna2_read_any(sc, resp, v))
+				return (ENXIO);
+			if (*v != 0)
+				return (0);
+		}
 		pause("rdna2sm", MAX(1, hz / 1000));
 	}
 	return (ETIMEDOUT);
@@ -70,7 +82,7 @@ rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 		return (ENODEV);
 	}
 	/* The SMU must have answered whatever was sent before. */
-	err = smu_wait(sc, rresp, resp);
+	err = smu_wait(sc, rresp, resp, false);
 	if (err != 0) {
 		device_printf(sc->dev, "smu: busy before message %u (%d)\n",
 		    msg, err);
@@ -80,7 +92,7 @@ rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    !rdna2_write_any(sc, rarg, arg) ||
 	    !rdna2_write_any(sc, rmsg, msg))
 		return (ENXIO);
-	err = smu_wait(sc, rresp, resp);
+	err = smu_wait(sc, rresp, resp, msg == PPSMC_MSG_DisallowGfxOff);
 	if (err != 0)
 		device_printf(sc->dev, "smu: no answer to message %u (%d)\n",
 		    msg, err);
