@@ -315,7 +315,6 @@ pub(crate) fn sent(frame: &[u8]) -> Sent {
 #[test]
 fn each_question_is_as_the_rfc_has_it() {
     let (server, address) = ([10, 0, 2, 2], OURS);
-    let who = (61, vec![1, 2, 0, 0, 0, 0, 9]);
     let wants = (55, vec![1, 3, 6, 26, 51, 54, 58, 59]);
     let room = (57, vec![5, 220]);
     let (asked, by) = ((50, address.to_vec()), (54, server.to_vec()));
@@ -349,7 +348,7 @@ fn each_question_is_as_the_rfc_has_it() {
         let sent = sent(&frame);
         assert_eq!((sent.to, sent.ip, sent.ours), (to, ip, ours), "{says:?}");
         assert_eq!((sent.number, sent.seconds), (0x1234_5678, 9));
-        let mut options = vec![(53, vec![kind]), who.clone()];
+        let mut options = vec![(53, vec![kind])];
         options.extend(more.into_iter().cloned());
         if kind != 4 {
             options.extend([wants.clone(), room.clone()]);

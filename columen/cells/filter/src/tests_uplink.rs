@@ -81,11 +81,26 @@ impl Arp {
 }
 
 /// A question of a client, whole.
+const DISCOVERS: [u8; 3] = [53, 1, 1];
+const WANTS: [u8; 10] = [55, 8, 1, 3, 6, 26, 51, 54, 58, 59];
+const ROOM: [u8; 4] = [57, 2, 5, 220];
+
+/// The same with other options, behind the magic word.
+fn with(options: &[&[u8]]) -> Vec<u8> {
+    let mut frame = discover();
+    let options = options.concat();
+    frame[42 + 240..].fill(0);
+    frame[42 + 240..][..options.len()].copy_from_slice(&options);
+    frame
+}
+
 fn asks(to: [u8; 6], from: [u8; 4], there: [u8; 4], ports: (u16, u16)) -> Vec<u8> {
     let mut says = vec![0; 300];
     says[..8].copy_from_slice(&[1, 1, 6, 0, 1, 2, 3, 4]);
     says[12..16].copy_from_slice(&from);
     says[28..34].copy_from_slice(&CARD);
+    let options = [&[99, 130, 83, 99][..], &DISCOVERS, &WANTS, &ROOM, &[255]].concat();
+    says[236..236 + options.len()].copy_from_slice(&options);
     let text = |a: [u8; 4]| std::format!("{}", std::net::Ipv4Addr::from(a));
     // The header of a packet between others, as this can't read its ports.
     let mut packet = udp((&text([10, 0, 0, 1]), 1), (&text([10, 0, 0, 2]), 2));
@@ -270,10 +285,19 @@ fn nobody_speaks_for_another_by_dhcp() {
         bad[inside + at] ^= 1;
         assert!(out(&bad).is_err(), "{at}");
     }
-    for at in (4..12).chain(44..300) {
+    // Its number and its time, and which options it asks for.
+    for at in (4..12).chain(245..253) {
         let mut other = good.clone();
         other[inside + at] ^= 1;
         assert_eq!(out(&other), Ok(Form::Dhcp), "{at}");
+    }
+    // Names of a server and a file, the magic word, and all that says what an
+    // option is.
+    let heads = [240, 241, 242, 243, 244, 253, 254];
+    for at in (44..240).chain(heads).chain(257..300) {
+        let mut bad = good.clone();
+        bad[inside + at] ^= 1;
+        assert!(out(&bad).is_err(), "{at}");
     }
     // Its own sum holds the header, and that is right in each of these.
     for (at, byte) in [
@@ -397,6 +421,77 @@ fn the_uplink_sends_its_own_frames_and_no_packets() {
     // Nor what is the uplink's.
     let whose = udp((FOUR, port), (FAR, 67));
     assert_eq!(rig.sends(0, 1, &[whose], 0), [no]);
+}
+
+/// What an uplink that was taken over could do with a server's addresses.
+#[test]
+fn nobody_takes_or_spoils_all_addresses() {
+    let end = &[255][..];
+    let (wanted, server) = ([50, 4, 192, 168, 7, 33], [54, 4, 192, 168, 7, 1]);
+    let kind = |kind| [53, 1, kind];
+    for (says, good) in [
+        (kind(1), Ok(Form::Dhcp)),
+        (kind(3), Ok(Form::Dhcp)),
+        (kind(4), Ok(Form::Declines)),
+        // What a server says, to give one back, and to ask for the rest.
+        (kind(0), Err(Why::Uplinks)),
+        (kind(2), Err(Why::Uplinks)),
+        (kind(5), Err(Why::Uplinks)),
+        (kind(7), Err(Why::Uplinks)),
+        (kind(8), Err(Why::Uplinks)),
+    ] {
+        assert_eq!(out(&with(&[&says, &wanted, &server, end])), good);
+        assert_eq!(out(&with(&[&server, &wanted, &says, end])), good);
+    }
+    let all = [&DISCOVERS[..], &wanted, &server, &WANTS, &ROOM];
+    assert_eq!(out(&with(&[&all[..], &[end]].concat())), Ok(Form::Dhcp));
+    for one in all {
+        // Twice, which some servers put together.
+        assert!(out(&with(&[&all[..], &[one, end]].concat())).is_err());
+    }
+    // Another name for whoever asks, also if it is the card's; one in words;
+    // that there is more where the server's name is; who passed it on; and
+    // something in between that is none.
+    for more in [
+        &[61, 7, 1, 2, 0, 0, 0, 0, 1][..],
+        &[
+            61, 7, 1, CARD[0], CARD[1], CARD[2], CARD[3], CARD[4], CARD[5],
+        ],
+        &[61, 1, 0],
+        &[12, 1, 65],
+        &[52, 1, 3],
+        &[82, 1, 0],
+        &[0],
+    ] {
+        assert_eq!(out(&with(&[&DISCOVERS, more, end])), Err(Why::Uplinks));
+        assert_eq!(out(&with(&[more, &DISCOVERS, end])), Err(Why::Uplinks));
+        assert_eq!(out(&with(&[&DISCOVERS, end, more])).is_ok(), more == [0]);
+    }
+    assert_eq!(out(&with(&[end])), Err(Why::Uplinks));
+    // No end.
+    let long = [&DISCOVERS[..], &WANTS, &ROOM, &wanted, &server].concat();
+    let mut frame = discover();
+    let cut = frame.len() - 60;
+    frame.truncate(cut + long.len());
+    frame[cut..].copy_from_slice(&long);
+    let length = frame.len() as u16 - 14;
+    frame[16..18].copy_from_slice(&length.to_be_bytes());
+    frame[38..40].copy_from_slice(&(length - 20).to_be_bytes());
+    summed(&mut frame[14..]);
+    assert_eq!(out(&frame), Err(Why::Broken));
+
+    // One that declines in ten seconds, also of another uplink.
+    let mut rig = known();
+    let declines = with(&[&kind(4), &wanted, &server, end]);
+    let two = [declines.clone(), declines.clone()];
+    let refused = Done::Refused(Why::NoRule);
+    assert_eq!(rig.says(&two, 0), [Done::Sent, refused]);
+    rig.now += 9_999;
+    rig.ask(uplink(1), BEGIN, &[]);
+    assert_eq!(rig.says(&two, 0), [refused, refused]);
+    assert_eq!(rig.says(&[discover()], 0), [Done::Sent]);
+    rig.now += 1;
+    assert_eq!(rig.says(&two[..1], 0), [Done::Sent]);
 }
 
 #[test]

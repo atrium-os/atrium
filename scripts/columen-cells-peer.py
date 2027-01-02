@@ -139,6 +139,8 @@ class Peer:
             options[rest[0]], rest = rest[2 : 2 + rest[1]], rest[2 + rest[1] :]
         number, ours = struct.unpack(">I", inside[4:8])[0], inside[12:16]
         kind, wants, server = options.get(53), options.get(50), options.get(54)
+        if not set(options) <= {50, 53, 54, 55, 57}:
+            self.strange += 1
 
         def says(what, number=number, address=OWN_ADDRESS, server=ROUTER):
             return packet(server, 67, 68, grants(what, number, address, server, 60), to=address)

@@ -15,6 +15,9 @@ const ARP_LENGTH: usize = 42;
 pub const ARPS: usize = 10;
 /// See [`ARPS`].
 pub const DHCPS: usize = 4;
+/// Of those one that declines an address is the only one in so many seconds:
+/// a server gives that address to nobody for a while, whoever had it.
+pub const DECLINES: u64 = 10;
 
 /// The two forms.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +26,8 @@ pub enum Form {
     Arp,
     /// What a client says to a server that gives addresses.
     Dhcp,
+    /// Likewise, that an address is not free.
+    Declines,
 }
 
 const ARP: u16 = 0x0806;
@@ -60,7 +65,7 @@ pub fn out(frame: &[u8], card: [u8; 6], ours: Option<Address>) -> Result<Form, W
     }
     match short(frame, 12)? {
         ARP => arp(frame, to, card, ours).map(|()| Form::Arp),
-        FOUR => dhcp(frame, to, card, ours).map(|()| Form::Dhcp),
+        FOUR => dhcp(frame, to, card, ours),
         _ => Err(Why::Uplinks),
     }
 }
@@ -89,7 +94,7 @@ fn arp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Resul
     }
 }
 
-fn dhcp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Result<(), Why> {
+fn dhcp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Result<Form, Why> {
     is(frame.len() <= LONGEST_OUT)?;
     let packet = frame.get(BEFORE..).ok_or(Why::Broken)?;
     let (from, there) = (bytes(packet, 12)?, bytes::<4>(packet, 16)?);
@@ -109,7 +114,54 @@ fn dhcp(frame: &[u8], to: [u8; 6], card: [u8; 6], ours: Option<Address>) -> Resu
     if bytes(says, 28)? != card || bytes(says, 34)? != [0; 10] {
         return Err(Why::Source);
     }
-    Ok(())
+    // No names of a server or a file, which could hold options too.
+    let (room, options) = says.split_at_checked(OPTIONS).ok_or(Why::Broken)?;
+    is(room.iter().skip(44).all(|byte| *byte == 0))?;
+    match kind(options)? {
+        DISCOVERS | REQUESTS => Ok(Form::Dhcp),
+        DECLINES_IT => Ok(Form::Declines),
+        _ => Err(Why::Uplinks),
+    }
+}
+
+/// Where the magic word is, and behind it the options.
+const OPTIONS: usize = 236;
+const MAGIC: [u8; 4] = [99, 130, 83, 99];
+const DISCOVERS: u8 = 1;
+const REQUESTS: u8 = 3;
+const DECLINES_IT: u8 = 4;
+const KIND: u8 = 53;
+/// The options there may be, and how long each is: the address that is
+/// wanted, what kind of message it is, whose offer it was, which options are
+/// asked for, and the longest message. Not among them is who asks (61): a
+/// server gives an address to each who has another name there, whatever card
+/// it is from.
+const MAY: [(u8, u8); 5] = [(50, 4), (KIND, 1), (54, 4), (55, 8), (57, 2)];
+
+/// What kind of message it is, of which these are the options: each at most
+/// once, and after their end nothing but noughts.
+fn kind(options: &[u8]) -> Result<u8, Why> {
+    is(bytes(options, 0)? == MAGIC)?;
+    let mut rest = options.get(MAGIC.len()..).ok_or(Why::Broken)?;
+    let mut kind = None;
+    let mut may = MAY.map(Some);
+    for _ in 0..=MAY.len() {
+        let (what, more) = rest.split_first().ok_or(Why::Broken)?;
+        if *what == 0xff {
+            is(more.iter().all(|byte| *byte == 0))?;
+            return kind.ok_or(Why::Uplinks);
+        }
+        let (length, more) = more.split_first().ok_or(Why::Broken)?;
+        let one = may.iter_mut().find(|one| **one == Some((*what, *length)));
+        one.ok_or(Why::Uplinks)?.take();
+        let inside = more.split_at_checked(usize::from(*length));
+        let (inside, more) = inside.ok_or(Why::Broken)?;
+        if *what == KIND {
+            kind = inside.first().copied();
+        }
+        rest = more;
+    }
+    Err(Why::Uplinks)
 }
 
 /// The ports of a packet of UDP that is whole and plain, by its first bytes,

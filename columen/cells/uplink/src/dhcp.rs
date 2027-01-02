@@ -41,7 +41,6 @@ mod option {
     pub const ROOM: u8 = 57;
     pub const RENEW: u8 = 58;
     pub const REBIND: u8 = 59;
-    pub const WHO: u8 = 61;
 }
 
 /// Those that are believed, which a server is asked for. Each client that
@@ -222,8 +221,6 @@ pub fn write(says: Says, us: Hardware, number: u32, seconds: u16) -> Option<[u8;
         Says::Declines { .. } => 4,
     };
     writes.option(option::KIND, &[kind])?;
-    let [a, b, c, d, e, f] = us;
-    writes.option(option::WHO, &[1, a, b, c, d, e, f])?;
     match says {
         Says::Takes { server, address } | Says::Declines { server, address } => {
             writes.option(option::ASKED, &address)?;

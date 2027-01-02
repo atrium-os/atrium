@@ -8,6 +8,8 @@ use crate::dhcp::Grant;
 use crate::tests::{sent, Reply, THEM, US};
 use crate::uplink::{Say, Uplink};
 use crate::*;
+use columen_filter::address::Address;
+use columen_filter::frames::{self, Form, DECLINES};
 use columen_rt::secret::Secret;
 use std::collections::BTreeMap;
 
@@ -122,6 +124,7 @@ struct World {
     // What we said, and what the filter was told.
     arps: Vec<u64>,
     dhcps: Vec<u64>,
+    declined: Option<u64>,
     asked: BTreeMap<Four, u64>,
     probed: BTreeMap<Four, Vec<u64>>,
     network: Option<(Grant, u64)>,
@@ -147,6 +150,7 @@ impl World {
             lies: false,
             arps: vec![],
             dhcps: vec![],
+            declined: None,
             asked: BTreeMap::new(),
             probed: BTreeMap::new(),
             network: None,
@@ -210,6 +214,13 @@ impl World {
     /// A frame of ours is on the cable.
     fn goes(&mut self, frame: &[u8]) {
         assert!(self.is_in);
+        // The filter lets it out, by what it was told.
+        let ours = self.network.map(|(grant, _)| Address::four(grant.address));
+        let form = frames::out(frame, US, ours).unwrap();
+        if form == Form::Declines {
+            let before = self.declined.replace(self.now);
+            assert!(before.is_none_or(|at| at + DECLINES * SECOND <= self.now));
+        }
         let (mut number, mut wants) = (0, NOBODY);
         let reached = !self.random.is(self.loses);
         if frame[12..14] == [8, 6] {
@@ -385,6 +396,9 @@ impl World {
     /// Another instance, which is told what the filter was.
     fn again(&mut self, began: u64) {
         self.cell = Uplink::new(US, SECRET, began);
+        // What this one declines too early the filter keeps back, and the
+        // server hears of it the next time.
+        self.declined = None;
         // The filter asks anew for those that it knew.
         self.known.clear();
         if let Some((grant, until)) = self.network {

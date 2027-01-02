@@ -7,7 +7,7 @@
 
 use crate::address::Address;
 use crate::flows::Flows;
-use crate::frames::{self, Form, ARPS, DHCPS, LONGEST_OUT};
+use crate::frames::{self, Form, ARPS, DECLINES, DHCPS, LONGEST_OUT};
 use crate::judge::{Comes, Goes, World};
 use crate::pace::Pace;
 use crate::packet::{bytes, short, Why, HEADS};
@@ -237,6 +237,7 @@ struct Uplink {
     second: u64,
     arps: Pace<ARPS>,
     dhcps: Pace<DHCPS>,
+    declines: Pace<1>,
 }
 
 /// What becomes of a packet of a lane's.
@@ -302,6 +303,7 @@ impl Work {
             second,
             arps: Pace::new(second),
             dhcps: Pace::new(second),
+            declines: Pace::new(second.saturating_mul(DECLINES)),
         }));
         self.wants.again();
         self.used = u64::MAX;
@@ -743,6 +745,7 @@ impl Work {
         let may = match frames::out(all, self.card.address, ours) {
             Ok(Form::Arp) => uplink.arps.may(ground.now),
             Ok(Form::Dhcp) => uplink.dhcps.may(ground.now),
+            Ok(Form::Declines) => uplink.dhcps.may(ground.now) && uplink.declines.may(ground.now),
             Err(why) => return Ok(Fate::Not(why)),
         };
         if !may {
