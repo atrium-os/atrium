@@ -998,10 +998,16 @@ fe_vq_drain(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 {
 	const int end = ticks + MAX(1, VQ_CLOSE_MS * hz / 1000);
 
-	while (!fe_vq_wait(sc, q, seq, VQ_KILL_STEP_MS))
-		if (ticks - end >= 0 || (rdna2_fe_q_overrun(sc, q) &&
-		    (sc->turn_test & RDNA2_TURN_TEST_GRACE) == 0))
+	while (!fe_vq_wait(sc, q, seq, VQ_KILL_STEP_MS)) {
+		if (ticks - end >= 0)
 			return (false);
+		if (rdna2_fe_q_overrun(sc, q)) {
+			mtx_lock(&sc->hq_mtx);
+			sc->turn_close_overruns++;
+			mtx_unlock(&sc->hq_mtx);
+			return (false);
+		}
+	}
 	return (true);
 }
 

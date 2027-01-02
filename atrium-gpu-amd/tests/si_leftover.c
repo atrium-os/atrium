@@ -201,8 +201,9 @@ static const uint32_t left_timed[] = { 0xb00405dcu, 0xbf8e007fu, 0x80848104u,
     0xbf078004u, 0xbf85fffcu, 0xbf810000u };
 #define SPAN_OFF	10752u
 /*
- * One workgroup that ends 0.9 s after it began, whatever the clock:
- * s_memrealtime (100 MHz) s[20:21], plus 90000000; L: s_sleep 10;
+ * One workgroup that ends 0.9 s after it began, whatever the clock (cl_span
+ * writes another time over SPAN_TICKS_DW): s_memrealtime (100 MHz) s[20:21],
+ * plus 90000000; L: s_sleep 10;
  * s_memrealtime s[22:23]; 64-bit subtract; s_cbranch_scc1 L while it is
  * negative; s_endpgm.
  */
@@ -210,6 +211,7 @@ static const uint32_t left_span[] = { 0xf4940500u, 0x00000000u, 0xbf8c0000u,
     0x8014ff14u, 90000000u, 0x82158015u, 0xbf8e000au, 0xf4940580u,
     0x00000000u, 0xbf8c0000u, 0x80961416u, 0x82971517u, 0xbf048017u,
     0xbf85fff8u, 0xbf810000u };
+#define SPAN_TICKS_DW	4u
 #define LOAD_OFF	10240u
 /*
  * A steady load for the vector units, about 30 ms with 16 workgroups:
@@ -2268,13 +2270,17 @@ turn_dodge(void)
 	gate("turndodge", ok && c0 >= 0);
 }
 
-/* A 0.9 s job. */
+/* A job that takes `ms`. */
 static int
-cl_span(struct cl *c)
+cl_span(struct cl *c, u_int ms)
 {
 	const struct kind *k0 = K;
+	uint32_t t = ms * 100000u;
 	int nwg0 = nwg, r;
 
+	if (bo_xfer(c->dev, c->code, &t, sizeof(t), SPAN_OFF +
+	    SPAN_TICKS_DW * 4, 1) != 0)
+		return (errno);
 	K = &spank;
 	nwg = 1;
 	r = cl_pass(c, 1, 0, 0);
@@ -2286,7 +2292,8 @@ cl_span(struct cl *c)
 /*
  * (SI_TURN_FAMILY=gfx) Opening a queue, sending 0.9 s of work and closing it,
  * over and over, is no way to long turns. Alone, such a close lets the job
- * finish. With B waiting the job is killed at the turn's limit and counted
+ * finish, and so does a 0.2 s job closed with B waiting: it is within the
+ * limit. With B waiting a 0.9 s job is killed at the limit and counted
  * as one: B runs soon, and the fourth in a minute bans A. The control,
  * turns_test 0x40000, gives each close its whole second: the job finishes, B
  * waits for it and nothing is counted.
@@ -2298,7 +2305,7 @@ turn_grace(void)
 	const uint32_t uid = UID_T + 120;
 	long c0 = dev_sysctl("kill_charges"), h0 = dev_sysctl("hang_kills");
 	long g0 = dev_sysctl("turn_close_overruns"), c, h, g, ms, span = -1;
-	int i, r, ja, jb, mint, alone = 0, ok = 1;
+	int i, r, ja, jb, mint, alone = 0, ok = 1, quit;
 	struct timespec t0;
 	struct cl a, b;
 
@@ -2309,7 +2316,7 @@ turn_grace(void)
 	for (i = 0; i < 2; i++) {
 		r = tc_open(&a, uid);
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		if (r == 0 && (r = cl_span(&a)) == 0) {
+		if (r == 0 && (r = cl_span(&a, 900)) == 0) {
 			if (i == 1) {
 				usleep(20000);
 				close(a.q);
@@ -2331,14 +2338,17 @@ turn_grace(void)
 	    "finish", "%d, %ld ms", r, span);
 	gate("turngrace-alone", alone);
 	r = alone ? tc_open(&b, uid + 1) : ENXIO;
-	for (i = 0; i < (old ? 3 : 4) && r == 0; i++) {
+	/* Round -1: a job within the limit, an ordinary quit beside B. */
+	for (i = -1; i < (old ? 3 : 4) && r == 0; i++) {
+		quit = i < 0;
 		ja = jb = -1;
 		ms = -1;
 		cl_none(&a);
-		if ((r = tc_open(&a, uid)) == 0 && (r = cl_span(&a)) == 0) {
+		if ((r = tc_open(&a, uid)) == 0 &&
+		    (r = cl_span(&a, quit ? 200 : 900)) == 0) {
 			usleep(20000);
 			clock_gettime(CLOCK_MONOTONIC, &t0);
-			r = cl_pass(&b, 1, 0x7a660000u + (uint32_t)i, 0);
+			r = cl_pass(&b, 1, 0x7a660001u + (uint32_t)i, 0);
 		}
 		if (r == 0) {
 			close(a.q);
@@ -2354,10 +2364,20 @@ turn_grace(void)
 		mint = mint_err(uid);
 		printf("RESULT: turngrace %d: setup %d, A's job %d, B's %d after "
 		    "%ld ms; hang_kills +%ld, closes over the limit +%ld, "
-		    "charges +%ld, A's mint %d\n", i + 1, r, ja, jb, ms, h, g,
-		    c, mint);
+		    "charges +%ld, A's mint %d (turn_ms %ld, a service pass "
+		    "each 100 ms)\n", i + 1, r, ja, jb, ms, h, g, c, mint,
+		    dev_sysctl("turn_ms"));
+		if (quit) {
+			quit = r == 0 && ja == 0 && jb == 0 && ms >= 120 &&
+			    ms < 400 && h == 0 && g == 0 && c == 0 && mint == 0;
+			check(quit, "turngrace: a close with 0.2 s of work and "
+			    "another waiting lets it finish", "%d, %ld ms", ja,
+			    ms);
+			gate("turngrace-quit", quit);
+			continue;
+		}
 		ok = ok && r == 0 && jb == 0 && (old ? ja == 0 && ms >= 700 &&
-		    h == 0 && c == 0 && mint == 0 : ja == ECANCELED &&
+		    h == 0 && g == 0 && c == 0 && mint == 0 : ja == ECANCELED &&
 		    ms <= env_int("SI_TURN_WANT", 600) && h == i + 1 &&
 		    g == i + 1 && c == (i == 3) &&
 		    mint == (i == 3 ? EBUSY : 0));

@@ -391,12 +391,12 @@ rdna2_turn_check(struct rdna2_softc *sc)
 		 * mark (fe_vq_drain): a close is no way to a longer turn.
 		 */
 		if ((q = turn_q(sc, i)) != NULL && !q->overrun &&
+		    !(q->stopping &&
+		    (sc->turn_test & RDNA2_TURN_TEST_GRACE) != 0) &&
 		    turn_is(q, v.busy->owner_kind, v.busy->owner) &&
 		    rdna2_hq_busy(q)) {
 			q->overrun = true;
-			if (q->stopping)
-				sc->turn_close_overruns++;
-			else
+			if (!q->stopping)
 				sc->turn_overruns++;
 		}
 out:

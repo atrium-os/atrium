@@ -536,9 +536,10 @@ Also needed before `turns` goes on, from the review:
 marks a closing queue past the limit too, and the close (`fe_vq_drain`) stops
 waiting at that mark, so its grace is what is left of the limit; with nobody
 waiting it is the second it was. The kill is counted as any close's;
-`turn_close_overruns` counts the marks. A compute queue's close never waited
+`turn_close_overruns` counts the closes cut short so. A compute queue's close never waited
 longer than 100 ms for its work, so this is the graphics queues' only. Test:
-`si_leftover turngrace`; control `turns_test` 0x40000.
+`si_leftover turngrace` (a 0.2 s job closed with another waiting finishes too);
+control `turns_test` 0x40000, where a closing queue is not marked.
 
 **The bound, accepted in review:** an account whose jobs keep running over the
 limit holds the others up for about 3 s a minute, since its fourth such event
