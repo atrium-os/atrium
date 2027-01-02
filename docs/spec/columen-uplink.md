@@ -1,0 +1,105 @@
+# Columen: the cell that finds out who we are in a network
+
+Design, 2027-01-02, before any code. It is the *uplink* of [the network filter](columen-network-filter.md) §6: that one believes what it is told about the network, and this one finds it out. Until it exists the boot test's uplink says fixed numbers.
+
+## 1. What it is, and what not
+
+One cell, `uplink`, for one card. It asks the network for an address (DHCP), finds the router and the neighbours (ARP), and later the same for IPv6. It tells the filter what it found, and whoever may ask which name servers there are.
+
+It is the only one that reads these protocols, which anybody in the same network can send to us. So it has nothing worth having: no persona's packet, no file, no secret but one to draw numbers from. It can't give anybody a right, and the filter checks each thing that it says (filter §6).
+
+Not here: joining a Wi-Fi network and its keys (Aura's), names (each stack's resolver), a tunnel (a lane of its own later), and a server of any kind.
+
+## 2. Its way to the network
+
+It is a lane of the filter with the right `UPLINK`, and what it shares with the filter are whole frames, and only some. The filter looks at each, as it does for the others, with a list as short as this:
+
+| | goes out | comes in |
+|---|---|---|
+| ARP (0x0806) | 42 bytes for Ethernet and IPv4, the sender's hardware address the card's in both places | the same form, to us or to all |
+| DHCP | UDP from port 68 to 67, from nought or from an address of ours | from 67 to 68, to us or to all |
+| IPv6, later | router and neighbour messages and those of group membership, with 255 hops or 1 as each wants | the same kinds |
+
+All else is refused for it as for a stack: `Kind`. A DHCP packet that comes in reaches no stack, whoever asked from port 68. What comes in for the uplink has the same turn as all that comes in, and a slot of the uplink's: if it has none empty the frame is lost. So a flood of ARP costs this cell its own time and nobody a packet, beside the turn that any flood takes (filter §7).
+
+**The filter asks it** for a neighbour that it doesn't know. The question is a list in the filter of up to 32 addresses, four for each lane, which the uplink fetches with a call, `Wanted`, when its notification rings. It answers by `More`. What nobody answered for a second comes back to its lane as `NoWay`.
+
+## 3. ARP
+
+RFC 826, with what hostile networks taught since:
+
+- **Only an answer to what was asked counts,** and only the first within a second of the question. Nothing that comes unasked puts anybody in the table: not a greeting, not a question of somebody else's. That costs one question now and then and takes away the cheapest forgery. Whoever is quicker than the true one still wins. Nothing in this protocol helps against that, and TLS is there for it.
+- **An address that is known changes its owner only after the old one is gone.** When another answers for it, the old one is asked directly, three times in three seconds; if it answers it stays, and a line in the log says that two claim the same address. For the router that line is a warning.
+- **Known for 20 minutes,** and asked for again directly a minute before, if a lane still sent there. The filter says with `Wanted` which were used. At most 64, of which the one used longest ago goes, and never the router.
+- **We answer** questions for our own IPv4 address and for no other, at most ten a second. The answer goes to who asked and never to all.
+- **Is the address free?** Before an address from DHCP is used it is asked for three times, as RFC 5227 wants. If somebody has it the server is told (`DHCPDECLINE`), and we begin again after ten seconds. If somebody takes it later we defend it once in ten seconds and say so in the log. We don't give it up, or anybody could take us off the network by one frame.
+
+## 4. DHCP
+
+RFC 2131, as a client and nothing else.
+
+- **What is believed** of an answer: our address, its prefix (option 1), the router (3), up to three name servers (6), how long it is ours (51, 58, 59), who said so (54) and the longest packet (26, from 1280 to 1500). It has to be from port 67, with our transaction's number, our hardware address and the magic word, and an option may not reach beyond the end. Each of these once; a second one makes the packet no good.
+- **What is not,** though many clients do. *Routes (121, 249):* with them anybody in the network can lead traffic past a tunnel (CVE-2024-3661). We have one router and no table. *Names, domains, a proxy's address (252), time servers, files to boot from:* they are somebody's wish about what this machine does, from a stranger.
+- **What is said about us** is as little as RFC 7844 has it: no name, no maker, no list of options that gives the system away but the eight above in one order for all. The identifier is the hardware address, which the network sees anyway.
+- **The number of a transaction** and the waits are drawn by the cell's secret, which is this start's own. The secret stays the same for each instance, so the counter goes in with it: a second instance doesn't say the same numbers.
+- **Waits** are 4, 8, 16, 32 and then 64 seconds, each up to a second more or less. Nobody asks faster because a network says no.
+- **An address is ours until its time is over.** At half of it the one server is asked, at seven eighths all; when it is over the filter is told that we have none, and every stack hears of it. Less than a minute, or more than a week, is taken as a minute or a week.
+- **The first good offer is taken.** To wait for more would cost each start a second, and a forger is as quick as a true one.
+
+**An address set by hand** comes from the plan at first, and from Curia's settings later. Then no DHCP is spoken. It is asked whether the address is free all the same.
+
+**When no server answers** there is no address of the kind 169.254 for now: the machine has none, and the next question comes at its time.
+
+## 5. What it says, and to whom
+
+*The filter* gets the network whole (`Network`) when an address, its prefix or the router is another, and only then; each of these ends all connections. Neighbours come with `More`.
+
+*Whoever has the right to look* can ask `State`: no cable, asking, somebody else has our address, or there, with address, prefix, router, name servers, the longest packet, and how long it has been so. It has a number that grows at each change. Stacks have that right, since a resolver needs the name servers, and later whoever shows it on the bar. Who asks learns nothing of who else asks.
+
+*The log* has each change, and each claim on an address of ours or the router's.
+
+## 6. When something goes wrong
+
+- *This cell is started again.* It was the only one that knew the lease. But the filter still has what it was told, goes on with it, and says it to the uplink when that begins: our address, prefix and router. The new instance asks for that address again (the protocol calls it a reboot), which takes one question and one answer. Until then, and if it is granted, nothing changes and no connection is lost. What a filter says is checked like an answer of a server: the two don't trust each other.
+- *If this cell doesn't come back,* the filter would go on with an address that is no longer ours. So it is told how long it may: the time that is left of the lease goes along with `Network`, and is a day at most. When it is over the filter forgets the network itself. Every renewal says it anew.
+- *The filter is started again.* The uplink's wait ends; it begins again and says everything. This is as in the boot test now.
+- *The cable is pulled and put in.* It may be another network now. The filter passes on that the link changed. The old address isn't thrown away: it is asked for again as above and the router by ARP, and if both answer as before, all goes on. A `DHCPNAK`, or nobody within four seconds, and we begin from nothing.
+
+## 7. What a hostile network can do
+
+| | what comes of it |
+|---|---|
+| give us any address, router, name servers | we are in its network, as with every client. The filter holds the prefix to /8 to /30, so it can't make the internet *around here* |
+| forge ARP as the router, before the true one answers | our packets go to it; TLS. Once the true one is known it can't be replaced as long as it answers |
+| a flood of ARP or DHCP | this cell's own time, and its turn among what comes in |
+| a new lease each minute, each time another | all connections end each minute. It could as well send nothing. The log says it (C-NF-13) |
+| a packet that breaks this cell | it is started again, with the same address. It has no way to a persona's packet, and a broken one can say to the filter only what §6 there allows |
+
+## 8. On whose time
+
+It has a slice among the others and no reserve, since nothing it does is urgent: all waits are in seconds. Its memory is fixed: 64 neighbours, 32 questions, one lease. Everything it does is one step for one frame, one call or one time that has come.
+
+## 9. How it is built and checked
+
+*Parts:* `arp` and `dhcp` are functions from bytes to what they say, and back, without state. `lease` and `table` are machines that get what was said and the time, and give what to send and when to be called next. The program around them has the lane, the wait and the calls.
+
+*On the host:* each parser at every length, with each field wrong in turn, and against a second reading written from the RFC's table. The machines run against a network in software, which loses, doubles, delays and reorders, has a second server and a forger, and a clock that jumps to whatever comes next. What must always hold: no address used that wasn't granted and asked about; none after its time; no neighbour from a frame that nobody asked for; no more than so many frames in any minute; and with a network that answers honestly in the end, an address in the end.
+
+*On a boot:* the peer becomes a router with DHCP and ARP, in the trial's second plan, in the place of the fixed numbers. The address is granted, the lanes get through, and the neighbour that is `NoWay` today answers. The peer also forges: an unasked answer for the router, an offer with another number, one with a route. The uplink is started again under way, and the lanes notice nothing. The lease is short enough to be renewed once in the boot.
+
+## 10. What changes in the filter
+
+A lane of frames beside those of packets, with §2's list; `Wanted` and a packet that waits a second for its answer; what it was told can be read by the uplink, and has an end; the link is passed on. Its rule stays: it compares, and speaks no protocol. Nothing is asked of the kernel, and there is no new `unsafe`.
+
+## 11. Steps
+
+1. `arp` and `dhcp`, `table` and `lease`, on the host.
+2. The filter's side (§10), on the host, over its model.
+3. The cell, its entry and the boot check.
+4. IPv6: router and neighbour messages, an address for each lane, as a part of this note to be written then.
+
+## 12. Questions to the review
+
+1. Is a day right as the longest time that the filter goes on without an uplink?
+2. Keeping the router's hardware address as long as the old one answers: a true change of the router (a spare one takes over, and the first still answers by ARP) would be held up. Is the log line enough, or should the user be able to say *forget it*?
+3. Who asks `State` sees the local address and the name servers. Is a stack the right one to have that, or only its resolver?
