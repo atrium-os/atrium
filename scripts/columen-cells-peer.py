@@ -49,7 +49,7 @@ LIAR, LIES = bytes([10, 67, 0, 66]), bytes([0x02, 0x43, 0x4F, 0x4C, 0x00, 0x66])
 CARDS = {ROUTER: PEER, FAR: PEER, NEIGHBOUR: ANOTHER}
 ALL, NOBODY = b"\xff" * 6, bytes(4)
 DISCOVER, OFFER, REQUEST, ACK = 1, 2, 3, 5
-ECHO, DISCARD, CLOSED, NAMES = 7, 9, 10, 53
+ECHO, DISCARD, CLOSED, STREAM, NAMES = 7, 9, 10, 19, 53
 NEVER = 3
 # As a stack says it: nobody on the way is to cut it in parts.
 WHOLE = 0x4000
@@ -121,6 +121,7 @@ class Peer:
         self.asked = self.wrong = self.own = 0
         self.given = self.again = self.longer = self.ours = self.who = self.strange = 0
         self.lengths = set()
+        self.streams = {}
 
     def arp(self, data):
         """Whose card is it? Those who are there say so."""
@@ -205,6 +206,13 @@ class Peer:
                 return [says((0, 0), to, udp[4:], inside)]
         if len(data) >= 52 and ip[9] == 17 and udp[2:4] == struct.pack(">H", NAMES):
             return self.name(data)
+        if len(data) >= 52 and ip[9] == 17 and udp[2:4] == struct.pack(">H", STREAM):
+            # How fast it is: as many of the longest as it asks for.
+            key = (ip[16:20], udp[:2])
+            if key not in self.streams:
+                port = struct.unpack(">H", udp[:2])[0]
+                self.streams[key] = packet(ip[16:20], STREAM, port, bytes(1472))
+            return [self.streams[key]] * data[43]
         odd = len(data) < 52 or data[:12] != CARDS.get(ip[16:20], b"") + CARD or ip[0] != 0x45 or check(ip)
         if not odd:
             whole, part, kind = struct.unpack(">HxxHxB", ip[2:10])

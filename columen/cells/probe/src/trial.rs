@@ -21,6 +21,8 @@ mod lanes;
 mod placed;
 #[cfg(target_os = "none")]
 mod reads;
+#[cfg(target_os = "none")]
+mod speeds;
 
 #[cfg(target_os = "none")]
 mod program {
@@ -31,6 +33,7 @@ mod program {
     use crate::lanes::{Kind, Lane};
     use crate::placed::Placed;
     use crate::reads::Reads as ReadsFiles;
+    use crate::speeds::{Speeds, Way as Goes};
     use columen_abi::{Access, Error as Status, FOREVER};
     use columen_devices::calls::WROTE;
     use columen_devices::client::{Devices, No as NoDevice, Piece};
@@ -469,6 +472,34 @@ mod program {
                     if wrong != 0 || it.epoch() == 0 {
                         let _ = ipc::wait(&k, nobody, now.saturating_add(apart));
                     }
+                }
+            }
+            PLAIN if option_env!("COLUMEN_SPEEDS").is_some() => {
+                let second = witness.patience.checked_div(15)?;
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let shared = Shared::of_record(record, With::Service(TO_STACK))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let mapped = mapped.ok()?;
+                let inside = memory.make(&k, &mut slots, 4).ok()?;
+                let nobody: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
+                let mut all = [0u64; 4];
+                loop {
+                    let it = Speeds::new(k, to(TO_STACK)?, mapped, inside);
+                    if let Some(mut it) = it {
+                        for (to, way) in all.iter_mut().zip([Goes::Out, Goes::In, Goes::Turns]) {
+                            let until = counter().saturating_add(second);
+                            let calls = it.calls;
+                            let many = it.goes(way, until, second.checked_div(20)?);
+                            // How many, and how many calls that took.
+                            *to = many.unwrap_or(0) << 32 | it.calls.saturating_sub(calls);
+                        }
+                        let [_, _, _, rounds] = &mut all;
+                        *rounds = rounds.saturating_add(1);
+                        tell(all)?;
+                    }
+                    let _ = ipc::wait(&k, nobody, counter().saturating_add(second));
                 }
             }
             CHATS | PLAIN | APART => {

@@ -256,14 +256,14 @@ impl Connection {
         self.keeps
     }
 
-    /// Up to which byte the other end has all that was written.
+    /// How many bytes of what was written the other end has.
     #[must_use]
     pub fn has(&self) -> u64 {
         let upto = self.sent.upto().min(self.written);
         upto.saturating_sub(1)
     }
 
-    /// Up to which byte it came.
+    /// How many bytes came.
     #[must_use]
     pub fn came(&self) -> u64 {
         let end = self.their_end.unwrap_or(u64::MAX);
@@ -276,8 +276,9 @@ impl Connection {
         self.their_end.is_some_and(|end| self.came > end)
     }
 
-    /// The app wrote up to this byte, and that was `all`, or `more` comes at
-    /// once. Whether that can be.
+    /// The app has written so many bytes since the beginning, and that was
+    /// `all`, or `more` comes at once. Whether that can be: no more than the
+    /// ring has room for.
     #[must_use]
     pub fn writes(&mut self, upto: u64, (all, more): (bool, bool), now: u64) -> bool {
         let most = self.has().saturating_add(u64::from(self.opens.rings.0));
@@ -291,7 +292,8 @@ impl Connection {
         true
     }
 
-    /// The app read up to this byte. Whether that can be.
+    /// The app has read so many bytes since the beginning. Whether that can
+    /// be: no more than came.
     #[must_use]
     pub fn reads(&mut self, upto: u64) -> bool {
         let count = upto.saturating_add(1);

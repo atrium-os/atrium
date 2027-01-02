@@ -608,6 +608,15 @@ fn what_an_app_says_is_checked() {
     assert!(c.writes(4096, (false, false), now));
     assert!(!c.writes(4095, (false, false), now));
     assert!(!c.reads(1));
+    // The ring is filled to its last byte, and no further.
+    for (count, takes) in [(1, Some(4096)), (4097, None)] {
+        let more = says(&c, theirs, (count, 1), now);
+        let took = c.hears(&more, 5000, now).map(|takes| takes.bytes.1);
+        assert_eq!((took, c.came()), (takes, 4096));
+    }
+    assert!(!c.reads(4097) && c.reads(1));
+    let more = says(&c, theirs, (4097, 1), now);
+    assert!(c.hears(&more, 5000, now).is_none() && c.reads(4096));
     assert!(c.writes(4096, (true, false), now));
     assert!(!c.writes(4097, (true, false), now));
     // It leaves, and what still comes is answered by a reset.
@@ -617,7 +626,7 @@ fn what_an_app_says_is_checked() {
     let data = Segment {
         from: 443,
         to: 50_000,
-        number: theirs.number(1),
+        number: theirs.number(4097),
         wants: Some(c.out.number(1)),
         window: 100,
         options: Options {

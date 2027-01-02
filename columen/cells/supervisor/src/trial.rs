@@ -300,6 +300,8 @@ pub mod packets {
     pub const DISCARD: u16 = 9;
     /// The port at which nobody is, and the peer says so.
     pub const CLOSED: u16 = 10;
+    /// The port that sends as many of the longest as the second byte says.
+    pub const STREAM: u16 = 19;
     /// The first byte of what is in a packet: to be answered.
     pub const ASK: u8 = 1;
     /// The answer: every bit after the number the other way.

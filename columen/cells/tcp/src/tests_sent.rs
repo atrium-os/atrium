@@ -205,3 +205,37 @@ fn small_packets_need_no_more_memory() {
     assert!(news.goes_on && sent.on_the_way(many * 536) == 0);
     assert_eq!((sent.first_lost(), sent.last()), (None, None));
 }
+
+/// The two oldest become one that spans what went between them: that is not
+/// lost before its own time.
+#[test]
+fn what_went_between_two_has_its_own_time() {
+    const ALL: u64 = 100 * PACKET;
+    let mut sent = Sent::new();
+    let far = 2 * TRIP;
+    sent.goes((0, ALL), false, (0, TRIP));
+    // The first and the last packet go again, and then one between them.
+    let (first, last) = ((0, PACKET), (ALL - PACKET, ALL));
+    let middle = (50 * PACKET, 51 * PACKET);
+    sent.goes(first, true, (far, TRIP));
+    sent.goes(last, true, (2 * far, TRIP));
+    sent.goes(middle, true, (3 * far, TRIP));
+    // So many others that there are no places left, and one more each time.
+    let (mut next, mut now) = (ALL, 3 * far);
+    for _ in 0..MOST_SENT {
+        now += far;
+        // Not one after the other, so that each has a place of its own.
+        sent.goes((next, next + PACKET), false, (now, TRIP));
+        next += 2 * PACKET;
+    }
+    // What went after the last of the two has arrived, but not what went
+    // after the middle one.
+    let came = (20 * PACKET, 21 * PACKET);
+    let _ = sent.arrived(0, &[Some(came)], (now, TRIP));
+    let _ = sent.looks((now + 100 * TRIP, TRIP), PACKET);
+    let lost = sent.first_lost();
+    assert!(
+        lost.is_none_or(|lost| lost.1 <= middle.0 || middle.1 <= lost.0),
+        "{lost:?}"
+    );
+}

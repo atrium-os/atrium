@@ -235,6 +235,21 @@ fn names_go_on<G: Gate>(
     gone && wrong == 0 && is == number && sees.runs(b"names", epoch)
 }
 
+/// Say how many datagrams went, came, and went there and back in a second, and
+/// how many calls that took, some times (`probe/src/speeds.rs`).
+fn speeds<G: Gate>(root: &mut Root<'_, Noted<G>>, sees: &Sees<'_, Noted<G>>) {
+    for round in 1..=8 {
+        let so = || sees.told(PLAIN)[5] >= round;
+        if !becomes(root, sees.until, so) {
+            who_is_late(&root.k, sees.by, sees.until);
+            return;
+        }
+        let [_, _, out, into, turns, _] = sees.told(PLAIN);
+        let line = Line::new().text("root speeds").hex(out);
+        line.hex(into).hex(turns).say(root.k.gate);
+    }
+}
+
 /// Whether each of them is the same instance as before, or not.
 fn are(was: Option<[App; 3]>, is: Option<[App; 3]>, same: [bool; 3]) -> bool {
     was.zip(is).is_some_and(|(was, is)| {
@@ -289,6 +304,11 @@ pub(crate) fn run<G: Gate>(
         by: Manager(by),
         until: root.within(AT_MOST),
     };
+
+    if option_env!("COLUMEN_SPEEDS").is_some() {
+        speeds(root, &sees);
+        return Ok(());
+    }
 
     let first = go_on(root, &sees, 1);
     // There is an address, and after a sixth of a minute the uplink asks for
