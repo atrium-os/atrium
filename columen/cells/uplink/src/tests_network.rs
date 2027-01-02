@@ -798,6 +798,10 @@ fn another_filter_is_told_what_is_known() {
     world.settles();
     assert_eq!((world.network, world.arps.len(), world.dhcps.len()), before);
     assert_eq!(world.known.get(&[10, 0, 2, 1]), Some(&[2, 0, 0, 0, 2, 1]));
+    world.network = None;
+    world.cell.another_filter(world.now);
+    world.settles();
+    assert_eq!(world.network, before.0);
     // Without an address there is nothing to say.
     world.cell = Uplink::new(US, SECRET, 9);
     world.cell.says();
