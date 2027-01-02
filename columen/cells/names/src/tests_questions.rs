@@ -232,6 +232,7 @@ fn nobody_answers() {
         assert!(rig.sends().is_empty());
         assert_eq!(rig.told(0), Some((number, Told::Nobody)));
         assert_eq!(rig.all.next(true), u64::MAX);
+        assert_eq!(rig.all.nobody, 1);
     }
 }
 
@@ -397,6 +398,7 @@ fn a_cookie_that_is_forgotten() {
     assert_eq!(rig.all.less, 0);
     ask(&mut rig, &[false, false]);
     assert_eq!(rig.all.less, 1);
+    ask(&mut rig, &[false]);
     ask(&mut rig, &[true]);
     ask(&mut rig, &[false]);
 }
@@ -405,17 +407,28 @@ fn a_cookie_that_is_forgotten() {
 /// if it goes on.
 #[test]
 fn a_server_that_always_wants_another_cookie() {
+    // 23 is one times 16, which the options have, and 7.
+    let another = |sent: &Sent| {
+        let mut again = sent.answer(7, None, (false, true));
+        again[12 + sent.name().len() + 4 + 5] = 1;
+        again
+    };
     let mut rig = Rig::new(THREE);
     rig.look(0).unwrap();
     for whom in [FIRST, FIRST, SECOND] {
         let sent = rig.one();
         assert_eq!(sent.to.server, whom);
-        // 23 is one times 16, which the options have, and 7.
-        let mut again = sent.answer(7, None, (false, true));
-        again[12 + sent.name().len() + 4 + 5] = 1;
-        rig.came(&sent, &again);
+        rig.came(&sent, &another(&sent));
         assert!(!rig.has_told(0));
     }
+    // Another network's first server has it once too.
+    rig.all.network(THREE, false, rig.now);
+    for _ in 0..2 {
+        let sent = rig.one();
+        assert_eq!(sent.to.server, FIRST);
+        rig.came(&sent, &another(&sent));
+    }
+    assert_eq!(rig.one().to.server, SECOND);
 }
 
 /// The server's word goes back to it, and to nobody else.
@@ -530,6 +543,18 @@ fn another_network_is_asked_anew() {
     }
     assert!(looks < 40, "{looks}");
     assert_eq!(rig.now, asked + 8 * HZ);
+}
+
+/// What a question of somebody who is gone had is free for others.
+#[test]
+fn who_is_gone_has_no_socket() {
+    let mut rig = Rig::new(THREE);
+    for _ in 0..3 * SOCKETS {
+        rig.look(0).unwrap();
+        let _ = rig.one();
+        rig.all.forget(0);
+        assert!(rig.sends().is_empty());
+    }
 }
 
 /// Who begins anew has none of the questions before, nor their answers.

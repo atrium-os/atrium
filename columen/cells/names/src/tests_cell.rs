@@ -220,6 +220,8 @@ impl Rig {
             let head = Head::of(bytes.first_chunk().unwrap()).unwrap();
             assert_eq!(self.stack.open[&head.socket], head.other);
             assert_eq!(head.port, 53);
+            let servers = [SERVER, OTHER].map(Address::four);
+            assert!(servers.contains(&head.other));
             let bytes = bytes[HEAD..].to_vec();
             sent.push(Sent { head, bytes });
             self.stack.sent.push_back(*slot);
@@ -454,6 +456,16 @@ fn an_address_at_home_is_said_to_be() {
 /// doesn't have.
 #[test]
 fn a_stack_that_says_what_cannot_be() {
+    let most = MOST_APP_SLOTS as u8;
+    for (many, good) in [
+        (0, false),
+        (1, false),
+        (2, true),
+        (most, true),
+        (most + 1, false),
+    ] {
+        assert_eq!(Post::new(many).is_some(), good);
+    }
     for many in [0, 1, 33, 255] {
         assert!(Post::new(many).is_none());
     }

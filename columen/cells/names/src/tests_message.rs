@@ -283,6 +283,30 @@ fn a_name_has_addresses_of_the_other_kind() {
     assert_eq!(found.all(), [Address::six(good)]);
 }
 
+/// An address counts among the answers alone, and where an area begins not
+/// there; and both only for the Internet.
+#[test]
+fn each_has_its_place() {
+    let question = question(ASKED);
+    for part in 0..3 {
+        for class in [1, 3] {
+            let mut m = Message::to(&question, 0);
+            m.record(part, (ASKED, 1, 60), |m| m.bytes.extend([9, 8, 7, 6]));
+            let end = m.bytes.len();
+            m.bytes[end - 11] = class;
+            let found = matches!(says(&question, &m), Says::Addresses(_));
+            assert_eq!(found, part == 0 && class == 1, "{part} {class}");
+            let mut m = Message::to(&question, 0);
+            m.jumps = false;
+            m.record(part, (ASKED, 6, 60), |m| m.bytes.extend([0; 22]));
+            let end = m.bytes.len();
+            (m.bytes[end - 29], m.bytes[end - 1]) = (class, 40);
+            let seconds = if part == 1 && class == 1 { 40 } else { 0 };
+            assert_eq!(says(&question, &m), Says::Nothing(seconds), "{part}");
+        }
+    }
+}
+
 #[test]
 fn nothing_is_an_answer_too() {
     let question = question(ASKED);
@@ -387,6 +411,12 @@ fn a_cookie_comes_back() {
         let came = question.read(&none.bytes);
         assert_eq!(matches!(came, Came::Less(is, _) if is == less), knows);
         assert_eq!(says(&question, &again), Says::Again);
+        // Without one it is a server that can't help.
+        let mut none = Message::to(&question, 7);
+        none.options(1, &[]);
+        if !knows {
+            assert_eq!(says(&question, &none), Says::No);
+        }
     }
     assert_eq!(question.read(&long), Came::Strange);
 }
