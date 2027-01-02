@@ -148,7 +148,7 @@ const ENTRIES: &[Entry] = &[
         name: "filter",
         file: FILTER,
         slot_bits: 7,
-        stack_bits: 16,
+        stack_bits: 15,
         time: Time {
             class: Class::Deadline,
             budget: 600,

@@ -9,6 +9,7 @@
 
 extern crate std;
 
+use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::vec;
@@ -18,7 +19,7 @@ use crate::flows::{Flow, Flows, Times, FLOWS};
 use crate::judge::World;
 use crate::packet::Why;
 use crate::queue::Queue;
-use crate::rounds::{Broken, Done, Ground, Place, Slots, Step, Work, EACH, LONGEST, SHARE};
+use crate::rounds::{Broken, Done, Ground, Lane, Place, Slots, Step, Work, EACH, LONGEST, SHARE};
 use crate::tests::{
     address, at, echo, icmp, port, second_out, tcp, udp, world, Chance, ACK, FAR, FAR_SIX, FOUR,
     SECRET, SIX, SYN,
@@ -130,7 +131,7 @@ const SLOTS: u8 = 64;
 impl Rig {
     /// With so many of the card's slots for each way.
     fn with(each: u8) -> Rig {
-        let mut work = Work::new();
+        let mut work = Work::new(Box::leak(Box::new([Lane::NONE; MOST_LANES])));
         let given = 0;
         work.card_begins(CARD, (each * 2, each, each), given)
             .unwrap();
@@ -455,7 +456,7 @@ fn the_driver_gives_back_what_it_has() {
         assert_eq!(rig.work.back(slot, how), Err(Broken));
     }
     // It still has two from before we were started, one of each kind.
-    let mut work = Work::new();
+    let mut work = Work::new(Box::leak(Box::new([Lane::NONE; MOST_LANES])));
     work.card_begins(CARD, (8, 64, 64), 0b0010_0001).unwrap();
     assert_eq!(core::iter::from_fn(|| work.give()).count(), 3);
     work.back(0, Back::Filled(60)).unwrap();

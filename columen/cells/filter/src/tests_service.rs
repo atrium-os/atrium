@@ -20,7 +20,7 @@ use crate::calls::{
 use crate::flows::{Flows, FLOWS};
 use crate::judge::World;
 use crate::packet::Why;
-use crate::rounds::{Done, Place, Step, Work, LONGEST};
+use crate::rounds::{Done, Lane, Place, Step, Work, LONGEST};
 use crate::service::{Answer, Filter, Request};
 use crate::tests::{address, at, tcp, udp, ACK, FAR, FOUR, SECRET, SIX, SYN};
 use crate::tests_rounds::{Memory, CARD, ROUTER, TIMES};
@@ -47,7 +47,9 @@ fn new(lanes: &[(usize, u64)]) -> Option<Filter<'static>> {
     let mut rows = rows.chunks_mut(FLOWS);
     let flows = [(); MOST_LANES].map(|()| Flows::again(rows.next().unwrap(), TIMES));
     let large = (
-        Box::leak(Box::new(Work::new())),
+        Box::leak(Box::new(Work::new(Box::leak(Box::new(
+            [Lane::NONE; MOST_LANES],
+        ))))),
         Box::leak(Box::new(World::NONE)),
     );
     Filter::new(large, lanes.iter().copied(), flows, (SECRET, 1000))

@@ -18,6 +18,7 @@ pub mod client;
 pub mod flows;
 pub mod frames;
 pub mod judge;
+pub mod lines;
 pub mod pace;
 pub mod packet;
 pub mod ports;

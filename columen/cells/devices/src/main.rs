@@ -336,7 +336,8 @@ mod program {
         }) = counts
         else {
             let what = (Severity::Error, 0);
-            return says.say(k, counter, what, "no device can be looked after");
+            says.say(k, counter, what, "no device can be looked after");
+            return;
         };
         let what = (Severity::Note, functions);
         says.say(k, counter, what, "functions there are");

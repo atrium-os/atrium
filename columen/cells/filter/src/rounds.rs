@@ -93,7 +93,7 @@ struct Packet {
 
 /// What there is of a lane.
 #[derive(Clone, Copy, Debug)]
-struct Lane {
+pub struct Lane {
     /// How many slots it has.
     slots: u8,
     /// A bit for each that is ours: in one of the four below.
@@ -121,7 +121,8 @@ const QUIET: Wakes = Wakes {
 };
 
 impl Lane {
-    const NONE: Lane = Lane {
+    /// Nobody has it.
+    pub const NONE: Lane = Lane {
         slots: 0,
         ours: 0,
         sends: Queue::NONE,
@@ -211,7 +212,8 @@ pub struct Ground<'a, 'f, S> {
 
 /// All of it.
 pub struct Work {
-    lanes: [Lane; MOST_LANES],
+    /// Not in here, as it is most of it: a cell makes this on its stack.
+    lanes: &'static mut [Lane; MOST_LANES],
     card: Card,
     /// Whose turn it is.
     turn: usize,
@@ -266,18 +268,12 @@ const _: () = assert!(AROUND == 14 && SHORTEST == 14);
 const FOUR: u16 = 0x0800;
 const SIX: u16 = 0x86dd;
 
-impl Default for Work {
-    fn default() -> Work {
-        Work::new()
-    }
-}
-
 impl Work {
-    /// Nobody is there yet.
+    /// Nobody is there yet: each of these is [`Lane::NONE`].
     #[must_use]
-    pub const fn new() -> Work {
+    pub const fn new(lanes: &'static mut [Lane; MOST_LANES]) -> Work {
         Work {
-            lanes: [Lane::NONE; MOST_LANES],
+            lanes,
             card: Card::NONE,
             turn: 0,
             goes_on: false,
@@ -359,7 +355,7 @@ impl Work {
 
     /// All that waited are judged once more, each when its lane has its turn.
     fn goes_on(&mut self) {
-        for lane in &mut self.lanes {
+        for lane in self.lanes.iter_mut() {
             while let Some(packet) = lane.waits.take() {
                 // There is a place for each slot.
                 let _ = lane.sends.put(packet);

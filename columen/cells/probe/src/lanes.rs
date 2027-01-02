@@ -242,6 +242,10 @@ impl<'a, G: Gate> Lane<'a, G> {
                 (Some(n), Done::Refused(why)) if self.hope(n) == Some(why) => {
                     self.counts.refused = self.counts.refused.saturating_add(1);
                 }
+                // Nobody was found within a second, on a slow machine: the
+                // same as lost on the way. It was asked for, and no answer
+                // comes.
+                (Some(n), Done::Refused(Why::NoWay)) if self.hope(n).is_none() => {}
                 (Some(_), Done::Sent) => return Err(wrong::RULES),
                 (Some(_), Done::Refused(why)) => {
                     let why = u64::from(why.number()).saturating_add(1);

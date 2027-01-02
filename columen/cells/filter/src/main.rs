@@ -15,7 +15,7 @@ mod program {
     use columen_filter::flows::{Flow, Flows, Times, FLOWS};
     use columen_filter::judge::World;
     use columen_filter::packet::Why;
-    use columen_filter::rounds::{Broken, Place, Slots as Memory, Step, Work};
+    use columen_filter::rounds::{Broken, Lane, Place, Slots as Memory, Step, Work};
     use columen_filter::service::{Answer, Filter, Request};
     use columen_filter::MOST_LANES;
     use columen_log::calls::Severity;
@@ -45,11 +45,10 @@ mod program {
 
     /// What every lane asked for.
     static ASKED: Rows<Option<Flow>, { FLOWS * MOST_LANES }> = Rows::new();
-    static WORK: Rows<Work, 1> = Rows::new();
+    static OF_LANES: Rows<Lane, MOST_LANES> = Rows::new();
     static WORLD: Rows<World, 1> = Rows::new();
-    /// It is made on the stack before it goes there.
-    /// The plan gives this cell 64 KiB.
-    const _: () = assert!(size_of::<Work>() <= 40 << 10);
+    /// What is made on the stack, perhaps with a copy or two.
+    const _: () = assert!(size_of::<Work>() <= 5 << 10 && size_of::<Lane>() <= 5 << 10);
 
     /// How often in a row its receive may fail before that is its end.
     const TRIES: u32 = 10_000;
@@ -65,8 +64,11 @@ mod program {
     /// machine: one that is given up each time never comes.
     const LOOKS: u64 = 20;
     const AGAIN: u64 = 5;
-    /// How long the log may take.
-    const LOGS: u64 = 500;
+    /// How long the log may take, as a part of a second. It works on this
+    /// cell's time, and when that is used up nothing goes on before the next
+    /// period: so it is a few of these. Who does not answer is asked again
+    /// only after fifty times as long.
+    const LOGS: u64 = 50;
     /// So many rings a second that bring nothing are worth a line.
     const IDLE: u64 = 1_000;
     /// More than one other network in so many seconds is, too: each ends all
@@ -229,17 +231,8 @@ mod program {
         }
     }
 
-    /// What is said in the log, at most once a second for each.
-    struct Lines {
-        says: Says,
-        refused: [(u64, u64); MOST_LANES],
-        strange: (u64, u64),
-        idle: (u64, u64),
-        changes: (u64, u64),
-        hz: u64,
-    }
-
-    const LANES: [&str; MOST_LANES] = [
+    /// What is said in the log: one for each lane, and three more.
+    const TEXTS: [&str; MOST_LANES + 3] = [
         "refused packets of lane 0",
         "refused packets of lane 1",
         "refused packets of lane 2",
@@ -248,52 +241,44 @@ mod program {
         "refused packets of lane 5",
         "refused packets of lane 6",
         "refused packets of lane 7",
+        "frames that were for nobody here",
+        "the driver rang for nothing",
+        "the network became another one again and again",
     ];
 
-    /// Whether it is time to say this number: it is another by more than
-    /// `least`, and the last time was `apart` ago.
-    fn is_due(
-        (said, next): &mut (u64, u64),
-        is: u64,
-        (now, apart): (u64, u64),
-        least: u64,
-    ) -> bool {
-        if now < *next || is == *said {
-            return false;
-        }
-        let due = is.saturating_sub(*said) > least;
-        (*said, *next) = (is, now.saturating_add(apart));
-        due
+    struct Lines {
+        says: Says,
+        which: columen_filter::lines::Lines<{ TEXTS.len() }>,
     }
 
     impl Lines {
-        /// Say what is new.
+        /// Say one of those that are new.
         fn say(&mut self, k: &Own<'_>, filter: &Filter<'_>, idle: u64) {
-            let at = (counter(), self.hz);
-            for ((n, last), text) in (0u8..).zip(&mut self.refused).zip(LANES) {
-                let refused = filter.work.counts(n).refused;
-                let _: [u64; Why::ALL.len()] = refused;
-                let all = refused.iter().fold(0, |all: u64, n| all.saturating_add(*n));
-                if is_due(last, all, at, 0) {
-                    self.says.say(k, counter, (Severity::Warning, all), text);
-                }
+            let mut all = [0; TEXTS.len()];
+            for (n, to) in (0u8..).zip(all.iter_mut().take(MOST_LANES)) {
+                let refused: [u64; Why::ALL.len()] = filter.work.counts(n).refused;
+                *to = refused.iter().fold(0, |all: u64, n| all.saturating_add(*n));
             }
-            let strange = filter.work.strange();
-            if is_due(&mut self.strange, strange, at, 0) {
-                let text = "frames that were for nobody here";
-                self.says.say(k, counter, (Severity::Note, strange), text);
+            let more = [filter.work.strange(), idle, filter.networks()];
+            for (to, is) in all.iter_mut().skip(MOST_LANES).zip(more) {
+                *to = is;
             }
-            if is_due(&mut self.idle, idle, at, IDLE) {
-                let text = "the driver rang for nothing";
-                self.says.say(k, counter, (Severity::Warning, idle), text);
+            let now = counter();
+            for (n, is) in all.iter().enumerate() {
+                let how = match n.checked_sub(MOST_LANES) {
+                    Some(1) => (1, IDLE),
+                    Some(2) => (CALM, 1),
+                    _ => (1, 0),
+                };
+                self.which.sees(n, *is, now, how);
             }
-            let changes = filter.networks();
-            let at = (at.0, self.hz.saturating_mul(CALM));
-            if is_due(&mut self.changes, changes, at, 1) {
-                let text = "the network became another one again and again";
-                self.says
-                    .say(k, counter, (Severity::Warning, changes), text);
-            }
+            let Some(n) = self.which.owed(now) else {
+                return;
+            };
+            let (text, is) = (TEXTS.get(n), all.get(n));
+            let what = (Severity::Warning, is.copied().unwrap_or(0));
+            let arrived = self.says.say(k, counter, what, text.unwrap_or(&""));
+            self.which.went(n, arrived, counter());
         }
     }
 
@@ -382,10 +367,8 @@ mod program {
             return None;
         };
         let flows = [a, b, c, d, e, f, g, h];
-        let large = (
-            WORK.take_each(Work::new)?.first_mut()?,
-            WORLD.take(World::NONE)?.first_mut()?,
-        );
+        let mut work = Work::new(OF_LANES.take(Lane::NONE)?.try_into().ok()?);
+        let large = (&mut work, WORLD.take(World::NONE)?.first_mut()?);
         let filter = Filter::new(large, lanes.iter().flatten().copied(), flows, (secret, hz))?;
         let log = Service::of_record(record, TO_LOG).map(|log| Service {
             patience: hz.checked_div(LOGS).unwrap_or(0),
@@ -416,11 +399,7 @@ mod program {
             },
             lines: Lines {
                 says: Says::new(log, Some(serving)),
-                refused: [(0, 0); MOST_LANES],
-                strange: (0, 0),
-                idle: (0, 0),
-                changes: (0, 0),
-                hz,
+                which: columen_filter::lines::Lines::new(hz),
             },
         };
         whole.filter.epoch = epoch;
@@ -450,6 +429,8 @@ mod program {
                     (false, None) => self.card.next.min(self.filter.next()),
                     (false, Some(_)) => self.filter.next(),
                 };
+                // Also for what is still to be said.
+                let until = until.min(self.lines.which.next());
                 match ipc::recv(&self.k, self.endpoint, reply, until).heard {
                     Ok(Heard::Message(m)) => {
                         let mut room = [0; ROOM];
