@@ -102,6 +102,8 @@ const APP: Entry = Entry {
     stops: false,
     interrupts: 0,
     transfers: false,
+    listens: None,
+    secret: false,
 };
 
 const fn serves(name: &'static str) -> Option<Serves> {

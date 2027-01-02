@@ -520,6 +520,8 @@ fn plan() -> &'static Plan {
         stops: false,
         interrupts: 0,
         transfers: false,
+        listens: None,
+        secret: false,
     };
     let server = Entry {
         time: reserve,
@@ -629,6 +631,7 @@ fn supervisor(
         first: ROWS_AT,
         starts,
         hz: HZ,
+        secret: SECRET,
         now: leak(|| world.now.get()),
     };
     let k = Kernel::new(world).with(Buffer::over(&world.buffer));
@@ -637,11 +640,18 @@ fn supervisor(
     Supervisor::over(k, own, plan, rows, events).unwrap()
 }
 
+/// What a supervisor is told once more when it is started again.
+const SECRET: Secret = Secret([11, 12]);
+
 /// What the plan's cells share is made, by a supervisor that begins.
 fn regions(small: &'static Small, root: Id, plan: &'static Plan) {
     for (at, region) in (REGIONS..ROWS_AT).step_by(3).zip(plan.regions()) {
-        let frame = small.fresh(object(ObjectType::Frame, region.bits, 1 << 41, None));
-        small.hang(place(root, at), frame, 0, true, None);
+        let (kind, bits) = match region.bits {
+            plan::BELL => (ObjectType::Notification, 0),
+            bits => (ObjectType::Frame, bits),
+        };
+        let one = small.fresh(object(kind, bits, 1 << 41, None));
+        small.hang(place(root, at), one, 0, true, None);
     }
 }
 
@@ -1131,10 +1141,14 @@ impl Bench {
         }
         self.world.others.holds(self, cell, row);
         // The box is nothing that is kept here.
+        let mut bell = None;
         for (at, region) in (REGIONS..).step_by(3).zip(self.plan.regions()) {
             if region.client == cell.n || region.server == cell.n {
-                let frame = self.small.cap(place(world.supervisor, at)).unwrap();
-                assert!(take(frame.object, 0), "{region:?} is not there");
+                let whole = self.small.cap(place(world.supervisor, at)).unwrap();
+                assert!(take(whole.object, 0), "{region:?} is not there");
+                if (region.bits, region.client) == (plan::BELL, cell.n) {
+                    bell = Some(whole.object);
+                }
             }
         }
         let own = [entry.account, entry.memory, self.plan.has_space(cell.n)];
@@ -1143,6 +1157,7 @@ impl Bench {
 
         let objects = self.small.objects.borrow();
         let thread = &objects[&cell.thread].thread;
+        assert_eq!(thread.bound, bell, "what it listens to");
         let (time, reserve) = (thread.time, thread.reserve);
         // Until it is ready it has a time to run on instead.
         let is_ready = matches!(row.stage, Stage::Ready);

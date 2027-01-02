@@ -28,11 +28,14 @@ pub const FILE: u16 = 2;
 /// Something for the cell to start with. Words: the cell, what it is
 /// for ([`columen_rt::record::Given`]), and the number that is to go
 /// with it in the start record. With a capability to an endpoint or a
-/// notification for `Serves` and `Service`, and to a frame for `Shared`:
+/// notification for `Serves` and `Service`, to a frame for `Shared`, and to
+/// a notification for `Rings` and, once, `Listens`, which the cell's thread
+/// is bound to (so that the cell needs no capability to its thread):
 /// that it is one is for whoever gives it to see to. With none for `Memory`,
-/// which is a chunk of the cell's own account, whatever the number, and
-/// for `Space`, its own address space: not for a cell that has a way to
-/// its account, whose space is the memory manager's to map in.
+/// which is a chunk of the cell's own account, whatever the number; for
+/// `Space`, its own address space: not for a cell that has a way to
+/// its account, whose space is the memory manager's to map in; and for
+/// `Secret`, which is the number.
 pub const GIVE: u16 = 3;
 /// Start it. Words: the cell, and whether its time is only a reserve
 /// (1 or 0). With two capabilities: a `SchedContext` that is

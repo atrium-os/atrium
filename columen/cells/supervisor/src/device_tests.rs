@@ -620,3 +620,84 @@ fn who_is_ready_is_answered_before_it_is_asked() {
     assert_eq!(b.supervisor.rows[MANAGER].epoch, 1);
     b.drives();
 }
+
+/// A driver, who hears its device beside it, and one who has a secret.
+fn with_a_bell() -> &'static Plan {
+    let [disk, .., manager] = with_devices().entries() else {
+        panic!();
+    };
+    let entries = [
+        Entry {
+            name: "hears",
+            uses: leak([Uses {
+                name: "disk",
+                number: 6,
+                rights: 2,
+                shares: 13,
+            }]),
+            account: false,
+            listens: Some("disk"),
+            secret: true,
+            devices: plan::Devices::None,
+            stops: false,
+            interrupts: 0,
+            transfers: false,
+            ..*disk
+        },
+        Entry {
+            serves: Some(Serves {
+                name: "disk",
+                ..manager.serves.unwrap()
+            }),
+            account: false,
+            ..*disk
+        },
+        *manager,
+        Entry {
+            name: "other",
+            secret: true,
+            uses: &[],
+            devices: plan::Devices::None,
+            stops: false,
+            interrupts: 0,
+            transfers: false,
+            ..*disk
+        },
+    ];
+    let machine = Machine { spoken: &[23, 17] };
+    leak(Plan::new(leak(entries), &machine).unwrap())
+}
+
+/// Either of the two is started again while the other runs, and has the same
+/// notification: `see` looks that it is bound, and to whom.
+#[test]
+fn who_hears_a_device_hears_it_again() {
+    let mut b = Bench::with(83, with_a_bell());
+    b.all_up();
+    let given = |b: &Bench, name: u64, what: Given| -> Vec<u64> {
+        let asked = b.world.asked.borrow();
+        let its = asked.iter().filter(|(label, words)| {
+            *label == loader::calls::GIVE && words[..2] == [name, what.raw().into()]
+        });
+        its.map(|(_, words)| words[2]).collect()
+    };
+    // By the number that it knows its service by, and that one by its entry.
+    assert_eq!(given(&b, 1, Given::Listens), [6]);
+    assert_eq!(given(&b, 2, Given::Rings), [0]);
+    let (one, other) = (given(&b, 1, Given::Secret), given(&b, 4, Given::Secret));
+    assert_eq!(one, SECRET.for_one(1).0);
+    assert_eq!(other, SECRET.for_one(4).0);
+    assert_eq!(given(&b, 2, Given::Secret), []);
+    for times in 2..5 {
+        for n in [0, 1] {
+            let before = b.cell(1 - n).unwrap();
+            b.fault(n, None);
+            b.all_up();
+            assert_eq!(b.cell(1 - n), Some(before));
+        }
+        assert_eq!(given(&b, 1, Given::Listens).len(), times);
+        // The same as ever.
+        assert_eq!(given(&b, 1, Given::Secret), one.repeat(times));
+    }
+    b.down();
+}

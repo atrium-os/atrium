@@ -51,6 +51,7 @@ use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
 use columen_rt::ipc::{self, Heard, Message, Nobody};
 use columen_rt::record::Given;
+use columen_rt::secret::Secret;
 use columen_rt::start::{service_number, shared_number, With};
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
@@ -58,7 +59,7 @@ use columen_scheduler::{words as scheduler_words, Asker, Class, Manifest, LAST_N
 use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
 use fetch::{Fetch, NoFile, Waits};
-use plan::{bit, Again, Entry, Plan, Region, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
+use plan::{bit, Again, Entry, Plan, Region, BELL, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
 /// How many failures there can be within a minute that the cell ran, of
 /// which each is followed by another start.
@@ -157,9 +158,9 @@ pub struct Own<'a> {
     /// Its way to whoever manages the devices, if the plan has one.
     pub devices: Option<Devices>,
     /// The first of [`SLOTS_EACH_REGION`] for each of [`Plan::regions`], of
-    /// which the first has its frame, with the owner's right, and the others
-    /// are empty. The frames were made before any cell and are never taken
-    /// back while one runs.
+    /// which the first has its frame or its notification, with the owner's
+    /// right, and the others are empty. They were made before any cell and
+    /// are never taken back while one runs.
     pub regions: u32,
     /// Where nobody is heard, to answer without a wait.
     pub nobody: &'a Nobody,
@@ -170,6 +171,8 @@ pub struct Own<'a> {
     pub starts: u64,
     /// How many counts of the time counter a second has.
     pub hz: u64,
+    /// What the entries' secrets are made of.
+    pub secret: Secret,
     /// The time counter.
     pub now: &'a dyn Fn() -> u64,
 }
@@ -203,6 +206,8 @@ enum Part {
     Space,
     /// The device box, likewise.
     Box,
+    /// The first or the second half of its secret.
+    Secret(bool),
     /// It is to be started.
     Start,
     /// It is being started.
@@ -1027,22 +1032,27 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                             other => other?,
                         }
                         let with = self.shared_with(n, region).ok_or(No::Failed)?;
-                        let number = shared_number(with, region.bits);
+                        let both = Rights::READ.union(Rights::WRITE);
+                        let (what, number, rights) = match (region.bits, with) {
+                            (BELL, With::Service(n)) => (Given::Listens, n.into(), Rights::READ),
+                            (BELL, With::Client(n)) => (Given::Rings, n.into(), both),
+                            (bits, _) => (Given::Shared, shared_number(with, bits), both),
+                        };
                         // As a copy, without the owner's right: whoever has
                         // it can neither take it back nor seal it.
-                        let give = (SlotAddr::root(own), Rights::READ.union(Rights::WRITE));
-                        loader.give(&k, name, (Given::Shared, number), give, self.soon())?;
+                        let give = (SlotAddr::root(own), rights);
+                        loader.give(&k, name, (what, number), give, self.soon())?;
                         Part::Shares(at.saturating_add(1))
                     }
                     None if self.plan.has_space(n) => Part::Space,
-                    None => Part::Start,
+                    None => Part::Secret(false),
                 }
             }
             Part::Space => {
                 loader.space(&k, name, self.soon())?;
                 match entry.devices {
                     plan::Devices::Manages => Part::Box,
-                    _ => Part::Start,
+                    _ => Part::Secret(false),
                 }
             }
             Part::Box => {
@@ -1053,7 +1063,19 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     Err(Error::Kernel(Status::TimedOut)) => return Err(No::Room),
                     given => given?,
                 }
-                Part::Start
+                Part::Secret(false)
+            }
+            Part::Secret(second) => {
+                if entry.secret {
+                    let Secret([first, last]) = self.own.secret.for_one(name);
+                    let half = if second { last } else { first };
+                    loader.secret(&k, (name, half), self.soon())?;
+                }
+                if second || !entry.secret {
+                    Part::Start
+                } else {
+                    Part::Secret(true)
+                }
             }
             Part::Start => {
                 let slot = match entry.time.class {
@@ -1720,7 +1742,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 self.hear(m.badge, said.unwrap_or(call))
             }
             Heard::Fault(report) => self.hear(report.badge, Said::Fault(report.instruction)),
-            // Its thread listens to no notification.
+            // Its own thread listens to no notification.
             Heard::Notified(_) => Do::Hold,
         };
         let told = match done {

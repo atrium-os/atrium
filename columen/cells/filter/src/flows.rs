@@ -3,7 +3,7 @@
 
 use crate::address::Address;
 use crate::packet::{Ends, Kind, Turn};
-use crate::secret::Secret;
+use columen_rt::secret::Secret;
 
 /// How many a lane can have.
 pub const FLOWS: usize = 2048;

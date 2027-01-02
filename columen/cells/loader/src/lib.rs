@@ -899,8 +899,16 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         }
         let own: Cap<CNode> = Cap::at(SlotAddr::root(at.saturating_add(OWN)));
         let number = match (what, caps) {
-            (Given::Serves | Given::Service | Given::Shared, 1) => {
+            (Given::Serves | Given::Service | Given::Shared | Given::Rings, 1) => {
                 let landing = SlotAddr::root(self.own.landing);
+                own.move_in(&self.k, landing, row.next)?;
+                number
+            }
+            (Given::Listens, 1) if !row.has(Given::Listens) => {
+                let making = row.making.as_ref().ok_or(Why::Refused)?;
+                let landing = SlotAddr::root(self.own.landing);
+                let thread = making.thread;
+                thread.bind_notification(&self.k, Some(Cap::at(landing)))?;
                 own.move_in(&self.k, landing, row.next)?;
                 number
             }
@@ -915,6 +923,8 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
                 own.copy(&self.k, making.space.cap().slot(), row.next, change)?;
                 0
             }
+            // Its slot stays empty.
+            (Given::Secret, 0) => number,
             _ => return Err(Why::Refused),
         };
         row.name((what, row.next, number)).ok_or(Error::NoSlot)?;

@@ -19,8 +19,8 @@ use crate::flows::{Flow, Flows, Key, Times, FLOWS, PLACES};
 use crate::judge::{Comes, Goes, Own, Remote, Rule, Way, World};
 use crate::packet::{Kind, Turn, Why, HEADS};
 use crate::ports::{Ports, BLOCKS, MOST_SINGLE};
-use crate::secret::Secret;
 use crate::MOST_LANES;
+use columen_rt::secret::Secret;
 
 /// Numbers by chance, the same ones each time.
 pub(crate) struct Chance(pub(crate) u64);
@@ -1155,14 +1155,6 @@ fn whose_a_block_is_is_drawn() {
         first[1..].iter().all(|n| n.abs_diff(1000) < 130),
         "{first:?}"
     );
-}
-
-/// The first and the third of the values that its authors give.
-#[test]
-fn the_hash_is_siphash() {
-    let key = Secret([0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908]);
-    assert_eq!(key.of(&[]), 0x726f_db47_dd0e_0e31);
-    assert_eq!(key.of(&[0x0706_0504_0302_0100]), 0x93f5_f579_9a93_2462);
 }
 
 // --- Flows. ---

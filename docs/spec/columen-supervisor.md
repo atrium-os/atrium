@@ -253,3 +253,10 @@ The time whoever fetches has from one part to the next is moved the same way. Ea
 One message is heard after each step, so a `Ready` can wait behind others. How many is bounded: whoever calls blocks, so there is at most one for each thread that has a way to the supervisor, and a cell that floods it delays others only within what the plan gives it. To take in all that waits before anybody is judged late is a later step.
 Such a start is told as an event of its own, `Unanswered`, and no longer as one that "could not be started".
 So is one whose time the scheduler refuses (`Wrong::Time`, `3 7 0`): the plan and the scheduler do not agree then, and no retry helps (columen-scheduler.md §14).
+
+## 18. What an entry listens to, and its secret (2027-01-02)
+
+For the cell between the network card and the stacks ([filter](columen-network-filter.md) §7, §11).
+
+- **`listens`** names a service that the entry uses, that has an interrupt and no other client; else the plan is refused (`Wrong::Listens`). The supervisor makes one notification for such a pair, among the regions that two cells share and from the same memory. It stays as long as they do. The client gets it with the read right (`Given::Listens`) and its thread is bound to it by the loader before it runs; the service gets it with both rights (`Given::Rings`). No cell gets a capability to its own thread, with which it could turn its faults away from the supervisor.
+- **`secret`** gives an entry 128 bits (`Given::Secret`, twice), the same for each of its instances until the machine starts again. The root task tells each supervisor the same secret, hashed from what the kernel drew for it; an entry's is a hash of that with its number. So nobody learns another's from its own.

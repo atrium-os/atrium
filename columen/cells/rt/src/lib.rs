@@ -27,6 +27,7 @@ pub mod log;
 pub mod memory;
 pub mod record;
 pub mod rows;
+pub mod secret;
 pub mod sheets;
 pub mod slots;
 pub mod start;

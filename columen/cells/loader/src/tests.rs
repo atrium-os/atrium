@@ -1768,3 +1768,44 @@ fn what_is_shared_is_a_frame_that_stays() {
     b.end(1, 1);
     assert!(b.gate.objects.borrow().contains_key(&frame));
 }
+
+/// Its thread is bound to what it listens to before it runs, and to one; a
+/// secret has no capability.
+#[test]
+fn a_cell_listens_from_its_start() {
+    let file = small_file();
+    let mut b = Bench::new(84, 1, core::slice::from_ref(&file));
+    let [bell, other] = [(); 2].map(|()| b.thing(ObjectType::Notification));
+    let give = |what: Given, number| [1, u64::from(what.raw()), number];
+    assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+    assert_eq!(b.send(1, 1, &file), DONE);
+    let listens = give(Given::Listens, 3);
+    assert_eq!(b.ask(1, GIVE, &listens, &[]).0, REFUSED);
+    assert_eq!(b.ask(1, GIVE, &listens, &[bell]).0, DONE);
+    assert_eq!(b.ask(1, GIVE, &listens, &[other]).0, REFUSED);
+    assert_eq!(b.ask(1, GIVE, &give(Given::Rings, 4), &[other]).0, DONE);
+    assert_eq!(b.ask(1, GIVE, &give(Given::Secret, 5), &[other]).0, REFUSED);
+    for half in [5, 6] {
+        assert_eq!(b.ask(1, GIVE, &give(Given::Secret, half), &[]).0, DONE);
+    }
+    let making = b.row(1, 1).making.as_ref().unwrap();
+    let thread = b.gate.resolve(making.thread.slot().raw()).unwrap();
+    let thread = b.gate.cap(thread).unwrap().object;
+    let (time, parent) = (
+        b.thing(ObjectType::SchedContext),
+        b.thing(ObjectType::Endpoint),
+    );
+    assert_eq!(b.run(1, 1, 0, time, parent), DONE);
+    assert_eq!(b.gate.objects.borrow()[&thread].thread.bound, Some(bell));
+    let (words, slots, _) = b.record(1, 1);
+    let record = Record::read(&words).unwrap();
+    for (what, number, is) in [(Given::Listens, 3, bell), (Given::Rings, 4, other)] {
+        let (slot, with) = record.given(what).unwrap();
+        let has = &slots[&slot.index()];
+        assert_eq!((with, has.object, has.owner), (number, is, false));
+    }
+    let secret = columen_rt::secret::Secret::of_record(&record).unwrap();
+    assert_eq!(secret.0, [5, 6]);
+    b.end(1, 1);
+    assert!(b.gate.objects.borrow().contains_key(&bell));
+}

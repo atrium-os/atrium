@@ -246,6 +246,20 @@ impl Asker {
         self.plain(k, calls::GIVE, &words, deadline).map(|_| ())
     }
 
+    /// Half of its secret. The first one is the first half.
+    ///
+    /// # Errors
+    /// The loader's.
+    pub fn secret<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        (cell, half): (u64, u64),
+        deadline: u64,
+    ) -> Result<(), No> {
+        let words = [cell, u64::from(Given::Secret.raw()), half];
+        self.plain(k, calls::GIVE, &words, deadline).map(|_| ())
+    }
+
     /// [`calls::OPEN`], for whoever started the loader: the CNode of a
     /// cell of `asker`'s, to be written to, comes into the empty slot
     /// `into`. In which of its slots `what` is to be put.

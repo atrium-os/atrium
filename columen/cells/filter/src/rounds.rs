@@ -10,10 +10,10 @@ use crate::flows::Flows;
 use crate::judge::{Comes, Goes, World};
 use crate::packet::{bytes, short, Why, HEADS};
 use crate::queue::Queue;
-use crate::secret::Secret;
 use crate::uplink::Told;
 use crate::MOST_LANES;
 use columen_net::{Back, Give, Wakes, AROUND, MOST_SLOTS, SHORTEST};
+use columen_rt::secret::Secret;
 
 /// What one of them may cost in a turn.
 pub const SHARE: usize = 16384;

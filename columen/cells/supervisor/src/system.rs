@@ -49,6 +49,8 @@ const ENTRIES: &[Entry] = &[
         stops: false,
         interrupts: 0,
         transfers: false,
+        listens: None,
+        secret: false,
     },
 ];
 

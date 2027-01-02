@@ -130,12 +130,31 @@ impl Network {
         into: SlotAddr,
         now: u64,
     ) -> Result<(Begun, Cap<Notification>), No> {
-        let answer = self.ask(k, (BEGIN, &[]), Some(into), now)?;
+        Ok((self.begins(k, Some(into), now)?, Cap::at(into)))
+    }
+
+    /// The same, for a cell that listens to the notification from its start
+    /// ([`columen_rt::record::Given::Listens`]). It hears of the next driver by
+    /// it, once that one is there.
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn begin_listening<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<Begun, No> {
+        self.begins(k, None, now)
+    }
+
+    fn begins<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        into: Option<SlotAddr>,
+        now: u64,
+    ) -> Result<Begun, No> {
+        let answer = self.ask(k, (BEGIN, &[]), into, now)?;
         let odd = No::Answer(answer.label);
         let word = |n| answer.word(k, n).ok_or(odd);
         let byte = |n| u8::try_from(word(n)?).map_err(|_| odd);
         let [a, b, c, d, e, f, ..] = word(1)?.to_le_bytes();
-        let begun = Begun {
+        Ok(Begun {
             epoch: word(0)?,
             address: [a, b, c, d, e, f],
             longest: u16::try_from(word(2)?).map_err(|_| odd)?,
@@ -143,8 +162,7 @@ impl Network {
             sends: byte(4)?,
             fills: byte(5)?,
             given: u128::from(word(6)?) | u128::from(word(7)?) << 64,
-        };
-        Ok((begun, Cap::at(into)))
+        })
     }
 
     /// Give these slots, and have back what the card is done with. To be

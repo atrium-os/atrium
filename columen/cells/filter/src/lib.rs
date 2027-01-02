@@ -15,7 +15,6 @@ pub mod packet;
 pub mod ports;
 pub mod queue;
 pub mod rounds;
-pub mod secret;
 pub mod uplink;
 
 #[cfg(test)]

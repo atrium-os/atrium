@@ -1,8 +1,8 @@
 //! Whose each port is. The lanes have one IPv4 address together, and each
 //! has ports of its own (docs/spec/columen-network-filter.md §2).
 
-use crate::secret::Secret;
 use crate::MOST_LANES;
+use columen_rt::secret::Secret;
 
 /// The bits of a port within its block.
 pub const BLOCK_BITS: u8 = 10;

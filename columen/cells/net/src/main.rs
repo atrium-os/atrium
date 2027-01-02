@@ -118,8 +118,13 @@ mod program {
         }
 
         /// Begin the card, which is at rest. It reaches what is shared with
-        /// the client from here on, and this program never does.
-        fn card(&mut self, devices: Devices, shared: Shared) -> Result<Whole<'a>, Without> {
+        /// the client from here on, and this program never does. Its
+        /// interrupt rings what the client listens to, if there is that.
+        fn card(
+            &mut self,
+            devices: Devices,
+            (shared, rings): (Shared, Option<Cap<Notification>>),
+        ) -> Result<Whole<'a>, Without> {
             let k = self.k;
             let fails = Without::Fails;
             let claimed = devices.claim(&k, counter());
@@ -130,8 +135,13 @@ mod program {
             let registers = Pieces::of(&k, with, devices, &registers_at);
             let registers = registers.ok_or(fails("no registers of the card"))?;
 
-            let bell = self.memory.make(&k, &mut self.slots, 0);
-            let bell: Cap<Notification> = bell.map_err(|_| fails("no notification"))?;
+            let bell: Cap<Notification> = match rings {
+                Some(given) => given,
+                None => {
+                    let made = self.memory.make(&k, &mut self.slots, 0);
+                    made.map_err(|_| fails("no notification"))?
+                }
+            };
             let into = self.slots.take().ok_or(fails("no slot"))?.1;
             let handler = match devices.interrupt(&k, 0, into, counter()) {
                 Err(No::Refused) => return Err(Lacks::Interrupt.into()),
@@ -218,7 +228,10 @@ mod program {
         let (entry, shared) = all.next().filter(|_| all.next().is_none())?;
         let bytes = 1u64.checked_shl(shared.bits.into())?;
         let mut slots = Shares::of(usize::try_from(entry).ok()?, bytes)?;
-        let (mut card, bell) = match has.card(devices, shared) {
+        // The client of the driver before this one may wait there, and hears
+        // of this one by it.
+        let rings = record.given(Given::Rings).map(|(at, _)| Cap::at(at));
+        let (mut card, bell) = match has.card(devices, (shared, rings)) {
             Ok(card) => card,
             Err(Without::Lacks(lacks)) => {
                 // To begin again would change nothing.
@@ -239,8 +252,12 @@ mod program {
             return None;
         }
         serving.say(started.buffer).ok()?;
+        if let Some(rings) = rings {
+            ipc::signal(&k, rings).ok()?;
+        }
 
-        // To wait there, and nothing else. This program never does.
+        // To wait there, and nothing else. This program never does. Who
+        // listens to it has it already.
         let wakes = [(bell.slot(), Transfer::Copy(Rights::READ))];
         let mut room = [0; ROOM];
         let mut served = ipc::recv(&k, serving.endpoint, reply, FOREVER);
@@ -267,7 +284,11 @@ mod program {
             let message = Message {
                 label: answer.label,
                 words: room.get(..answer.count)?,
-                caps: if answer.wakes { &wakes } else { &[] },
+                caps: if answer.wakes && rings.is_none() {
+                    &wakes
+                } else {
+                    &[]
+                },
             };
             if let Some(wrong) = answer.ends {
                 // Whoever asked did not do it, and is not to be taken for it.

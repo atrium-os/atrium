@@ -135,6 +135,8 @@ pub struct Thread {
     pub time: Option<Id>,
     /// See `time`.
     pub reserve: Option<Id>,
+    /// The notification that it listens to.
+    pub bound: Option<Id>,
     /// Whether it has registers.
     pub registers: bool,
     /// Whether it was resumed.
@@ -942,6 +944,7 @@ impl Small {
             | Method::ThreadSetRoot
             | Method::ThreadSetIpcBuffer
             | Method::ThreadSetFaultEndpoint
+            | Method::ThreadBindNotification
             | Method::ThreadBindSchedContext
             | Method::ThreadSetReserve
             | Method::ThreadWriteRegisters
@@ -1026,6 +1029,7 @@ impl Small {
                 }
                 *place = sched;
             }
+            Method::ThreadBindNotification => thread.bound = named(ObjectType::Notification)?,
             Method::ThreadWriteRegisters => thread.registers = true,
             _ => {
                 assert!(thread.space.is_some() && thread.root.is_some());

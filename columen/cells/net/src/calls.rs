@@ -8,7 +8,8 @@ use crate::{Back, Give, Wakes, LONGEST, MOST_SLOTS, SHORTEST};
 /// how many of them can be given to be sent at a time, and how many to be
 /// filled; and a bit for each slot that the driver has, in two words. With
 /// it comes a capability to the notification that wakes the client, with
-/// the right to wait and no other.
+/// the right to wait and no other; but to one that listens to it from its
+/// start ([`columen_rt::record::Given::Listens`]) nothing more.
 ///
 /// At the start of an epoch the client has all slots. An instance of the
 /// client asks this first: the driver may still have some from the one

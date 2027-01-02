@@ -79,6 +79,8 @@ Fragments: stacks find out how long a packet may be and don't make any. What is 
 
 With the names an app with "may use the internet" doesn't reach the router's settings page or the printer, which has to be said on its own. They are numbers of a typed message, checked where they are read, and never text. Until there is a cell that has the personas' rights, the plan says them.
 
+**Until that cell is there** the plan says them by the bits of the lane's badge: TCP, UDP and echo to *the internet*, and the same to *around here*. So no lane has an *in* rule or a port below 1024 yet: the judgement knows both, and the boot can't show them.
+
 **Groups** (multicast) go neither out nor in for a stack. Atrium's names that end in `.local` need them, and they will be a lane with rights of its own, as today one service asks for all.
 
 **From lane to lane** there is no way in this version. Both have the same address, so a stack never puts such a packet on a lane. If two personas are ever to reach each other, that is a grant between two cells and not a matter of the network.
@@ -102,11 +104,13 @@ Somebody has to ask for an address, answer who has it, and find the router. All 
 
 - **It sends and gets whole frames,** and only those: ARP; DHCP's two ports; router and neighbour messages and those of group membership. Checked here: the sender's hardware address is the card's.
 - **It tells this cell what it found,** by a typed call that only its badge allows: our addresses with their prefixes, the router, which hardware address a neighbour has. Checked: none is a group, nought or this host, and there are at most 8 addresses, 2 routers and 64 neighbours. What counts as *around here* hangs on the prefixes, so a network that lies about its own could make the printer a part of the internet. Therefore: a prefix is from /8 to /30, or from /32 to /64; a router is inside one of them (or `fe80::/10`), and a neighbour too; each change is a line in the log. Networks that hand out a single address without a prefix (/31, /32) are refused for now.
+- **An IPv6 address that was one lane's is not given to another** until the machine starts again, or answers to the one before would reach the next (C-NF-7). The uplink sees to it. This cell refuses a change that gives one lane what another has at that moment; it keeps no list of all there ever were.
+- **Another set of addresses forgets all flows.** Who goes on makes them anew with its next packet.
 - **This cell asks it** for a neighbour that it doesn't know. The packet waits in its own lane's slot, for a second at most, and comes back as `Refused` after that. So it costs the lane its slot and us nothing. A lane can have four such questions open.
 
 **What an uplink that was taken over can do:** send our packets to the wrong machine, or none. Whoever sits in the same network can do that by ARP today, and TLS is there for it. It can't read or write a packet of any lane, can't send in the name of one, and gives nobody a right.
 
-Until it exists, the trial's uplink says fixed numbers.
+Until it exists, the trial's uplink says fixed numbers, and a packet for a neighbour that isn't known is refused at once (`NoWay`) and counted: nobody waits, as there is nobody to ask (C-NF-8).
 
 ## 7. On whose time, and who comes next
 
@@ -121,6 +125,15 @@ Until it exists, the trial's uplink says fixed numbers.
 **A flood from outside** shares the card's turn with everything else that comes in. The lanes can still send, but all of them receive little while it lasts. Nobody behind the wire can change that.
 
 **To a lane that has no empty slot** a packet is lost and counted. It never waits here, or one slow stack would hold up all.
+
+**How it hears the card and its callers at once.** A receive can also hear the notification that a thread is bound to. For that the thread has to be bound, and a cell with a right to its own thread could as well turn its faults away from the supervisor, or move its trap page (C-NF-9). So no cell gets that. Instead:
+
+- The plan says of an entry that it *listens* to one service. That one must have an interrupt and no other client, or the plan is refused.
+- The supervisor makes the notification before any cell runs, and keeps it. The loader binds the client's thread to it while it builds the cell. The driver gets it with the right to ring, and has the card's interrupt ring it.
+- It outlives both. Another client is bound to it only once the one before is gone, since a cell's end comes before its next start (C-NF-10). Another driver sets its own interrupt to it, and rings it once itself when it is there: the client hears by that of a new epoch (C-NF-11).
+- A driver that was taken over can ring as often as it likes, where the interrupts of the card are bounded. That burns this cell's time. It can do as much harm by sending nothing, so it is accepted; rings that bring nothing are counted, and said in the log (C-NF-12).
+
+**What calls cost.** Between two turns this cell hears one caller. `Begin` and `About` are answered at once and are not counted against a lane's share: a lane can have as many calls waiting as it has threads, and each is a few microseconds.
 
 **What one lane can tell of another:** that there is traffic, by how long its turn takes. The card shows that to everybody in any case. Ports and flows tell it nothing, since it shares neither.
 
@@ -154,7 +167,7 @@ Under KVM, each at least three times: what one packet costs at 64 and 1514 bytes
 3. The trial's division, then the cell, its entry and the boot check.
 4. The numbers.
 
-Then the uplink with ARP and DHCP, and then the first stack with UDP. The supervisor gets one small thing: a secret that stays the same for all instances of an entry. No new `unsafe` and nothing asked of the kernel, as far as it is seen now: a receive that also hears a notification and an answer that is given later are both there.
+Then the uplink with ARP and DHCP, and then the first stack with UDP. The supervisor gets two things: what an entry listens to (§7), and a secret that stays the same for all instances of an entry. The root task makes that from the words that the kernel drew for it, and keeps them; each supervisor of this start of the machine is told the same; and each entry gets what a hash of that with its own number gives, so that it learns no other's. No new `unsafe`, and nothing is asked of the kernel.
 
 ## 12. What the review said
 

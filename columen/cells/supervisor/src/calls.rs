@@ -73,8 +73,9 @@ pub const DONE_SO: u16 = 0;
 /// What the supervisor itself says to the root task, once and first of
 /// all: it is there and serves when that is answered. Word:
 /// how many entries its plan has. Answer: how many starts there can have
-/// been before it ([`crate::Own::starts`]) and how many counts of the
-/// time counter a second has.
+/// been before it ([`crate::Own::starts`]), how many counts of the
+/// time counter a second has, and the two halves of a secret that no cell
+/// of the plan is told ([`crate::Own::secret`]).
 pub const SERVES: u16 = 1;
 
 /// To the root task: that this cell of the supervisor's have the device

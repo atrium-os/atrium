@@ -65,6 +65,8 @@ const SERVER: Entry = Entry {
     stops: false,
     interrupts: 0,
     transfers: false,
+    listens: None,
+    secret: false,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -699,6 +701,92 @@ fn what_can_not_be_shared_is_not() {
         ..app
     };
     assert_eq!(with(three), Some(Wrong::Size(0)));
+}
+
+#[test]
+fn one_client_hears_a_driver() {
+    let driver = Entry {
+        name: "disk",
+        serves: serves("files"),
+        uses: NAMES_ALONE,
+        devices: Devices::Drives(Description::Pci {
+            vendor: 1,
+            device: 2,
+            which: 0,
+        }),
+        interrupts: 1,
+        ..STORE
+    };
+    let manager = Entry {
+        name: "names",
+        serves: serves("names"),
+        devices: Devices::Manages,
+        ..STORE
+    };
+    let app = Entry {
+        listens: Some("files"),
+        ..shares(&[("names", 0), ("files", 12)])
+    };
+    let good = vec![app, driver, manager];
+    let plan = Plan::new(Box::leak(good.into_boxed_slice()), &MACHINE).unwrap();
+    let all = plan.regions();
+    let all: Vec<_> = all.map(|r| (r.bits, r.client, r.uses, r.server)).collect();
+    assert_eq!(all, [(12, 0, 1, 1), (BELL, 0, 1, 1)]);
+
+    // Who shares nothing maps nothing, and may have its account.
+    let bare = Entry {
+        account: true,
+        uses: shares(&[("files", 0)]).uses,
+        ..app
+    };
+    let plan = vec![bare, driver, manager];
+    let plan = Plan::new(Box::leak(plan.into_boxed_slice()), &MACHINE).unwrap();
+    assert!(!plan.has_space(0));
+
+    let hears = |name| Entry {
+        listens: Some(name),
+        ..app
+    };
+    // Nobody's, or not its to call, or without a device that rings.
+    let no = Some(Wrong::Listens(0));
+    assert_eq!(wrong(vec![hears("nobody"), driver, manager]), no);
+    assert_eq!(wrong(vec![hears("names"), driver, manager]), no);
+    let quiet = Entry {
+        interrupts: 0,
+        ..driver
+    };
+    assert_eq!(wrong(vec![app, quiet, manager]), no);
+    // Another client, before it or after.
+    let other = shares(&[("files", 0)]);
+    assert_eq!(wrong(vec![app, driver, manager, other]), no);
+    let second = Some(Wrong::Listens(1));
+    assert_eq!(wrong(vec![other, app, driver, manager]), second);
+    // Its record has room for 14: eight ways and the scheduler's, its
+    // memory, what it shares, its space, and a secret's halves.
+    let names = ["1", "2", "3", "4", "5", "6"];
+    let mut uses = vec![("files", 12), ("names", 0)];
+    uses.extend(names.map(|name| (name, 0)));
+    let full = Entry {
+        name: "full",
+        listens: None,
+        secret: true,
+        ..shares(&uses)
+    };
+    let with = |full| {
+        let mut all = vec![full, driver, manager];
+        all.extend(names.map(|name| Entry {
+            name,
+            serves: serves(name),
+            ..STORE
+        }));
+        wrong(all)
+    };
+    assert_eq!(with(full), None);
+    let more = Entry {
+        listens: Some("files"),
+        ..full
+    };
+    assert_eq!(with(more), Some(Wrong::TooMuch(0)));
 }
 
 /// What all rests on: whoever has every piece of what others share does not

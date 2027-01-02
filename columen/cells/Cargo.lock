@@ -77,7 +77,9 @@ dependencies = [
 name = "columen-filter"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
  "columen-net",
+ "columen-rt",
 ]
 
 [[package]]

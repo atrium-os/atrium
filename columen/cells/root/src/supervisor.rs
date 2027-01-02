@@ -13,6 +13,7 @@ use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint, Sched, Untyped};
 use columen_rt::ipc::{self, HandedOver, Message};
 use columen_rt::record::{Entry, Given, MOST_GIVEN};
+use columen_rt::secret::Secret;
 use columen_rt::{Error, Gate};
 use columen_scheduler::client::No;
 #[cfg(feature = "test-kernel")]
@@ -225,9 +226,13 @@ impl<G: Gate> Root<'_, G> {
             Event::Called(m) => return Err(Error::BadAnswer(u64::from(m.label))),
             _ => return Err(gone),
         };
+        // What the kernel drew stays here: of it each supervisor of this
+        // start of the machine is told the same.
+        let [a, b, c, d] = *self.seed.words();
+        let Secret([first, last]) = Secret([a ^ c, b ^ d]).for_one(SUPERVISOR);
         let answer = Message {
             label: SERVES,
-            words: &[before << STARTS_BITS, self.hz()],
+            words: &[before << STARTS_BITS, self.hz(), first, last],
             caps: &[],
         };
         it.ran.starts(counter());
