@@ -12,6 +12,8 @@ mod carries;
 #[cfg(target_os = "none")]
 mod changes;
 #[cfg(target_os = "none")]
+mod chats;
+#[cfg(target_os = "none")]
 mod lanes;
 #[cfg(target_os = "none")]
 mod placed;
@@ -22,6 +24,7 @@ mod reads;
 mod program {
     use crate::carries::Carries;
     use crate::changes::{tidies, Changes};
+    use crate::chats::Chats;
     use crate::lanes::{Kind, Lane};
     use crate::placed::Placed;
     use crate::reads::Reads as ReadsFiles;
@@ -459,6 +462,41 @@ mod program {
                             c.near,
                         ];
                         call(&k, witness, TELL, &more).ok()?;
+                    }
+                    if wrong != 0 || it.epoch() == 0 {
+                        let _ = ipc::wait(&k, nobody, now.saturating_add(apart));
+                    }
+                }
+            }
+            CHATS | PLAIN | APART => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let shared = Shared::of_record(record, With::Service(TO_STACK))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let inside = memory.make(&k, &mut slots, 4).ok()?;
+                let nobody: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
+                let mut it = Chats::new(k, (role != PLAIN, to(TO_STACK)?), mapped.ok()?, inside);
+                // A batch in some 50 milliseconds.
+                let apart = witness.patience.checked_div(300)?;
+                let (mut wrong, mut lost, mut next) = (0u64, 0u64, 0u64);
+                loop {
+                    if wrong == 0 {
+                        match it.round(apart) {
+                            Ok(()) => {}
+                            // The stack ended under way, or is not there yet;
+                            // but not for minutes.
+                            Err(0) if lost < 4_000 => lost = lost.saturating_add(1),
+                            Err(0) => wrong = 12,
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    let now = counter();
+                    if now >= next {
+                        next = now.saturating_add(apart);
+                        let c = it.counts;
+                        let more = c.refused << 32 | c.closed << 16 | c.echoes & 0xffff;
+                        tell([it.epoch(), c.good, wrong, more])?;
                     }
                     if wrong != 0 || it.epoch() == 0 {
                         let _ = ipc::wait(&k, nobody, now.saturating_add(apart));

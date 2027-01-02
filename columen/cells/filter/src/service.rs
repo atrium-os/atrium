@@ -73,7 +73,8 @@ pub struct Filter<'f> {
     changes: u64,
     /// How often the addresses and ports did.
     networks: u64,
-    /// A bit for each lane that has not heard of the last change.
+    /// A bit for each lane that has not heard of the last change: at first
+    /// all, as they may wait for what the filter before this one had.
     rings: u8,
 }
 
@@ -141,7 +142,7 @@ impl<'f> Filter<'f> {
             secret,
             changes: 0,
             networks: 0,
-            rings: 0,
+            rings: u8::MAX,
         })
     }
 
@@ -462,7 +463,7 @@ impl<'f> Filter<'f> {
     pub fn answers(&mut self, room: &mut [u64; ROOM]) -> Option<(u8, usize)> {
         let n = self.work.answers()?;
         self.lane(n)?.waits = false;
-        let mut count = say(room, [self.epoch]);
+        let mut count = say(room, [self.epoch, self.changes]);
         for to in room.iter_mut().skip(count).take(MOST_LANE_SLOTS) {
             let Some((slot, how)) = self.work.done(n) else {
                 break;

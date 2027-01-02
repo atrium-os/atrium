@@ -232,7 +232,7 @@ pub struct Tables {
     /// Each [`App::NONE`].
     pub apps: &'static mut [App; MOST_APPS],
     /// What is new and empty.
-    pub sockets: &'static mut Sockets,
+    pub sockets: Sockets,
     /// [`Network::NONE`].
     pub network: &'static mut Network,
 }
@@ -240,7 +240,7 @@ pub struct Tables {
 /// All of it.
 pub struct Work {
     apps: &'static mut [App; MOST_APPS],
-    sockets: &'static mut Sockets,
+    sockets: Sockets,
     network: &'static mut Network,
     lane: Lane,
     /// Whose turn it is.
@@ -276,7 +276,8 @@ fn cost(length: u16) -> usize {
 }
 
 /// The bytes of a datagram, from one slot to the other: the sum of those that
-/// were written. Nobody can change them in between.
+/// were written. Nobody can change them in between. What is in an app's slot
+/// by then is nothing yet: only [`Done::Filled`] makes it the app's datagram.
 fn carry<S: Slots>(
     slots: &mut S,
     (from, first): (Place, usize),
@@ -457,7 +458,7 @@ impl Work {
 
     /// The sockets of all.
     pub fn sockets(&mut self) -> &mut Sockets {
-        self.sockets
+        &mut self.sockets
     }
 
     /// An app gives these slots, and waits for its turn. All or none: none

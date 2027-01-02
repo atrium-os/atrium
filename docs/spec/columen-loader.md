@@ -227,6 +227,10 @@ reads from.
 file's sheets, the first chunk of its account and those of its file. All of them are made from
 the two accounts, so they are empty when these are closed; the test looks after every request.
 
+**What a cell is given** is 30 things at most, and no more than its own slots hold: the start
+record names 32 here, and two of these are the loader's. It was 14 until the network filter,
+which has two for each lane, had five of them.
+
 **How many chunks a program needs** is worked out from its headers before anything is placed,
 as an upper bound, and asked for one a time. `Limit` is the answer to a file that needs more than
 16, or more slots than the 1,024 for its parts.

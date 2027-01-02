@@ -353,7 +353,7 @@ impl Bench {
         (length, file): (usize, &[u8]),
         (limit, account): (u64, u64),
     ) -> u16 {
-        let mut words = vec![name, length as u64, limit, 5, 14, account];
+        let mut words = vec![name, length as u64, limit, 6, 14, account];
         words.extend(hash_words(file));
         let (label, words) = self.ask(badge, BEGIN, &words, &[]);
         if label == DONE {
@@ -595,7 +595,7 @@ impl Bench {
         }
         assert_eq!(
             record.given(Given::Free),
-            Some((SlotAddr::root(next), 32)),
+            Some((SlotAddr::root(next), 64)),
             "what is empty"
         );
         assert!(slots.is_empty(), "it has more: {slots:?}");
@@ -1718,6 +1718,24 @@ fn whoever_has_a_way_to_its_account_has_no_space() {
     assert_eq!(b.begin(1, 1, &file, 40, 1), DONE);
     let space = [1, Given::Space.raw().into(), 0];
     assert_eq!(b.ask(1, GIVE, &space, &[]).0, REFUSED);
+}
+
+/// Nor is what its own slots have no room for, however much its record has.
+#[test]
+fn what_there_is_no_slot_for_is_not_taken() {
+    let file = small_file();
+    let mut b = Bench::new(84, 1, core::slice::from_ref(&file));
+    let bell = b.thing(ObjectType::Notification);
+    let mut words = vec![1, file.len() as u64, 40, 4, 14, 0];
+    words.extend(hash_words(&file));
+    assert_eq!(b.ask(1, BEGIN, &words, &[]).0, DONE);
+    assert_eq!(b.send(1, 1, &file), DONE);
+    // Sixteen, without the kernel's and the way to its parent.
+    let words = [1, u64::from(Given::Service.raw()), 3];
+    for _ in 0..14 {
+        assert_eq!(b.ask(1, GIVE, &words, &[bell]).0, DONE);
+    }
+    assert_eq!(b.ask(1, GIVE, &words, &[bell]).0, REFUSED);
 }
 
 /// One more than there is room for is refused to the root task too.

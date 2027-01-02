@@ -6,6 +6,7 @@
 #![no_std]
 
 pub mod calls;
+pub mod client;
 pub mod datagrams;
 pub mod service;
 pub mod sockets;

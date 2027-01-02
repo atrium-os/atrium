@@ -13,8 +13,9 @@ room for.
 
 Then there are packets of IPv4 with UDP in them, as `packets` says there
 (docs/spec/columen-network-filter.md section 9): it is the router, and
-somebody in the internet behind it. It answers those to one port and takes
-those to another, and between the answers it sends what may reach nobody.
+somebody in the internet behind it. It answers those to one port, takes those
+to another, and says of a third that nobody is there, and between the answers
+it sends what may reach nobody. And it answers echoes.
 
 It also gives the machine its address and says which card has which one
 (docs/spec/columen-uplink.md section 9), and lies about both in the ways that
@@ -45,8 +46,10 @@ LIAR, LIES = bytes([10, 67, 0, 66]), bytes([0x02, 0x43, 0x4F, 0x4C, 0x00, 0x66])
 CARDS = {ROUTER: PEER, FAR: PEER, NEIGHBOUR: ANOTHER}
 ALL, NOBODY = b"\xff" * 6, bytes(4)
 DISCOVER, OFFER, REQUEST, ACK = 1, 2, 3, 5
-ECHO, DISCARD = 7, 9
+ECHO, DISCARD, CLOSED = 7, 9, 10
 NEVER = 3
+# As a stack says it: nobody on the way is to cut it in parts.
+WHOLE = 0x4000
 # No boot is as long as this, in seconds: nobody is left behind.
 LONGEST = 3600
 
@@ -99,9 +102,18 @@ def packet(source, port, to_port, data, to=OWN_ADDRESS, part=0, wrong=0):
     return CARD + CARDS.get(source, PEER) + IPV4 + head + udp + data
 
 
+def says(what, source, rest, inside):
+    """A frame to the card with such a message of ICMP."""
+    message = struct.pack(">BBH", *what, 0) + rest + inside
+    message = message[:2] + struct.pack(">H", check(message)) + message[4:]
+    head = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(message), 0, 0, 64, 1, 0) + source + OWN_ADDRESS
+    head = head[:10] + struct.pack(">H", check(head)) + head[12:]
+    return CARD + CARDS.get(source, PEER) + IPV4 + head + message
+
+
 class Peer:
     def __init__(self):
-        self.packets = self.odd = self.taken = 0
+        self.packets = self.odd = self.taken = self.echoes = self.closed = 0
         self.asked = self.wrong = self.own = 0
         self.given = self.again = self.longer = self.ours = self.who = self.strange = 0
         self.lengths = set()
@@ -180,6 +192,13 @@ class Peer:
         ip, udp = data[14:34], data[34:42]
         if len(data) >= 282 and ip[9] == 17 and udp[:4] == struct.pack(">HH", 68, 67):
             return self.address(data)
+        if len(data) >= 52 and ip[9] == 1 and data[:12] == CARDS.get(ip[16:20], b"") + CARD:
+            source, to, inside = ip[12:16], ip[16:20], data[42:]
+            good = ip[0] == 0x45 and not check(ip) and not check(data[34:]) and source == OWN_ADDRESS
+            good = good and struct.unpack(">HxxH", ip[2:8]) == (len(data) - 14, WHOLE) and inside[0] == ASK
+            if good and udp[:2] == b"\x08\0" and struct.unpack(">H", udp[4:6])[0] >= 1024:
+                self.echoes += 1
+                return [says((0, 0), to, udp[4:], inside)]
         odd = len(data) < 52 or data[:12] != CARDS.get(ip[16:20], b"") + CARD or ip[0] != 0x45 or check(ip)
         if not odd:
             whole, part, kind = struct.unpack(">HxxHxB", ip[2:10])
@@ -187,16 +206,19 @@ class Peer:
             port, to_port, length, _ = struct.unpack(">HHHH", udp)
             inside = data[42:]
             pseudo = ip[12:20] + struct.pack(">BBH", 0, 17, length)
-            odd = (whole, part, kind, length) != (len(data) - 14, 0, 17, whole - 20)
+            odd = (whole, kind, length) != (len(data) - 14, 17, whole - 20) or part not in (0, WHOLE)
             odd = odd or source != OWN_ADDRESS or to not in CARDS or port < 1024
-            odd = odd or to_port not in (ECHO, DISCARD) or check(pseudo + data[34:])
-            odd = odd or inside[0] != ASK
+            odd = odd or to_port not in (ECHO, DISCARD, CLOSED) or check(pseudo + data[34:])
+            odd = odd or inside[0] != (NEVER if to_port == CLOSED else ASK)
         if odd:
             self.odd += 1
             return []
         if to_port == DISCARD:
             self.taken += 1
             return []
+        if to_port == CLOSED:
+            self.closed += 1
+            return [says((3, 3), to, bytes(4), ip + udp)]
         self.packets += 1
         n = self.packets
         out = [packet(to, ECHO, port, bytes([ANSWER, 0]) + inside[2:10] + bytes(b ^ 0xFF for b in inside[10:]))]
@@ -260,6 +282,7 @@ def main():
                 file=to,
             )
             print(f"packets {peer.packets}; odd {peer.odd}; taken {peer.taken}", file=to)
+            print(f"echoes {peer.echoes}; closed {peer.closed}", file=to)
             print(
                 f"given {peer.given}; again {peer.again}; longer {peer.longer}; "
                 f"ours {peer.ours}; who {peer.who}; strange {peer.strange}",

@@ -690,12 +690,9 @@ fn what_can_not_be_shared_is_not() {
         entries.push(store);
         wrong(entries)
     };
-    // It has 14 in its start record, three of them for what else it is given.
-    assert_eq!((many(11, 5), many(12, 5)), (None, Some(Wrong::TooMuch(12))));
-    assert_eq!(
-        (many(16, 5), many(17, 5)),
-        (Some(Wrong::TooMuch(16)), Some(Wrong::Shares(16)))
-    );
+    // It has 14 slots, three of them for what else it is given.
+    assert_eq!((many(11, 4), many(12, 4)), (None, Some(Wrong::TooMuch(12))));
+    assert_eq!((many(16, 5), many(17, 5)), (None, Some(Wrong::Shares(16))));
     let three = Entry {
         slot_bits: 3,
         ..app
@@ -747,7 +744,8 @@ fn one_client_hears_a_driver() {
         listens: Some(name),
         ..app
     };
-    // Nobody's, or not its to call, or without a device that rings.
+    // Nobody's, or not its to call, or without a device that rings and
+    // without memory that is shared.
     let no = Some(Wrong::Listens(0));
     assert_eq!(wrong(vec![hears("nobody"), driver, manager]), no);
     assert_eq!(wrong(vec![hears("names"), driver, manager]), no);
@@ -755,13 +753,25 @@ fn one_client_hears_a_driver() {
         interrupts: 0,
         ..driver
     };
-    assert_eq!(wrong(vec![app, quiet, manager]), no);
+    assert_eq!(wrong(vec![bare, quiet, manager]), no);
+    // One that rings by itself does so for each that shares with it, and for
+    // as many as listen.
+    let third = Entry {
+        name: "third",
+        listens: None,
+        ..app
+    };
+    let all = vec![app, quiet, manager, third, Entry { name: "4", ..app }];
+    let plan = Plan::new(Box::leak(all.into_boxed_slice()), &MACHINE).unwrap();
+    let bells = plan.regions().filter(|r| r.bits == BELL);
+    let bells: Vec<_> = bells.map(|r| (r.client, r.server)).collect();
+    assert_eq!(bells, [(0, 1), (4, 1)]);
     // Another client, before it or after.
     let other = shares(&[("files", 0)]);
     assert_eq!(wrong(vec![app, driver, manager, other]), no);
     let second = Some(Wrong::Listens(1));
     assert_eq!(wrong(vec![other, app, driver, manager]), second);
-    // Its record has room for 14: eight ways and the scheduler's, its
+    // It has room for 14: eight ways and the scheduler's, its
     // memory, what it shares, its space, and a secret's halves.
     let names = ["1", "2", "3", "4", "5", "6"];
     let mut uses = vec![("files", 12), ("names", 0)];
@@ -770,6 +780,7 @@ fn one_client_hears_a_driver() {
         name: "full",
         listens: None,
         secret: true,
+        slot_bits: 4,
         ..shares(&uses)
     };
     let with = |full| {
@@ -787,6 +798,33 @@ fn one_client_hears_a_driver() {
         ..full
     };
     assert_eq!(with(more), Some(Wrong::TooMuch(0)));
+}
+
+/// With slots for more, the start record has room for 30.
+#[test]
+fn a_record_names_no_more_than_it_can() {
+    let names = ["1", "2", "3", "4", "5", "6", "7", "8"];
+    // Eight ways, its service, the box, the scheduler's, its memory, its
+    // space and a secret's halves: fifteen.
+    let manager = Entry {
+        serves: serves("files"),
+        devices: Devices::Manages,
+        secret: true,
+        slot_bits: 6,
+        ..shares(&names.map(|name| (name, 0)))
+    };
+    let with = |clients| {
+        let mut all = vec![manager];
+        all.extend(names.map(|name| Entry {
+            name,
+            serves: serves(name),
+            uses: &[],
+            ..APP
+        }));
+        all.extend(vec![shares(&[("files", 12)]); clients]);
+        wrong(all)
+    };
+    assert_eq!((with(15), with(16)), (None, Some(Wrong::TooMuch(0))));
 }
 
 /// What all rests on: whoever has every piece of what others share does not

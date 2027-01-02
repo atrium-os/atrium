@@ -69,6 +69,8 @@ impl Seen {
 /// The slots that came back.
 #[derive(Clone, Copy, Debug)]
 pub struct Backs {
+    /// How often the addresses became others.
+    pub changes: u64,
     words: [u64; MOST_LANE_SLOTS],
     count: usize,
 }
@@ -114,16 +116,34 @@ impl Filter {
         into: SlotAddr,
         now: u64,
     ) -> Result<(Begun, Cap<Notification>), No> {
-        let answer = self.ask(k, (BEGIN, &[]), Some(into), now)?;
+        Ok((self.begins(k, Some(into), now)?, Cap::at(into)))
+    }
+
+    /// The same, for a cell that listens to the notification from its start
+    /// ([`columen_rt::record::Given::Listens`]). It hears of the next filter by
+    /// it, once that one is there.
+    ///
+    /// # Errors
+    /// [`No`].
+    pub fn begin_listening<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<Begun, No> {
+        self.begins(k, None, now)
+    }
+
+    fn begins<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        into: Option<SlotAddr>,
+        now: u64,
+    ) -> Result<Begun, No> {
+        let answer = self.ask(k, (BEGIN, &[]), into, now)?;
         let odd = No::Answer(answer.label);
         let word = |n| answer.word(k, n).ok_or(odd);
-        let begun = Begun {
+        Ok(Begun {
             epoch: word(0)?,
             many: u8::try_from(word(1)?).map_err(|_| odd)?,
             longest: u16::try_from(word(2)?).map_err(|_| odd)?,
             changes: word(3)?,
-        };
-        Ok((begun, Cap::at(into)))
+        })
     }
 
     /// Give these slots, and have back what is done with. To be woken, all
@@ -148,13 +168,14 @@ impl Filter {
         let words = words.ok_or(No::Refused)?;
         let answer = self.ask(k, (EXCHANGE, words), None, now)?;
         let odd = No::Answer(answer.label);
-        let count = usize::from(answer.words).checked_sub(1).ok_or(odd)?;
+        let count = usize::from(answer.words).checked_sub(2).ok_or(odd)?;
         let mut backs = Backs {
+            changes: answer.word(k, 1).ok_or(odd)?,
             words: [0; MOST_LANE_SLOTS],
             count,
         };
         let to = backs.words.get_mut(..count).ok_or(odd)?;
-        for (n, word) in (1..).zip(to) {
+        for (n, word) in (2..).zip(to) {
             *word = answer.word(k, n).ok_or(odd)?;
         }
         Ok(backs)

@@ -57,7 +57,7 @@ last-words-are-kept a-damaged-file-is-in-the-log who-says-too-much-pushes-out-it
 a-device-that-is-not-there-is-said a-device-goes-to-the-next-driver drivers-start-again-with-who-manages a-device-is-no-other-entrys a-disk-goes-on-in-another-epoch places-are-said-to-each-driver what-two-share-outlives-both frames-go-on-in-another-epoch slots-outlast-who-gave-them frames-outlast-their-driver files-outlast-their-disks-driver files-outlast-the-store a-device-that-strays-is-told-of
 a-changed-file-never-runs a-file-that-is-not-there-is-said who-waits-for-its-program-is-seen a-program-comes-again-from-the-store
 supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again device-again disk-again partitions-again files-again changes-again program-again frames-again no-number-twice
-another-plan-is-started each-lane-has-its-own-ports each-lane-has-its-own-packets a-neighbour-is-found a-flood-leaves-the-other-its-turn lanes-go-on-over-another-driver another-filter-gives-the-same-ports nobody-notices-another-uplink another-in-a-lane-has-its-ports what-was-refused-is-in-the-log
+another-plan-is-started each-lane-has-its-own-ports each-lane-has-its-own-packets a-neighbour-is-found a-flood-leaves-the-other-its-turn lanes-go-on-over-another-driver another-filter-gives-the-same-ports nobody-notices-another-uplink another-in-a-lane-has-its-ports what-was-refused-is-in-the-log apps-ask-by-a-stack apps-go-on-over-another-filter another-stack-is-begun-with-anew another-app-has-sockets-of-its-own
 all-it-started-is-ended
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
@@ -118,7 +118,7 @@ root_task() { # features, where to
 }
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
-    -p columen-memory -p columen-scheduler -p columen-log -p columen-devices -p columen-disk -p columen-net -p columen-filter -p columen-uplink -p columen-tessera -p columen-fetch -p columen-parts -p columen-fat --target x86_64-unknown-none >&2 \
+    -p columen-memory -p columen-scheduler -p columen-log -p columen-devices -p columen-disk -p columen-net -p columen-filter -p columen-uplink -p columen-stack -p columen-tessera -p columen-fetch -p columen-parts -p columen-fat --target x86_64-unknown-none >&2 \
     || gate_abort "the root task's cells did not build"
 # The first cell of the system's plan, and in the trial's too.
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-log" "$RUN/log"
@@ -140,6 +140,8 @@ objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-filter" "$RUN/
 export COLUMEN_CELL_FILTER="$RUN/filter"
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-uplink" "$RUN/uplink"
 export COLUMEN_CELL_UPLINK="$RUN/uplink"
+objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-stack" "$RUN/stack"
+export COLUMEN_CELL_STACK="$RUN/stack"
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-parts" "$RUN/parts"
 export COLUMEN_CELL_PARTS="$RUN/parts"
 objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-fat" "$RUN/fat"
@@ -184,7 +186,7 @@ COLUMEN_CELL_TRIAL="$RUN/trial" RUSTFLAGS="-D warnings -C relocation-model=stati
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-supervisor" "$RUN/supervisor-network"
 # The loader with a list of the probe, and of the probe with its first
 # segment to be written and run (the byte the tour changes), and of the
-# trial, the log, the device manager, the disk driver, the network driver, whoever shares the card out and whoever finds out its address, whoever reads tables of partitions, FAT volumes, the store of files,
+# trial, the log, the device manager, the disk driver, the network driver, whoever shares the card out and whoever finds out its address, a network stack, whoever reads tables of partitions, FAT volumes, the store of files,
 # whoever brings programs from there and the three of those; and the loader to run, whose list is of what the system's plan has:
 # the log.
 cp "$RUN/probe" "$RUN/both"
@@ -197,16 +199,16 @@ cells_loader() { # the files on its list, where to
     cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-loader" "$2"
 }
 cells_loader "$RUN/log" "$RUN/loader-to-run"
-cells_loader "$RUN/probe:$RUN/both:$RUN/trial:$RUN/log:$RUN/devices:$RUN/disk:$RUN/net:$RUN/filter:$RUN/uplink:$RUN/parts:$RUN/fat:$RUN/store:$RUN/fetch:$RUN/stored:$RUN/spoiled:$RUN/absent" "$RUN/loader"
+cells_loader "$RUN/probe:$RUN/both:$RUN/trial:$RUN/log:$RUN/devices:$RUN/disk:$RUN/net:$RUN/filter:$RUN/uplink:$RUN/stack:$RUN/parts:$RUN/fat:$RUN/store:$RUN/fetch:$RUN/stored:$RUN/spoiled:$RUN/absent" "$RUN/loader"
 bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 listed() { # loader
     has=""
-    for file in probe both trial log devices disk net filter uplink parts fat store fetch stored spoiled absent; do
+    for file in probe both trial log devices disk net filter uplink stack parts fat store fetch stored spoiled absent; do
         bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && has="$has $file"
     done
     echo "$has"
 }
-check "the loader holds the hashes of its sixteen files, and the one to run that of the log alone" " probe both trial log devices disk net filter uplink parts fat store fetch stored spoiled absent, log" \
+check "the loader holds the hashes of its seventeen files, and the one to run that of the log alone" " probe both trial log devices disk net filter uplink stack parts fat store fetch stored spoiled absent, log" \
     "$(listed "$RUN/loader"),$(listed "$RUN/loader-to-run")"
 export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-to-run" COLUMEN_CELL_SCHEDULER="$RUN/scheduler" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor"
 # The same root tasks with something in the memory manager's place that
@@ -229,14 +231,14 @@ COLUMEN_CELL_LOADER="$RUN/loader" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor-trial
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 \
-    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial"),$(calls "$RUN/log"),$(calls "$RUN/devices"),$(calls "$RUN/disk"),$(calls "$RUN/net"),$(calls "$RUN/store"),$(calls "$RUN/fetch"),$(calls "$RUN/stored"),$(calls "$RUN/parts"),$(calls "$RUN/fat"),$(calls "$RUN/filter"),$(calls "$RUN/uplink"),$(calls "$RUN/supervisor-network")"
+check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial"),$(calls "$RUN/log"),$(calls "$RUN/devices"),$(calls "$RUN/disk"),$(calls "$RUN/net"),$(calls "$RUN/store"),$(calls "$RUN/fetch"),$(calls "$RUN/stored"),$(calls "$RUN/parts"),$(calls "$RUN/fat"),$(calls "$RUN/filter"),$(calls "$RUN/uplink"),$(calls "$RUN/stack"),$(calls "$RUN/supervisor-network")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 # Whoever could write there could move a device's registers over another's.
 check "what is written to a device's configuration space is written in one place" "devices/src/writes.rs" \
     "$(cd "$ROOT/columen/cells" && grep -rlE '\.write(_command)?\((self|segment|at)' --include=*.rs devices/src | grep -v tests | tr '\n' ' ' | sed 's/ $//')"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" "$RUN/log" "$RUN/devices" "$RUN/disk" "$RUN/net" "$RUN/store" "$RUN/fetch" "$RUN/stored" "$RUN/parts" "$RUN/fat" "$RUN/filter" "$RUN/uplink" "$RUN/supervisor-network" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" "$RUN/log" "$RUN/devices" "$RUN/disk" "$RUN/net" "$RUN/store" "$RUN/fetch" "$RUN/stored" "$RUN/parts" "$RUN/fat" "$RUN/filter" "$RUN/uplink" "$RUN/stack" "$RUN/supervisor-network" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to, kernel
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="${3:-$KERNEL}" COLUMEN_ROOT="$1" \
@@ -385,6 +387,9 @@ check "the peer at the other end of the cable had whole frames, and no others" 1
 # And each packet of the two lanes, and none that no lane may send.
 check "the peer had whole packets of the lanes, and nothing that was refused" 1 \
     "$(grep -c '^packets [0-9][0-9][0-9]*; odd 0; taken [0-9][0-9]*$' "$RUN/test.log.peer" || true)"
+# So are those that came of the apps' datagrams, by both stacks.
+check "the peer had echoes to answer, and was asked where nobody is" 1 \
+    "$(grep -c '^echoes [0-9][0-9]*; closed [0-9][0-9]*$' "$RUN/test.log.peer" || true)"
 # It gave the address, was asked for it again by the next instance and for
 # longer by each, was told whose the address is when it asked, and was asked
 # who is there. Nothing else came of these.

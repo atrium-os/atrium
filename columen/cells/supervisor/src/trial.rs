@@ -71,8 +71,15 @@ pub const FLOODS: u32 = 22;
 /// Of the two with a lane each tells the witness more by another number:
 /// its own and this.
 pub const MORE_OF: u32 = 3;
-/// How many there are in both, with these two.
-pub const ROLES: usize = 26;
+/// How many there are in both.
+pub const ROLES: usize = 29;
+/// Of the second part too: an app with a network stack. It may have the
+/// internet, what is around here, and echoes.
+pub const CHATS: u32 = 26;
+/// Another with the same stack, which has the internet alone.
+pub const PLAIN: u32 = 27;
+/// As [`CHATS`], with another stack.
+pub const APART: u32 = 28;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -224,6 +231,16 @@ pub const UPLINKS_FILTER: u32 = 1;
 pub const UPLINKS_LOG: u32 = 2;
 /// The number by which the second part's cells know the filter.
 pub const TO_FILTER: u32 = 17;
+/// The numbers by which a stack knows the filter and the log, and the rights
+/// that it knows (`columen_stack::calls`): to ask at all, echoes, the
+/// internet, and what is around here.
+pub const STACKS_FILTER: u32 = 1;
+/// See [`STACKS_FILTER`].
+pub const STACKS_LOG: u32 = 2;
+/// See [`STACKS_FILTER`].
+pub const STACKS_RIGHTS: [u32; 4] = [1, 2, 4, 8];
+/// The number by which an app knows its stack.
+pub const TO_STACK: u32 = 18;
 /// What the second part has on the cable: packets of IPv4 with UDP in them.
 /// The peer knows it too (`scripts/columen-cells-peer.py`).
 pub mod packets {
@@ -231,6 +248,8 @@ pub mod packets {
     pub const SHARES: u8 = 16;
     /// And the filter with the driver.
     pub const CARD_SHARES: u8 = 18;
+    /// And an app with its stack.
+    pub const APPS_SHARE: u8 = 15;
     /// The address that the peer gives to the machine, in a network of 24
     /// bits.
     pub const OWN: [u8; 4] = [10, 67, 0, 2];
@@ -246,6 +265,8 @@ pub mod packets {
     pub const ECHO: u16 = 7;
     /// The port that takes everything and says nothing.
     pub const DISCARD: u16 = 9;
+    /// The port at which nobody is, and the peer says so.
+    pub const CLOSED: u16 = 10;
     /// The first byte of what is in a packet: to be answered.
     pub const ASK: u8 = 1;
     /// The answer: every bit after the number the other way.

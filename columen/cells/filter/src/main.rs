@@ -340,11 +340,17 @@ mod program {
             card: map(shared)?,
             lanes: [None; MOST_LANES],
         };
+        let mut listens = [false; MOST_LANES];
         // In the order of the record, which is the plan's.
         let mut lanes = [None; MOST_LANES];
-        let mut free = lanes.iter_mut().zip(&mut regions.lanes);
+        let theirs = bells.iter_mut().zip(&mut listens);
+        let mut free = lanes.iter_mut().zip(&mut regions.lanes).zip(theirs);
         for (entry, shared) in Shared::with_clients(record) {
-            let (lane, region) = free.next()?;
+            let ((lane, region), (bell, listens)) = free.next()?;
+            let mut rings = record.all(Given::Rings);
+            if let Some((its, _)) = rings.find(|(_, number)| *number == u64::from(entry)) {
+                (*bell, *listens) = (Cap::at(its), true);
+            }
             *region = Some(map(shared)?);
             let bytes = 1u64.checked_shl(shared.bits.into())?;
             *lane = Some((usize::try_from(entry).ok()?, bytes));
@@ -381,6 +387,7 @@ mod program {
             nobody,
             replies,
             bells,
+            listens,
             regions,
             filter,
             card: Card {
@@ -412,6 +419,8 @@ mod program {
         nobody: Nobody,
         replies: Replies,
         bells: [Cap<Notification>; MOST_LANES],
+        /// Which of the lanes listen to theirs from their start.
+        listens: [bool; MOST_LANES],
         regions: Regions,
         filter: Filter<'f>,
         card: Card,
@@ -513,9 +522,11 @@ mod program {
                     self.say(reply, (label, room.get(..count)?), None);
                 }
                 Answer::Bell(whose, count) => {
-                    let bell = self.bells.get(whose)?.slot();
+                    let has = *self.listens.get(whose)?;
+                    let bell = self.bells.get(whose).filter(|_| !has);
                     let done = columen_filter::calls::DONE;
-                    self.say(reply, (done, room.get(..count)?), Some(bell));
+                    let words = room.get(..count)?;
+                    self.say(reply, (done, words), bell.map(|bell| bell.slot()));
                 }
                 Answer::Later(lane) => {
                     *self.replies.of.get_mut(usize::from(lane))? = Some(reply);

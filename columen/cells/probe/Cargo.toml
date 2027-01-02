@@ -67,6 +67,7 @@ columen-memory = { path = "../memory" }
 columen-net = { path = "../net" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }
+columen-stack = { path = "../stack" }
 columen-supervisor = { path = "../supervisor" }
 
 [build-dependencies]

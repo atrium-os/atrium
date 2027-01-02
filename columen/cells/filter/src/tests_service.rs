@@ -81,6 +81,8 @@ impl Rig {
             memory: Memory::new(),
             now: 0,
         };
+        // It rings for all at first.
+        while rig.filter.wakes().is_some() {}
         let (answer, words, _) = rig.ask(uplink(1), BEGIN, &[]);
         assert_eq!(answer, Answer::Bell(TWO.into(), 4));
         assert_eq!(words, [EPOCH, 8, LONGEST.into(), 0]);
@@ -166,7 +168,8 @@ impl Rig {
         assert_eq!(answers.len(), 1);
         let (who, words) = &answers[0];
         assert_eq!((usize::from(*who), words[0]), (lane, EPOCH));
-        let all = words[1..].iter().map(|word| came_back(*word).unwrap());
+        assert_eq!(words[1], self.about(lane).changes);
+        let all = words[2..].iter().map(|word| came_back(*word).unwrap());
         all.map(|(_, how)| how).collect()
     }
 
@@ -291,6 +294,16 @@ fn each_may_ask_what_is_its_own() {
     assert!(new(&[(1, 1 << 16); 9]).is_none());
 }
 
+/// A filter rings for every lane when it begins, whatever there was before
+/// it: who waits for what the one before had hears of this one by that.
+#[test]
+fn a_new_one_rings_for_all() {
+    let mut filter = new(&[(ENTRIES[0], 1 << 15), (ENTRIES[1], 1 << 15)]).unwrap();
+    let mut rung = || core::iter::from_fn(|| filter.wakes()).collect::<Vec<_>>();
+    assert_eq!(rung(), (0..8).collect::<Vec<_>>());
+    assert!(rung().is_empty());
+}
+
 #[test]
 fn a_lane_begins_before_it_gives() {
     let mut rig = Rig::new();
@@ -315,7 +328,8 @@ fn a_lane_begins_before_it_gives() {
     assert_eq!((asked.0, asked.2), (Answer::Later(0), None));
     // Another thread of it, while it waits.
     rig.is_refused(lane, EXCHANGE, &[EPOCH, 0]);
-    assert_eq!(rig.rest().0, [(0, vec![EPOCH])]);
+    let changes = rig.about(0).changes;
+    assert_eq!(rig.rest().0, [(0, vec![EPOCH, changes])]);
     let asked = rig.ask(lane, EXCHANGE, &[EPOCH, 0]);
     assert_eq!(asked.0, Answer::Later(0));
 

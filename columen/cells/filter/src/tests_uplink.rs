@@ -340,7 +340,7 @@ impl Rig {
         let (answers, _) = self.rest();
         let mut all = answers.iter().filter(|(lane, _)| *lane == TWO);
         let (_, words) = all.next().unwrap();
-        let all = words[1..]
+        let all = words[2..]
             .iter()
             .map(|word| crate::calls::came_back(*word).unwrap());
         all.map(|(_, how)| how).collect()
@@ -739,7 +739,8 @@ fn the_uplink_is_woken_for_what_is_wanted() {
     rig.ask(badge(ENTRIES[0], 1, LANE), EXCHANGE, &[EPOCH, 3, give]);
     let (answers, woken) = rig.rest();
     // The lane is answered, and has the packet back later.
-    assert_eq!((answers, woken), (vec![(0, vec![EPOCH])], vec![TWO]));
+    let its = vec![EPOCH, rig.about(0).changes];
+    assert_eq!((answers, woken), (vec![(0, its)], vec![TWO]));
     assert_eq!(rig.passes(999), []);
     assert_eq!(rig.passes(1), [0]);
     assert_eq!(rig.sends(0, 1, &[], 0), [Done::Refused(Why::NoWay)]);

@@ -54,7 +54,7 @@ pub const MOST_FILE: u64 = 16 << 20;
 /// The most chunks a program and what is beside it are made from.
 pub const MOST_CHUNKS: usize = 16;
 /// The most a start record names here.
-pub const MOST_ENTRIES: usize = 16;
+pub const MOST_ENTRIES: usize = 32;
 /// The slots a cell can have, as powers of two: with the largest, its
 /// CNode is half a chunk.
 pub const CELL_SLOT_BITS: core::ops::RangeInclusive<u64> = 4..=13;

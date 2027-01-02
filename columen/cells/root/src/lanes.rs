@@ -17,15 +17,15 @@ use columen_rt::{Error, Gate};
 use columen_supervisor::calls::MANAGER;
 use columen_supervisor::client::Manager;
 use columen_supervisor::manage::How;
-use columen_supervisor::trial::{FLOODS, MORE_OF, QUIET};
+use columen_supervisor::trial::{APART, CHATS, FLOODS, MORE_OF, PLAIN, QUIET};
 
 /// The first and the second of that plan's entries that serve.
 const LOG: usize = 0;
 const WITNESS: usize = 1;
 /// How many entries it has.
-const ENTRIES: u64 = 8;
+const ENTRIES: u64 = 13;
 
-const CHECKS: [&str; 10] = [
+const CHECKS: [&str; 14] = [
     "another-plan-is-started",
     "each-lane-has-its-own-ports",
     "each-lane-has-its-own-packets",
@@ -36,6 +36,10 @@ const CHECKS: [&str; 10] = [
     "nobody-notices-another-uplink",
     "another-in-a-lane-has-its-ports",
     "what-was-refused-is-in-the-log",
+    "apps-ask-by-a-stack",
+    "apps-go-on-over-another-filter",
+    "another-stack-is-begun-with-anew",
+    "another-app-has-sockets-of-its-own",
 ];
 
 /// What one with a lane has told.
@@ -51,6 +55,20 @@ struct Lane {
     refused: u64,
     /// Answers of a neighbour.
     near: u64,
+}
+
+/// What an app with a stack has told.
+#[derive(Clone, Copy, Default)]
+struct App {
+    number: u64,
+    /// The stack's.
+    epoch: u64,
+    good: u64,
+    wrong: u64,
+    refused: u64,
+    /// How often it heard that nobody is at a port.
+    closed: u64,
+    echoes: u64,
 }
 
 struct Sees<'a, G: Gate> {
@@ -83,6 +101,22 @@ impl<G: Gate> Sees<'_, G> {
 
     fn lanes(&self) -> [Lane; 2] {
         [self.lane(QUIET), self.lane(FLOODS)]
+    }
+
+    /// The first two have one stack, and the third another.
+    fn apps(&self) -> [App; 3] {
+        [CHATS, PLAIN, APART].map(|role| {
+            let [number, _, epoch, good, wrong, more] = self.told(role);
+            App {
+                number,
+                epoch,
+                good,
+                wrong,
+                refused: more >> 32,
+                closed: more >> 16 & 0xffff,
+                echoes: more & 0xffff,
+            }
+        })
     }
 
     fn entry(&self, name: &[u8]) -> u64 {
@@ -133,6 +167,55 @@ fn go_on<G: Gate>(
     (gone && is.iter().all(|lane| lane.wrong == 0)).then_some(is)
 }
 
+/// The same for the apps, with their stacks in these epochs.
+fn apps_go_on<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    sees: &Sees<'_, Noted<G>>,
+    epochs: [u64; 3],
+) -> Option<[App; 3]> {
+    let before = sees.apps();
+    let goes = |was: &App, is: &App, epoch: u64| {
+        let from = if was.number == is.number {
+            *was
+        } else {
+            App::default()
+        };
+        is.epoch == epoch
+            && is.good >= from.good.saturating_add(MORE)
+            && is.refused > from.refused
+            && is.closed > from.closed
+    };
+    let so = || {
+        let is = sees.apps();
+        let all = before.iter().zip(&is).zip(epochs);
+        let mut all = all.map(|((was, is), epoch)| goes(was, is, epoch));
+        all.all(|so| so) || is.iter().any(|app| app.wrong != 0)
+    };
+    let gone = becomes(root, sees.until, so);
+    let is = sees.apps();
+    for app in &is {
+        let line = Line::new().text("root app").hex(app.number);
+        let line = line.hex(app.epoch).hex(app.good).hex(app.wrong);
+        line.say(root.k.gate);
+        let line = Line::new().text("root app refused").hex(app.refused);
+        let line = line.text(" closed").hex(app.closed);
+        line.text(" echo").hex(app.echoes).say(root.k.gate);
+    }
+    if !gone {
+        who_is_late(&root.k, sees.by, sees.until);
+    }
+    (gone && is.iter().all(|app| app.wrong == 0)).then_some(is)
+}
+
+/// Whether each of them is the same instance as before, or not.
+fn are(was: Option<[App; 3]>, is: Option<[App; 3]>, same: [bool; 3]) -> bool {
+    was.zip(is).is_some_and(|(was, is)| {
+        let all = was.iter().zip(&is).zip(same);
+        let mut all = all.map(|((was, is), same)| (was.number == is.number) == same);
+        all.all(|so| so)
+    })
+}
+
 /// Make every check of it. What is left at the end is the caller's to take
 /// down.
 pub(crate) fn run<G: Gate>(
@@ -144,7 +227,8 @@ pub(crate) fn run<G: Gate>(
         said.left_out(&CHECKS);
         return Ok(());
     }
-    let [started, ports, packets, neighbour, flood, driver, filter, uplink, another, log] = CHECKS;
+    let [started, ports, packets, neighbour, flood, driver, filter, uplink, another, log, asks, over, stack, app] =
+        CHECKS;
     let k = root.k;
     let other = it.becomes(root, &SUPERVISOR_NETWORK_IMAGE);
     if let Err(e) = &other {
@@ -182,10 +266,12 @@ pub(crate) fn run<G: Gate>(
     // There is an address, and after a sixth of a minute the uplink asks for
     // more time.
     let longer = root.within(15_000_000_000);
-    // All but the lowest 1024, which are for who may serve there.
+    // None has the lowest 1024, which are for who may serve there, and the
+    // stacks have as many.
     let own = |lanes: [Lane; 2]| {
         let [a, b] = lanes.map(|lane| lane.blocks);
-        (a & b, a | b) == (0, !1) && a.count_ones().abs_diff(b.count_ones()) <= 1
+        let [many, others] = [a, b].map(u64::count_ones);
+        a & b == 0 && (a | b) & 1 == 0 && many.abs_diff(others) <= 1 && many >= 63 / 4
     };
     said.check(ports, first.is_some_and(own));
     // Each kind of packet that it may not send was refused, for the right
@@ -216,6 +302,17 @@ pub(crate) fn run<G: Gate>(
             all.all(|so| so)
         })
     };
+    // Each asks what it may, and one that may not has no echo.
+    let apps = apps_go_on(root, &sees, [1; 3]);
+    let echoes = |[chats, plain, apart]: [App; 3]| {
+        (chats.echoes > 0, plain.echoes, apart.echoes > 0) == (true, 0, true)
+    };
+    let stacks = |epochs: [u64; 2]| {
+        let [home, away] = epochs;
+        sees.runs(b"home", home) && sees.runs(b"away", away)
+    };
+    said.check(asks, apps.is_some_and(echoes) && stacks([1; 2]));
+
     // Nobody notices it but by what is lost on the way.
     let again = sees.by.restart(&k, sees.entry(b"network"), sees.until);
     let then = go_on(root, &sees, 1);
@@ -234,6 +331,19 @@ pub(crate) fn run<G: Gate>(
         filter,
         good && sees.runs(b"uplink", 1) && sees.runs(b"network", 2),
     );
+
+    // A stack begins with the next filter, and its apps hear nothing of it.
+    let then = apps_go_on(root, &sees, [1; 3]);
+    said.check(over, are(apps, then, [true; 3]) && stacks([1; 2]));
+    // The next stack knows nothing of them. The other's apps don't notice.
+    let again = sees.by.restart(&k, sees.entry(b"home"), sees.until);
+    let then = apps_go_on(root, &sees, [2, 2, 1]);
+    let good = again == Ok(0) && are(apps, then, [true; 3]);
+    said.check(stack, good && stacks([2, 1]) && sees.runs(b"filter", 2));
+    let again = sees.by.restart(&k, sees.entry(b"chats"), sees.until);
+    let then = apps_go_on(root, &sees, [2, 2, 1]);
+    let good = again == Ok(0) && are(apps, then, [false, true, true]);
+    said.check(app, good && stacks([2, 1]));
 
     // It is told who the machine is by the filter, and the peer sees that it
     // asks for the same address again, after it asked for more time.

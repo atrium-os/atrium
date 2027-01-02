@@ -12,12 +12,14 @@ use crate::rounds::{Done, LONGEST, MOST_LANE_SLOTS};
 /// one before had here is forgotten, and all slots are the lane's. Answer:
 /// the epoch, how many slots the lane has, the longest packet, and the
 /// number of changes ([`ABOUT`]). With it comes a capability to the notification that
-/// wakes it, with the right to wait and no other.
+/// wakes it, with the right to wait and no other; but to one that listens to
+/// it from its start ([`columen_rt::record::Given::Listens`]) nothing more.
 pub const BEGIN: u16 = 1;
 /// Of a lane: give slots, and have back those that are done with. Words: the
 /// epoch, what to be woken for ([`columen_net::calls::wakes`]), and one for
 /// each slot given. It is answered when the lane had its turn: the epoch,
-/// and one for each slot that comes back ([`back`]), all there are.
+/// the number of changes ([`ABOUT`]), and one for each slot that comes back
+/// ([`back`]), all there are.
 pub const EXCHANGE: u16 = 2;
 /// Of a lane: who it is, and what became of its packets ([`About`]). Each
 /// change of the first rings its notification.

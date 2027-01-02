@@ -16,8 +16,9 @@ use crate::work::{Done, Not, MOST_APP_SLOTS};
 pub const BEGIN: u16 = 1;
 /// Give slots, and have back those that are done with. Words: the epoch, what
 /// to be woken for ([`columen_net::calls::wakes`]), and one for each slot
-/// given. It is answered when the app had its turn: the epoch, and one for
-/// each slot that comes back ([`back`]), all there are.
+/// given. It is answered when the app had its turn: the epoch, the number of
+/// changes ([`ABOUT`]), and one for each slot that comes back ([`back`]), all
+/// there are.
 pub const EXCHANGE: u16 = 2;
 /// What the network is ([`About`]). Each change rings the app's
 /// notification.

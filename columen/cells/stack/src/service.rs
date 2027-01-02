@@ -215,7 +215,7 @@ impl Stack {
     pub fn answers(&mut self, room: &mut [u64; ROOM]) -> Option<(u8, usize)> {
         let n = self.work.answers()?;
         self.app(n)?.waits = false;
-        let mut count = say(room, [self.epoch]);
+        let mut count = say(room, [self.epoch, self.about.changes]);
         for to in room.iter_mut().skip(count).take(MOST_APP_SLOTS) {
             let Some((slot, how)) = self.work.done(n) else {
                 break;

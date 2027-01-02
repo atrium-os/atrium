@@ -209,8 +209,9 @@ pub struct Entry {
     /// Whether a driver may have its device reach memory: what it maps for
     /// it of its own.
     pub transfers: bool,
-    /// Of which of the services that it uses it hears the device, where it
-    /// receives: one that has an interrupt and no other client.
+    /// Which of the services that it uses it hears where it receives. Of one
+    /// that has an interrupt it hears the device, and that one has no other
+    /// client. Another rings it by itself, and shares memory with it.
     pub listens: Option<&'static str>,
     /// Whether it gets a secret, the same for each of its instances until
     /// the machine starts again.
@@ -272,8 +273,9 @@ pub enum Wrong {
     /// or one of the two maps nothing itself, or has no memory to; or it is
     /// too much, all up to it.
     Shares(usize),
-    /// It hears the device of a service that it does not use, that has no
-    /// interrupt or that another uses too; or there is no room for one more.
+    /// It hears a service that it does not use, that has an interrupt and
+    /// another client too, or that has none and shares nothing with it; or
+    /// there is no room for one more.
     Listens(usize),
     /// It may have interrupts and drives nothing, or it is too many of
     /// them, its own or all up to it.
@@ -462,7 +464,8 @@ impl Plan {
             if of != 0 && (entry.account || !entry.memory) {
                 return Err(Wrong::Shares(n));
             }
-            let gives = entry.gives() + entry.account as usize + of + (of != 0) as usize + bells;
+            let maps = (of != 0 && !entry.has_space()) as usize;
+            let gives = entry.gives() + entry.account as usize + of + maps + bells;
             if gives > MOST_GIVEN - 2 || gives > (1usize << entry.slot_bits) - 2 {
                 return Err(Wrong::TooMuch(n));
             }
@@ -507,9 +510,13 @@ impl Plan {
                 return Err(Wrong::Listens(n));
             }
             let server = self.servers[n][uses] as usize;
-            // Whoever else uses it would be rung for nothing, and there is
-            // one notification.
-            let mut other = 0;
+            // A device rings one notification, and whoever else uses it would
+            // not be rung. A service that rings by itself has one for each.
+            let device = entries[server].interrupts != 0;
+            if !device && entries[n].uses[uses].shares == 0 {
+                return Err(Wrong::Listens(n));
+            }
+            let mut other = if device { 0 } else { entries.len() };
             while other < entries.len() {
                 let mut i = 0;
                 while i < entries[other].uses.len() {
@@ -522,7 +529,7 @@ impl Plan {
             }
             bytes += 1 + HEADER;
             let room = count < MOST_REGIONS && bytes <= 1 << REGIONS_BITS;
-            if entries[server].interrupts == 0 || !room {
+            if !room {
                 return Err(Wrong::Listens(n));
             }
             self.regions[count] = Some(Region {

@@ -237,7 +237,7 @@ impl Chain {
             let mut room = [0; lane::ROOM];
             while let Some((lane, count)) = self.filter.answers(&mut room) {
                 let n = usize::from(lane);
-                for word in &room[1..count] {
+                for word in &room[2..count] {
                     let (slot, how) = lane::came_back(*word).unwrap();
                     assert!(!matches!(how, rounds::Done::Refused(_)), "{how:?}");
                     let memory = &mut Of(self.all.clone(), n);
@@ -283,7 +283,7 @@ impl Chain {
                 did |= step != Step::Nothing;
                 let mut room = [0; ROOM];
                 while let Some((app, count)) = self.stacks[n].0.answers(&mut room) {
-                    for word in &room[1..count] {
+                    for word in &room[2..count] {
                         let (slot, how) = came_back(*word).unwrap();
                         assert_eq!(back(slot, how), *word);
                         told.push((n, app, slot, how));

@@ -59,7 +59,7 @@ The filter has looked already whether a packet is whole, and whether this lane a
 
 ## 5. When something ends
 
-- **The app** ends: nobody tells the stack, as no server is told. Its place belongs to its entry in the plan, so what it left open is in nobody's way, and what comes for it is lost. The next instance's `Begin` closes the sockets and forgets the slots before anything else. The ports wait their two minutes and count for the next one, or an app that ends all the time would use them up for all.
+- **The app** ends: nobody tells the stack, as no server is told. Its place belongs to its entry in the plan, so what it left open is in nobody's way, and what comes for it is lost. The next instance's `Begin` closes the sockets and forgets the slots before anything else. That is right as long as the plan stands while the machine is up, with a place for each entry. Before entries may come and go, servers have to hear that a client is gone, and 33 apps that come and go one after the other each have to get a place (C-ST-10). The ports wait their two minutes and count for the next one, or an app that ends all the time would use them up for all.
 - **The stack** is started again: each app's wait ends, it begins anew and opens its sockets again, with other ports. A question that had no answer yet is asked again by the app, as if it had been lost. With UDP no more than that is lost; TCP's note has to say what becomes of a connection.
 - **The filter** is started again: the stack begins with the next one. The ports are the same, so the apps hear nothing of it.
 - **The network is another one:** address and blocks are others. Every socket's port is dead. Each app's bell rings, `About` has another number, and what it sends by an old socket is refused as `Elsewhere`, until it opens a new one. To move a socket silently would be wrong: an app in a talk with somebody at home must not go on with somebody at the airport.
@@ -72,7 +72,7 @@ Between its apps it goes round as the filter does between its lanes: so many byt
 
 An app's call is answered when its slots were looked at, and never waits for the network.
 
-**Who sends to where nobody is** keeps slots of the lane for as long as the filter looks for somebody, which is seconds. So an app may have another slot only while it has fewer than are free. Alone it gets half of them; and with up to four such apps there is one left for the next, whose packets go at once and give it back. An app whose slots all wait like that is passed over, and an app that only waits for the filter to take its packets keeps its turn, without a new share.
+**Who sends to where nobody is** keeps slots of the lane for as long as the filter looks for somebody, which is seconds. So an app may have another slot only while it has fewer than are free. Alone it gets half of them; with one more such app half of the rest, and so on, so that `k` of them hold all but one part in 2^k, and with up to four there is one left for the next, whose packets go at once and give it back. That is slower for the others, and no end. An app whose slots all wait like that is passed over, and an app that only waits for the filter to take its packets keeps its turn, without a new share.
 
 What came in has no share: it is never more than the lane has slots, and what waits in the stack keeps the filter from bringing more.
 
@@ -115,6 +115,10 @@ What came in has no share: it is never more than the lane has slots, and what wa
 - Half of the lane's slots are for what comes: 16 packets. What more comes before the stack has looked is lost in the filter, and counted there. Whether that is enough is to be measured (§8).
 
 *Tests:* random apps against the plainest account of who has which port; all packets against the filter's judgement and the RFCs' sums by another way; every bit of an answer changed; random apps and a filter that holds what it likes, over memory that is written to meanwhile; and the chain of two stacks with two apps each, the filter's own code, and a peer that sends all back. Not yet: the comparison with FreeBSD's stack.
+
+*Step 3, the cell and `client`.* One loop: it hears one caller or the filter's notification, does one turn of somebody's, and gives the filter what there is after each round. It listens to the filter, and waits without an end when there is nothing to do and the filter is there; else it looks for one five times a second. An answer to `Exchange` begins with the epoch and the number of the network's changes, before the slots. Two things go to the log: a filter that ended or said what can't be, and packets for nobody here. Its tables are 411 KiB in statics.
+
+*On a boot* (`root/src/lanes.rs`, `probe/src/chats.rs`) the two cells that write packets by themselves stay, and two stacks come beside them, one with two apps and one with one. Every 50 ms an app sends a question of another length, and something that must come back in one certain way: another's socket, a byte too many, our own address, somebody else than the one its socket is for, a right it doesn't have, and a port where nobody is, of which it must hear. The checks: each has answers, all of them whole and its own, and echoes only who may; they go on in the same instance over another driver and another filter; with another stack its apps begin anew, and the other stack's don't notice; and an app that is started again has sockets of its own.
 
 ## 11. What the review said
 

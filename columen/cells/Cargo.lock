@@ -169,6 +169,7 @@ dependencies = [
  "columen-rt",
  "columen-scheduler",
  "columen-sha256",
+ "columen-stack",
  "columen-supervisor",
 ]
 
@@ -223,9 +224,12 @@ dependencies = [
 name = "columen-stack"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
  "columen-filter",
+ "columen-log",
  "columen-net",
  "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]

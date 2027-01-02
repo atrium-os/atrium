@@ -116,7 +116,7 @@ fn leak<T>(one: T) -> &'static mut T {
 pub(crate) fn stack(apps: &[(usize, u64)]) -> Option<Stack> {
     let work = Work::new(Tables {
         apps: leak([App::NONE; MOST_APPS]),
-        sockets: leak(sockets(1, 0)),
+        sockets: sockets(1, 0),
         network: leak(Network::NONE),
     });
     Stack::new(work, apps.iter().copied(), EPOCH)
@@ -184,6 +184,8 @@ struct Rig {
     /// What each app was told, when it was answered.
     told: BTreeMap<u8, Vec<Back>>,
     woken: Vec<u8>,
+    /// The number of changes that the last answer had.
+    heard: u64,
 }
 
 pub(crate) fn badge(app: usize, n: u64, rights: u32) -> u64 {
@@ -205,6 +207,7 @@ impl Rig {
             held: vec![],
             told: BTreeMap::new(),
             woken: vec![],
+            heard: 0,
         };
         rig.stack.work.lane_begins(SLOTS).unwrap();
         rig.stack.network(&about);
@@ -297,7 +300,8 @@ impl Rig {
         while let Some((app, count)) = self.stack.answers(&mut room) {
             assert_eq!(room[0], EPOCH);
             self.told.entry(app).or_default();
-            for word in &room[1..count] {
+            self.heard = room[1];
+            for word in &room[2..count] {
                 let (slot, how) = came_back(*word).unwrap();
                 let place = Place::App(app, slot);
                 let head = |long| {
@@ -829,6 +833,7 @@ fn another_network_ends_what_was_open() {
         (rig.rest(&[]), rig.told(0)[0].1)
     };
     let (sent, how) = sends(&mut rig, socket);
+    assert_eq!(rig.heard, 2);
     assert_eq!(how, Done::Sent);
 
     let mut socket = socket;

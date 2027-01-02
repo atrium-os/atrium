@@ -1,7 +1,8 @@
 //! The plan of the boot test's second part
-//! (docs/spec/columen-network-filter.md §9): two lanes, the uplink,
-//! which finds out what the network is, and the filter between these and the driver. The first part's
-//! plan is full.
+//! (docs/spec/columen-network-filter.md §9, columen-stack.md §8): two lanes,
+//! the uplink, which finds out what the network is, two stacks with their
+//! apps, and the filter between these and the driver. The first part's plan
+//! is full.
 
 use columen_abi::Taking;
 use columen_scheduler::{Class, Manifest};
@@ -11,7 +12,7 @@ use columen_supervisor::plan::{
 };
 use columen_supervisor::trial::{self as cell, packets};
 
-use crate::files::{DEVICES, FILTER, LOG, NET, TRIAL, UPLINK as UPLINKS};
+use crate::files::{DEVICES, FILTER, LOG, NET, STACK, TRIAL, UPLINK as UPLINKS};
 
 /// Nothing is taken with a message.
 #[allow(clippy::panic, reason = "a wrong plan is no program")]
@@ -62,6 +63,21 @@ const fn lane(rights: u32) -> Uses {
     uses("filter", cell::TO_FILTER, LANE | rights, packets::SHARES)
 }
 
+/// Who has a stack, with these rights besides.
+const fn stack(name: &'static str, rights: u32) -> Uses {
+    let [app, ..] = cell::STACKS_RIGHTS;
+    uses(name, cell::TO_STACK, app | rights, packets::APPS_SHARE)
+}
+
+const ALL: u32 = {
+    let [_, echoes, internet, around] = cell::STACKS_RIGHTS;
+    echoes | internet | around
+};
+const PLAIN: u32 = {
+    let [_, _, internet, _] = cell::STACKS_RIGHTS;
+    internet
+};
+
 const APP: Entry = Entry {
     name: "quiet",
     file: TRIAL,
@@ -101,6 +117,26 @@ const SERVER: Entry = Entry {
     },
     asks: NO_TIMES,
     uses: &[],
+    ..APP
+};
+
+/// On its persona's time.
+const STACKS: Entry = Entry {
+    file: STACK,
+    slot_bits: 7,
+    stack_bits: 15,
+    uses: &[
+        uses(
+            "filter",
+            cell::STACKS_FILTER,
+            LANE | INTERNET | AROUND,
+            packets::SHARES,
+        ),
+        uses("log", cell::STACKS_LOG, 0, 0),
+    ],
+    again: Again::Always,
+    listens: Some("filter"),
+    secret: true,
     ..APP
 };
 
@@ -159,7 +195,7 @@ const ENTRIES: &[Entry] = &[
             deadlines: 13,
             most: 1,
         },
-        serves: serves("filter", cell::PATIENCE, 3),
+        serves: serves("filter", cell::PATIENCE, 5),
         uses: &[
             uses(
                 "network",
@@ -198,6 +234,31 @@ const ENTRIES: &[Entry] = &[
         uses: &[uses("log", devices::TO_LOG, 0, 0)],
         devices: Devices::Manages,
         ..SERVER
+    },
+    Entry {
+        name: "home",
+        serves: serves("home", cell::PATIENCE, 2),
+        ..STACKS
+    },
+    Entry {
+        name: "away",
+        serves: serves("away", cell::PATIENCE, 2),
+        ..STACKS
+    },
+    Entry {
+        name: "chats",
+        uses: &[stack("home", ALL), witness(cell::CHATS)],
+        ..APP
+    },
+    Entry {
+        name: "plain",
+        uses: &[stack("home", PLAIN), witness(cell::PLAIN)],
+        ..APP
+    },
+    Entry {
+        name: "apart",
+        uses: &[stack("away", ALL), witness(cell::APART)],
+        ..APP
     },
 ];
 
