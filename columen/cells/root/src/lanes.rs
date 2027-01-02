@@ -17,15 +17,15 @@ use columen_rt::{Error, Gate};
 use columen_supervisor::calls::MANAGER;
 use columen_supervisor::client::Manager;
 use columen_supervisor::manage::How;
-use columen_supervisor::trial::{APART, CHATS, FLOODS, MORE_OF, PLAIN, QUIET};
+use columen_supervisor::trial::{APART, CHATS, FLOODS, MORE_OF, PLAIN, QUIET, SEEKS};
 
 /// The first and the second of that plan's entries that serve.
 const LOG: usize = 0;
 const WITNESS: usize = 1;
 /// How many entries it has.
-const ENTRIES: u64 = 13;
+const ENTRIES: u64 = 15;
 
-const CHECKS: [&str; 14] = [
+const CHECKS: [&str; 17] = [
     "another-plan-is-started",
     "each-lane-has-its-own-ports",
     "each-lane-has-its-own-packets",
@@ -40,6 +40,9 @@ const CHECKS: [&str; 14] = [
     "apps-go-on-over-another-filter",
     "another-stack-is-begun-with-anew",
     "another-app-has-sockets-of-its-own",
+    "a-name-has-its-addresses",
+    "names-go-on-over-another-stack",
+    "another-cell-for-names-is-asked-anew",
 ];
 
 /// What one with a lane has told.
@@ -207,6 +210,31 @@ fn apps_go_on<G: Gate>(
     (gone && is.iter().all(|app| app.wrong == 0)).then_some(is)
 }
 
+/// Wait until who asks for names has had some more by the cell of this epoch:
+/// whether it has, and nothing was wrong. It is the same one all the while, and
+/// what it asked when something ended has an end all the same.
+fn names_go_on<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    sees: &Sees<'_, Noted<G>>,
+    epoch: u64,
+) -> bool {
+    let [number, _, _, before, _, _] = sees.told(SEEKS);
+    let so = || {
+        let [_, _, at, good, wrong, more] = sees.told(SEEKS);
+        let all = more >> 16 & 0xffff != 0 && more & 0xffff != 0;
+        wrong != 0 || at == epoch && good >= before.saturating_add(MORE) && all
+    };
+    let gone = becomes(root, sees.until, so);
+    let [is, _, at, good, wrong, more] = sees.told(SEEKS);
+    let line = Line::new().text("root names").hex(at);
+    let line = line.hex(good).hex(wrong).hex(more);
+    line.say(root.k.gate);
+    if !gone {
+        who_is_late(&root.k, sees.by, sees.until);
+    }
+    gone && wrong == 0 && is == number && sees.runs(b"names", epoch)
+}
+
 /// Whether each of them is the same instance as before, or not.
 fn are(was: Option<[App; 3]>, is: Option<[App; 3]>, same: [bool; 3]) -> bool {
     was.zip(is).is_some_and(|(was, is)| {
@@ -227,7 +255,7 @@ pub(crate) fn run<G: Gate>(
         said.left_out(&CHECKS);
         return Ok(());
     }
-    let [started, ports, packets, neighbour, flood, driver, filter, uplink, another, log, asks, over, stack, app] =
+    let [started, ports, packets, neighbour, flood, driver, filter, uplink, another, log, asks, over, stack, app, name_is, name_over, name_anew] =
         CHECKS;
     let k = root.k;
     let other = it.becomes(root, &SUPERVISOR_NETWORK_IMAGE);
@@ -312,6 +340,9 @@ pub(crate) fn run<G: Gate>(
         sees.runs(b"home", home) && sees.runs(b"away", away)
     };
     said.check(asks, apps.is_some_and(echoes) && stacks([1; 2]));
+    // Some have other answers than they have, and some none.
+    let good = names_go_on(root, &sees, 1);
+    said.check(name_is, good);
 
     // Nobody notices it but by what is lost on the way.
     let again = sees.by.restart(&k, sees.entry(b"network"), sees.until);
@@ -340,6 +371,13 @@ pub(crate) fn run<G: Gate>(
     let then = apps_go_on(root, &sees, [2, 2, 1]);
     let good = again == Ok(0) && are(apps, then, [true; 3]);
     said.check(stack, good && stacks([2, 1]) && sees.runs(b"filter", 2));
+    // The cell for names has its sockets of the next one, and whoever asks
+    // notices nothing.
+    let good = names_go_on(root, &sees, 1);
+    said.check(name_over, good && stacks([2, 1]));
+    let again = sees.by.restart(&k, sees.entry(b"names"), sees.until);
+    let good = names_go_on(root, &sees, 2);
+    said.check(name_anew, again == Ok(0) && good && stacks([2, 1]));
     let again = sees.by.restart(&k, sees.entry(b"chats"), sees.until);
     let then = apps_go_on(root, &sees, [2, 2, 1]);
     let good = again == Ok(0) && are(apps, then, [false, true, true]);

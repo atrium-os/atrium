@@ -17,6 +17,9 @@ somebody in the internet behind it. It answers those to one port, takes those
 to another, and says of a third that nobody is there, and between the answers
 it sends what may reach nobody. And it answers echoes.
 
+It also knows names, as the same `packets` says (docs/spec/columen-names.md
+section 8), as the router and as the neighbour.
+
 It also gives the machine its address and says which card has which one
 (docs/spec/columen-uplink.md section 9), and lies about both in the ways that
 must not be believed. Whoever believes one sends its packets to a card that
@@ -46,7 +49,7 @@ LIAR, LIES = bytes([10, 67, 0, 66]), bytes([0x02, 0x43, 0x4F, 0x4C, 0x00, 0x66])
 CARDS = {ROUTER: PEER, FAR: PEER, NEIGHBOUR: ANOTHER}
 ALL, NOBODY = b"\xff" * 6, bytes(4)
 DISCOVER, OFFER, REQUEST, ACK = 1, 2, 3, 5
-ECHO, DISCARD, CLOSED = 7, 9, 10
+ECHO, DISCARD, CLOSED, NAMES = 7, 9, 10, 53
 NEVER = 3
 # As a stack says it: nobody on the way is to cut it in parts.
 WHOLE = 0x4000
@@ -84,7 +87,7 @@ def grants(kind, number, address, server, seconds):
     options = [
         (53, bytes([kind])), (54, server), (51, struct.pack(">I", seconds)),
         (58, struct.pack(">I", seconds // 6)), (59, struct.pack(">I", seconds // 2)),
-        (1, bytes([255, 255, 255, 0])), (3, server), (6, server),
+        (1, bytes([255, 255, 255, 0])), (3, server), (6, server + NEIGHBOUR),
         (121, b"\0" + LIAR), (252, b"http://liar/"),
     ]
     more = b"".join(bytes([which, len(what)]) + what for which, what in options)
@@ -114,6 +117,7 @@ def says(what, source, rest, inside):
 class Peer:
     def __init__(self):
         self.packets = self.odd = self.taken = self.echoes = self.closed = 0
+        self.names = self.words = self.large = 0
         self.asked = self.wrong = self.own = 0
         self.given = self.again = self.longer = self.ours = self.who = self.strange = 0
         self.lengths = set()
@@ -199,6 +203,8 @@ class Peer:
             if good and udp[:2] == b"\x08\0" and struct.unpack(">H", udp[4:6])[0] >= 1024:
                 self.echoes += 1
                 return [says((0, 0), to, udp[4:], inside)]
+        if len(data) >= 52 and ip[9] == 17 and udp[2:4] == struct.pack(">H", NAMES):
+            return self.name(data)
         odd = len(data) < 52 or data[:12] != CARDS.get(ip[16:20], b"") + CARD or ip[0] != 0x45 or check(ip)
         if not odd:
             whole, part, kind = struct.unpack(">HxxHxB", ip[2:10])
@@ -245,6 +251,76 @@ class Peer:
             out += [packet(to, 8, 1024 + 977 * at % 64000, never) for at in range(100)]
         return out
 
+    def name(self, data):
+        """Who has that name? The router knows cookies, and the neighbour
+        makes letters small."""
+        ip, udp, m = data[14:34], data[34:42], data[42:]
+        source, to = ip[12:16], ip[16:20]
+        port, _, length, _ = struct.unpack(">HHHH", udp)
+        good = to in (ROUTER, NEIGHBOUR) and data[:12] == CARDS[to] + CARD and ip[0] == 0x45 and not check(ip)
+        good = good and struct.unpack(">HxxH", ip[2:8]) == (len(data) - 14, WHOLE) and source == OWN_ADDRESS
+        good = good and length == len(data) - 34 and port >= 1024
+        good = good and not check(ip[12:20] + struct.pack(">BBH", 0, 17, length) + data[34:])
+        end = m.upper().find(b"\x07EXAMPLE\x03COM\0", 12) + 13 if good else 0
+        # An address is wanted, of the internet, and there are options: one
+        # cookie, and nothing else.
+        rest = m[end:]
+        good = good and end > 13 and m[12] == end - 26 and len(rest) in (4 + 11 + 12, 4 + 11 + 20)
+        good = good and m[2:12] == struct.pack(">5H", 0x0100, 1, 0, 0, 1)
+        good = good and rest[:19] == struct.pack(">HHBHHIHHH", 1, 1, 0, 41, 1232, 0, len(rest) - 15, 10, len(rest) - 19)
+        text = m[13 : 13 + m[12]] if good else b""
+        first, number = text[:-8].lower(), text[-8:]
+        if not good or not number.isdigit():
+            self.odd += 1
+            return []
+        ours, theirs = rest[19:27], rest[27:]
+        word = bytes(b ^ 0x5A for b in ours)
+        if theirs and (to != ROUTER or theirs != word):
+            self.odd += 1
+            return []
+        self.names += 1
+        self.words += bool(theirs)
+        self.large += m[12:end] != m[12:end].lower()
+
+        def says(how, records=(), above=(), whose=None, m=m):
+            asked = m[:end] if to == ROUTER else m[:12] + m[12:end].lower()
+            head = m[:2] + struct.pack(">5H", 0x8180 | how, 1, len(records), len(above), to == ROUTER)
+            body = b"".join(
+                name + struct.pack(">HHIH", kind, 1, seconds, len(what)) + what
+                for name, kind, seconds, what in (*records, *above)
+            )
+            more = struct.pack(">BHHIHHH", 0, 41, 1232, 0, 20, 10, 16) + ours + word if to == ROUTER else b""
+            return packet(to, NAMES, port, head + asked[12:] + rest[:4] + body + more)
+
+        here = b"\xc0\x0c"
+        far = FAR[:3] + bytes([int(number) % 200 + 1])
+        true = says(0, [(here, 1, 60, far)])
+        wrong = bytes([m[0] ^ 1]) + m[1:]
+        guess = says(0, [(here, 1, 60, LIAR)], m=wrong)
+        if to == NEIGHBOUR:
+            return [true] if first in (b"passed", b"silent") else []
+        if first == b"good":
+            return [true]
+        if first == b"other":
+            # It is said of another name that it is nobody's, which counts for
+            # nothing.
+            name = b"\x05there\x07example\x03com\0"
+            return [says(0, [(name, 1, 60, far), (here, 5, 90, name), (b"\x01x\0", 1, 1, LIAR)])]
+        if first == b"lies":
+            return [guess, true]
+        if first == b"passed":
+            return [says(5)]
+        if first == b"home":
+            return [says(0, [(here, 1, 60, a) for a in (bytes([127, 0, 0, 1]), OWN_ADDRESS, NEIGHBOUR)])]
+        if first == b"none":
+            start = b"\x02ns\xc0" + bytes([12 + 1 + m[12]]) + b"\x01a\0" + struct.pack(">5I", 1, 2, 3, 4, 30)
+            return [says(3, above=[(b"\xc0" + bytes([12 + 1 + m[12]]), 6, 900, start)])]
+        if first == b"guessed":
+            return [guess] * 4
+        if first != b"silent":
+            self.odd += 1
+        return []
+
     def answers(self, data):
         """What goes back for this one, the answer first."""
         if data[12:14] == IPV4:
@@ -283,6 +359,7 @@ def main():
             )
             print(f"packets {peer.packets}; odd {peer.odd}; taken {peer.taken}", file=to)
             print(f"echoes {peer.echoes}; closed {peer.closed}", file=to)
+            print(f"names {peer.names}; words {peer.words}; large {peer.large}", file=to)
             print(
                 f"given {peer.given}; again {peer.again}; longer {peer.longer}; "
                 f"ours {peer.ours}; who {peer.who}; strange {peer.strange}",

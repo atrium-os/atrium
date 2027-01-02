@@ -8,6 +8,8 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+mod asks;
+#[cfg(target_os = "none")]
 mod carries;
 #[cfg(target_os = "none")]
 mod changes;
@@ -22,6 +24,7 @@ mod reads;
 
 #[cfg(target_os = "none")]
 mod program {
+    use crate::asks::Asks;
     use crate::carries::Carries;
     use crate::changes::{tidies, Changes};
     use crate::chats::Chats;
@@ -501,6 +504,31 @@ mod program {
                     if wrong != 0 || it.epoch() == 0 {
                         let _ = ipc::wait(&k, nobody, now.saturating_add(apart));
                     }
+                }
+            }
+            SEEKS => {
+                // Fifteen seconds: see the plan.
+                let second = witness.patience.checked_div(15)?;
+                let apart = second.checked_div(8)?;
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let nobody: Cap<Notification> = memory.make(&k, &mut slots, 0).ok()?;
+                let mut it = Asks::new(k, to(TO_NAMES)?, second);
+                let (mut wrong, mut lost) = (0u64, 0u64);
+                loop {
+                    if wrong == 0 {
+                        match it.round() {
+                            Ok(()) => lost = 0,
+                            // The cell ended under way, or is not there yet;
+                            // but not for minutes.
+                            Err(0) if lost < 1_000 => lost = lost.saturating_add(1),
+                            Err(0) => wrong = 12,
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    let c = it.counts;
+                    let more = c.nobody << 32 | c.guessed << 16 | c.none & 0xffff;
+                    tell([it.epoch, c.good, wrong, more])?;
+                    let _ = ipc::wait(&k, nobody, counter().saturating_add(apart));
                 }
             }
             READS => {

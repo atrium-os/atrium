@@ -68,7 +68,7 @@ Of an address that no one machine can have (0/8, 127/8, 224/3, our own network's
 
 ## 6. On whose time, and how long
 
-It runs on its persona's time, and is one of the stack's apps. It hears its callers and the stack in one receive, as the stack hears its apps and the filter: it *listens* to the stack (columen-supervisor.md §18), which then has to ring such pairs as the filter does. Who comes next among the apps is the same `Credit` and turns, by questions sent.
+It runs on its persona's time, and is one of the stack's apps. It hears its callers and the stack in one receive, as the stack hears its apps and the filter: it *listens* to the stack (columen-supervisor.md §18), which then has to ring such pairs as the filter does. Who comes next among the apps goes by turns, one question each; what one app can cost is bounded by its 8 open questions.
 
 *One question:* to the first server, the same again after 1 s, 2 s later to the second, after 2 s more to the third, then to the first once more, and given up after 8 s in all. With fewer servers they come in turn. An `Unreachable` from the stack goes on to the next at once. So does an answer that the server can't help. It isn't remembered which server was good: that is a store again, if a small one, and the first one almost always is.
 
@@ -76,7 +76,7 @@ It runs on its persona's time, and is one of the stack's apps. It hears its call
 
 - **The app:** its next instance's `Look` or `Hear` forgets what the one before had open.
 - **This cell:** the app's call ends with the epoch, and its library asks again.
-- **The stack, or the network becomes another one:** all sockets are gone. Every open question is asked anew, of the new servers, with the time it has left. The library is told of the new network by a number in each answer, and forgets all that it kept under another number, whatever time it had left: a name at home may be another machine at the airport.
+- **The stack, or the network becomes another one:** all sockets are gone. Every open question is asked anew, of the new servers, with the time it has left. The library is told of the new network by a number in each answer, and forgets all that it kept under another number, whatever time it had left: a name at home may be another machine at the airport. An app that has a stack itself hears of it there at once, and has the library forget.
 
 *In the log:* how many were *strange*, and that no server answers. Never a name.
 
@@ -93,3 +93,14 @@ It runs on its persona's time, and is one of the stack's apps. It hears its call
 ## 9. What the review said
 
 2027-01-02, no High. *C-NM-1 (Medium):* a socket that is closed because junk came gives a stranger our ports to use up: closed by its uses alone (§4). To refuse a server for the letters' case was too strict: it is learned now, by two answers and not by one, as with one the case would be worth nothing (§4). That `home.arpa` stays at home is not true of many routers (§2).
+
+## 10. As built
+
+2027-01-02: steps 1 to 4, for IPv4. `columen/cells/names`: `name` and `message` (what is written and read), `questions` (which server, when, by which socket), `post` (the slots shared with the stack), `service` (the calls), `main`; for an app `client` and `known`. The stack has the right *names* and says how many bits the network has, so that *around here* is judged by the filter's own function.
+
+- *`Hear`* is answered with one question's end. It counts as heard only once the answer has reached somebody: whoever gave up waiting hears it with the next call. A second call takes the place of the first, which is refused.
+- *The sockets* of a network that is gone are closed when the next ones are opened. If closing one fails, the cell begins anew with the stack, which closes all.
+- *The same question again* keeps its number and socket, as said in §6. While the stack has all slots it waits, and its time goes on.
+- *In the host's tests*, beside each part's own: 400 seconds of six apps with servers that are slow, silent, or can't help, answers that are cut, come twice or are guessed, slots that come back late, and networks that change. Each question ends once, within 8 seconds, with its own address or none.
+- *In the boot test* (second part of the supervisor's): an app that has this cell and no stack asks in each batch for a name with an address, one that is another name for it, one before whose answer a wrong one comes, one at home, one that isn't there, one for which only guesses come, one that the first server can't say, and now and then one on which the first is silent. The peer is both servers, the first with cookies, the second with small letters. It goes on over another stack without noticing, and over another cell by asking anew.
+- *Owed:* numbers under KVM; IPv6; what §8.5 waits for.

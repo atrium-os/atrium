@@ -72,7 +72,7 @@ pub const FLOODS: u32 = 22;
 /// its own and this.
 pub const MORE_OF: u32 = 3;
 /// How many there are in both.
-pub const ROLES: usize = 29;
+pub const ROLES: usize = 30;
 /// Of the second part too: an app with a network stack. It may have the
 /// internet, what is around here, and echoes.
 pub const CHATS: u32 = 26;
@@ -80,6 +80,9 @@ pub const CHATS: u32 = 26;
 pub const PLAIN: u32 = 27;
 /// As [`CHATS`], with another stack.
 pub const APART: u32 = 28;
+/// Asks for names, by the cell that has the same stack as [`CHATS`]. It may
+/// have the internet, and no stack itself.
+pub const SEEKS: u32 = 29;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -233,14 +236,21 @@ pub const UPLINKS_LOG: u32 = 2;
 pub const TO_FILTER: u32 = 17;
 /// The numbers by which a stack knows the filter and the log, and the rights
 /// that it knows (`columen_stack::calls`): to ask at all, echoes, the
-/// internet, and what is around here.
+/// internet, what is around here, and the servers that know names.
 pub const STACKS_FILTER: u32 = 1;
 /// See [`STACKS_FILTER`].
 pub const STACKS_LOG: u32 = 2;
 /// See [`STACKS_FILTER`].
-pub const STACKS_RIGHTS: [u32; 4] = [1, 2, 4, 8];
+pub const STACKS_RIGHTS: [u32; 5] = [1, 2, 4, 8, 16];
+/// The numbers by which the cell for names knows its stack and the log
+/// (`columen_names::calls`). Its rights are the stack's.
+pub const NAMES_STACK: u32 = 1;
+/// See [`NAMES_STACK`].
+pub const NAMES_LOG: u32 = 2;
 /// The number by which an app knows its stack.
 pub const TO_STACK: u32 = 18;
+/// And the cell for names.
+pub const TO_NAMES: u32 = 19;
 /// What the second part has on the cable: packets of IPv4 with UDP in them.
 /// The peer knows it too (`scripts/columen-cells-peer.py`).
 pub mod packets {
@@ -261,6 +271,29 @@ pub mod packets {
     pub const NOBODY: [u8; 4] = [10, 67, 0, 8];
     /// Somebody in the internet, for whom the peer answers.
     pub const FAR: [u8; 4] = [198, 51, 100, 7];
+    /// Names: the first part of each is one of these, and a number after it.
+    /// The router knows all, and this is what it does with them. It has the
+    /// address [`FAR`], but for the last byte, which is the number's rest by
+    /// 200, and one.
+    pub const GOOD: &str = "good";
+    /// It is another name for one that has such an address.
+    pub const OTHER: &str = "other";
+    /// Before the answer comes one that is for another question.
+    pub const LIES: &str = "lies";
+    /// The router says that it can't help. The neighbour answers, and makes
+    /// all letters small.
+    pub const PASSED: &str = "passed";
+    /// The router is silent, and the neighbour likewise.
+    pub const SILENT: &str = "silent";
+    /// It has [`NEIGHBOUR`]'s address, the machine's own, and one that is of
+    /// no machine.
+    pub const HOME: &str = "home";
+    /// There is none.
+    pub const NONE: &str = "none";
+    /// Nothing comes but guesses.
+    pub const GUESSED: &str = "guessed";
+    /// What they all end in.
+    pub const BELOW: &str = ".Example.com";
     /// The port that answers.
     pub const ECHO: u16 = 7;
     /// The port that takes everything and says nothing.

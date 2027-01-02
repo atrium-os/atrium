@@ -1,7 +1,7 @@
 //! The plan of the boot test's second part
 //! (docs/spec/columen-network-filter.md §9, columen-stack.md §8): two lanes,
 //! the uplink, which finds out what the network is, two stacks with their
-//! apps, and the filter between these and the driver. The first part's plan
+//! apps, a cell for names on one of them, and the filter between these and the driver. The first part's plan
 //! is full.
 
 use columen_abi::Taking;
@@ -12,7 +12,7 @@ use columen_supervisor::plan::{
 };
 use columen_supervisor::trial::{self as cell, packets};
 
-use crate::files::{DEVICES, FILTER, LOG, NET, STACK, TRIAL, UPLINK as UPLINKS};
+use crate::files::{DEVICES, FILTER, LOG, NAMES, NET, STACK, TRIAL, UPLINK as UPLINKS};
 
 /// Nothing is taken with a message.
 #[allow(clippy::panic, reason = "a wrong plan is no program")]
@@ -70,12 +70,18 @@ const fn stack(name: &'static str, rights: u32) -> Uses {
 }
 
 const ALL: u32 = {
-    let [_, echoes, internet, around] = cell::STACKS_RIGHTS;
+    let [_, echoes, internet, around, _] = cell::STACKS_RIGHTS;
     echoes | internet | around
 };
 const PLAIN: u32 = {
-    let [_, _, internet, _] = cell::STACKS_RIGHTS;
+    let [_, _, internet, _, _] = cell::STACKS_RIGHTS;
     internet
+};
+
+/// Of the cell for names with its stack.
+const MAY_ASK: u32 = {
+    let [app, _, _, _, names] = cell::STACKS_RIGHTS;
+    app | names
 };
 
 const APP: Entry = Entry {
@@ -237,7 +243,7 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         name: "home",
-        serves: serves("home", cell::PATIENCE, 2),
+        serves: serves("home", cell::PATIENCE, 3),
         ..STACKS
     },
     Entry {
@@ -258,6 +264,26 @@ const ENTRIES: &[Entry] = &[
     Entry {
         name: "apart",
         uses: &[stack("away", ALL), witness(cell::APART)],
+        ..APP
+    },
+    Entry {
+        name: "names",
+        file: NAMES,
+        slot_bits: 6,
+        serves: serves("names", cell::PATIENCE, 1),
+        uses: &[
+            uses("home", cell::NAMES_STACK, MAY_ASK, packets::APPS_SHARE),
+            uses("log", cell::NAMES_LOG, 0, 0),
+        ],
+        listens: Some("home"),
+        ..STACKS
+    },
+    Entry {
+        name: "asks",
+        uses: &[
+            uses("names", cell::TO_NAMES, PLAIN, 0),
+            witness(cell::SEEKS),
+        ],
         ..APP
     },
 ];

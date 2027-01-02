@@ -64,6 +64,7 @@ columen-files = { path = "../files" }
 columen-filter = { path = "../filter" }
 columen-log = { path = "../log" }
 columen-memory = { path = "../memory" }
+columen-names = { path = "../names" }
 columen-net = { path = "../net" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }

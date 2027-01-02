@@ -178,6 +178,7 @@ dependencies = [
  "columen-filter",
  "columen-log",
  "columen-memory",
+ "columen-names",
  "columen-net",
  "columen-rt",
  "columen-scheduler",

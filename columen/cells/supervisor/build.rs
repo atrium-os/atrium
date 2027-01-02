@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         files += &file("FILTER", "COLUMEN_CELL_FILTER", machine)?;
         files += &file("UPLINK", "COLUMEN_CELL_UPLINK", machine)?;
         files += &file("STACK", "COLUMEN_CELL_STACK", machine)?;
+        files += &file("NAMES", "COLUMEN_CELL_NAMES", machine)?;
     }
     if trial {
         files += &file("STORE", "COLUMEN_CELL_STORE", machine)?;
