@@ -622,17 +622,20 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         fi
     fi
     if [ "$igpu" = 1 ]; then
-        # GFX went off and came back during the run (or never went off with
-        # power saving turned off), every ping before an allow was answered,
-        # no wake found RLC power gating on, and the GPU was not given up.
+        # The setting took (the driver says so at attach), GFX went off and
+        # came back during the run or never went off, every ping before an
+        # allow was answered, no wake found RLC power gating on, no register
+        # access met GFX down, and the GPU was not given up. Its resets are
+        # the two that si-privreg makes on purpose: one on the game's
+        # account in its fourth play, one on no account at the end.
         igpu_count() { sed -n "s/^dev\.atrium_gpu_amd_rdna2\.0\.$1: //p" "$evidence/igpu-sysctl.txt"; }
         wakes=$(igpu_count gfxoff_wakes)
         case "$wakes" in ''|*[!0-9]*) woke=unread ;; 0) woke=never ;; *) woke=yes ;; esac
-        want=yes
-        [ "${LUDUS_IGPU_GFXOFF:-1}" = 1 ] || want=never
-        check "power saving did as it was set (GFX woken: $want), no ping lost, gating never on, the GPU not given up" "$want 0 0 0" \
-            "$woke $(igpu_count allow_ping_fails) $(igpu_count pg_found) $(igpu_count gpu_dead)"
-        echo "power saving: wakes $wakes, allows $(igpu_count gfxoff_allows), off for $(igpu_count gfxoff_ms) ms, slowest ping $(igpu_count ping_max_us) us, GPU resets $(igpu_count gpu_resets)"
+        want="1 yes"
+        [ "${LUDUS_IGPU_GFXOFF:-1}" = 1 ] || want="0 never"
+        check "power saving did as it was set (said on at attach, GFX woken: $want); no ping lost, gating never on, no access refused, the GPU not given up, two resets" "$want 0 0 0 0 2" \
+            "$(grep -c 'gfxoff: on;' "$evidence/igpu-attach.txt" || true) $woke $(igpu_count allow_ping_fails) $(igpu_count pg_found) $(igpu_count gfx_refused) $(igpu_count gpu_dead) $(igpu_count gpu_resets)"
+        echo "power saving: wakes $wakes, allows $(igpu_count gfxoff_allows), off for $(igpu_count gfxoff_ms) ms, slowest ping $(igpu_count ping_max_us) us"
         GATE_EXPECT=$((GATE_EXPECT + 1))
     fi
     if [ "$old_driver" = 1 ]; then
