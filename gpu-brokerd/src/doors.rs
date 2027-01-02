@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use portcullis_ipc::{
     read_response, read_response_bounded, recv_fds, round_trip, send_fds, write_request,
     InstanceSnapshotEntry, Request, Response, ServiceSnapshotEntry, PROTO_VERSION,
@@ -938,9 +938,10 @@ fn handle_launch_job(
 }
 
 /// Says which worker jail serves which client: the one record that ties an
-/// executor to the app it draws for.
+/// executor to the app it draws for. At debug, as every line that says who
+/// runs what: a shipped system keeps no record of that.
 fn log_worker_start(door: &DoorInfo, label: &str) {
-    info!(
+    debug!(
         "gpu-brokerd: uid {} in {} (jail {}) -> {label}",
         door.owner_uid, door.jail_name, door.jid
     );
@@ -1160,7 +1161,7 @@ fn subscribe_doors_once(
                         info.jail_name
                     );
                 } else {
-                    info!(
+                    debug!(
                         "gpu-brokerd: door of {} (jail {}, uid {})",
                         info.jail_name, info.jid, info.uid
                     );
@@ -1172,7 +1173,7 @@ fn subscribe_doors_once(
                 let mut guard = doors_out.lock().unwrap_or_else(|e| e.into_inner());
                 guard.retain(|(_, d)| {
                     if d.jid == jid {
-                        info!("gpu-brokerd: {} (jail {jid}) is gone: door closed", d.jail_name);
+                        debug!("gpu-brokerd: {} (jail {jid}) is gone: door closed", d.jail_name);
                     }
                     d.jid != jid
                 });

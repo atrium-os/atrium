@@ -4486,7 +4486,8 @@ the control node are as they say, with the new names.
 
 - **What the broker logs.** One line each for a door given and closed, a
   caller refused and at whose door, a client minted and its limits, and which
-  worker jail serves which client. The gate reads these.
+  worker jail serves which client. The gate reads these. All but the refusal are at debug, which the gate
+  asks for in its copy of the service file: a shipped system keeps no record of who runs what.
 - **Two games on the CPU executor beside a GPU.** The new broker has no switch
   for it. For that stage its jail gets the plain jail ruleset, so it finds no
   GPU.

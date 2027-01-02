@@ -150,10 +150,15 @@ fn place_varyings(vs: &VaryingPlaces, fs: &VaryingPlaces, block: &mut [u8]) {
     for &(location, to, bytes) in fs.iter() {
         let Some(&(_, from, has)) = written(location) else { continue };
         let bytes = bytes.min(has);
-        if let (Some(to), Some(from)) = (placed.get_mut(to..to + bytes), block.get(from..from + bytes)) {
+        // Registration bounds both offsets to `MAX_VARYING_BYTES`, and a
+        // block holds what both shaders name.
+        let (to, from) = (placed.get_mut(to..to + bytes), block.get(from..from + bytes));
+        debug_assert!(to.is_some() && from.is_some(), "a varying past its block");
+        if let (Some(to), Some(from)) = (to, from) {
             to.copy_from_slice(from);
         }
     }
+    block.fill(0);
     let n = block.len().min(placed.len());
     block[..n].copy_from_slice(&placed[..n]);
 }
@@ -307,6 +312,12 @@ impl Tier2Registry {
                         "{stage:?} stage reads {} uniform blocks (at most {})",
                         blocks.len(), atrium_spv_ir::MAX_STAGE_UNIFORM_BLOCKS)));
                 }
+            }
+            if m.entry_points.len() == 1 && varying_places_of(&m).is_none()
+                && m.entry_points[0].stage != atrium_spv_ir::ShaderStage::Compute
+            {
+                log::warn!("a shader has two varyings at one location: they reach the next \
+                            stage only if both stages pack theirs alike");
             }
             let reach = fs_input_reach(&m);
             if reach > MAX_VARYING_BYTES {

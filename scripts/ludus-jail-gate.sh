@@ -48,10 +48,17 @@ stop_broker() {
 }
 # start_broker SERVICE_FILE KEPT_LOG: the old log is set aside as KEPT_LOG's
 # predecessor would be, and the service is started from SERVICE_FILE alone.
+# The one line added asks it to log who it serves, which a shipped system
+# does not keep.
+louder() {
+    awk '/^\[capabilities\]$/ { print "[[exec.env]]\nkey   = \"RUST_LOG\"\nvalue = \"debug\"\n" } { print }' "$1"
+}
 start_broker() {
     install -d -o root -g wheel -m 0755 "$work/services"
     rm -f "$work/services"/*.toml
-    install -o root -g wheel -m 0644 "$1" "$work/services/$broker_file"
+    louder "$1" >"$work/$broker_file.louder"
+    grep -q '^key   = "RUST_LOG"$' "$work/$broker_file.louder" || gate_abort "the service file has no place for the log's level"
+    install -o root -g wheel -m 0644 "$work/$broker_file.louder" "$work/services/$broker_file"
     rm -f "$broker_log" "$broker_status/drawing"
     daemon -f -p "$work/supervisor.pid" -o "$output/gpu-supervisor.log" "$kit/bin/atrium-portcullisd-bootstrap" \
         --services-dir "$work/services" --admin-socket "" </dev/null >/dev/null 2>&1 3>&-
@@ -834,8 +841,8 @@ if [ "$igpu" = 1 ]; then
         echo "client node in the broker's jail: $(ls "$bj/dev" | grep -c '^atrium-gpu0$')"
         ls -l "$bj/dev"
     } >"$output/igpu-nodes.txt" 2>&1 || true
-    check "the shipped service file, with nothing set, put the broker on the GPU: in its jail, as its own user" \
-        "same 65014 1 1" "$(if cmp -s "$work/services/$broker_file" "$kit/$broker_file"; then echo same; else echo differs; fi) $(broker_uids) $(grep -c 'gpu-brokerd: attached /dev/atrium-gpu0ctl .* proven=true' "$broker_log") $(grep -c '^gpu: unit=0 .* proven=true ' "$broker_status/drawing" 2>/dev/null || true)"
+    check "the shipped service file, with nothing set but its log's level, put the broker on the GPU: in its jail, as its own user" \
+        "same 65014 1 1" "$(if louder "$kit/$broker_file" | cmp -s - "$work/services/$broker_file"; then echo same; else echo differs; fi) $(broker_uids) $(grep -c 'gpu-brokerd: attached /dev/atrium-gpu0ctl .* proven=true' "$broker_log") $(grep -c '^gpu: unit=0 .* proven=true ' "$broker_status/drawing" 2>/dev/null || true)"
     check "the control node is the broker's in its own jail alone, and root's on the host" \
         "root wheel 600|65014 600|0" "$(sed -n 's/^host: //p' "$output/igpu-nodes.txt")|$(sed -n "s/^broker's jail: //p" "$output/igpu-nodes.txt")|$(sed -n "s/^client node in the broker's jail: //p" "$output/igpu-nodes.txt")"
     check "the broker's store for shipped shaders is 0700 for it alone, with the executor sharing its primary group" \

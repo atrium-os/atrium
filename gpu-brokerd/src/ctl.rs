@@ -14,7 +14,7 @@ use atrium_gpu::amd::{
     Caps, GpuCtl, Quota, UsageEntry, CLIENT_ALLOW_USER_QUEUES, CLIENT_COMPOSITOR,
     PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
 };
-use log::{info, warn};
+use log::{debug, info, warn};
 
 use crate::policy::{choose_app_gpu, DevicePolicyInfo, GpuPreference};
 use crate::proto::{CompositorGpuInfo, ThermalTier};
@@ -282,7 +282,7 @@ impl GpuManager {
         let dev = gpu
             .ctl
             .client_open_owned(jail_id, Some(owner_uid), flags, 100, quota)?;
-        info!(
+        debug!(
             "gpu-brokerd: uid {owner_uid}: client minted for jail {jail_id} on gpu{gpu_index} ({} bytes, {} queues, {} address spaces)",
             quota.system_bytes, quota.max_queues, quota.max_vms
         );
