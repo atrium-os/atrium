@@ -51,13 +51,13 @@ stop_broker() {
 # The one line added asks it to log who it serves, which a shipped system
 # does not keep.
 louder() {
-    awk '/^\[capabilities\]$/ { print "[[exec.env]]\nkey   = \"RUST_LOG\"\nvalue = \"debug\"\n" } { print }' "$1"
+    awk '/^\[capabilities\]$/ { print "[[exec.env]]\nkey   = \"ATRIUM_GPU_BROKER_LOG\"\nvalue = \"debug\"\n" } { print }' "$1"
 }
 start_broker() {
     install -d -o root -g wheel -m 0755 "$work/services"
     rm -f "$work/services"/*.toml
     louder "$1" >"$work/$broker_file.louder"
-    grep -q '^key   = "RUST_LOG"$' "$work/$broker_file.louder" || gate_abort "the service file has no place for the log's level"
+    grep -q '^key   = "ATRIUM_GPU_BROKER_LOG"$' "$work/$broker_file.louder" || gate_abort "the service file has no place for the log's level"
     install -o root -g wheel -m 0644 "$work/$broker_file.louder" "$work/services/$broker_file"
     rm -f "$broker_log" "$broker_status/drawing"
     daemon -f -p "$work/supervisor.pid" -o "$output/gpu-supervisor.log" "$kit/bin/atrium-portcullisd-bootstrap" \

@@ -43,7 +43,8 @@ fn env_uid(key: &str, default: u32) -> u32 {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // `ATRIUM_`, since jaild passes a service no other name of its own choice.
+    env_logger::Builder::from_env(env_logger::Env::default().filter_or("ATRIUM_GPU_BROKER_LOG", "info")).init();
     install_signal_handlers();
 
     let portcullis_sock = env_path("PORTCULLIS_SOCK", "/atrium/sockets/portcullis.sock");

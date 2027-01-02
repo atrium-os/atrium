@@ -4504,7 +4504,9 @@ one launched the ordinary way each got an executor jail of their own through it 
 `atrium-vk-icd (software:2)`. The launched game played to its end: the ball was where it belongs and every
 one of its 179 pictures was presented and shown. A frame takes about four seconds there and the first one
 minutes, past the supervisor's limits, so the supervised games were ended early. The two repairs of the picture were seen
-on a Linux host with the same executor. **Not run:** the whole gate on a machine with KVM, and anything of
+on a Linux host with the same executor: `scripts/ludus-cpu-driver-check.sh` passes whole at 47c338aa3 (M1 33,
+M2 46), Lamplighter's three levels played to the gate among it. Run it after every change to the renderer:
+nobody had since the pre-pass. **Not run:** the whole gate on a machine with KVM, and anything of
 the iGPU stage.
 
 **Also open.** On FreeBSD `ludus-worker` draws with the native backend unless it is told `vulkan`, and the
