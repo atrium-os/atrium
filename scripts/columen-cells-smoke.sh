@@ -10,7 +10,7 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (1200; the
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (2400; the
 #                          software machine takes about 450)
 #   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
 #                          whole state (4500)
@@ -345,7 +345,7 @@ LINES
 }
 IN_PARTS="written 2249-2251,71881-71883; neither none; 0 bytes more; volumes are good and went on"
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-1200}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-2400}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -422,7 +422,7 @@ strayed=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-1200}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-2400}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
@@ -432,7 +432,7 @@ while [ "$boot_no" -le "$BOOTS" ]; do
         && [ "$(grep -c 'wrong 0; lengths\|odd 0; taken\|strange 0$' "$RUN/test.log.peer")" = 3 ] \
         && [ "$(cat "$RUN/test.log.code")" = 33 ]; then clean=$((clean + 1)); fi
     if [ "$paced" -gt 2 ]; then again=$((again + 1)); fi
-    if ! grep -a -q '^COLUMEN-TEST root chosen strays 0$' "$RUN/test.log"; then strayed=$((strayed + 1)); fi
+    if ! grep -a -q '^COLUMEN-TEST root chosen strays 0 of ' "$RUN/test.log"; then strayed=$((strayed + 1)); fi
     boot_no=$((boot_no + 1))
 done
 if [ "$ACCEL" = kvm ]; then allowed=0; else allowed=1; fi

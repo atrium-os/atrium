@@ -60,8 +60,8 @@ const fn times(devices: bool) -> u64 {
 }
 
 /// How long all of them may take, in nanoseconds: some two times what it
-/// takes on a slow machine, which is up to two and a half minutes.
-const PATIENCE: u64 = 300_000_000_000;
+/// takes on a slow machine, which was five minutes once.
+const PATIENCE: u64 = AT_MOST;
 
 /// What the witness knows of a cell: the number of the instance that
 /// told it last, how often it was told, and four words.
@@ -491,7 +491,7 @@ fn manages<G: Gate>(
         .root
         .mint(&k, from, index, Rights::WRITE, MANAGER)?;
     let by = Manager(Cap::at(at));
-    let until = root.within(20_000_000_000);
+    let until = root.within(AT_MOST);
 
     let asks = entry_of(&k, by, b"asks", until);
     let never = entry_of(&k, by, b"never", until);
@@ -568,8 +568,7 @@ fn manages<G: Gate>(
     );
     let start = by.start(&k, asks, until);
     let up = comes_to(root, (by, asks), |s| s.how == How::Runs);
-    let served = (0..50u32).any(|_| {
-        let _ = root.pause(root.within(100_000_000));
+    let served = becomes(root, until, || {
         let [who, _, fine, ..] = look(&k, witness, ASKS, until);
         up.is_some_and(|s| s.number == who) && fine != 0
     });

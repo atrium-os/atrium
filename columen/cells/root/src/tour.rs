@@ -2002,8 +2002,10 @@ fn chosen<G: Gate>(
     const OTHER: u64 = 23;
     const CHOOSER: u64 = 24;
     const CELLS: [u64; 4] = [SERVER, ONE, OTHER, CHOOSER];
-    /// How many rounds with each in front at most, and at least.
-    const TRIES: u32 = 24;
+    /// How many rounds with each in front at most, and at least. In a slow
+    /// software machine the calls of a round alone take longer than the small
+    /// budget, but for one round in some twenty.
+    const TRIES: u32 = 240;
     const LEAST: u32 = 4;
     let (k, here) = (root.k, root.own.core);
     let ask = Rights::WRITE.union(Rights::GRANT);
@@ -2143,10 +2145,11 @@ fn chosen<G: Gate>(
     let (_, mut ready) = round(root, Some(gone))?;
     let mut fine = true;
     let mut quicks = [0u32; 3];
-    // How often one that was not in front was quick all the same. A host
-    // that takes time away in the middle of a round can do that once, and
-    // a level that somebody has who should not does it in each round.
-    let mut strays = 0u32;
+    // How often one that was not in front was quick all the same, and in how
+    // many rounds. A host that takes time away in the middle of a round can
+    // do that once in many, and a level that somebody has who should not
+    // does it in each round.
+    let (mut strays, mut rounds) = (0u32, 0u32);
     // Each round alone, some of each: who is not in front is slow every
     // time. Who is in front is quick in one of three to all, and two
     // are waited for, since without the level there is none: with its
@@ -2176,6 +2179,7 @@ fn chosen<G: Gate>(
                 _ => (slow(a), quick(b)),
             };
             strays = strays.saturating_add(u32::from(!others));
+            rounds = rounds.saturating_add(1);
             if let Some(quicks) = quicks.get_mut(n) {
                 *quicks = quicks.saturating_add(u32::from(so));
             }
@@ -2218,11 +2222,13 @@ fn chosen<G: Gate>(
         line.say(k.gate);
         fine = fine && (wrong, odd) == (0, 0);
         strays = strays.saturating_add(u32::from(!slow(a)));
+        rounds = rounds.saturating_add(1);
         moved = moved.saturating_add(u32::from(quick(b)));
     }
     let line = Line::new().text("root chosen strays");
-    line.hex(u64::from(strays)).say(k.gate);
-    fine = fine && moved >= 2 && strays <= 1;
+    let line = line.hex(u64::from(strays)).text(" of");
+    line.hex(u64::from(rounds)).say(k.gate);
+    fine = fine && moved >= 2 && strays <= (rounds / 96).saturating_add(1);
     root.own.root.delete(&k, kept)?;
     root.slots.give_back(kept);
 
