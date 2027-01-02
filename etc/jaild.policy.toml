@@ -325,7 +325,7 @@ allowed = [
     "atrium-bluetooth",  # baseline (+ one USB controller per jail); pinned to vinculum-hci
     "atrium-moderamen",  # baseline (+ optional laminar-ctl); pinned to atrium-moderamend
     "atrium-ostiarius",  # baseline + /dev/backlight/*; pinned to atrium-ostiarius
-    "atrium-gpu-broker", # baseline + atrium-gpu0ctl (uid 65014, 0600); pinned to atrium-aqueduct-gpu
+    "atrium-gpu-broker", # baseline + atrium-gpu0ctl (uid 65014, 0600); pinned to atrium-gpu-broker
 ]
 # Numeric ruleset ids jaild may mount a jail's devfs with. The rulesets
 # themselves live in etc/atrium.devfs.rules (installed and loaded at boot by

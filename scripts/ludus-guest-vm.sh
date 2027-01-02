@@ -347,16 +347,16 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         cp "$root/lyra/target/$target/release/lyrad" "$root/choragus/target/$target/release/choragusd" "$stage/jail/bin/"
     fi
     # With LUDUS_GUEST_DRIVER=atrium, the workers draw with Atrium's own
-    # Vulkan driver: its library for the worker's bundle, its host program
-    # (broker and executor) and the shader compiler. The executor is the
+    # Vulkan driver: its library for the worker's bundle, the executor, the
+    # GPU broker that starts one for each client, and the shader compiler. The executor is the
     # driver's CPU backend, so frames are slow and the gate is given longer.
     own=0
     # Longer on a guest whose processor is emulated (LUDUS_GATE_SECONDS).
     gate_seconds=${LUDUS_GATE_SECONDS:-$((700 + 600 * newgame))}
     if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ] || [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
         own=1
-        gate_seconds=2400
-        for crate in aqueduct-gpu-host atrium-spv-compile; do
+        gate_seconds=${LUDUS_GATE_SECONDS:-2400}
+        for crate in aqueduct-gpu-host atrium-spv-compile gpu-brokerd; do
             (cd "$root/$crate" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target") \
                 >"$evidence/build-$crate.log" 2>&1 || gate_abort "$crate did not cross-build"
         done
@@ -386,10 +386,11 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             >"$evidence/build-gpu-doors-probe.log" 2>&1 || gate_abort "gpu_doors_probe did not cross-build"
         cp "$root/aqueduct-gpu-host/target/$target/release/examples/gpu_doors_probe" "$stage/jail/bin/gpu-doors-probe"
         cp "$root/etc/jaild.policy.toml" "$root/etc/atrium.devfs.rules" "$root/scripts/jaild-policy-merge.sh" \
-            "$root/aqueduct-gpu-host/etc/services.d/45-atrium-aqueduct-gpu.toml" "$stage/jail/"
+            "$root/gpu-brokerd/etc/services.d/34-atrium-gpu-brokerd.toml" "$stage/jail/"
         mkdir "$stage/jail/lib"
         cp "$root/atrium-vk-icd/target/$target/release/libatrium_vk_icd.so" "$stage/jail/lib/"
         cp "$root/aqueduct-gpu-host/target/$target/release/aqueduct-gpu-host" \
+            "$root/gpu-brokerd/target/$target/release/atrium-gpu-brokerd" \
             "$root/atrium-spv-compile/target/$target/release/atrium-spv-compile" "$stage/jail/bin/"
     fi
     # With LUDUS_GUEST_GAMEMODE=1 too, the window manager, its control

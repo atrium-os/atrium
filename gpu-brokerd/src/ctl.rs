@@ -282,6 +282,10 @@ impl GpuManager {
         let dev = gpu
             .ctl
             .client_open_owned(jail_id, Some(owner_uid), flags, 100, quota)?;
+        info!(
+            "gpu-brokerd: uid {owner_uid}: client minted for jail {jail_id} on gpu{gpu_index} ({} bytes, {} queues, {} address spaces)",
+            quota.system_bytes, quota.max_queues, quota.max_vms
+        );
         Ok(dev.into_owned_fd())
     }
 

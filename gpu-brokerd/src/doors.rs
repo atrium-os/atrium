@@ -687,8 +687,8 @@ fn handle_launch_job(
     };
     if peer_uid == 0 || peer_uid != job.door.uid {
         warn!(
-            "gpu-brokerd: door uid mismatch (peer={peer_uid}, door={}); dropping",
-            job.door.uid
+            "gpu-brokerd: REFUSED uid {peer_uid} at the door of {} (jail {}, uid {})",
+            job.door.jail_name, job.door.jid, job.door.uid
         );
         return;
     }
@@ -754,6 +754,7 @@ fn handle_launch_job(
             ];
             match exec_worker_jail(portcullis_sock, WORKER_APP_SHADER_COMPILE, &fds) {
                 Ok((sock, label)) => {
+                    log_worker_start(&job.door, &label);
                     let mut guard = live_workers.lock().unwrap_or_else(|e| e.into_inner());
                     guard.push(LiveWorker {
                         sock,
@@ -916,6 +917,7 @@ fn handle_launch_job(
             };
             match res {
                 Ok((sock, label)) => {
+                    log_worker_start(&job.door, &label);
                     let mut guard = live_workers.lock().unwrap_or_else(|e| e.into_inner());
                     guard.push(LiveWorker {
                         sock,
@@ -933,6 +935,15 @@ fn handle_launch_job(
             }
         }
     }
+}
+
+/// Says which worker jail serves which client: the one record that ties an
+/// executor to the app it draws for.
+fn log_worker_start(door: &DoorInfo, label: &str) {
+    info!(
+        "gpu-brokerd: uid {} in {} (jail {}) -> {label}",
+        door.owner_uid, door.jail_name, door.jid
+    );
 }
 
 fn release_compile_slot(counters: &Mutex<SessionCounters>, owner_uid: u32, app_scope: &str) {
@@ -1149,13 +1160,22 @@ fn subscribe_doors_once(
                         info.jail_name
                     );
                 } else {
+                    info!(
+                        "gpu-brokerd: door of {} (jail {}, uid {})",
+                        info.jail_name, info.jid, info.uid
+                    );
                     guard.push((listener, info));
                 }
                 left = left.saturating_sub(1);
             }
             Response::DoorRevoked { jid } if left == 0 => {
                 let mut guard = doors_out.lock().unwrap_or_else(|e| e.into_inner());
-                guard.retain(|(_, d)| d.jid != jid);
+                guard.retain(|(_, d)| {
+                    if d.jid == jid {
+                        info!("gpu-brokerd: {} (jail {jid}) is gone: door closed", d.jail_name);
+                    }
+                    d.jid != jid
+                });
             }
             Response::Error { message } => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
