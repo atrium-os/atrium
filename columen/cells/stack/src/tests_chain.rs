@@ -19,7 +19,7 @@ use crate::datagrams::{Head, HEAD};
 use crate::service::{Answer, Request, Stack};
 use crate::tests_datagrams::back as turned;
 use crate::tests_service::{badge, stack, Chance, EPOCH};
-use crate::work::{Done, Place, Slots, Step};
+use crate::work::{Done, Place, Slots, Step, HEARS};
 use columen_filter::address::Address;
 use columen_filter::calls::{self as lane, About, Fact};
 use columen_filter::flows::{Flows, Times, FLOWS};
@@ -27,7 +27,7 @@ use columen_filter::judge::World;
 use columen_filter::rounds::{self, Lane, Step as Turn, Work};
 use columen_filter::service::{self, Filter};
 use columen_filter::MOST_LANES;
-use columen_net::calls::give;
+use columen_net::calls::{give, wakes};
 use columen_net::{Back, Give};
 use columen_rt::secret::Secret;
 use std::boxed::Box;
@@ -134,6 +134,10 @@ struct Chain {
     empty: Vec<u8>,
     /// How many packets went over the cable.
     went: usize,
+    /// Those that the filter did not send.
+    refused: usize,
+    /// A bit for each lane that was rung for since it asked last.
+    rung: u32,
 }
 
 fn leak<T>(one: T) -> &'static mut T {
@@ -159,6 +163,8 @@ impl Chain {
             now: 0,
             empty: vec![],
             went: 0,
+            refused: 0,
+            rung: 0,
         };
         let uplink = badge(UPLINK, 1, lane::LANE | lane::UPLINK);
         chain.asks(uplink, lane::BEGIN, &[]);
@@ -239,10 +245,13 @@ impl Chain {
                 let n = usize::from(lane);
                 for word in &room[2..count] {
                     let (slot, how) = lane::came_back(*word).unwrap();
-                    assert!(!matches!(how, rounds::Done::Refused(_)), "{how:?}");
+                    self.refused += usize::from(matches!(how, rounds::Done::Refused(_)));
                     let memory = &mut Of(self.all.clone(), n);
                     self.stacks[n].0.work.back(slot, how, memory).unwrap();
                 }
+            }
+            while let Some(lane) = self.filter.wakes() {
+                self.rung |= 1 << lane;
             }
             let mut sent = vec![];
             while let Some((slot, give)) = self.filter.work.give() {
@@ -293,11 +302,17 @@ impl Chain {
                 let gives: Vec<u64> = core::iter::from_fn(|| work.give())
                     .map(|(slot, what)| give(slot, what))
                     .collect();
-                // Also with none, to hear of what came.
-                let words = [&[self.stacks[n].1, 3], &gives[..]].concat();
+                // As the cell does: it asks if it has something, or was rung
+                // for.
+                let rang = self.rung & 1 << n != 0;
+                self.rung &= !(1 << n);
+                if gives.is_empty() && !rang {
+                    continue;
+                }
+                let words = [&[self.stacks[n].1, wakes(HEARS)], &gives[..]].concat();
                 self.asks(Chain::stacks_badge(n), lane::EXCHANGE, &words);
                 self.filters();
-                did |= !gives.is_empty();
+                did = true;
             }
             if !did {
                 return told;
@@ -382,4 +397,41 @@ fn each_app_has_its_own_words_back() {
         assert!(asked.is_empty());
     }
     assert_eq!((count, chain.went), (40 * 32, 40 * 32));
+    assert_eq!(chain.refused, 0);
+}
+
+/// Who waits for the slots that the filter holds goes on when they come back,
+/// though nothing else happens: they are for somebody who is nowhere.
+#[test]
+fn what_is_held_comes_back_by_itself() {
+    let mut chain = Chain::new();
+    let (_, words) = chain.says(0, 0, OPEN, &[EPOCH, UDP, 0, 0, 0]);
+    let head = Head {
+        socket: words[0],
+        other: Address::four([192, 168, 7, 99]),
+        port: 7,
+        lost: 0,
+    };
+    let memory = Of(chain.all.clone(), 0);
+    let mut words = vec![EPOCH, 3];
+    for slot in 0..16 {
+        let at = memory.slot(Place::App(0, slot));
+        chain.all.write(at, 0, &head.bytes());
+        words.push(give(slot, Give::Send(HEAD as u16)));
+    }
+    chain.says(0, 0, EXCHANGE, &words);
+    // It may have half of the lane's.
+    let went = |told: Vec<(usize, u8, u8, Done)>| {
+        assert!(told.iter().all(|(.., how)| *how == Done::Sent));
+        told.len()
+    };
+    assert_eq!((went(chain.rests()), chain.refused), (8, 0));
+    chain.says(0, 0, EXCHANGE, &[EPOCH, 3]);
+    assert_eq!((went(chain.rests()), chain.refused), (0, 0));
+    chain.now += 1100;
+    chain.filter.is_late(chain.now);
+    chain.filters();
+    chain.rests();
+    chain.says(0, 0, EXCHANGE, &[EPOCH, 3]);
+    assert_eq!((went(chain.rests()), chain.refused), (8, 8));
 }

@@ -142,6 +142,14 @@ impl App {
     };
 }
 
+/// What the filter is to wake the stack for: whatever comes back. Also what
+/// was sent, as the filter may hold it until somebody is found, and by then
+/// an app may wait for such a slot and nothing else happens.
+pub const HEARS: Wakes = Wakes {
+    filled: true,
+    sent: true,
+};
+
 /// For whom a slot of the lane is being sent.
 #[derive(Clone, Copy, Debug)]
 struct For {

@@ -692,6 +692,7 @@ fn what_can_not_be_shared_is_not() {
     };
     // It has 14 slots, three of them for what else it is given.
     assert_eq!((many(11, 4), many(12, 4)), (None, Some(Wrong::TooMuch(12))));
+    assert_eq!(many(16, 4), Some(Wrong::TooMuch(16)));
     assert_eq!((many(16, 5), many(17, 5)), (None, Some(Wrong::Shares(16))));
     let three = Entry {
         slot_bits: 3,

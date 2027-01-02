@@ -15,7 +15,7 @@ mod program {
     use columen_filter::rounds::{LONGEST, MOST_LANE_SLOTS};
     use columen_log::calls::Severity;
     use columen_log::client::Says;
-    use columen_net::{Give, Wakes, SLOT};
+    use columen_net::{Give, SLOT};
     use columen_rt::arch::own::{counter, stop, TrapPage};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Notification, Reply};
     use columen_rt::ipc::{self, Heard, Message, Nobody};
@@ -31,7 +31,7 @@ mod program {
     use columen_stack::sockets::{
         Closed, Socket, Sockets, Tables as Ports, ALL_CLOSED, ALL_PORTS, ALL_SOCKETS,
     };
-    use columen_stack::work::{App, Network, Place, Slots as Memory, Step, Tables, Work};
+    use columen_stack::work::{App, Network, Place, Slots as Memory, Step, Tables, Work, HEARS};
     use columen_stack::MOST_APPS;
     use columen_supervisor::calls::{HEARD, READY};
 
@@ -113,7 +113,8 @@ mod program {
     }
 
     impl Replies {
-        /// One that holds nobody: there is one more than there are apps.
+        /// One that holds nobody. There always is: one more is made than there
+        /// are apps, and none has two calls waiting.
         fn free(&self) -> Option<Cap<Reply>> {
             let held = |reply: &Cap<Reply>| self.of.iter().flatten().any(|r| r == reply);
             self.all
@@ -210,13 +211,7 @@ mod program {
                 count = count.saturating_add(1);
             }
             let gives = gives.get(..count).unwrap_or(&[]);
-            // What was sent comes back with the answer, but for what waits
-            // there for somebody to be found.
-            let wakes = Wakes {
-                filled: true,
-                sent: true,
-            };
-            let backs = self.filter.exchange(k, (epoch, wakes), gives, counter());
+            let backs = self.filter.exchange(k, (epoch, HEARS), gives, counter());
             let backs = backs.map_err(|_| Lost)?;
             let mut came = false;
             for (slot, how) in backs.iter() {
