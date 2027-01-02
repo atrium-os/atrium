@@ -65,11 +65,25 @@ pub struct Making {
     /// it.
     ended: bool,
     tail: [u8; TAIL],
+    /// How it was when [`Self::marks`] was called, and what of `tail` had
+    /// something in it.
+    mark: Mark,
+    before: [u8; TAIL],
     /// For what is in front.
     front: [u8; FRONT_BYTES],
 }
 
 const FRONT_BYTES: usize = 4 * BLOCK;
+
+/// How far a pack was.
+#[derive(Clone, Copy)]
+struct Mark {
+    run: Option<Run>,
+    ended: bool,
+    length: usize,
+    written: usize,
+    sum: u32,
+}
 
 /// A pack that has been ended.
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +120,14 @@ impl Making {
         sum: 0,
         ended: false,
         tail: [0; TAIL],
+        mark: Mark {
+            run: None,
+            ended: false,
+            length: 0,
+            written: 0,
+            sum: 0,
+        },
+        before: [0; TAIL],
         front: [0; FRONT_BYTES],
     };
 
@@ -123,6 +145,58 @@ impl Making {
     pub fn gives_up(&mut self) -> Option<Run> {
         self.count = 0;
         self.run.take()
+    }
+
+    /// Remember how it is now, for [`Self::goes_back`].
+    pub fn marks(&mut self) {
+        self.mark = Mark {
+            run: self.run,
+            ended: self.ended,
+            length: self.length,
+            written: self.written,
+            sum: self.sum,
+        };
+        let held = self.length.saturating_sub(self.written);
+        let both = self.before.get_mut(..held).zip(self.tail.get(..held));
+        if let Some((to, from)) = both {
+            to.copy_from_slice(from);
+        }
+    }
+
+    /// Nothing that was put into it since the mark is wanted: if it is still
+    /// the same pack it is as it was then, and if it was begun since there
+    /// is none. What has been written of it meanwhile is written over.
+    pub fn goes_back(&mut self) {
+        let mark = self.mark;
+        let Some(run) = self.run else {
+            return;
+        };
+        if mark.run.is_none_or(|was| was.start != run.start) || self.length < mark.length {
+            self.gives_up();
+            return;
+        }
+        self.ended = mark.ended;
+        self.length = mark.length;
+        self.written = mark.written;
+        self.sum = mark.sum;
+        let held = mark.length.saturating_sub(mark.written);
+        let both = self.tail.get_mut(..held).zip(self.before.get(..held));
+        if let Some((to, from)) = both {
+            to.copy_from_slice(from);
+        }
+        // They may have been sorted by their names since.
+        let mut count = 0;
+        for at in 0..self.count {
+            let blob = self.blobs.get(at).copied();
+            let is_older = |blob: &Blob| usize::try_from(blob.at).is_ok_and(|at| at < mark.length);
+            if let Some(blob) = blob.filter(is_older) {
+                if let Some(place) = self.blobs.get_mut(count) {
+                    *place = blob;
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        self.count = count;
     }
 
     /// Whether one was begun.
@@ -153,6 +227,22 @@ impl Making {
         let room = usize::try_from(most.saturating_sub(AROUND)).unwrap_or(0);
         let need = bytes.saturating_add(BLOB_DESCRIPTOR_SIZE + ALIGN);
         self.count < MOST_BLOBS && self.length.saturating_add(need) <= room.saturating_mul(BLOCK)
+    }
+
+    /// How many bytes of it are not written yet, and whether it is ended.
+    #[cfg(test)]
+    pub(crate) const fn at_hand(&self) -> (usize, bool) {
+        (self.length.saturating_sub(self.written), self.ended)
+    }
+
+    /// How many blocks it would take if it were ended now.
+    #[must_use]
+    pub fn blocks(&self) -> u64 {
+        if self.run.is_none() {
+            return 0;
+        }
+        let data = u64::try_from(self.length.div_ceil(BLOCK)).unwrap_or(u64::MAX);
+        data.saturating_add(AROUND)
     }
 
     /// The run that it is in.

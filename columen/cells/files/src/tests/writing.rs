@@ -281,7 +281,7 @@ fn who_tidies_up_does_nothing_else() {
     assert_eq!(store.asks(tender, TEND, &[EPOCH], 2), Err(REFUSED));
     assert_eq!(store.find(tender, OWN, "small"), Err(REFUSED));
     assert_eq!(store.change(tender, REMOVE, OWN, "empty"), Err(REFUSED));
-    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![0]));
+    assert_eq!(store.asks(tender, TEND, &[], 3), Ok(vec![0, 77]));
     assert_eq!(store.tree.held, (vec![], vec![]));
 
     let (one, other) = (who(3, 1, 0), writer(4, 1, 0));
@@ -289,7 +289,7 @@ fn who_tidies_up_does_nothing_else() {
     let large = store.open(other, "large");
     let draft = store.draft(other, OWN).unwrap();
     store.write(other, draft, 0, b"new").unwrap();
-    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![1]));
+    assert_eq!(store.asks(tender, TEND, &[], 3), Ok(vec![1, 77]));
     let files = vec![store.tree.at("own/small"), store.tree.at("own/large")];
     let number = store.tree.drafts;
     assert_eq!(store.tree.held, (files, vec![number]));
@@ -297,10 +297,10 @@ fn who_tidies_up_does_nothing_else() {
     // was started again.
     store.shut(other, large).unwrap();
     store.shut(other, draft).unwrap();
-    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![0]));
+    assert_eq!(store.asks(tender, TEND, &[], 3), Ok(vec![0, 77]));
     assert_eq!(store.tree.held, (vec![store.tree.at("own/small")], vec![]));
     store.open(who(3, 2, 0), "empty");
-    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![0]));
+    assert_eq!(store.asks(tender, TEND, &[], 3), Ok(vec![0, 77]));
     assert_eq!(store.tree.held, (vec![store.tree.at("own/empty")], vec![]));
 
     // It costs no more than so much, nor in one second.
@@ -322,10 +322,10 @@ fn who_tidies_up_does_nothing_else() {
     assert_eq!(store.call(tender, TEND, &[]).0.label, TOO_MUCH);
     store.now += SECOND;
     store.tree.cost = READS_A_STEP + 1;
-    assert_eq!(store.asks(tender, TEND, &[], 2), Err(TOO_MUCH));
+    assert_eq!(store.asks(tender, TEND, &[], 3), Err(TOO_MUCH));
     store.tree.cost = 1;
     store.tree.wrong = Some(DAMAGE);
-    assert_eq!(store.asks(tender, TEND, &[], 2), Err(DAMAGED));
+    assert_eq!(store.asks(tender, TEND, &[], 3), Err(DAMAGED));
     assert!(everything(&store.tree) == before);
 }
 
@@ -544,4 +544,66 @@ fn what_is_no_request_changes_nothing() {
         store.now += SECOND;
         assert_eq!(store.call(badge, *label, words).0.label, DONE, "{label}");
     }
+}
+
+/// Whoever finds no free blocks pays for a step of freeing some and is to
+/// ask again, until there is nothing more to wait for. What they have come
+/// to is theirs alone, and is forgotten with the answer.
+#[test]
+fn who_finds_no_room_helps_to_make_some() {
+    let mut store = Store::new();
+    let (one, other) = (writer(3, 1, 0), writer(4, 1, 0));
+    let file = store.open(other, "small");
+    let draft = store.draft(one, OWN).unwrap();
+    let full = |store: &mut Store, badge, gives| {
+        store.tree.wrong = Some(Wrong::NoBlocks);
+        store.tree.frees = vec![gives];
+        store.change(badge, REMOVE, OWN, "empty")
+    };
+    assert_eq!(full(&mut store, one, Ok(Some(5))), Err(LATER));
+    // All that anybody has open is held, and their own draft too.
+    let held = (vec![store.tree.at("own/small")], vec![store.tree.drafts]);
+    assert_eq!(store.tree.held, held);
+    assert_eq!(full(&mut store, other, Ok(Some(6))), Err(LATER));
+    assert_eq!(full(&mut store, one, Ok(Some(9))), Err(LATER));
+    // Something else that goes wrong isn't the answer yet.
+    assert_eq!(full(&mut store, one, Err(Wrong::Failed)), Err(FAILED));
+    assert_eq!(full(&mut store, one, Ok(None)), Err(NO_ROOM));
+    assert_eq!(full(&mut store, one, Ok(Some(9))), Err(LATER));
+    let since = [None, None, Some(5), Some(9), Some(9), None];
+    assert_eq!(store.tree.since, since);
+
+    // What is done forgets it, and so does another instance.
+    store.tree.since.clear();
+    store.find(one, OWN, "small").unwrap();
+    assert_eq!(full(&mut store, one, Ok(Some(3))), Err(LATER));
+    let again = writer(3, 2, 0);
+    assert_eq!(full(&mut store, again, Ok(Some(3))), Err(LATER));
+    assert_eq!(full(&mut store, other, Ok(None)), Err(NO_ROOM));
+    assert_eq!(store.tree.since, [None, None, Some(6)]);
+
+    // What a file can't have for its size is no matter of blocks.
+    store.tree.wrong = Some(Wrong::NoRoom);
+    assert_eq!(store.change(again, REMOVE, OWN, "empty"), Err(NO_ROOM));
+    assert_eq!(store.tree.since.len(), 3);
+
+    // The step is on their own account, and none is begun that is too much.
+    store.now += SECOND;
+    store.tree.cost = 60;
+    let words = with(&[EPOCH, OWN, 9, 5], b"empty");
+    let mut steps = 0;
+    loop {
+        store.tree.wrong = Some(Wrong::NoBlocks);
+        store.tree.frees = vec![Ok(Some(1))];
+        match store.call(again, REMOVE, &words).0.label {
+            LATER => steps += 1,
+            label => break assert_eq!(label, TOO_MUCH),
+        }
+        assert!(steps < 100);
+    }
+    // Each has cost the change's looks and the step's.
+    assert_eq!(steps, 4);
+    // The step was not begun.
+    assert_eq!(store.tree.frees.len(), 1);
+    let _ = (file, draft);
 }

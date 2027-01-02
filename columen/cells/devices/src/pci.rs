@@ -5,6 +5,8 @@
 //! links as fit there without one lying in another. What does not is
 //! [`Bad`], and nobody is given the function or any other of its group.
 
+use columen_abi::boot::Group;
+
 /// The bytes of a function's configuration space.
 pub const SPACE: u16 = 4096;
 /// Where the capabilities begin, and where they end and the extended
@@ -135,6 +137,30 @@ impl Interrupts {
         match self {
             Interrupts::Message { .. } => count.checked_ilog2().map_or(0, |bits| 1 << bits),
             _ => count,
+        }
+    }
+
+    /// How many of them whoever may have `most` can use of what its group
+    /// sends. None if not all of those can be written as this function
+    /// writes them: without a table that is a word of sixteen bits, and for
+    /// some an address of 32.
+    #[must_use]
+    pub fn sendable(&self, by: Option<Group>, most: u16) -> u16 {
+        let Some(by) = by else {
+            return 0;
+        };
+        let count = self.usable(most.min(by.entries.into()));
+        let last = by.first.checked_add(count.saturating_sub(1).into());
+        let fits = last.is_some_and(|last| match self {
+            Interrupts::Message { wide, .. } => {
+                last <= 0xffff && (*wide || u32::try_from(by.address).is_ok())
+            }
+            _ => true,
+        });
+        if fits {
+            count
+        } else {
+            0
         }
     }
 

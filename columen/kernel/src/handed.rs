@@ -16,9 +16,56 @@
 //!
 //! Each of those is counted and the count is said.
 
-use columen_abi::boot::Function;
+use columen_abi::boot::{Function, Group};
 use columen_hal::acpi::{ConfigSpaces, Iommus};
 use columen_hal::pci;
+
+/// How the devices of a machine send their interrupts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sends {
+    /// No device's interrupt is delivered.
+    Nothing,
+    /// Every group has a table of its own of `entries` entries, looked
+    /// up with the number written to `address`, from nought on.
+    Alike {
+        /// Where a device writes.
+        address: u64,
+        /// How many entries each table has.
+        entries: u8,
+    },
+    /// No group's device sends a message; each group has `lines` wires
+    /// of its own to the interrupt controller (lines design, L-1): a
+    /// test image's group of a device that masters nothing, with no
+    /// IOMMU (columen-lines.md §2; never in a kernel that ships).
+    Lines {
+        /// How many each group has: at most [`Group::MOST_LINES`].
+        lines: u8,
+    },
+}
+
+impl Sends {
+    /// What the root task is told of the group with that number.
+    #[must_use]
+    pub fn of(&self, number: u16) -> Option<Group> {
+        match *self {
+            Sends::Nothing => None,
+            Sends::Alike { address, entries } => Some(Group {
+                number,
+                entries,
+                lines: 0,
+                first: 0,
+                address,
+            }),
+            Sends::Lines { lines } => Some(Group {
+                number,
+                entries: 0,
+                lines,
+                first: 0,
+                address: 0,
+            }),
+        }
+    }
+}
 
 /// The most ranges handed out. More are counted as left out.
 pub const MOST_RANGES: usize = 96;
@@ -68,6 +115,8 @@ pub struct Handed {
     count: usize,
     functions: [Function; MOST_LISTED],
     listed: usize,
+    /// How the devices send their interrupts.
+    pub sends: Sends,
     /// Ranges of registers that are in no object: refused by the
     /// rule, over another range, or more than there is room to hand
     /// out.
@@ -97,9 +146,27 @@ impl Handed {
                 group: None,
             }; MOST_LISTED],
             listed: 0,
+            sends: Sends::Nothing,
             left_out: 0,
             unread: 0,
         }
+    }
+
+    /// One range and one function, sent as `sends`: a test image's
+    /// device of its own, made in a constant.
+    #[must_use]
+    pub const fn one(range: Range, function: Function, sends: Sends) -> Handed {
+        let mut h = Handed::none();
+        if let Some(r) = h.ranges.first_mut() {
+            *r = range;
+            h.count = 1;
+        }
+        if let Some(f) = h.functions.first_mut() {
+            *f = function;
+            h.listed = 1;
+        }
+        h.sends = sends;
+        h
     }
 
     /// The ranges, configuration space first.
@@ -128,7 +195,9 @@ impl Handed {
             .all(|r| end(r.base, r.bits).is_some_and(|r_to| to <= r.base || r_to <= base))
     }
 
-    fn put(&mut self, range: Range) -> bool {
+    /// One more range. `false` if there is no room for it. Whether it
+    /// may be handed out is for the caller to have looked at.
+    pub fn put(&mut self, range: Range) -> bool {
         let Some(place) = self.ranges.get_mut(self.count) else {
             return false;
         };
@@ -137,7 +206,8 @@ impl Handed {
         true
     }
 
-    fn list(&mut self, function: Function) {
+    /// One more function in the list. Nothing if there is no room.
+    pub fn list(&mut self, function: Function) {
         if let Some(place) = self.functions.get_mut(self.listed) {
             *place = function;
             self.listed = self.listed.saturating_add(1);

@@ -1210,7 +1210,7 @@ grow, and wrap.
 | `ExecGrant.Endorse` | `use` | `slot use` the sealed frame, `slot place` where its ticket goes |
 | `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
 | `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
-| `IrqControl.IssueHandler` | `use` | `slot use` the untyped memory, `slot use` the device, `value` the first entry of the group's table, `value` how many entries (a power of two up to 32), `value` the core, `slot place` where the capability to the handler goes |
+| `IrqControl.IssueHandler` | `use` | `slot use` the untyped memory, `slot use` the device, `value` the first entry of the group's table (64: what the IOMMU refuses the group; from 96: the group's lines), `value` how many entries (a power of two up to 32; one for those two), `value` the core, `slot place` where the capability to the handler goes |
 | `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` the budget and `value` the period in counts of the time counter (other words than before are no new budget while a period runs, §8.2; a budget of nought takes the time away, and is refused as already bound for a SchedContext that is a thread's reserve, §6.2b; a budget above its period, or a period above 2^62, is a bad argument; a budget of all ones, which the ABI names ENDLESS, with a period of nought is time without an end: the thread is never preempted and keeps its core until it waits, yields or is stopped, and the kernel counts such contexts for each core), `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
 | `SchedControl.InterruptTime` | `use` | `value` the core |
 | `SchedControl.SetPriority` | `use` | `slot use` the SchedContext, `value` the level, `value` the most, which is no lower and at most 63 (§8.3) |
@@ -1540,8 +1540,13 @@ not used in v1 (§15.3).
 
 ### 5.2 Entry
 
-- **arm64:** `SVC`, trap number in `x7`, capability index in `x0`, up to six message words
-  in registers; longer messages in the thread's IPC buffer, read once.
+- **arm64:** `SVC`. Registers: trap number in `x7`, capability in `x0`, message header in `x1`,
+  second capability in `x2`, timeout in `x3`, message words in `x4`, `x5`, `x6`, `x8`, `x9`, `x10`;
+  out, the status in `x7`, the badge in `x0`, the header and the words where they came in. All
+  from `x11` on are left as they were, the stack pointer and the flags with them
+  (`columen_abi::aarch64`). A fault's cause is the exception class with 0x40 added, since class 0 is
+  an instruction the processor does not know and a cause of 0 is a trap. On both, a longer
+  message goes through the thread's IPC buffer, read once.
 - **x86-64:** FRED where the CPU has it (one hardware-defined entry, which removes the
   `swapgs` and stack-switch bug classes); otherwise `SYSCALL`, returning through `IRET`
   whenever the return address is not provably canonical. The first version uses
@@ -1790,6 +1795,43 @@ interleaving of two and three cores:
    in an address space and levels of tables, the entry counts, records by
    generation, the IOMMU as a party.
 
+9. **A place is written again only when nobody remembers what was there, where that
+   matters.** A core that has not answered may still have the old translation of an
+   address when another core maps something new there. For two pages of one size that
+   is harmless on x86-64: the core uses the old one until it answers, the old frame is
+   held by the record and is given to nobody, whoever runs there belongs to the same
+   address space and reached the frame before, and whoever unmapped it is told "done"
+   only after every answer. Two things are not harmless (review finding C-PS-1):
+   - **Another size.** A large page and a page table for one address at once can stop
+     the machine on some processors (Intel SDM vol. 3A §4.10.2.3 and the "iTLB
+     multihit" machine check; AMD erratum 383). So `MapTable` returns `Busy` while an
+     unanswered record took a table, or a page of 2 MiB, from the addresses the new
+     table is for, and `Map` of a frame of 2 MiB while one took a table from there.
+     There is one pair of sizes, 4 KiB and 2 MiB: the kernel makes no page of 1 GiB.
+     A top table is for all addresses of its space, and its record says so: no new one
+     goes in until every core has answered for the old. arm64 needs that too, since a
+     core would load the new table under the number whose old translations it still has.
+   - **A DMA domain.** The IOMMU answers in its own time, and an SMMU may not have two
+     different entries for one address at all. There every `Map` and `MapTable` waits
+     for whatever was taken from the same addresses.
+
+   A `Map` of small pages into an address space never waits. On arm64 it need not
+   either: entries made nought are forgotten by every core before the lock is free
+   (`Order::Cleared`, "break before make"). The rule is the same on both.
+
+   **Only the place counts, never the space.** Whoever takes things out elsewhere in
+   the space, on however many cores, holds nobody back; a new record about the same
+   place comes only from somebody who first put something there again, and that would
+   be in the way as well (`AlreadyMapped`). So nobody gets a power over another by it
+   that filling the place does not give. A manager that meets `Busy` at one place time
+   after time counts it against the owner of the space, like any other request that
+   cannot be served, and leaves the place alone (its policy, not the kernel's).
+
+   The model has no addresses, so whoever makes a call in it says whether its place was
+   just taken from. In lockstep the harness works that out by itself, and after every
+   step it asks of whatever each core and the IOMMU remember that no other size (for the
+   IOMMU: no other entry) stands at that address in memory.
+
 What the model shows. With these rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
@@ -1999,7 +2041,7 @@ subject. The rules above become rules about real operations:
   failure of C23-1 and C1-1 again, and the answer is the same: **a call that takes
   memory back makes progress that cannot be undone in its first locked section, and
   is held back by nothing another party can do.** Only `Seal`, `Map`, `MapTable`
-  and `Retype` are ever told `Busy` for a record. A
+  and `Retype` are ever told `Busy` for a record (rule 9 has the last cases). A
   core can load a translation through the pointer it remembers without a walk from
   the root, whatever has become of the table; the model has that step.
 

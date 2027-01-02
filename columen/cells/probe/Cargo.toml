@@ -25,6 +25,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "columen-stored"
+path = "src/stored.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "columen-free"
 path = "src/free.rs"
 test = false
@@ -55,8 +61,13 @@ columen-abi = { path = "../../abi" }
 columen-devices = { path = "../devices" }
 columen-disk = { path = "../disk" }
 columen-files = { path = "../files" }
+columen-filter = { path = "../filter" }
 columen-log = { path = "../log" }
 columen-memory = { path = "../memory" }
+columen-net = { path = "../net" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }
 columen-supervisor = { path = "../supervisor" }
+
+[build-dependencies]
+columen-sha256 = { path = "../sha256" }

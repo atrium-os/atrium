@@ -1322,7 +1322,7 @@ fn a_full_disk() {
         match does(store, &disk, &act, time) {
             Ok(()) => tree = model(&tree, &act, time).unwrap(),
             Err(wrong) => {
-                assert_eq!(wrong, Wrong::NoRoom);
+                assert_eq!(wrong, Wrong::NoBlocks);
                 full += 1;
                 if full == 3 {
                     break;
@@ -1365,6 +1365,8 @@ fn a_full_disk() {
     );
     assert_eq!(does(store, &disk, &act, time), Ok(()));
 }
+
+mod full;
 
 /// A block of a picture as something else.
 fn changed(picture: &Picture, at: u64, change: impl FnOnce(&mut [u8; BLOCK])) -> Picture {

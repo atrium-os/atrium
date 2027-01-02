@@ -44,7 +44,7 @@ A request that failed has done an unknown part of its work: of a `Write` of thre
 
 ## 3. One request at a time
 
-The driver has one thread and serves on its callers' time. It gives the device a request, waits for its interrupt, and answers. While it waits it uses no time, and the next caller waits. So a caller at a high level can wait for the request of one at a low level: for one request, at most the time limit of §5. That is enough for one store that is its only client, and **the plan refuses a second one**: a service can say that it serves one entry `alone`, and a plan in which two entries call it does not build. That goes when there are more requests at a time. More at a time comes when it is measured to be too slow; the kernel can wake a server for a message or a notification, whichever comes first, so it needs nothing new.
+The driver has one thread and serves on its callers' time. It gives the device a request, waits for its interrupt, and answers. While it waits it uses no time, and the next caller waits. So a caller at a high level can wait for the request of one at a low level: for one request, at most the time limit of §5. That is enough for one store that is its only client, and **the plan refuses more clients than it says**: a service says how many entries may call it (`most`), and a plan in which more do does not build. A disk with partitions has several, each with its own ([columen-partitions.md](columen-partitions.md) §2). That goes when there are more requests at a time. More at a time comes when it is measured to be too slow; the kernel can wake a server for a message or a notification, whichever comes first, so it needs nothing new.
 
 ## 4. What the device reaches
 

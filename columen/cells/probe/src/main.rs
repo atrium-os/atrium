@@ -25,6 +25,8 @@ mod program {
     use columen_scheduler::Class;
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    include!(concat!(env!("OUT_DIR"), "/LISTED.rs"));
+
     cell_entry!(main);
 
     #[panic_handler]
@@ -58,6 +60,10 @@ mod program {
 
     fn main(started: Started) -> ! {
         let k = Kernel::new(&started.gate).with(started.buffer);
+        let numbers = started.record.all(Given::Service).map(|(_, number)| number);
+        for number in numbers.filter(|number| number & A_MILLI != 0) {
+            MILLI.store(number ^ A_MILLI, Ordering::Relaxed);
+        }
         let read = READ.iter().enumerate().fold(0u64, |sum, (n, word)| {
             let turn = u32::try_from(n).unwrap_or(0) & 63;
             sum.wrapping_add(word.rotate_left(turn))
@@ -100,7 +106,7 @@ mod program {
             started.record.given(Given::Service)
         {
             let mut services = started.record.all(Given::Service);
-            let other = services.find(|(_, number)| *number != how);
+            let other = services.find(|(_, number)| *number != how && number & A_MILLI == 0);
             pester(&k, Cap::at(parent), (Cap::at(loader), how), other);
         }
         if let Some((loader, how @ (ASKS | ASKS_AND_WORKS))) = started.record.given(Given::Service)
@@ -136,6 +142,20 @@ mod program {
             core::hint::spin_loop();
         }
         stop()
+    }
+
+    /// How many counts of the time counter a millisecond has, as whoever
+    /// started this says it: it has no clock. As many as the software
+    /// machine's where nobody does.
+    static MILLI: AtomicU64 = AtomicU64::new(1_000_000);
+    /// A service with this in its number is there for that: the rest of the
+    /// number says it.
+    const A_MILLI: u64 = 1 << 62;
+
+    /// So many nanoseconds in counts.
+    fn nanos(nanoseconds: u64) -> u64 {
+        let milli = MILLI.load(Ordering::Relaxed);
+        nanoseconds.saturating_mul(milli) / 1_000_000
     }
 
     /// Work until this thread ran so many counts itself: a step of `long`
@@ -176,7 +196,8 @@ mod program {
             stop()
         };
         let mine = (1, Class::Shared);
-        let time = way.time(k, mine, (1 << 20, 1 << 20), None, free, FOREVER);
+        let slice = nanos(1 << 20);
+        let time = way.time(k, mine, (slice, slice), None, free, FOREVER);
         let refused = u64::from(time == Err(No::Refused));
         let mut done = 0u64;
         loop {
@@ -376,7 +397,7 @@ mod program {
                 stop()
             }
             if works {
-                run(1 << 18, 1 << 17);
+                run(nanos(1 << 18), nanos(1 << 17));
             }
         }
     }
@@ -414,7 +435,7 @@ mod program {
     /// The same call by call, each when its parent lets it: in turn one
     /// for which the loader does nothing and one that is long work.
     const CUTS_IN_TURN: u64 = 13;
-    /// How long it waits, in counts.
+    /// How long it waits, in nanoseconds.
     const WAITS: u64 = 5_000_000;
     /// After so many calls that were cut short, and one of each kind
     /// that was not, it says how it went.
@@ -445,6 +466,8 @@ mod program {
         const WORDS: usize = 200;
         const PARTS: u64 = 8;
         const BYTES: u64 = 1600;
+        let [a, b, c, d] = LISTED;
+        let begin = [1, PARTS * BYTES, 2, 5, 14, 0, a, b, c, d];
         /// Of no request: the loader looks at it and says no.
         const NONE: u16 = 99;
         // How soon it breaks one off: when the loader has just begun,
@@ -464,6 +487,9 @@ mod program {
         let (mut done, mut cut, mut odd) = (0u64, 0u64, 0u64);
         // A bit for each label that was done once.
         let mut labels = 0u64;
+        // How long the last call was under way: alone on its core, what
+        // this cell ran for it.
+        let mut took = 0u64;
         let all: u64 = if other.is_some() {
             1 << RETIME
         } else {
@@ -472,17 +498,27 @@ mod program {
         let mut ask = |label: u16, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
             let say = Message { label, words, caps };
             if how == CUTS_IN_TURN {
-                let _ = ipc::call(k, parent, &Message::empty(9), FOREVER);
+                let waits = Message {
+                    label: 9,
+                    words: &[took],
+                    caps: &[],
+                };
+                let _ = ipc::call(k, parent, &waits, FOREVER);
             }
-            let until = if cuts {
-                counter().saturating_add(after)
+            let from = counter();
+            // In turn, the one for which nothing is done is let go to its
+            // end: then no reserve has a part in it, on any machine.
+            let whole = how == CUTS_IN_TURN && label == NONE;
+            let until = if cuts && !whole {
+                from.saturating_add(after)
             } else {
                 FOREVER
             };
             let answer = ipc::call(k, loader, &say, until);
+            took = counter().saturating_sub(from);
             if how == CUTS_OFF {
                 // Its parent does not listen: it is a wait.
-                let until = counter().saturating_add(WAITS);
+                let until = counter().saturating_add(nanos(WAITS));
                 let _ = ipc::call(k, parent, &Message::empty(9), until);
             }
             match answer {
@@ -514,12 +550,15 @@ mod program {
             }
             if how == CUTS_IN_TURN {
                 ask(NONE, &[], &[]);
-                ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
-                ask(NONE, &[], &[]);
-                ask(END, &[1], &[]);
+                // Not each of these is long work: a cell that is still
+                // there is not begun, and one that is gone has no end.
+                for _ in 0..2 {
+                    ask(BEGIN, &begin, &[]);
+                    ask(END, &[1], &[]);
+                }
                 continue;
             }
-            ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
+            ask(BEGIN, &begin, &[]);
             for n in 0..PARTS {
                 let mut part = [n; WORDS + 2];
                 part[0] = 1;

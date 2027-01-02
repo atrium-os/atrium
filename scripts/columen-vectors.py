@@ -53,9 +53,9 @@ SAVE = r"^<columen_arch_x86_64::Core(?: as columen_hal::x86_64::Cpu)?>::save$"
 LOAD = r"^columen_restore_at$"
 # Where a core sets itself up: the boot, and a processor that arrives, with what
 # the compiler puts into either.
-SETS = r"^columen_kernel::(boot|others::arrive)::<|^columen_hal::extended::apply::<|^<columen_arch_x86_64::Core as columen_hal::(extended::Extended|features::control::Registers)>::"
+SETS = r"^columen_kernel::(x86_64::boot::boot|others::arrive)::<|^columen_hal::x86_64::extended::apply::<|^<columen_arch_x86_64::Core as columen_hal::x86_64::(extended::Extended|features::control::Registers)>::"
 # The memory type ranges are written with the caches off, a bit of CR0 too.
-RANGES = r"^<columen_hal::alike::Likeness>::give::<"
+RANGES = r"^<columen_hal::x86_64::alike::Likeness>::give::<"
 # The kernel that sweeps has the bit set that makes all of them fault while it
 # runs, but for the save and the load.
 WATCH = r"^<columen_arch_x86_64::Core>::(forbid|allow)_extended$"

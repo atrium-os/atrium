@@ -146,7 +146,7 @@ Steps 1 to 4 of §11, without any change of the kernel.
 | `last-words-are-kept` | the store stops three times, each time right after a line: all three are there, by three instances, in order |
 | `who-says-too-much-pushes-out-its-own` | of 1000 lines of the greatest length the last 64 are there and 936 are counted as pushed out; none is lost |
 | `who-says-may-not-read` | without the right both `Read` and `Bounds` are refused |
-| `log-starts-again` | stopped and started: the next instance's numbers begin at its epoch, the old lines are gone, and a client that knows nothing of it says lines again |
+| `log-starts-again` | restarted (`Restart`, supervisor §16): the next instance's numbers begin at its epoch, the old lines are gone, and a client that knows nothing of it says lines again |
 | `a-manager-is-told-what-happened` | the events name three faults of the store at that client's calls, then the cut, and the six starts of one that was given up |
 
 **Owed:** what a `Say` costs from end to end and beside one that floods, under KVM. **Not built:** step 5, memory that outlives an instance, before any service relies on reading the log after its own restart; rights to read for each entry, before any reader that is no test.

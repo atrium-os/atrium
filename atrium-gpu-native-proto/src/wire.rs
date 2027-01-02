@@ -14,7 +14,7 @@ use crate::error::{ProtoError, Result};
 use crate::framing::{
     decode_header, encode_header, read_frame, write_frame, Opcode, Reader, Writer,
 };
-use crate::shader::{ShaderRef, ShaderTarget};
+use crate::shader::{ShaderRef, ShaderStage, ShaderTarget};
 use crate::{
     FRAME_HEADER_BYTES, MAX_AOT_ENTRIES, MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_FRAME_BYTES,
     MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_PIPELINES, MAX_SPOT_SHADOWS,
@@ -33,6 +33,9 @@ pub const CAP_CPU_BACKEND: u32 = 1 << 3;
 pub const CAP_DYNAMIC_RENDER_SCALE: u32 = 1 << 4;
 /// Server supports Step 1.4 Visibility Buffer + tile-classified compute shading (`SetVisbuf`).
 pub const CAP_VISBUF: u32 = 1 << 5;
+/// Server supports source-hash lookup (`LookupShader` + `ShaderRef::CachedSource`)
+/// for warm cross-launch reuse of custom app shaders (Finding 3).
+pub const CAP_SHADER_SOURCE_CACHE: u32 = 1 << 6;
 
 /// §5 System quality preference from Curia / `gpu-brokerd` (`gpu-policy.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -709,6 +712,13 @@ pub enum Request {
     SetVisbuf {
         enabled: bool,
     },
+    LookupShader {
+        stage: ShaderStage,
+        source_spirv_sha256: [u8; 32],
+        vertex_layout_hash: [u8; 32],
+        mrt_remap: [u8; 4],
+        compiler_version: u32,
+    },
 }
 
 impl Request {
@@ -738,6 +748,7 @@ impl Request {
             Request::GetTargetBudget => Opcode::GetTargetBudget,
             Request::SetRenderScale { .. } => Opcode::SetRenderScale,
             Request::SetVisbuf { .. } => Opcode::SetVisbuf,
+            Request::LookupShader { .. } => Opcode::LookupShader,
         }
     }
 
@@ -859,6 +870,19 @@ impl Request {
             Request::SetVisbuf { enabled } => {
                 w.write_bool(*enabled)?;
             }
+            Request::LookupShader {
+                stage,
+                source_spirv_sha256,
+                vertex_layout_hash,
+                mrt_remap,
+                compiler_version,
+            } => {
+                w.write_u8(*stage as u8)?;
+                w.write_raw(source_spirv_sha256)?;
+                w.write_raw(vertex_layout_hash)?;
+                w.write_raw(mrt_remap)?;
+                w.write_u32(*compiler_version)?;
+            }
         }
         Ok(w.into_bytes())
     }
@@ -972,6 +996,13 @@ impl Request {
             Opcode::SetVisbuf => Request::SetVisbuf {
                 enabled: r.read_bool()?,
             },
+            Opcode::LookupShader => Request::LookupShader {
+                stage: ShaderStage::from_u8(r.read_u8()?)?,
+                source_spirv_sha256: r.read_fixed::<32>()?,
+                vertex_layout_hash: r.read_fixed::<32>()?,
+                mrt_remap: r.read_fixed::<4>()?,
+                compiler_version: r.read_u32()?,
+            },
             _ => return Err(ProtoError::UnknownOpcode(op as u16)),
         };
         r.ensure_eof()?;
@@ -1065,6 +1096,9 @@ pub enum Response {
     TargetBudget {
         budget: TargetBudget,
     },
+    LookupShader {
+        hit: bool,
+    },
     Error {
         code: u16,
         message: String,
@@ -1086,6 +1120,7 @@ impl Response {
             Response::SetTiming { .. } => Opcode::ReplySetTiming,
             Response::GetTiming { .. } => Opcode::ReplyGetTiming,
             Response::TargetBudget { .. } => Opcode::ReplyTargetBudget,
+            Response::LookupShader { .. } => Opcode::ReplyLookupShader,
             Response::Error { .. } => Opcode::ReplyError,
         }
     }
@@ -1190,6 +1225,9 @@ impl Response {
             Response::TargetBudget { budget } => {
                 budget.encode(&mut w)?;
             }
+            Response::LookupShader { hit } => {
+                w.write_bool(*hit)?;
+            }
             Response::Error { code, message } => {
                 w.write_u16(*code)?;
                 w.write_string_capped(message, MAX_STRING_BYTES, "reply_error.message")?;
@@ -1288,6 +1326,9 @@ impl Response {
             },
             Opcode::ReplyTargetBudget => Response::TargetBudget {
                 budget: TargetBudget::decode(&mut r)?,
+            },
+            Opcode::ReplyLookupShader => Response::LookupShader {
+                hit: r.read_bool()?,
             },
             Opcode::ReplyError => Response::Error {
                 code: r.read_u16()?,

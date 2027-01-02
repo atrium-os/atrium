@@ -1,8 +1,9 @@
 //! A client's side of the calls.
 
+use crate::areas::Area;
 use crate::calls::{
-    DONE, FAILED, FLUSH, MOST_SECTORS, MOST_WORDS, READ, READ_ONLY, READ_TO, REFUSED, SIZE, WRITE,
-    WRITE_FROM,
+    DONE, FAILED, FLUSH, MOST_SECTORS, MOST_WORDS, PLACE, READ, READ_ONLY, READ_TO, REFUSED, SIZE,
+    WAITS, WRITE, WRITE_FROM,
 };
 use crate::SECTOR_WORDS;
 use columen_abi::Taking;
@@ -19,6 +20,8 @@ pub enum No {
     Call(Error),
     /// [`REFUSED`]: nothing was done.
     Refused,
+    /// [`WAITS`]: nobody has said yet where this client's place is.
+    Waits,
     /// [`FAILED`], in this epoch.
     Failed(u64),
     /// An answer this does not know.
@@ -64,6 +67,7 @@ impl Sectors {
             (DONE, Some(epoch)) => Ok((epoch, answer)),
             (FAILED, Some(epoch)) => Err(No::Failed(epoch)),
             (REFUSED, _) => Err(No::Refused),
+            (WAITS, _) => Err(No::Waits),
             (other, _) => Err(No::Answer(other)),
         }
     }
@@ -137,6 +141,30 @@ impl Sectors {
     /// [`No`].
     pub fn flush<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<u64, No> {
         self.ask(k, (FLUSH, &[]), now).map(|(epoch, _)| epoch)
+    }
+
+    /// The place of this number is there. The answer: the epoch in which
+    /// it is.
+    ///
+    /// # Errors
+    /// [`No`]. [`No::Refused`] if something else was said of it, or it
+    /// can't be there.
+    pub fn place<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        number: u8,
+        area: Area,
+        epoch: u64,
+        now: u64,
+    ) -> Result<u64, No> {
+        let words = [
+            number.into(),
+            area.first,
+            area.count,
+            area.writable.into(),
+            epoch,
+        ];
+        self.ask(k, (PLACE, &words), now).map(|(epoch, _)| epoch)
     }
 }
 

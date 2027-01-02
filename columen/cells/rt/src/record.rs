@@ -82,6 +82,16 @@ pub enum Given {
     /// (docs/spec/columen-shared-memory.md). The number says with whom:
     /// [`crate::start::Shared`].
     Shared = 17,
+    /// The notification that a service of its rings, whose number goes with
+    /// it, to take bits from. Its thread is bound to it: a receive hears it
+    /// too ([`crate::ipc::Heard::Notified`]).
+    Listens = 18,
+    /// The same one, for the service: to ring it. With it goes the client's
+    /// entry. It is there before either of the two, and after.
+    Rings = 19,
+    /// No capability: half of a secret that each instance of the cell is
+    /// given again, and no other cell. The first one is the first half.
+    Secret = 20,
 }
 
 impl Given {
@@ -106,6 +116,9 @@ impl Given {
             15 => Given::Spoken,
             16 => Given::DeviceBox,
             17 => Given::Shared,
+            18 => Given::Listens,
+            19 => Given::Rings,
+            20 => Given::Secret,
             _ => return None,
         })
     }
@@ -131,6 +144,9 @@ impl Given {
             Given::Spoken => 15,
             Given::DeviceBox => 16,
             Given::Shared => 17,
+            Given::Listens => 18,
+            Given::Rings => 19,
+            Given::Secret => 20,
         }
     }
 }

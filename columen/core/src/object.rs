@@ -9,7 +9,7 @@ use crate::layout::{
     endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS, SLOT_BITS,
 };
 use crate::mem::{within, Fault, Mem, Phys};
-use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
+use crate::pte::{Architecture, KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use crate::wait::{Answered, Message, MESSAGE_WORDS};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
 
@@ -741,6 +741,12 @@ impl Header {
     /// # Errors
     /// As [`Header::entry`]; `Corrupt` for a word that is neither.
     pub fn has_kernel_half<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        // Where the kernel has a root of its own, that word is one like
+        // the others.
+        if !M::Arch::KERNEL_HALF {
+            self.expect(m, ObjectType::PageTable)?;
+            return Ok(false);
+        }
         match self.below(m, KERNEL_HALF)? {
             0 => Ok(false),
             KERNEL_HALF_MARK => Ok(true),
@@ -756,6 +762,9 @@ impl Header {
         m: &mut M,
         from: Option<Option<Phys>>,
     ) -> Result<(), Fault> {
+        if !M::Arch::KERNEL_HALF {
+            return Ok(());
+        }
         let corrupt = Fault::Corrupt(self.at());
         for i in 0..KERNEL_HALF {
             let index = KERNEL_HALF.checked_add(i).ok_or(corrupt)?;
@@ -771,7 +780,23 @@ impl Header {
         m.store(beside, if from.is_some() { KERNEL_HALF_MARK } else { 0 })
     }
 
-    /// Write entry `index` and the kernel's word beside it.
+    /// Where entry `index` lies, for [`crate::Order`].
+    pub(crate) fn entry_place<M: Mem>(self, m: &M, index: u64) -> Result<Phys, Fault> {
+        self.table_word(m, 0, index)
+    }
+
+    /// Write entry `index` and the kernel's word beside it. The caller
+    /// says what comes before and after ([`crate::Order`]).
+    ///
+    /// An entry in use never becomes another: it is taken out first,
+    /// and what the processors keep of it with it. So no right of a
+    /// mapping is ever widened in place, and a fault for want of a right
+    /// is never one an older entry gave (arm64 relies on it: review of
+    /// be9afe21c). The callers look before; this is the one place where
+    /// entries of a program or a device are written, and it looks again.
+    ///
+    /// # Errors
+    /// `Corrupt`: an entry in use would have become another.
     pub(crate) fn set_entry<M: Mem>(
         self,
         m: &mut M,
@@ -781,6 +806,9 @@ impl Header {
     ) -> Result<(), Fault> {
         let at = self.table_word(m, 0, index)?;
         let beside = self.table_word(m, 1, index)?;
+        if entry != 0 && m.load(at)? != 0 {
+            return Err(Fault::Corrupt(self.at()));
+        }
         m.store(at, entry)?;
         m.store(beside, below)
     }
@@ -1663,6 +1691,13 @@ impl Irq {
     #[must_use]
     pub fn of_refusals(&self) -> bool {
         self.index == crate::irq::REFUSED
+    }
+
+    /// Whether it is for one of the group's lines: no entry of its
+    /// table, and nothing the IOMMU remembers.
+    #[must_use]
+    pub fn of_line(&self) -> bool {
+        self.index >= crate::irq::FIRST_LINE
     }
 
     /// The word a handler's header and a record's entry keep it in.

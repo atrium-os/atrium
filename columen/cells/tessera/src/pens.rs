@@ -461,6 +461,18 @@ impl<D: Disk> Tessera<'_, D> {
         if count == 0 || lists > LISTS {
             return Err(Wrong::Failed);
         }
+        if lists > 1 {
+            // The list alone is of no use, and whoever asks again would
+            // have one more of it on the disk each time.
+            let records = count
+                .saturating_mul(48)
+                .saturating_add(lists.saturating_mul(40));
+            let bytes = usize::try_from(records).map_err(|_| Wrong::Failed)?;
+            let desk = self.desk.as_ref().ok_or(Wrong::Failed)?;
+            if !desk.fits(bytes.saturating_add(BLOCK)) {
+                return Err(Wrong::NoBlocks);
+            }
+        }
         let old = self.list_of(draft, list)?;
         let old = match old {
             Some(name) => Some(self.manifest(&name)?),

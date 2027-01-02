@@ -22,6 +22,14 @@ use crate::proto::{CompositorGpuInfo, ThermalTier};
 /// Maximum GPU units scanned (`/dev/atrium-gpu0ctl` .. `/dev/atrium-gpu3ctl`).
 pub const MAX_GPU_UNITS: u32 = 4;
 
+/// Structured outcome of a per-jail VRAM eviction pass across attached GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EvictOutcome {
+    pub freed_bytes: u64,
+    pub unsupported: bool,
+    pub had_error: bool,
+}
+
 /// Default per-app GPU quota (spec §7; kernel enforces `EDQUOT`).
 pub fn default_app_quota(vram_bytes: u64) -> Quota {
     let vram_cap = if vram_bytes > 0 {
@@ -329,7 +337,8 @@ impl GpuManager {
     }
 
     /// Apply `FocusLease` scheduling tiers (`SCHED_JAIL` + `RESP_LEASE`) across
-    /// all attached GPUs. Never touches `frescod_jid`.
+    /// all attached GPUs. Never touches `frescod_jid`. Logs every kernel failure
+    /// rather than silently discarding it (Finding 8).
     pub fn apply_focus_tiers(
         &self,
         frescod_jid: Option<i32>,
@@ -339,24 +348,35 @@ impl GpuManager {
         ttl_ms: u32,
     ) {
         for g in &self.gpus {
-            let _ = g.ctl.acquire_resp_lease(ttl_ms);
+            if let Err(e) = g.ctl.acquire_resp_lease(ttl_ms) {
+                warn!(
+                    "gpu-brokerd: gpu{} acquire_resp_lease({ttl_ms}ms) failed: {e}",
+                    g.index
+                );
+            }
             for &jid in u0_jids {
                 if Some(jid) == frescod_jid || jid <= 0 {
                     continue;
                 }
-                let _ = g.ctl.sched_jail(jid, PRIORITY_HIGH, 4096, ttl_ms, false);
+                if let Err(e) = g.ctl.sched_jail(jid, PRIORITY_HIGH, 4096, ttl_ms, false) {
+                    warn!("gpu-brokerd: gpu{} sched_jail(u0 jid={jid}) failed: {e}", g.index);
+                }
             }
             for &jid in u1_jids {
                 if Some(jid) == frescod_jid || jid <= 0 {
                     continue;
                 }
-                let _ = g.ctl.sched_jail(jid, PRIORITY_NORMAL, 1024, ttl_ms, false);
+                if let Err(e) = g.ctl.sched_jail(jid, PRIORITY_NORMAL, 1024, ttl_ms, false) {
+                    warn!("gpu-brokerd: gpu{} sched_jail(u1 jid={jid}) failed: {e}", g.index);
+                }
             }
             for &jid in u2_jids {
                 if Some(jid) == frescod_jid || jid <= 0 {
                     continue;
                 }
-                let _ = g.ctl.sched_jail(jid, PRIORITY_LOW, 64, ttl_ms, true);
+                if let Err(e) = g.ctl.sched_jail(jid, PRIORITY_LOW, 64, ttl_ms, true) {
+                    warn!("gpu-brokerd: gpu{} sched_jail(u2 jid={jid}) failed: {e}", g.index);
+                }
             }
         }
     }
@@ -364,10 +384,21 @@ impl GpuManager {
     /// Release all `SCHED_JAIL` overrides for `jids` and drop `RESP_LEASE`.
     pub fn release_focus_tiers(&self, jids: &[i32]) {
         for g in &self.gpus {
-            let _ = g.ctl.release_resp_lease();
+            if let Err(e) = g.ctl.release_resp_lease() {
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    warn!("gpu-brokerd: gpu{} release_resp_lease failed: {e}", g.index);
+                }
+            }
             for &jid in jids {
                 if jid > 0 {
-                    let _ = g.ctl.release_sched_jail(jid);
+                    if let Err(e) = g.ctl.release_sched_jail(jid) {
+                        if e.raw_os_error() != Some(libc::ENOENT) {
+                            warn!(
+                                "gpu-brokerd: gpu{} release_sched_jail(jid={jid}) failed: {e}",
+                                g.index
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -384,6 +415,7 @@ impl GpuManager {
             };
             if let Err(e) = g.ctl.set_quota(jail_id, q) {
                 if e.raw_os_error() != Some(libc::ENOENT) {
+                    warn!("gpu-brokerd: gpu{} set_quota(jid={jail_id}) failed: {e}", g.index);
                     last_err = Some(e);
                 }
             }
@@ -395,14 +427,45 @@ impl GpuManager {
     }
 
     /// Trigger per-jail discrete VRAM eviction (`ATRIUM_GPU_IOC_VRAM_EVICT_JAIL`, `'A'`, 99).
-    pub fn evict_jail_vram(&self, jail_id: i32, target_bytes: u64) -> u64 {
+    /// Reports actual freed bytes, whether all GPUs returned `EOPNOTSUPP`, and any hard error.
+    pub fn evict_jail_vram(&self, jail_id: i32, target_bytes: u64) -> EvictOutcome {
+        if self.gpus.is_empty() {
+            return EvictOutcome {
+                freed_bytes: 0,
+                unsupported: true,
+                had_error: false,
+            };
+        }
         let mut freed = 0u64;
+        let mut supported_any = false;
+        let mut had_error = false;
         for g in &self.gpus {
-            if let Ok(stats) = g.ctl.vram_evict_jail(PRIORITY_LOW, target_bytes, jail_id) {
-                freed = freed.saturating_add(stats.freed_bytes);
+            match g.ctl.vram_evict_jail(PRIORITY_LOW, target_bytes, jail_id) {
+                Ok(stats) => {
+                    supported_any = true;
+                    freed = freed.saturating_add(stats.freed_bytes);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                    warn!(
+                        "gpu-brokerd: gpu{} vram_evict_jail(jid={jail_id}) unsupported (EOPNOTSUPP)",
+                        g.index
+                    );
+                }
+                Err(e) => {
+                    supported_any = true;
+                    had_error = true;
+                    warn!(
+                        "gpu-brokerd: gpu{} vram_evict_jail(jid={jail_id}) failed: {e}",
+                        g.index
+                    );
+                }
             }
         }
-        freed
+        EvictOutcome {
+            freed_bytes: freed,
+            unsupported: !supported_any,
+            had_error,
+        }
     }
 
     /// Aggregate `ENUM_USAGE` across all attached GPUs by `jail_id`.

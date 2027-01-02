@@ -8,42 +8,49 @@
 mod files {
     include!(concat!(env!("OUT_DIR"), "/FILES.rs"));
 }
-#[cfg(not(feature = "trial"))]
+#[cfg(not(any(feature = "trial", feature = "trial-network")))]
 mod system;
+#[cfg(feature = "trial-network")]
+mod trial_network_plan;
 #[cfg(feature = "trial")]
 mod trial_plan;
 
 #[cfg(not(target_os = "none"))]
 fn main() {
     // The plan is checked when this is built.
-    #[cfg(not(feature = "trial"))]
+    #[cfg(not(any(feature = "trial", feature = "trial-network")))]
     let _ = system::PLAN;
+    #[cfg(feature = "trial-network")]
+    let _ = trial_network_plan::PLAN;
     #[cfg(feature = "trial")]
     let _ = trial_plan::PLAN;
 }
 
 #[cfg(target_os = "none")]
 mod program {
-    #[cfg(not(feature = "trial"))]
+    #[cfg(not(any(feature = "trial", feature = "trial-network")))]
     use crate::system::PLAN;
+    #[cfg(all(feature = "trial-network", not(feature = "trial")))]
+    use crate::trial_network_plan::PLAN;
     #[cfg(feature = "trial")]
     use crate::trial_plan::PLAN;
     use columen_abi::{Rights, SlotAddr, FOREVER};
     use columen_loader::client::Asker;
     use columen_rt::arch::own::{counter, stop};
-    use columen_rt::cap::{CNode, Cap, Endpoint, Frame, Kernel, Reply};
+    use columen_rt::cap::{CNode, Cap, Endpoint, Frame, Kernel, Notification, Reply};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message, Nobody};
     use columen_rt::memory::Untypeds;
     use columen_rt::record::{Given, Record};
     use columen_rt::rows::Rows;
+    use columen_rt::secret::Secret;
     use columen_rt::slots::Slots;
     use columen_rt::start::Started;
     use columen_scheduler::client::Way;
     use columen_supervisor::calls::{MOST_NAMES, NAMES_FROM, SERVES, TO_LOADER, TO_SCHEDULER};
     use columen_supervisor::devices::{Above, Devices, SUPERVISOR};
     use columen_supervisor::events::Ring;
-    use columen_supervisor::plan::{MOST_ENTRIES, REGIONS_BITS};
+    use columen_supervisor::plan::{BELL, MOST_ENTRIES, REGIONS_BITS};
     use columen_supervisor::{Own, Row, Supervisor, SLOTS_EACH, SLOTS_EACH_REGION};
 
     cell_entry!(main);
@@ -115,7 +122,7 @@ mod program {
         Some(Some(Devices(Cap::at(way))))
     }
 
-    /// The frames for what the plan's cells share, in slots in a row, all
+    /// The frames and bells for what the plan's cells share, in slots in a row, all
     /// nought: the first of the slots. The memory is there for nothing else.
     /// This program never maps one of them.
     fn regions<G: columen_rt::Gate>(
@@ -130,7 +137,11 @@ mod program {
         let each = usize::try_from(SLOTS_EACH_REGION).ok()?;
         for (at, region) in (first..).step_by(each).zip(THE_PLAN.regions()) {
             let at = SlotAddr::root(at);
-            let _: Cap<Frame> = memory.make_at(k, at, region.bits).ok()?;
+            if region.bits == BELL {
+                let _: Cap<Notification> = memory.make_at(k, at, 0).ok()?;
+            } else {
+                let _: Cap<Frame> = memory.make_at(k, at, region.bits).ok()?;
+            }
         }
         (bits == u64::from(REGIONS_BITS)).then_some(first)
     }
@@ -172,7 +183,7 @@ mod program {
         };
         // The root task never calls it, so it can call that one.
         let answer = ipc::call(&k, parent, &here, FOREVER).ok()?;
-        let [starts, hz, ..] = answer.first;
+        let [starts, hz, first_half, last_half, ..] = answer.first;
         if answer.label != SERVES || hz == 0 {
             return None;
         }
@@ -190,6 +201,7 @@ mod program {
             first,
             starts,
             hz,
+            secret: Secret([first_half, last_half]),
             now: &counter,
         };
         let rows = ROWS.take(Row::NEW)?;

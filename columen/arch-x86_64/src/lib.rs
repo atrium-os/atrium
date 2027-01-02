@@ -17,10 +17,10 @@
 #![cfg(target_arch = "x86_64")]
 
 use columen_abi::ports::Width;
-use columen_hal::features::control::Registers;
-use columen_hal::paging::{DEVICES, DIRECT, MOST_DEVICES, MOST_DIRECT, WINDOW};
 use columen_hal::ram::Words;
 use columen_hal::uart::Ports;
+use columen_hal::x86_64::features::control::Registers;
+use columen_hal::x86_64::paging::{DEVICES, DIRECT, MOST_DEVICES, MOST_DIRECT, WINDOW};
 use core::arch::asm;
 
 #[cfg(feature = "entry")]
@@ -49,12 +49,12 @@ pub struct Io(());
 /// # Safety
 /// The kernel's own tables are loaded, or a copy of their upper
 /// half: the boot mapped a page of zeros at
-/// `columen_hal::paging::STOPPING` in them, for writing, which
+/// `columen_hal::x86_64::paging::STOPPING` in them, for writing, which
 /// nothing else is ever mapped at or written through.
 #[must_use]
-pub unsafe fn stopping() -> &'static columen_hal::stopping::Stopping {
-    let place = core::ptr::with_exposed_provenance::<columen_hal::stopping::Stopping>(
-        columen_hal::paging::STOPPING as usize,
+pub unsafe fn stopping() -> &'static columen_hal::x86_64::stopping::Stopping {
+    let place = core::ptr::with_exposed_provenance::<columen_hal::x86_64::stopping::Stopping>(
+        columen_hal::x86_64::paging::STOPPING as usize,
     );
     // SAFETY: by this function's contract the page is mapped and
     // holds what was a valid value when it was all zeros and has
@@ -108,7 +108,7 @@ impl Core {
 
     /// The word at a physical address read through the window the
     /// firmware's tables are read in while the kernel boots
-    /// (`columen_hal::paging::WINDOW`). All ones for an address that
+    /// (`columen_hal::x86_64::paging::WINDOW`). All ones for an address that
     /// is no multiple of 8 or beyond the window. The caller has
     /// mapped the page there; where nothing is mapped the processor
     /// faults and the kernel stops.
@@ -219,7 +219,9 @@ impl Core {
     /// count, would then say another moment than the code does
     /// (review finding C-T-15). `LFENCE` before it waits for
     /// everything earlier, and after it holds back everything
-    /// later.
+    /// later. The compiler is held to the same: it is not told that
+    /// the instructions leave memory alone, or it might read the count
+    /// before a lock is taken, or a word another core wrote is read.
     #[must_use]
     pub fn time(&self) -> u64 {
         let (low, high): (u32, u32);
@@ -230,7 +232,7 @@ impl Core {
             // instruction before anything set the word that leads
             // here ([`Core::order_by_rdtscp`]).
             unsafe {
-                asm!("rdtscp", "lfence", out("eax") low, out("edx") high, out("ecx") _, options(nomem, nostack, preserves_flags));
+                asm!("rdtscp", "lfence", out("eax") low, out("edx") high, out("ecx") _, options(nostack, preserves_flags));
             }
             return u64::from(high) << 32 | u64::from(low);
         }
@@ -239,7 +241,7 @@ impl Core {
         // 0 neither can be refused, and every x86-64 processor has
         // both.
         unsafe {
-            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+            asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nostack, preserves_flags));
         }
         u64::from(high) << 32 | u64::from(low)
     }
@@ -361,7 +363,7 @@ impl Registers for Core {
     }
 }
 
-impl columen_hal::extended::Extended for Core {
+impl columen_hal::x86_64::extended::Extended for Core {
     fn extended(&self) -> u64 {
         let (low, high): (u32, u32);
         // SAFETY: XGETBV of register 0 reads XCR0 and changes
@@ -377,7 +379,7 @@ impl columen_hal::extended::Extended for Core {
     fn set_extended(&mut self, mask: u64) {
         let low = (mask & 0xffff_ffff) as u32;
         let high = (mask >> 32) as u32;
-        // SAFETY: the one caller is `columen_hal::extended::apply`,
+        // SAFETY: the one caller is `columen_hal::x86_64::extended::apply`,
         // which writes only components the processor says it can
         // save, x87 and SSE always among them (anything else is a
         // fault here, not a wrong state). The kernel uses none of
@@ -483,13 +485,13 @@ impl Io {
 
     /// Send the processor with the number `id` at its interrupt
     /// controller the interrupt nothing holds back. It is the word
-    /// of a core that stops the machine (`columen_hal::stopping`):
+    /// of a core that stops the machine (`columen_hal::x86_64::stopping`):
     /// the other halts where it is, or, with no stop claimed, stops
     /// the machine itself. Only once this core's interrupt
-    /// controller is on (`columen_hal::apic::on`); before, the
+    /// controller is on (`columen_hal::x86_64::apic::on`); before, the
     /// write is a fault.
     pub fn stop(&mut self, id: u32) {
-        let word = columen_hal::apic::command::nmi(id);
+        let word = columen_hal::x86_64::apic::command::nmi(id);
         let low = (word & 0xffff_ffff) as u32;
         let high = (word >> 32) as u32;
         // SAFETY: the write is a command to the local interrupt
@@ -499,7 +501,7 @@ impl Io {
         // every core that is told has loaded (only cores that said
         // they run are told), and that entry halts or stops.
         unsafe {
-            asm!("wrmsr", in("ecx") columen_hal::apic::msr::COMMAND, in("eax") low, in("edx") high,
+            asm!("wrmsr", in("ecx") columen_hal::x86_64::apic::msr::COMMAND, in("eax") low, in("edx") high,
                  options(nomem, nostack, preserves_flags));
         }
     }
@@ -516,7 +518,7 @@ impl Io {
 }
 
 /// The registers of devices the kernel drives itself, through the
-/// device region (`columen_hal::paging::DEVICES`). Used through
+/// device region (`columen_hal::x86_64::paging::DEVICES`). Used through
 /// `columen_hal::devices::Reach` and nothing else: that is what lets
 /// through only an address of a register the boot mapped.
 ///
@@ -714,6 +716,14 @@ impl Direct {
 }
 
 impl Words for Direct {
+    type Arch = columen_hal::ram::X86_64;
+
+    /// Nothing: this processor shows its stores in their order, its
+    /// instruction caches see them, and a place may be written again
+    /// while another core remembers what was there (that core is
+    /// asked to forget, and only the program itself can be misled).
+    fn order(&mut self, _: columen_hal::ram::Order) {}
+
     /// A word that is not under the direct map reads as all ones, as
     /// memory that is not there does.
     fn load(&self, at: u64) -> u64 {
@@ -751,7 +761,7 @@ pub fn five_levels() -> bool {
     unsafe {
         asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
     }
-    value & columen_hal::features::control::LEVELS_5 != 0
+    value & columen_hal::x86_64::features::control::LEVELS_5 != 0
 }
 
 /// Leave the loader for the kernel: allow no-execute pages, load the
@@ -761,7 +771,7 @@ pub fn five_levels() -> bool {
 /// # Safety
 /// - Ring 0, 64-bit mode, four levels of page tables, on a processor
 ///   that has no-execute pages.
-/// - `root` is a top table made by `columen_hal::paging` in which
+/// - `root` is a top table made by `columen_hal::x86_64::paging` in which
 ///   the code that is running is mapped at its own address, and
 ///   `stack` and `entry` are mapped: the kernel's stack top and its
 ///   entry point.

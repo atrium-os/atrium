@@ -56,7 +56,7 @@ This is a rule for the client's own good and no guard. One that does not keep it
 
 The server lets its device reach the region by a call of its own, `Reach::shared(region)`, which is the one exception to "only frames that it made itself" (devices §14). It is mapped once, at the start, for reading and writing, and stays until the server ends. A device that goes wrong can write into the region at any time. It could tell its server wrong bytes before as well; it reaches no more than the data of whoever uses the disk.
 
-A device may also write after it said that it was done. With one client that is that client's own data, and harms nobody. **With several clients this has to be decided anew:** the device would reach all their regions at once, and one that goes wrong could write one client's data into another's. Mapping only the one that is in work costs an answer of the IOMMU for each request. That is measured before it is decided, when there is a second client; the plan lets the disk have one (`alone`).
+A device may also write after it said that it was done. With one client that is that client's own data, and harms nobody. **With several clients this has to be decided anew:** the device would reach all their regions at once, and one that goes wrong could write one client's data into another's. Mapping only the one that is in work costs an answer of the IOMMU for each request. Decided for the disk with partitions ([columen-partitions.md](columen-partitions.md) §2): the device reaches the memory of up to four clients for as long as the driver runs. It can give each of them wrong bytes in any case, and what it could do more is no more than that; and the driver holds an offset against the caller's own memory alone.
 
 ## 6. The disk's calls
 

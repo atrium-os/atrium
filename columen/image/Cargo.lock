@@ -13,6 +13,14 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-arch-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-hal",
+]
+
+[[package]]
 name = "columen-arch-x86_64"
 version = "0.0.1"
 dependencies = [
@@ -50,6 +58,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-image-kernel-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-arch-aarch64",
+ "columen-core",
+ "columen-hal",
+ "columen-kernel",
+]
+
+[[package]]
 name = "columen-image-kernel-x86_64"
 version = "0.0.1"
 dependencies = [
@@ -58,6 +77,13 @@ dependencies = [
  "columen-core",
  "columen-hal",
  "columen-kernel",
+]
+
+[[package]]
+name = "columen-image-root-aarch64"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
 ]
 
 [[package]]

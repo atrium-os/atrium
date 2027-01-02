@@ -2,6 +2,7 @@
 
 use crate::kernel::Owned;
 use crate::layout::MAX_PHYS_BITS;
+use crate::pte::{Architecture, X86_64};
 
 /// `index`, if it is below `size`; and where the processor only
 /// guesses that it is, nought.
@@ -108,12 +109,94 @@ pub enum Fault {
     Corrupt(Phys),
 }
 
+/// A point at which the order matters in which others see what the
+/// kernel wrote: the walkers of the other processors read the tables
+/// and take no lock, and a processor may keep a translation, or
+/// instructions, that it read before. x86-64 shows stores in their
+/// order and keeps its instruction caches right by itself; arm64 does
+/// neither. All of it is done as the call returns, on every
+/// processor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Order {
+    /// Entries come next, to memory that was written before: a table
+    /// or a frame that was zeroed. Nobody may see the entry and not
+    /// yet the noughts.
+    BeforeEntries,
+    /// `count` entries from the one at `at` on were written where
+    /// there was nothing: whoever is told of them finds them.
+    Stored {
+        /// The first.
+        at: Phys,
+        /// How many.
+        count: u64,
+    },
+    /// `count` entries from the one at `at` on were made nought. No
+    /// processor has a translation by them any more when this
+    /// returns, so that the place can be written again: arm64 may put
+    /// an old and a new one together ("break before make"). It does
+    /// not take the place of the answers of the cores, which say
+    /// that nobody *uses* what was there.
+    Cleared {
+        /// The first.
+        at: Phys,
+        /// How many.
+        count: u64,
+        /// The address they translated and how many of its bits lie
+        /// beneath all of them, if that is known; else any address
+        /// may have been meant: a table was cut loose, with all that
+        /// was reached through it.
+        range: Option<(u64, u8)>,
+        /// Whose translations they were.
+        whose: Whose,
+    },
+    /// Who reads without the lock sees what was stored before this
+    /// if it sees what is stored after it: the page the kernel
+    /// publishes, whose version says whether its words go together.
+    InTurn,
+    /// The `bytes` from `at` on are about to be mapped to be run.
+    /// Instructions a processor read there earlier are gone when
+    /// this returns.
+    Code {
+        /// The first.
+        at: Phys,
+        /// How many.
+        bytes: u64,
+    },
+}
+
+/// Whose translations went through entries that were made nought
+/// ([`Order::Cleared`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Whose {
+    /// A program's address space, with this number
+    /// ([`Header::space_number`](crate::Header::space_number); 0 is
+    /// shared).
+    Space(u8),
+    /// A device's: no processor translates by them. The IOMMU is told
+    /// with the record of the call and answers in its own time, so
+    /// here it may still have them.
+    Device,
+    /// Nobody's any more: no table led here when they were cleared,
+    /// so no processor can find the place again. What was read
+    /// through it before is forgotten as told when it was cut loose,
+    /// or with the whole address space by each core's answer; and
+    /// nothing is mapped here before the table is installed anew.
+    Nobody,
+}
+
 /// The memory the kernel manages.
 ///
 /// In the kernel this is the direct map; on the host an array. `&mut`
 /// access is the kernel lock: whoever holds the one `&mut` holds the
 /// lock (kernel spec §5.5).
 pub trait Mem {
+    /// The processor whose translation tables lie in this memory.
+    type Arch: Architecture;
+
+    /// What a processor that keeps no order of its own has to be told
+    /// here ([`Order`]). On x86-64 there is nothing to do.
+    fn order(&mut self, what: Order);
+
     /// Read one word.
     ///
     /// # Errors
@@ -177,6 +260,10 @@ impl<const WORDS: usize> ArrayMem<WORDS> {
 }
 
 impl<const WORDS: usize> Mem for ArrayMem<WORDS> {
+    type Arch = X86_64;
+
+    fn order(&mut self, _: Order) {}
+
     fn load(&self, at: Phys) -> Result<u64, Fault> {
         let i = self.index(at)?;
         self.words.get(i).copied().ok_or(Fault::NoMemory(at))
@@ -248,6 +335,12 @@ impl<'a, M: Mem> Fenced<'a, M> {
 }
 
 impl<M: Mem> Mem for Fenced<'_, M> {
+    type Arch = M::Arch;
+
+    fn order(&mut self, what: Order) {
+        self.inner.order(what);
+    }
+
     fn load(&self, at: Phys) -> Result<u64, Fault> {
         self.clear(at, 1)?;
         self.inner.load(at)

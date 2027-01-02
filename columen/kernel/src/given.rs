@@ -7,24 +7,24 @@
 //! is on (`SchedControl.Configure`), from that core's queue of ready
 //! threads. The image script refuses the trap in a kernel to run.
 
-use columen_abi::x86_64::CAPABILITY;
+use crate::call::Enters;
+use crate::user::{Place, Registers};
 use columen_abi::{Error, SlotAddr};
-use columen_core::{Hardware, Kernel, Mem, Reach, SlotName, Stop};
-use columen_hal::registers::{self, Registers};
+use columen_core::{Kernel, Mem, Reach, SlotName, Stop};
 
 /// The slot the caller names in the capability register, looked up
 /// from its own root as a call's is. For use within a call only:
 /// outside one no core is the caller, and nothing is named.
 #[must_use]
-pub fn named<M: Mem>(k: &Kernel<M>, r: &Registers) -> Option<SlotName> {
+pub fn named<M: Mem, R: Registers>(k: &Kernel<M>, r: &R) -> Option<SlotName> {
     let thread = k.current().ok()??;
     let root = k.thread_root(thread).ok()??;
-    let at = r
-        .general
-        .get(usize::from(CAPABILITY.raw()))
-        .copied()
-        .unwrap_or(0);
-    k.resolve(root, SlotAddr::from_raw(at), Reach::Use).ok()
+    k.resolve(
+        root,
+        SlotAddr::from_raw(r.get(Place::Capability)),
+        Reach::Use,
+    )
+    .ok()
 }
 
 /// Give the thread in `thread` its first registers (where it begins
@@ -38,20 +38,14 @@ pub fn named<M: Mem>(k: &Kernel<M>, r: &Registers) -> Option<SlotName> {
 /// # Errors
 /// What those calls refuse with; `BadArgument` for registers no
 /// thread may have.
-pub fn give<M: Mem, H: Hardware>(
+pub fn give<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     thread: SlotName,
     instruction: u64,
     stack: u64,
 ) -> Result<(), Stop> {
-    let mut start = Registers {
-        instruction,
-        ..Registers::default()
-    };
-    if let Some(word) = start.general.get_mut(registers::STACK) {
-        *word = stack;
-    }
+    let start = H::Registers::first(instruction, stack);
     crate::first::write_registers(k, hw, thread, &start)?.map_err(|_| Error::BadArgument)?;
     k.resume(thread)
 }

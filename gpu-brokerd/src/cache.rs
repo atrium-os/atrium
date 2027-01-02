@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use atrium_gpu_native_proto::hmac_sha256;
 use sha2::{Digest, Sha256};
 
 use crate::proto::{TargetBudget, MAX_TARGET_FRAME_US};
@@ -58,16 +59,65 @@ impl AttestationKey {
         self.key_gen
     }
 
+    /// Derive an isolated per-(owner_uid, app_scope) 32-byte attestation subkey
+    /// via RFC 2104 HMAC-SHA256 over the boot key so a compromised compile jail
+    /// for one app/persona can never forge signed ISA for another app's executor.
+    pub fn derive_app_key(&self, owner_uid: u32, app_scope: &str) -> [u8; 32] {
+        let scope = canonical_app_scope(app_scope);
+        let mut msg = Vec::with_capacity(32 + scope.len());
+        msg.extend_from_slice(b"atrium-shader-attest-v2\0");
+        msg.extend_from_slice(&owner_uid.to_le_bytes());
+        msg.push(0u8);
+        msg.extend_from_slice(scope.as_bytes());
+        hmac_sha256(&self.payload[..32], &msg)
+    }
+
     /// Mint a fresh sealed read-only 40-byte `memfd` positioned at offset 0
     /// exclusively for one worker launch (independent open file description).
     pub fn dup_for_worker(&self) -> io::Result<OwnedFd> {
         create_sealed_memfd(b"atrium-gpu-hmac\0", &self.payload)
     }
 
+    /// Mint a fresh sealed read-only 40-byte `memfd` carrying the per-app derived
+    /// HMAC subkey `(app_key[32] || key_gen_le[8])` for `org.atrium.shader-compile`.
+    pub fn dup_for_app_compiler(&self, owner_uid: u32, app_scope: &str) -> io::Result<OwnedFd> {
+        let mut buf = [0u8; ATTESTATION_KEY_GEN_BYTES];
+        let mut sub = self.derive_app_key(owner_uid, app_scope);
+        buf[..32].copy_from_slice(&sub);
+        buf[32..40].copy_from_slice(&self.key_gen.to_le_bytes());
+        let res = create_sealed_memfd(b"atrium-gpu-hmac\0", &buf);
+        zeroize_bytes(&mut sub);
+        zeroize_bytes(&mut buf);
+        res
+    }
+
     /// Mint a fresh sealed read-only 48-byte `memfd` positioned at offset 0
     /// for `org.atrium.aqueduct.gpu-native`, carrying `(key[32] || key_gen_le[8] || TargetBudget[8])`.
     /// Fails closed on out-of-range `TargetBudget` fields.
     pub fn dup_for_native_worker(&self, budget: TargetBudget) -> io::Result<OwnedFd> {
+        self.seal_native_worker_payload(&self.payload[..32], budget)
+    }
+
+    /// Mint a fresh sealed read-only 48-byte `memfd` carrying the per-app derived
+    /// HMAC subkey `(app_key[32] || key_gen_le[8] || TargetBudget[8])` for
+    /// `org.atrium.aqueduct.gpu-native`.
+    pub fn dup_for_app_native_worker(
+        &self,
+        owner_uid: u32,
+        app_scope: &str,
+        budget: TargetBudget,
+    ) -> io::Result<OwnedFd> {
+        let mut sub = self.derive_app_key(owner_uid, app_scope);
+        let res = self.seal_native_worker_payload(&sub, budget);
+        zeroize_bytes(&mut sub);
+        res
+    }
+
+    fn seal_native_worker_payload(
+        &self,
+        key32: &[u8],
+        budget: TargetBudget,
+    ) -> io::Result<OwnedFd> {
         if budget.target_frame_us > MAX_TARGET_FRAME_US
             || budget.quality_bias > 3
             || budget.thermal_headroom_tier > 3
@@ -78,18 +128,23 @@ impl AttestationKey {
             ));
         }
         let mut buf = [0u8; ATTESTATION_KEY_GEN_BUDGET_BYTES];
-        buf[..ATTESTATION_KEY_GEN_BYTES].copy_from_slice(&self.payload);
+        buf[..32].copy_from_slice(key32);
+        buf[32..40].copy_from_slice(&self.key_gen.to_le_bytes());
         buf[40..44].copy_from_slice(&budget.target_frame_us.to_le_bytes());
         buf[44] = budget.quality_bias;
         buf[45] = budget.thermal_headroom_tier;
         buf[46] = 0;
         buf[47] = 0;
         let res = create_sealed_memfd(b"atrium-gpu-hmac\0", &buf);
-        for b in &mut buf {
-            // SAFETY: volatile zeroization of stack-local key copy prevents dead-store elision.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        zeroize_bytes(&mut buf);
         res
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: volatile zeroization of owned stack key buffer prevents dead-store elision.
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
 }
 
@@ -171,9 +226,46 @@ fn create_sealed_memfd(name_nul: &[u8], data: &[u8]) -> io::Result<OwnedFd> {
 }
 
 /// Strip per-launch `--<tag>` instance suffixes while preserving app identity
-/// and `__p-<persona>` isolation (H3; matches `aqueduct-gpu-host` Stage 1.2).
+/// and persona isolation across all Portcullis naming formats (`__p_<persona>`,
+/// `__p-<persona>`, and `--p-<persona>`). Already-authoritative `persona\0app_id`
+/// scopes from [`format_isolation_scope`] are preserved verbatim.
 pub fn canonical_app_scope(jail_name: &str) -> &str {
-    jail_name.split("--").next().unwrap_or(jail_name)
+    if jail_name.contains('\0') {
+        return jail_name;
+    }
+    if let Some((base, rest)) = jail_name.split_once("--") {
+        let first_tag = rest.split("--").next().unwrap_or(rest);
+        if first_tag.starts_with("p-") && first_tag.len() > 2 {
+            return &jail_name[..base.len() + 2 + first_tag.len()];
+        }
+        return base;
+    }
+    jail_name
+}
+
+/// Construct an authoritative per-(persona, app_id) isolation scope string
+/// (`<persona>\0<app_id>`) from `portcullisd`'s `InstanceSnapshotEntry`.
+pub fn format_isolation_scope(persona: &str, app_id: &str) -> String {
+    format!("{persona}\0{app_id}")
+}
+
+/// Extract an explicit persona suffix from a jail name (`__p_<persona>`,
+/// `__p-<persona>`, or `--p-<persona>`). Returns `None` when no explicit
+/// persona suffix is present so callers fail closed rather than guessing
+/// `"personal"` when authoritative `portcullisd` metadata is unavailable.
+pub fn persona_from_jail_name(jail_name: &str) -> Option<&str> {
+    let scope = canonical_app_scope(jail_name);
+    for marker in ["__p_", "__p-", "--p-"] {
+        if let Some((_, p)) = scope.rsplit_once(marker) {
+            if !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Deterministic, non-reversible per-persona leaf cache directory name:
@@ -371,6 +463,44 @@ mod tests {
             persona_leaf_name(1001, "app-org-atrium-ludus__p-work--run1", "gfx1036"),
             persona_leaf_name(1001, "app-org-atrium-ludus__p-home--run1", "gfx1036"),
         );
+        // Real Portcullis formats: `<base>__p_<persona>` and `app-<id>--p-<persona>`.
+        assert_eq!(
+            canonical_app_scope("app_org_atrium_ludus__p_work--run2"),
+            "app_org_atrium_ludus__p_work"
+        );
+        assert_eq!(
+            canonical_app_scope("app-org-atrium-ludus--p-work--run2"),
+            "app-org-atrium-ludus--p-work"
+        );
+        assert_eq!(
+            persona_from_jail_name("app_org_atrium_ludus__p_work--run2"),
+            Some("work")
+        );
+        assert_eq!(
+            persona_from_jail_name("app-org-atrium-ludus--p-work--run2"),
+            Some("work")
+        );
+        assert_eq!(persona_from_jail_name("app-org-atrium-ludus--run1"), None);
+        assert_ne!(
+            persona_leaf_name(1001, "app-org-atrium-ludus--p-work", "gfx1036"),
+            persona_leaf_name(1001, "app-org-atrium-ludus", "gfx1036"),
+        );
+        // Authoritative persona\0app_id isolation scopes never collide across personas.
+        let s_personal = format_isolation_scope("personal", "org.atrium.ludus");
+        let s_work = format_isolation_scope("work", "org.atrium.ludus");
+        assert_ne!(
+            persona_leaf_name(1001, &s_personal, "gfx1036"),
+            persona_leaf_name(1001, &s_work, "gfx1036"),
+        );
+        let ak = AttestationKey::generate(5).expect("key");
+        assert_ne!(
+            ak.derive_app_key(1001, &s_personal),
+            ak.derive_app_key(1001, &s_work),
+        );
+        assert_ne!(
+            ak.derive_app_key(1001, "app-org-atrium-ludus--p-work"),
+            ak.derive_app_key(1001, "app-org-atrium-ludus"),
+        );
     }
 
     #[test]
@@ -404,5 +534,91 @@ mod tests {
         assert!(open_persona_cache_dir(&root, 1002, "org.example.game", "gfx1201").is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_app_derived_attestation_keys_isolate_apps_and_match_compiler_executor() {
+        let ak = AttestationKey::generate(9).expect("generate boot key");
+        let budget = TargetBudget {
+            target_frame_us: 16_667,
+            quality_bias: 1,
+            thermal_headroom_tier: 0,
+        };
+        let mut comp_a = File::from(
+            ak.dup_for_app_compiler(1001, "app-org-example-a--run1")
+                .expect("compiler A"),
+        );
+        let mut exec_a = File::from(
+            ak.dup_for_app_native_worker(1001, "app-org-example-a--run2", budget)
+                .expect("executor A"),
+        );
+        let mut comp_b = File::from(
+            ak.dup_for_app_compiler(1001, "app-org-example-b--run1")
+                .expect("compiler B"),
+        );
+        let mut comp_other_uid = File::from(
+            ak.dup_for_app_compiler(1002, "app-org-example-a--run1")
+                .expect("compiler other uid"),
+        );
+        let mut raw_boot = File::from(ak.dup_for_worker().expect("boot"));
+
+        let mut ka = Vec::new();
+        let mut ea = Vec::new();
+        let mut kb = Vec::new();
+        let mut ku = Vec::new();
+        let mut kr = Vec::new();
+        comp_a.read_to_end(&mut ka).unwrap();
+        exec_a.read_to_end(&mut ea).unwrap();
+        comp_b.read_to_end(&mut kb).unwrap();
+        comp_other_uid.read_to_end(&mut ku).unwrap();
+        raw_boot.read_to_end(&mut kr).unwrap();
+
+        assert_eq!(ka.len(), ATTESTATION_KEY_GEN_BYTES);
+        assert_eq!(ea.len(), ATTESTATION_KEY_GEN_BUDGET_BYTES);
+        assert_eq!(&ka[..40], &ea[..40], "same canonical app scope shares subkey+gen");
+        assert_ne!(&ka[..32], &kb[..32], "distinct apps must not share signing key");
+        assert_ne!(&ka[..32], &ku[..32], "distinct owners must not share signing key");
+        assert_ne!(&ka[..32], &kr[..32], "derived subkey must never equal raw boot key");
+    }
+
+    #[test]
+    fn derive_app_key_known_answer_vector_and_rfc4231() {
+        // RFC 4231 Test Case 1 via shared atrium_gpu_native_proto::hmac_sha256.
+        assert_eq!(
+            hmac_sha256(&[0x0bu8; 20], b"Hi There"),
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7,
+            ]
+        );
+        // RFC 4231 Test Case 2.
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?"),
+            [
+                0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+                0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+                0x64, 0xec, 0x38, 0x43,
+            ]
+        );
+
+        // Independent KAT for AttestationKey::derive_app_key(1001, "personal\0org.atrium.ludus")
+        // under boot key 0x01..=0x20 (verified against Python hmac.new(..., hashlib.sha256)).
+        let mut payload = [0u8; ATTESTATION_KEY_GEN_BYTES];
+        for i in 0..32 {
+            payload[i] = (i as u8) + 1;
+        }
+        payload[32..40].copy_from_slice(&1u64.to_le_bytes());
+        let ak = AttestationKey { payload, key_gen: 1 };
+        let scope = format_isolation_scope("personal", "org.atrium.ludus");
+        let derived = ak.derive_app_key(1001, &scope);
+        assert_eq!(
+            derived,
+            [
+                0x4f, 0x69, 0x69, 0x2f, 0xbc, 0x9a, 0xee, 0xa7, 0x60, 0xdb, 0x36, 0x94, 0x66, 0x93,
+                0xd5, 0x29, 0x65, 0xfa, 0x3d, 0xba, 0xa1, 0x37, 0xbb, 0x34, 0x20, 0xa9, 0xa4, 0x1e,
+                0x82, 0x50, 0x01, 0x4a,
+            ]
+        );
     }
 }

@@ -436,6 +436,8 @@ back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less th
 - **`T` is shorter than what was asked for by `late`** (§14), for the kernel and in the books, so that a release that is late by that much
   and the next one on time find a whole budget.
 - **The least budget is twice `late`** (C-B-12), or a thread that is overrun loses every other period.
+- **One rule turns microseconds into counts** (`words`, 2026-12-31): the budget down and the period up, and the bounds the other way about, so a time that is within them in microseconds is within them at every rate of the counter, and takes the same parts of a core.
+  Until then `late` was rounded up and doubled, and the supervisor rounded the 380 of a service up once. At 1,000,000,000 counts a second both are 380,000. On girivs-ubuntu one boot of the host came up with 4,400,018,000, where 1,672,007 were asked for and 1,672,008 were the least: every service with a reserve was refused at each start. The software machine has always the same rate, so only the host tests see others.
 - **`late` is 190 microseconds until it is measured** without a hypervisor (review finding C-SC-8: 100 was too little with an IOMMU). One value for every machine, the larger one. The kernel thread's figures under KVM on a
   quiet host: 26 to 36 for the longest hold (up to 110 in the boots with an IOMMU), and 2 to 19 for a budget run past its end, so up to 129 together. No budget is
   below 380. The last 40 of `late` are the timer's: since 2026-12-29 the kernel sets it no less than a small time ahead, so that whoever is given the core runs (C-B-16). That time is 5 on a processor and 33 to 39 on the software machine; the larger one is taken for all here too (review), and where a boot says more than 40, what is promised of budgets is no promise. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
@@ -1170,6 +1172,17 @@ others of the level waited (kernel spec §8.2 point 4 and §8.3 point 7). The pr
 Caller through two servers, the app's two times added up, in thousandths: 283 to 292 by the first way and 288 to 297 by the second, where the same helper that only yields left 259 to 267. A reset that the caller itself asks for costs it (87 to 150), because by the time it runs
 again the turns are given up. Fixed in the kernel with `261c3851f`: the count is the time's, and a turn is given up only at the front of the queue. The boot check `who-starts-again-has-its-share` does both ways in turn: 256, 266 and 269, and 301 to 304 on the kernel before the fix, where it fails.
 It also fails if the helper did not run.
+*2026-12-31:* in one boot of the software machine it was 214, below the 220 it asked for in a look of 800 ms. In forty seconds of the same, looked at every 100 ms with nothing else on the machine, the looks of 800 ms lay between 214 and 271: too short a look, about 50 turns for each app.
+A longer look alone was no better: with *half* of the fault put back (a stop, or a time taken away, wipes what is owed; the turn is still given up only at the front) it caught one of three, since that gives much less than the 301 to 304 of the whole fault. Sound and half broken in turn, a boot each, after 3.2 s to settle and with a look of 6.4 s, in thousandths:
+
+| kernel | six boots |
+|---|---|
+| sound | 258, 262, 260, 259, 244, 258 |
+| half of the fault | 279, 272, 288, 265, 283, 279 |
+
+So the check looks that long now at this one way, with the limits of the others, 220 to 280. It is a smoke check: it catches the whole fault and mostly not half of it. A limit between the two rows would be fitted to these twelve boots and too near to both (four more sound boots had 237 to 264).
+The net for this is the kernel's own search for the worst moment, in the lockstep suite. With the same half of the fault in the kernel alone, all three of its tests of owed turns fail at the first stop of a caller that owes one. Owed: a pair in one boot, the caller with a helper that resets beside one with a helper that only yields, and a limit from 20 boots of each kind.
+In the forty seconds, with this task awake every 100 ms, the resets cost their app 23 of 1000 against a helper that only yields (238 against 261). Why is read from the kernel and not measured: who is stopped or has no time leaves the queue and joins it again at the tail. Only who holds the thread or its time with the write right can do that to it.
 Not in the boot check: a helper that waits a fixed time after a signal before each call, to meet the caller while it waits with a debt. The kernel's model covers when the reset comes instead (at 2, 20 and 100 % of the steps at which the caller is queued, calls of one to four slices: it never gains).
 
 **Owed:** the same under KVM.
@@ -1198,5 +1211,25 @@ the reserves' own size, 125 of 1000 of a core for each of the two servers, on wh
 **The boot check** (2026-12-29, `who-breaks-off-pays-for-it`; the kernel charges it since `893c6511c`): one of four askers breaks each call to the loader off after 40,000 counts and waits a while, so that what it runs itself is about as much as what the two reserves spend for it. What the kernel counts for it was 2.10 and 2.23 times the reserves' part, and 1.16 and 1.19 times on the kernel before, in two boots each; the line is at 1.5. That "own time and reserves are together no more than was given" can't be looked at directly: the charge is in the own time by now. An earlier form, which added up all that ran on the core, was within the noise of what the kernel uses itself.
 
 **On a real processor that check had nothing to judge** (2026-12-30, nine KVM boots, it failed in each): what was left of a call when it was broken off was so little work there that the reserves had 0.14 % of the time, and its own part was four times that. A run of a second also can't tell the two kernels apart on every machine: two other forms of it, tried in the cloud against a kernel without the charge, were too noisy. Since then the calls are looked at one by one. The caller is alone on the core, the root task holds it between any two calls until the reserves are whole, and reads what the kernel counted for the caller and what the reserves had. Every second call is one for which the loader does nothing, the others are the beginning and the end of a cell. Of 24 calls the third for which the reserves had the most is held against the third for which they had the least: what is counted more for the caller is what they had more. In the cloud that was 0.89 to 1.48 times with the charge (fifteen boots) and 0.06 to 0.41 times without it (four): the second is what a longer call costs the caller itself, and is in the first as well. So a kernel that charged twice would come to 2 and more; the lines are at 0.65 and 1.7. If the two thirds are too close together the check fails, since it could not tell. Under KVM it is 1.34, 1.39 and 1.42 (three boots, 2026-12-30).
+
+**A better measure** (2027-01-01). One cloud boot had 1.78 and failed, and one under HVF on arm64 1.85; sixty old boots lay between 0.88 and 1.78, so no line parted them from a kernel that charges twice. What a longer call costs the caller itself was in the figure. Now the caller says how long each call was under way, and that is taken off what it is charged; so is what the kernel counts besides, by the calls for which the reserves had nothing. Of each other call it is what remains in parts of what the reserves had, and the middle one counts. In the software machine, over the same images but for the kernel:
+
+| the kernel charges it | the middle one | boots |
+|---|---|---|
+| once | 0.59 to 0.83 | 7 |
+| never (planted) | below 0 | 3 |
+| twice (planted) | 1.58 to 1.84 | 5 |
+
+It is less than 1 because the time a call is under way has some in it in which the caller waits. The lines were at 0.25 and 1.2.
+
+**What is taken off, put right** (2027-01-01). Three boots under HVF gave 0.35, 0.49 and 0.53, near the lower line, and the reason was the check's own. It took the third of the calls for which the reserves had *least* for those that had nothing. On the Mac only one to three of 24 calls have nothing, so the middle one of that third was a whole call, and it was taken off every other one. Now only the calls for which the reserves had nothing count as such, which gives 0.97 to 0.99 from the same lines. So that there are some on every machine, each fifth call is one for which the loader does nothing and is let go to its end, and not broken off. The other four begin a cell and end it, of 40 calls in all. With that, in the software machine:
+
+| the kernel charges it | the middle one | boots | calls it is the middle of |
+|---|---|---|---|
+| once | 0.64 to 1.09 | 5 | 21 to 25 |
+| never (planted) | 0 to 0.01 | 3 | 23 to 25 |
+| twice (planted) | 1.70 to 2.05 | 5 | 24 to 27 |
+
+The lines are at 0.25 and 1.35. With fewer than three calls for which the reserves had nothing, or fewer than six others, the check fails: it has nothing to judge by. Under HVF it is 0.97 with the right kernel and 1.93 with the one that charges twice, over 32 calls in each.
 
 Owed under KVM: how long other askers wait while a reserve is drained so.

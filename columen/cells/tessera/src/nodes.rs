@@ -108,6 +108,12 @@ impl Nodes {
         self.end = end;
     }
 
+    /// As if only so many were free. The answer: how many were.
+    #[cfg(test)]
+    pub(crate) const fn has_free(&mut self, free: u64) -> u64 {
+        core::mem::replace(&mut self.free, free)
+    }
+
     /// Which of those that are known this is.
     fn number(&self, block: u64) -> Option<usize> {
         let number = block.checked_sub(self.first)?;
@@ -172,11 +178,11 @@ impl Nodes {
     /// something.
     ///
     /// # Errors
-    /// [`Wrong::NoRoom`].
+    /// [`Wrong::NoBlocks`].
     pub fn takes(&mut self, deletes: bool) -> Result<u64, Wrong> {
         let kept = if deletes { 0 } else { KEPT };
         if self.free <= kept {
-            return Err(Wrong::NoRoom);
+            return Err(Wrong::NoBlocks);
         }
         let words = usize::try_from(self.count.div_ceil(64)).unwrap_or(0);
         let words = words.min(WORDS);
@@ -200,7 +206,7 @@ impl Nodes {
             self.end = self.end.max(block.saturating_add(1));
             return Ok(block);
         }
-        Err(Wrong::NoRoom)
+        Err(Wrong::NoBlocks)
     }
 
     /// The next commit doesn't have this block any more.

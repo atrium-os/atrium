@@ -1,379 +1,369 @@
-# Atrium Web-UI Apps — Cleanroom HTML/CSS + WebAssembly on Fresco
+# Atrium Web-UI Compatibility Lane — Bundled HTML/CSS/JS Apps on Fresco
 
-**Status:** proposed design (2026-12-31), for review. Nothing built.
+**Status:** **Accepted for W0 and W1a** (Revision 4, 2026-12-31; D0–D8 and Finding 19 decided by Shankar, review findings 1–21 closed). Nothing built yet.
 
 **Related specs:**
-[insula.md](insula.md) (§0.5–0.6 category collapse, §3.3 WASM-IR distribution),
+[insula.md](insula.md) (§0.5–0.6 category collapse, §10 UI model — amended by D0),
 [app-composition.md](app-composition.md) (Core / `[[workers]]` / system services),
-[limen.md](limen.md) (cross-jail embed broker & roles),
-[atrium-navigator.md](atrium-navigator.md) (§3.1 JS-free client invariant, §3.2 WASM-AOT),
-[atrium-navigator-legacy-web.md](atrium-navigator-legacy-web.md) (§5.2, §6, §11),
-[navigator-islands.md](navigator-islands.md) (jailed Ladybird + native Fresco painter + Limen media),
-[peregrinus.md](peregrinus.md) (§5.1 shared runtimes, §10.1 invariants I1–I6, §11 Columen, §12.9–12.10 GTK4/GSK & Qt 6 native scenegraph),
+[limen.md](limen.md) (cross-jail embed broker, `SEND_FD`, `SPEND_PRESS`, `REQUEST_ISLAND`),
+[atrium-navigator.md](atrium-navigator.md) (§3.1–3.2 — amended by D0),
+[atrium-navigator-legacy-web.md](atrium-navigator-legacy-web.md) (§6, §11),
+[navigator-islands.md](navigator-islands.md) (jailed Ladybird, `navigator-ladybird/painter.rs`, I5 audit, I6.4 clipboard activation, I6.7 storage, I6.8 `SPEND_PRESS`, standby pool),
+[nuntius.md](nuntius.md) (sandboxed fetcher),
+[peregrinus.md](peregrinus.md) (§5.1 shared runtime `.so` + stub pattern, §10.1 invariants I1–I6, §11 Columen, §12.9–12.10 GTK4/Qt 6),
 [pons.md](pons.md) (unmodified Electron in Vaahana micro-VMs),
 [fenestra.md](fenestra.md) (remote Fresco scenegraph & §14.5 browser viewer),
 [atrium-bundle-format.md](atrium-bundle-format.md),
-[opifex.md](opifex.md),
+[opifex.md](opifex.md) (§14.13 shared runtimes),
+[fonts.md](fonts.md) (system font library & OFL rules),
 [atrium-visual-language.md](../design/atrium-visual-language.md) (§14, §17),
 [LICENSING-POLICY.md](../LICENSING-POLICY.md).
 
 ---
 
-## 0. Thesis and scope
+## 0. Thesis, D0 conditions, and scope
 
-HTML/CSS UI and WebAssembly are too entrenched in the broader developer ecosystem to expect every third-party developer to rewrite their UI in Rust + Pergola. At the same time, **Chromium/Electron is structurally incompatible with Atrium**:
+### 0.1 D0 — HTML/CSS as an app UI model (accepted by Shankar, 2026-12-31)
 
-- **Licensing:** Blink retains LGPL files from WebKit/KHTML ([atrium-navigator-legacy-web.md §11.3](atrium-navigator-legacy-web.md#113-the-shortlist-and-what-the-licensing-policy-decides)) and Electron bundles copyleft media components.
-- **Security & trust model:** Electron fuses an ambient-authority Node.js process with an in-process RWX JIT, a duplicated browser sandbox (`userns`/seccomp), and monolithic IPC — the exact anti-pattern [app-composition.md](app-composition.md) exists to eliminate.
-- **No clean scenegraph seam:** Unlike GTK4 (`GskRenderNode`) and Qt 6 (`QBackingStore`/`QPainter`), Chromium splits painting across Blink → `cc::DisplayItemList` → Mojo → Viz → Skia/Dawn with internal ABI churn every ~4 weeks.
-- **Footprint & duplication:** Every Electron app ships a ~250–400 MB copy of a browser, compositor, text shaper, network stack, and media decoder — all services Atrium already provides natively.
+[insula.md §10](insula.md#10-ui-model--no-dom) establishes Pergola over Fresco ("no HTML, no CSS, no DOM") as Atrium's UI model, and [atrium-navigator.md §3.1–3.2](atrium-navigator.md#31-the-two-placements-of-one-jailed-binary) establishes the JS-free-client invariant. Admitting an HTML/CSS/JS app lane is an **explicit amendment** to both specs, accepted under five binding conditions (**D0**):
 
-This spec defines **Tier B** — a cleanroom, privilege-separated **HTML/CSS + WebAssembly app model on Atrium's native Fresco scenegraph**:
+1. **Pergola stays the platform UI model.** `insula.md §10` keeps its rule and gains one named exception: an installed, signed app may draw its UI from bundled HTML/CSS in a zero-capability worker. **First-party apps never use it.**
+2. **The lane exists for existing web code.** It brings applications already written in HTML/CSS/JS onto Atrium — signed, offline-capable, and with manifest-gated local capabilities. New apps are pointed to Pergola, or to a declarative library on top of Pergola ([insula.md §10.7](insula.md#107-declarative-ui)).
+3. **One engine for now.** v1 runs on the **Ladybird engine** Navigator already builds (`org.atrium.webview.engine`, fixed Limen worker). Atrium does **not** build a second DOM (`atrium-dom`) unless a measured start-up or memory gap and a named app later justify it (§9).
+4. **Client-side JS is bounded to two places.** `atrium-navigator.md §3.1` is amended so JavaScript runs on the client only in Navigator live islands and in this signed-bundle compatibility lane. All code must come from the signed bundle, with **no remote script** (including no `blob:` Web Workers) and **JIT off**.
+5. **Security is not weakened.** A compromised UI worker can do **no more than a hostile native app with the same `atrium.toml` manifest**, and **never holds an `Arca` secret**. The lane does not ship until §4 (content policy, origin, storage, data path), §5 (press & clipboard attestation), and the W2 hostile-UI gate are closed, and it adds no exception to `W^X`, `jail-sysfil`, Portcullis, or the kernel.
 
-> **One sentence.** Invert Electron: keep capabilities in a small **App Core** jail (native ELF, WASM-AOT, or a tiny generic Core), run the UI in a **zero-capability, JIT-off, Capsicum-confined Limen `web-view` worker** backed by a **shared Opifex runtime**, give **WebAssembly direct access to the arena DOM with zero JavaScript required**, and emit **native retained Fresco scenegraphs** directly into `frescod`.
+`insula.md §10`, `atrium-navigator.md §3.1–3.2`, and `NAMING.md` are amended alongside this spec.
 
-### Explicit non-goals
+### 0.2 Who this lane is for (and honest scope)
 
-- **Not a replacement for Pergola.** Native Rust + `Pergola` + `atrium-chrome` remains Atrium's primary and flagship toolkit.
-- **Not an unmodified Chromium/Electron compatibility layer.** Unmodified Electron apps (Claude Desktop, VS Code, Slack) stay in the Vaahana micro-VM lane with Peregrinus Phase 1 (SSD chrome, HiDPI, `portal.Settings`, `DBusMenu` → `forum-bar`) and [Pons](pons.md).
-- **Not a browser for arbitrary remote URLs.** Remote websites and SaaS web apps belong to Navigator (document lane + Tier A whole-page jailed Ladybird islands in [navigator-islands.md](navigator-islands.md)).
-- **No Node.js, no raw filesystem/network in the UI worker, no RWX JIT.**
-- **Zero app-specific code in `portcullisd`/`jaild` and zero new kernel syscalls.**
+Chromium/Electron conflicts with Atrium on licensing (Blink retains LGPL files from WebKit/KHTML, [atrium-navigator-legacy-web.md §11.3](atrium-navigator-legacy-web.md#113-the-shortlist-and-what-the-licensing-policy-decides)), security (Node.js ambient authority, RWX JIT, Linux namespaces), and per-app footprint (~250–400 MiB duplicated per app).
+
+- **Target audience:** Existing **web-first single-page applications (SPAs)** that already run in a browser (and would otherwise stay at Stage 0 inside Navigator's whole-page live lane) and gain **offline packaging, publisher signing, local capabilities (`Scrinium`, `Tabula`, `Praeco`, `forum-bar`), and native Fresco/Fenestra rendering**.
+- **Honest Electron boundary:** Unmodified Electron desktop apps (Claude Desktop, VS Code, Slack) stay in the **Vaahana micro-VM lane** with Peregrinus Phase 1 (SSD chrome, HiDPI, `portal.Settings`, `DBusMenu` → `forum-bar`) and [Pons](pons.md). An Electron app whose main process holds substantial Node.js logic requires porting that backend to a native Atrium Core; this lane does not emulate Node.js.
+- **Explicit non-goals:** No Node.js runtime, no arbitrary remote-URL browsing (that is Navigator), no second DOM toolkit (`atrium-dom`) in v1, no WASM-AOT compiler in v1, no WebSockets in v1, no new kernel syscalls, and no app-specific code in `portcullisd` or `jaild`.
+
+### 0.3 Named target apps (W1b acceptance set — permissive licenses only)
+
+W1b is gated against **three permissively licensed real-world web-first SPAs** spanning offline canvas/files, large local storage/search, and networked HTTP/API workflows (all fetched/built cleanly under [LICENSING-POLICY.md](../LICENSING-POLICY.md)):
+
+| # | Target App | Upstream License | Primary Capabilities Exercised |
+|---|---|---|---|
+| **1** | **Excalidraw** | MIT | Modern React SPA; offline bundle launch, `<canvas>`/SVG per-node raster slots beside vector UI, `Scrinium` file open/save (`ProvideBlob` + chunked save), `Tabula` clipboard via embed activation token, live `OP_APPEARANCE` Light/Dark sync, interaction latency benchmark. |
+| **2** | **StackEdit** *(Vue 2 v5.15.4 — EOL; storage/editor test, not a modern-framework benchmark)* | Apache-2.0 | Offline Markdown/document workspace exercising large Core-backed `IndexedDB` + synchronous `localStorage` persistence across restart, keyboard search latency benchmark, scrolling, `SPEND_PRESS` → `Monstrator` links, `Prelum` print sheet. |
+| **3** | **Hoppscotch** | MIT | Modern Vue 3 SPA; networked HTTP/API client exercising extended `Nuntius` (`GET`/`POST`/`PUT`/`DELETE`/`PATCH`, streaming/SSE, >32 KiB request bodies, manifest-granted cross-origin fetch without browser CORS proxy), `Arca` courier authentication (tokens never in worker), `forum-bar` menus, `Praeco` notifications, `IndexedDB` collections. |
+
+**Stretch benchmarks (never bundled, never committed, never shipped):** **DevDocs** (MPL-2.0) and **Element Web** (AGPL-3.0, including its Rust-WASM E2EE crypto running on interpreter-only `LibWasm`) may be fetched strictly at gate time as optional out-of-tree stretch tests to measure compatibility and D6 interpreter limits. They are **never** committed to the repository, built into any OS image, or published in the platform catalog.
 
 ---
 
 ## 1. Position relative to Atrium's existing UI lanes
 
-Our GTK4/GSK ([peregrinus.md §12.9](peregrinus.md#129-gtk4gtk3-atrium-integration--gsk-native-scenegraph)) and Qt 6 ([peregrinus.md §12.10](peregrinus.md#1210-qt-6--qt-5--kdekirigami-atrium-integration)) implementations proved two lessons that carry directly here:
+In [peregrinus.md §12.9–12.10](peregrinus.md#129-gtk4gtk3-atrium-integration--gsk-native-scenegraph), opt-in Phase 2 sidebands for GTK4 GSK (`ATRIUM_GSK=1`) and Qt 6 (`ATRIUM_QT_SCENEGRAPH=1`) demonstrated that foreign display lists can translate into native Fresco vectors with tight per-node raster fallback (e.g., live Ubuntu 24.04 Qt 6 captures achieving `texture: 0`, alongside live `OP_APPEARANCE` CSS/QSS token parity and `forum-bar` menu lifting). Navigator's [`navigator-ladybird/painter.rs`](../../navigator-ladybird/painter.rs) likewise translates Ladybird's `LibWeb` display lists directly into retained Fresco scenes inside a Capsicum-confined, JIT-off jail.
 
-1. **Vector scenegraph parity is practical** when the renderer emits native Fresco primitives (`RECT_ROUNDED`, `FILL`, `GLYPH_RUN` / `Node::Glyphs`, `Scroll`, `GROUP_FLAG_ALPHA_MASK`, `ATRIUM_CORE_TEXTURE_PERSP`) with **tight per-node raster fallback** rather than whole-window pixel taint.
-2. **Atrium visual parity comes from a single token source of truth**: `pergola/src/theme/tokens.rs` generating guest stylesheets (`gtk.css`, `atrium-{light,dark}.qss`), locked by `pergola/tests/atrium_token_parity.rs`, updated live on `frescod` `OP_APPEARANCE`, with `forum-wm` owning SSD chrome and `forum-bar` owning lifted global menus.
+This lane reuses **Navigator's Ladybird engine and Fresco painter directly** behind a Limen role — no Linux micro-VM, no Wayland shim, and no `LD_PRELOAD` interposition.
 
-Where GTK4 and Qt 6 used pure-MIT `LD_PRELOAD` interposers inside a Linux micro-VM because they targeted *unmodified* foreign binaries, Tier B targets **cleanroom Atrium `.insula` bundles** — so there is no VM, no Wayland shim, and no interposition hack. The engine runs directly inside a native Limen worker jail and speaks `fresco-client` directly.
-
-| Lane | Target | Isolation | Scenegraph | JS in Atrium runtime? |
+| Lane | Target | Isolation | Scenegraph | Client JS |
 |---|---|---|---|---|
-| **Native** | First-party & flagship apps (`Pergola` + `atrium-chrome`) | Portcullis jail + `[[workers]]` | Native Fresco | None |
-| **Tier B — Web-UI (this spec)** | HTML/CSS + WASM apps & migrated SPAs | Core jail + zero-cap Limen `web-view` jail | **Native Fresco** | **None** in default `atrium-dom` profile; isolated JIT-off `LibJS` in `ladybird` compat profile |
-| **Tier A — Navigator** | Remote websites & hosted SaaS apps | Navigator broker + per-origin jailed Ladybird | Native Fresco (`navigator-ladybird`) | Isolated per-origin JIT-off `LibJS` |
-| **Peregrinus (GTK4 / Qt 6 / Win32)** | Unmodified Linux & Windows desktop apps | Vaahana runtime / micro-VM + `peregrinus-bridge` | Native Fresco (`FEN1` v2 sideband / `rt/win`) | None |
+| **Native** | First-party & new apps (`Pergola` + `atrium-chrome`) | Portcullis jail + `[[workers]]` | Native Fresco | None |
+| **Web-UI compat (this spec)** | Signed bundled HTML/CSS/JS SPAs (Excalidraw, StackEdit, Hoppscotch) | Core jail + fixed Limen worker (`org.atrium.webview.engine`) | Native Fresco (`navigator-ladybird/painter.rs`) | Bundled only, JIT off, no remote script |
+| **Navigator live lane** | Arbitrary remote websites & hosted SaaS | Navigator broker + per-origin `org.atrium.navigator.engine` | Native Fresco (`navigator-ladybird/painter.rs`) | Per-origin, JIT off, explicit press/chip |
+| **Peregrinus (Win32 / GTK4 / Qt 6)** | Unmodified Windows & Linux desktop apps | Vaahana runtime / micro-VM + `peregrinus-bridge` | Native Fresco (Win32; opt-in Phase 2 GTK4/Qt 6) | None |
 | **Peregrinus VM + Pons** | Unmodified Electron apps (Claude, VS Code) | Vaahana micro-VM (`vmm.ko`) | Pixel + Phase 1 SSD / `DBusMenu` / `portal.Settings` | Inside guest VM only |
 
 ---
 
-## 2. Architecture and privilege separation
+## 2. Architecture, packaging, and Limen provider model
 
-Tier B applies [app-composition.md](app-composition.md)'s core rule — **holding capabilities and parsing/executing UI never happen in the same process** — to web-technology apps:
+### 2.1 Process topology
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│  Signed .insula bundle  +  [[shared-runtime]] org.atrium.runtime.webview-*  │
+│  Signed .insula bundle (tiny bin/launch stub + ui.pack archive)              │
+│   + [[shared-runtime]] org.atrium.runtime.webcore (libatrium_webcore.so.1)   │
 │                                                                              │
-│  ┌─────────────────────────────┐  typed, bounded  ┌───────────────────────┐  │
-│  │ App Core (Portcullis jail)  │◄── Limen role ──►│ web-view UI Worker    │  │
-│  │ • per-(persona, app) uid    │    channel       │ (Limen embed jail)    │  │
-│  │ • native ELF, WASM-AOT, or  │  (postcard, no   │ • separate worker uid │  │
-│  │   generic runtime Core      │   raw FDs to UI) │ • Capsicum cap_enter  │  │
-│  │ • holds atrium.toml caps    │                  │ • ZERO capabilities   │  │
-│  │ • owns top-level window,    │                  │ • ZERO network / fs   │  │
-│  │   atrium-chrome / SSD, and  │                  │ • ZERO Node.js        │  │
-│  │   forum-bar app menus       │                  │ • JIT OFF (W^X clean) │  │
-│  │ • mediates Nuntius, Arca,   │                  │ • RO bundle ui/ only  │  │
-│  │   Scrinium, Tabula, Praeco, │                  │ • emits native Fresco │  │
-│  │   Prelum, Monstrator        │                  │   scenegraph directly │  │
-│  └──────┬───────────────┬──────┘                  └───────────┬───────────┘  │
-│         │               │                                     │              │
-│         │ [[workers]]   │ Limen sibling embeds                │ embed slot   │
-│         ▼               │ (<atrium-embed> boxes)              ▼              │
-│  Zero-cap compute /     ▼                                  frescod           │
-│  parse workers     media-player / pdf-viewer /        (owns composition,     │
-│  (native/WASM-AOT) native Fresco canvas                input, chrome,        │
-│                                                        Fenestra streaming)   │
+│  ┌──────────────────────────────┐  Limen web-view role  ┌─────────────────┐  │
+│  │ App Core (Portcullis jail)   │◄─── postcard + ──────►│ Fixed worker:   │  │
+│  │ • per-(persona, app) uid     │   SEND_FD (regular    │ org.atrium.     │  │
+│  │ • custom native ELF or       │   file / sealed       │ webview.engine  │  │
+│  │   bin/launch -> webcore .so  │   memfd only) +       │ (Ladybird)      │  │
+│  │ • holds atrium.toml caps     │   SPEND_PRESS         │ • per-(persona, │  │
+│  │ • owns top-level window,     │                       │   app) worker   │  │
+│  │   SSD / forum-bar menus      │  per-embed Nuntius    │   uid (!= Core) │  │
+│  │ • owns overlay storage       │◄── fetch socket ─────►│ • Capsicum      │  │
+│  │   (atrium-live-idb)          │   (Arca couriers      │ • ZERO caps     │  │
+│  │ • mediates Scrinium, Tabula, │    outside worker)    │ • ZERO sockets  │  │
+│  │   Praeco, Prelum, Monstrator │                       │ • JIT OFF       │  │
+│  └──────┬───────────────────────┘                       │ • RO ui.pack fd │  │
+│         │ Limen sibling embeds (<= 15)                  │ • native Fresco │  │
+│         ▼                                               └────────┬────────┘  │
+│   media-player / picker / pdf-viewer                             │ embed     │
+│                                                                  ▼ slot      │
+│                                                               frescod        │
+│                                                        (composition, input,  │
+│                                                         embed activation     │
+│                                                         tokens, SPEND_PRESS, │
+│                                                         Fenestra streaming)  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2.1 The three process roles
+### 2.2 Fitting Limen and Opifex as built (zero rule widening)
 
-1. **App Core (trusted within the app's own grant set):**
-   - Runs as the app's normal Portcullis jail and per-(persona, app) uid.
-   - Holds every capability declared in `atrium.toml` (`storage`, `net-fetch`, `arca`, `embeds`, `clipboard`, `notify`, `printing`, `links.open`, `status-item`).
-   - Owns the top-level Fresco window (`forum-wm` SSD chrome or a thin `atrium-chrome` header/command-palette shell) and pins the `web-view` slot inside it via `limend`.
-   - Publishes top-level menus to `forum-bar` (`SetAppMenu`), holds `Tabula` compositor activation tokens (`<= 1 s`), and validates every RPC from the UI worker against `atrium.toml` and user gestures.
-   - **Three Core authoring options:**
-     - **Native Rust/C ELF** (full Atrium SDK).
-     - **Portable WASM-AOT Core** (`form = "ir"` compiled by Opifex via Cranelift to native ELF linked against `libatrium.so`, per [insula.md §3.3](insula.md#33-ir-distribution-optional)).
-     - **Generic declarative Core** (`bin/atrium-web-core`, shipped in the shared runtime) for pure HTML/CSS/WASM apps that need no custom backend code beyond standard Atrium service bindings declared in `atrium.toml`.
+1. **Engine packaging — fixed system worker (`org.atrium.webview.engine`):**
+   - Installed once on the system in the exact shape of `org.atrium.navigator.engine` ([limen.md §2.0](limen.md#20-system-roles-and-user-roles)): a fixed Limen worker bundle with a system worker rule naming `_limen` as caller and no `graphics` capability in its manifest (`limend` opens an embed-only Fresco connection via `EMBED_CONNECT` and passes it over `SCM_RIGHTS` at launch).
+   - **Per-`(persona, app)` worker UID:** Rather than sharing one static UID across all apps' `web-view` workers, `portcullisd` allocates the worker UID per `(persona, app)` (matching [app-composition.md](app-composition.md) C2), distinct from the parent Core's UID. Two apps' workers never share a UID, the worker cannot touch the parent Core's overlay, and `rctl` accounting, `frescod` attribution, and `choragus` audio attribution identify the exact app.
+   - **Engine updates:** `org.atrium.webview.engine` is a platform component updated with the system catalog (never pinned by individual apps to old vulnerable versions). Breaking regressions are gated by W1b before catalog promotion and rolled back atomically via Opifex.
+   - **Mount handoff via regular-file `SEND_FD` (no `fdpass.rs` widening):** [`limen/src/fdpass.rs`](../../limen/src/fdpass.rs) deliberately refuses directory descriptors and accepts only read-only regular files, pipes, or sealed `memfd`s. Rather than weakening `fdpass.rs`, `atrium-web-pack` packs the app's `ui/` assets into a single deterministic, indexed **read-only regular archive file (`ui/ui.pack`)** inside the signed `.insula` bundle. At `Mount`, Core opens `ui/ui.pack` (`O_RDONLY`, `S_IFREG`) and passes it via Limen `SEND_FD` (`0x06`). `fdpass::check` accepts it unchanged, `limend` narrows its Capsicum rights to read/seek/fstat, and there is zero host-filesystem symlink or path-traversal surface.
 
-2. **`web-view` UI Worker (untrusted, zero capabilities):**
-   - Started by `limend` → `portcullisd` under a dedicated worker uid, entering Capsicum capability mode (`cap_enter(2)`) immediately after opening its embed Fresco connection, Limen channel, read-only `ui/` directory descriptor, and read-only system font descriptors.
-   - Holds **no** network socket, **no** writable filesystem, **no** access to the app's overlay volume, **no** `Arca` socket, **no** `Tabula` token minting, and **no** raw GPU device fd.
-   - Receives pointer/keyboard input directly from `frescod` only while its slot is focused and unobscured.
-   - Emits **native retained Fresco scenegraph nodes** directly on its embed connection.
+2. **Core packaging — platform-signed shared runtime `.so` + tiny stub (Peregrinus pattern):**
+   - Copying `bin/atrium-web-core` into every app bundle would trap security fixes behind every publisher re-signing their app. Instead, we use the **exact shared-runtime model already shipped for Peregrinus** ([peregrinus.md §5.1–5.2](peregrinus.md#51-shared-runtime-package-orgatriumruntimeperegrinus), [opifex.md §14.13](opifex.md#1413-shared-runtimes-as-built-2026-11-29)):
+     - All generic Core logic (fetch broker, `atrium-live-idb` storage, `SPEND_PRESS` / `Tabula` mediation, `limen::webview` codec) lives in one shared Rust crate (**`atrium-webview-core`**) compiled into a platform-signed Opifex `kind = "runtime"` package **`org.atrium.runtime.webcore`** exporting **`libatrium_webcore.so.1`** (`SONAME = libatrium_webcore.so.1`).
+     - Each pure-SPA bundle's `[app].entry` (`bin/launch`) is a tiny (~30 KiB) native stub ELF dynamically linked against `libatrium_webcore.so.1` calling `atrium_webcore_run()`. Platform security updates to `org.atrium.runtime.webcore` reach every installed app immediately via Opifex without publisher repacking.
+     - Apps with custom Rust/C backend logic link `atrium-webview-core` (or `libatrium_webcore.so.1`) into their own Core binary so they never reimplement the fetch/storage/protocol parser.
 
-3. **Optional `[[workers]]` and Limen sibling embeds:**
-   - Untrusted file/protocol parsers and heavy WASM-AOT compute tasks run in `[[workers]]` jails ([app-composition.md §4](app-composition.md#4-level-2-workers-declared-in-the-manifest)), isolated from both the Core's grants and the UI worker.
-   - Media playback (`<video>`/`<audio>`), PDFs, pickers, and high-FPS custom canvases run as **Limen sibling embeds** pinned above the `web-view` slot (`SlotBind.z`), using the exact sibling-placement protocol already established in [limen.md §2.1](limen.md#21-doc-viewer) and proven in [navigator-islands.md §6](navigator-islands.md#6-media).
-
-### 2.2 Security invariants (W1–W7)
-
-| Invariant | Statement |
-|---|---|
-| **W1** | **No capability outside `atrium.toml`.** The UI worker holds zero capabilities; only the Core accesses manifest-granted services. |
-| **W2** | **Server-side authority.** `fresco-scene-server`, `limend`, `portcullisd`, `forum-wm`, `tabulad`, and `arcad` enforce all structural, memory, rate, and permission bounds. The Core treats every UI-worker message as hostile. |
-| **W3** | **Zero ambient authority in UI code.** No Node.js, no `fs`, no `child_process`, no raw sockets, and no `Arca` secrets/cookies/tokens ever enter the UI worker's address space. |
-| **W4** | **No RWX JIT.** `JIT` is off by default across all Tier B workers; `kern.elf64.allow_wx=0` (`MAP_WXORX`) and Capsicum hold unconditionally, and Columen v1's no-dual-mapping rule holds without modification. |
-| **W5** | **Persona data isolation.** Persistent app state lives strictly in the app's per-(persona, app) encrypted Tessera overlay or `Arca`, owned by the Core; the UI worker persists nothing on disk. |
-| **W6** | **Zero daemon/kernel special cases.** Zero app-specific code in `portcullisd` or `jaild`; zero new kernel syscalls or kmods. |
-| **W7** | **Strict local-bundle UI assets.** A `web-view` worker loads HTML, CSS, WASM, and scripts strictly from its signed, read-only `.insula` bundle (or sealed blobs explicitly passed by the Core). Remote `<script src>`, remote stylesheets, and `eval`/`new Function` (in `atrium-dom`) are refused; remote data flows strictly through Core → `Nuntius`. |
-
----
-
-## 3. Two UI-worker profiles behind one Limen contract
-
-The central tension in web-tech runtimes is **small, JS-free, memory-safe purity** vs. **compatibility with existing complex JS web libraries**. Rather than corrupting a clean Rust DOM into a half-baked browser clone, Tier B defines **one Limen `web-view` contract** backed by **two shared Opifex runtime profiles**:
-
-### 3.1 Profile 1: `atrium-dom` (default for new apps — JS-free, pure Rust, MIT/Apache-2.0)
-
-If WebAssembly has direct access to the DOM, **JavaScript is not needed at all**. Dropping the JS engine removes the single largest source of complexity, memory overhead, and UAF vulnerabilities (the JS-GC-to-DOM wrapper lifetime graph noted in [atrium-navigator-legacy-web.md §11.9.2](atrium-navigator-legacy-web.md#1192-binding-a-memory-safe-engine-into-servo--investigated-2026-09-19)) and preserves Atrium's **JS-free client** invariant ([atrium-navigator.md §3.1](atrium-navigator.md#31-the-two-placements-of-one-jailed-binary)).
-
-Profile 1 builds directly on crates already in the Atrium tree:
-
-| Layer | Crate / Component | License | Role |
-|---|---|---|---|
-| **HTML & Arena DOM** | [`navigator-dom`](../../navigator-dom/Cargo.toml) (`html5ever`, integer `Handle` arena) | MIT / Apache-2.0 | Extended with generational handles, mutable DOM ops, and interactive form-control state |
-| **CSS Parsing & Cascade** | [`navigator-style`](../../navigator-style/Cargo.toml) | MIT / Apache-2.0 | Tokenizer, strict CSS parser, selectors, custom properties (`--atrium-*`), cascade |
-| **Flexbox & Grid Layout** | `taffy` (new audited dep) | MIT | Standards-compliant CSS Flexbox, Grid, and Block layout |
-| **Text, BiDi, SVG & Fresco Emit** | [`navigator-render`](../../navigator-render/Cargo.toml) (`rustybuzz`, `unicode-bidi`, `icu_segmenter`, `navigator-svg`, `fresco-protocol`) | MIT / Apache-2.0 | Text shaping, UAX #14 line breaking, vector SVG, and direct emission of retained Fresco scenegraph nodes |
-| **App UI Logic** | WASM-AOT native ELF (`insula.md §3.3`, Cranelift) | App's own | Calls directly into the arena DOM via the `atrium:dom-batch` ABI (§4) with zero JS engine and zero VM overhead |
-
-- **Shared runtime package:** `org.atrium.runtime.webview-dom` (~5–10 MiB stripped shared runtime, deduplicated once across all installed apps via Opifex `[[shared-runtime]]`).
-- **Languages supported natively:** Rust (Dioxus, Leptos, Sycamore, or direct SDK), C/C++, Go/TinyGo, Zig, C#, AssemblyScript — any language compiling to WASM.
-
-### 3.2 Profile 2: `ladybird` (compatibility profile — BSD-2-Clause, JIT-off)
-
-Existing complex JS web apps (CodeMirror, ProseMirror, TipTap, `contenteditable`, `ShadowDOM`, `MutationObserver`, `ResizeObserver`, `Canvas2D`, full CSS animations) depend on a deep browser WebIDL surface that `atrium-dom` should **never** chase.
-
-Profile 2 reuses the exact jailed engine Atrium already maintains for Navigator ([navigator-islands.md](navigator-islands.md)):
-
-- **Engine:** Ladybird (`LibWeb` + `LibJS` + `LibWasm`, `BSD-2-Clause`), **JIT off**, Capsicum-confined, zero network, zero writable filesystem.
-- **Rendering:** Direct Fresco scenegraph emission via [`navigator-ladybird/painter.rs`](../../navigator-ladybird/painter.rs), with `<video>`/`<audio>` bound to Limen's `media-player` sibling embed (`navigator-media`).
-- **WASM support:** `ui/*.wasm` executes via `LibWasm` (interpreter, JIT-off) in v1, with install-time AOT precompilation of statically declared bundle `.wasm` modules deferred until measured.
-- **Shared runtime package:** `org.atrium.runtime.webview-ladybird` (installed on demand only when an app requests the `ladybird` profile; deduplicated once across all apps using it).
-
-### 3.3 Why two profiles avoid the "mini-DOM trap"
-
-Both profiles share the **exact same** `atrium.toml` manifest schema, Core ↔ UI Limen RPC, `@atrium/tokens.css` appearance protocol, `<atrium-embed>` Limen slot contract, and Fresco scenegraph output. Consequently:
-- `atrium-dom` stays small, strict, JS-free, and 100% pure Rust without ever being pressured to grow a JS engine or legacy WebIDL quirks.
-- `ladybird` absorbs the full-web compatibility tail using code Atrium already builds and gates for Navigator.
-
----
-
-## 4. Direct-DOM WASM ABI and solving the "big DOM" problem
-
-### 4.1 Why WASM ↔ DOM is slow in browsers (and fast on Atrium)
-
-In browsers, WASM cannot address DOM nodes directly; every mutation bounces through JS glue (`wasm-bindgen`), allocates JS wrapper objects, converts UTF-8 ↔ UTF-16, and adds GC pressure.
-
-In `atrium-dom`, [`navigator-dom/src/dom.rs`](../../navigator-dom/src/dom.rs) *already* models the DOM as a flat arena indexed by integer handles rather than raw pointers. For interactive apps where nodes are created and removed across frames, we promote `Handle` to a **generational handle** (`u64` packing `index: u32` + `generation: u32`, checked on every access so stale handles fail safely with `Err(StaleHandle)` and never alias a recycled slot).
-
-Because Opifex AOT-compiles the UI WASM module to native ELF at install time ([insula.md §3.3](insula.md#33-ir-distribution-optional)), the UI code invokes `atrium:dom-batch` directly as a C-ABI call — zero JS, zero wrapper GC, zero UTF-16 conversion. (On the `ladybird` profile, the same `atrium:dom-batch` host import can also be exposed directly to `LibWasm` so WASM-heavy apps bypass `LibJS` in the hot path.)
-
-### 4.2 The `atrium:dom-batch` ABI (~22 primitives)
-
-Instead of chatty per-property calls, mutations are encoded into a compact flat binary buffer in linear memory and committed once per frame (`dom_commit(ptr, len) -> status`), keeping bounds checking and layout invalidation at a single choke point:
-
-| Group | Operations | Notes / Bounds |
-|---|---|---|
-| **Tree mutation** | `CreateElement(tag)`, `CreateText(utf8)`, `SetAttr(h, k, v)`, `RemoveAttr(h, k)`, `SetStyle(h, prop, val)`, `SetText(h, utf8)`, `AppendChild(p, c)`, `InsertBefore(p, c, ref)`, `RemoveNode(h)`, `ReplaceNode(old, new)`, `ParseHtmlFragment(p, utf8)` | `ParseHtmlFragment` uses `html5ever`, strips `<script>` and inline `on*` handlers; cycle check enforced (`is_ancestor`); HTML attr names lowercased, SVG case-preserved (existing `navigator-dom` invariant). |
-| **Events** | `Listen(h, event_mask)`, `Unlisten(h, event_mask)` | Host delivers bounded `DomEvent` frames (`Click`, `Pointer`, `Key`, `Input`, `Change`, `Focus`, `Blur`, `Scroll`, `Resize`, `Appearance`). |
-| **Control & Layout Query** | `GetValue(h)`, `SetValue(h, utf8)`, `GetRect(h)`, `Focus(h)`, `ScrollTo(h, x, y)` | Explicit queries only; no implicit synchronous layout thrashing on arbitrary property reads. |
-| **Limen Embeds** | `<atrium-embed role="..." key="...">` element attribute + `EmbedMessage(key, bytes)` | Participates in CSS Flexbox/Grid; host reports the laid-out rect to Core via Limen `Embeds` so `frescod` pins a sibling embed slot directly at that box. |
-| **Core RPC** | `CoreInvoke(req_id, op, bytes)` / callback `OnCoreReply` / `OnCoreEvent` | Maps 1:1 to the typed Limen `web-view` channel (§7). |
-
-### 4.3 Solving the "big DOM" structurally via Limen hybrid composition
-
-Most "big DOM" failures in Electron/web apps happen when developers force 50,000+ objects (a spreadsheet grid, code editor buffer, CAD/vector canvas, timeline, or 3D viewport) into DOM nodes because browsers offer no alternative except opaque `<canvas>` pixels.
-
-On Atrium, Tier B apps keep the DOM small (<1,000 nodes for panels, sidebars, forms, settings, and inspectors) and delegate heavy interactive surfaces to **Limen sibling embeds** placed via `<atrium-embed>`:
-
-```html
-<div class="workspace">
-  <aside class="inspector"> <!-- HTML/CSS + @atrium/tokens.css --> </aside>
-  <atrium-embed role="canvas" key="main-viewport" class="flex-1"></atrium-embed>
-</div>
-```
-
-`frescod` composites both the `web-view` scenegraph and the native/WASM-AOT sibling Fresco scenegraph in one window with zero copy, native glyph rendering, and independent scroll/frame pacing — reusing the sibling-slot mechanism already specified in [limen.md §2.1](limen.md#21-doc-viewer) (`SlotBind.z`, whole-or-hidden clipping).
-
----
-
-## 5. Migration ladder for existing JavaScript sites (zero-surgery path)
-
-There is no general compiler from arbitrary dynamic JavaScript to static WASM ([atrium-navigator-legacy-web.md §5.2](atrium-navigator-legacy-web.md#52-transcription-what-it-cannot-be)). Instead, Tier B provides a **four-stage strangler-fig migration ladder** with no rewrite cliff:
-
-| Stage | Target / Runtime | Surgery on existing JS | What changes |
-|---|---|---|---|
-| **0. Site-specific Navigator app** | Tier A (remote URL in jailed Ladybird) | **Zero** | None — pinned to Forum dock as a per-origin Navigator window. |
-| **1. Bundled Tier B compat app** | Tier B, `ui_runtime = "ladybird"` + generic Core | **Zero** on UI (swap only Electron/Node hooks, if any) | Pack `npm run build` (`dist/`) into `.insula`. A tiny auto-injected preload redirects `fetch` → `Nuntius`, `<input type=file>` → `Scrinium`, auth → `Arca`, and menus → `forum-bar`. Full WebAPI compatibility (`CodeMirror`, `ProseMirror`, `Canvas2D`, React/Vue/Next). |
-| **2. JS-free OS runtime for clean SPAs & HTMX** | Tier B, `ui_runtime = "atrium-dom"` | **Zero** for standard SPAs / HTMX | `atrium-web-pack` (build-time tool, never in base OS) bundles the app's `dist/app.js` with a ~1–2 MiB MIT **`QuickJS` (or `Boa`) compiled to WASM** + thin DOM shim over `atrium:dom-batch`. For HTMX/SSR apps, a ~50 KiB WASM-AOT swapper replaces HTMX's JS completely. Zero JS engine in the Atrium OS runtime. |
-| **3. Native WASM-AOT / Pergola** | Tier B `atrium-dom` (pure WASM-AOT) or native `Pergola` | Incremental | Move heavy panels to `<atrium-embed>` Limen slots and hot logic to WASM-AOT `[[workers]]`; eventually drop JS without changing the manifest, Core RPC, or bundle identity. |
-
-Because Stages 1–3 share one manifest, one Limen role, and one Core RPC, an app can ship on Atrium on Day 1 with zero JS surgery and progressively shrink its footprint and TCB over time.
-
----
-
-## 6. Native Fresco scenegraph, visual parity, and Fenestra remote/web serving
-
-### 6.1 Scenegraph rendering rules
-
-Following our GTK4/GSK (`libatrium_gsk.so`), Qt 6 (`libatrium_qt.so`), and Ladybird ([`navigator-ladybird/painter.rs`](../../navigator-ladybird/painter.rs)) implementations:
-
-- **Retained vector primitives by default:** Boxes/borders → `Rect` / `Fill`; CSS gradients → linear/radial `Fill` (unlinearized sRGB stops per [peregrinus.md §12.4](peregrinus.md#124-color-space--atrium-token-parity)); rounded clips → `GROUP_FLAG_ALPHA_MASK`; text → pinned `Node::Glyphs` / `NODE_SET_GLYPH_RUN` with physical-pixel snapping and R8 + paired color-emoji RGBA8 twin atlases; scrolling containers → Fresco `Scroll` groups so scrolling stays smooth without round-tripping through UI code; 3D planar CSS transforms → `ATRIUM_CORE_TEXTURE_PERSP` (`0x100F`).
-- **Tight per-node raster fallback:** Only `<img>`, `<canvas>`, and unsupported CSS filters/blend modes allocate bounded texture slots — never whole-window pixel fallback.
-- **Accessibility & text selection:** The UI worker maintains a bounded semantic/accessibility tree (roles, names, focus rects, text ranges) synced with Fresco's focus and hit-testing, avoiding the "dead pixel slab" failure of rasterized webviews.
-
-### 6.2 Atrium visual language parity
-
-Reusing the single-source-of-truth mechanism proven in [peregrinus.md §12.9–12.10](peregrinus.md#129-gtk4gtk3-atrium-integration--gsk-native-scenegraph):
-
-- **`@atrium/tokens.css`:** Generated from [`pergola/src/theme/tokens.rs`](../../pergola/src/theme/tokens.rs) and verified in CI by `pergola/tests/atrium_token_parity.rs`. Automatically injected as a read-only user-agent/layer stylesheet exposing `--atrium-bg`, `--atrium-surface`, `--atrium-fg`, `--atrium-muted`, `--atrium-accent`, `--atrium-accent-fg`, `--atrium-border`, `--atrium-radius-{xs,sm,md,lg,pill}`, `--atrium-font-sans`, `--atrium-font-mono`, and `prefers-color-scheme`.
-- **Live appearance sync:** When `frescod` sends `Event::Appearance` (light/dark, high contrast, accent color, text scale), the Core forwards `SetAppearance` over the Limen channel; the UI worker updates the `:root` custom properties and re-emits the Fresco scene live with zero page reload.
-- **Fonts, icons, and chrome:** Read-only system `IBM Plex Sans/Mono` and MIT `Phosphor` icons (`fonts/phosphor/Phosphor.ttf`) are mounted read-only; `forum-wm` draws SSD titlebars and focus rings; `forum-bar` displays menus lifted via `Core` → `SetAppMenu`.
-
-### 6.3 Automatic Fenestra remote and web serving
-
-Because a Tier B UI worker emits standard validated Fresco scenegraphs into `frescod`, **every Tier B app inherits [Fenestra](fenestra.md) automatically**:
-- Today: streamed over QUIC (or headless host with no GPU) to [`fenestra-view`](../../fenestra-view/src/lib.rs) on macOS and Linux in whole-desktop or per-app rootless mode, with crisp vector text and viewer-local DPI.
-- Future ([fenestra.md §14.5](fenestra.md#145-later-windows-and-a-browser), [insula.md §0.6.4](insula.md#064-vendor-hosted-web-access--the-loop-closes)): streamed directly to a browser tab via the WebGPU/WASM + WebTransport build of `fenestra-view`, closing the "one Atrium codebase serves both local desktop and remote browser users" loop.
-
----
-
-## 7. Manifest, Limen `web-view` role, and bounds table
-
-### 7.1 `atrium.toml` manifest shape (zero new manifest infrastructure)
-
-Everything rides existing `portcullis-toml` sections (`[[shared-runtime]]`, `embeds`, `[[workers]]`, `[capabilities]`):
+3. **Manifest (`atrium.toml` — parses and validates verbatim under `portcullis-toml`):**
 
 ```toml
 [app]
-id      = "com.example.notes"
-name    = "Notes"
-version = "1.0.0"
+id      = "org.excalidraw.app"
+name    = "Excalidraw"
+version = "0.18.0"
+entry   = "bin/launch"
 
 [bundle]
-form   = "ir"                          # "native" or "ir" (WASM-AOT via Opifex)
-entry  = "bin/notes-core.wasm"         # or "bin/atrium-web-core" for zero-Rust apps
+form = "native"
 
 [[shared-runtime]]
-id  = "org.atrium.runtime.webview-dom" # or "org.atrium.runtime.webview-ladybird"
-abi = 1
+id        = "org.atrium.runtime.webcore"
+catalog   = "atrium"
+publisher = "platform"
+abi       = "1"
 
 [capabilities]
 graphics    = "fresco"
-embeds      = ["web-view", "picker", "media-player"]
-net-fetch   = true
-net-fetch-sites = ["api.example.com"]
+embeds      = ["web-view", "picker"]
 clipboard   = true
-status-item = true                     # optional: forum-bar global menu lifting
-fonts       = { mode = "read-only", paths = ["/usr/share/fonts"] }
+open-uri    = true
+status-item = true
+fonts       = { mode = "read-only", paths = ["/usr/share/fonts/atrium"] }
 
-[storage]
-data = "256M"
-
-[[workers]]
-name     = "markdown-import"
-entry    = "bin/md-import.wasm"
-input    = "fd"
-lifetime = "call"
-memory   = "128M"
-cpu      = "5s"
+[resources]
+storage = "256M"
 ```
 
-### 7.2 Limen `web-view` role messages (`limen::webview`, postcard-encoded)
+*(Networked apps declare `net-fetch = true`, optionally narrowed with `net-fetch-sites = ["..."]` — absent means unrestricted public hosts, as an API client such as Hoppscotch requires — plus optionally `arca-courier = true`, `notify = true`, `"media-player"` in `embeds`, and `"print"` in `embeds`.)*
 
-`limend` relays bounded frames without parsing app payloads and enforces message size, rate, and descriptor rules:
+### 2.3 User visibility
 
-| Direction | Message | Payload & Rules |
-|---|---|---|
-| Core → UI | `Mount { ui_dir_fd, entry_path, appearance, profile }` | Passes one read-only `O_DIRECTORY` fd to the bundle's `ui/` tree (narrowed to `CAP_LOOKUP \| CAP_READ \| CAP_FSTAT`). Sent once at startup before `cap_enter`. |
-| Core → UI | `SetAppearance { scheme, high_contrast, accent_rgba, text_scale_milli }` | Live `frescod` `OP_APPEARANCE` update. |
-| Core → UI | `RpcReply { req_id, result }` | Bounded reply (`<= 64 KiB`) to a UI `RpcCall`. |
-| Core → UI | `Event { topic, payload }` | Unsolicited typed Core → UI event (`<= 64 KiB`). |
-| Core → UI | `MenuPicked { item_id }` | Forwarded from `forum-bar` `FromStatus::AppMenuPicked`. |
-| Core → UI | `Find { query, step }` / `SetZoom { zoom_64 }` | Mirrors `limen::doc_viewer` (§2.1). |
-| UI → Core | `Ready { title }` | Initial document parsed & first Fresco frame submitted. |
-| UI → Core | `RpcCall { req_id, op, payload }` | Bounded app or service RPC (`<= 64 KiB`, no descriptors). Core validates against `atrium.toml` and (for clipboard/links/picker) checks fresh compositor activation tokens. |
-| UI → Core | `SetMenu { sections }` | Bounded flat menu model (`<= 8` sections, `<= 32` items, matching `forum-wm` caps) for Core to forward to `forum-bar`. |
-| UI → Core | `Embeds { list }` | `<atrium-embed>` rects in UI window px (`<= 16` items), matching `doc-viewer`'s sibling-slot placement protocol (`limen.md §2.1`). |
-| UI → Core | `Title { text }` / `UnhandledKey { key, mods }` | Informational title (`<= 256` B UTF-8, no control chars) and chrome shortcut bubble-up. |
-
-### 7.3 Hard bounds and caps table (hostile-UI enforcement)
-
-Every limit below is enforced **outside** the UI worker (`limend`, Core, `fresco-scene-server`, `portcullisd`):
-
-| Resource / Field | Hard Limit | Enforcement Layer |
-|---|---|---|
-| Limen `web-view` frame size | `64 KiB` (`65_536` B) | `limend` + Core decoder (checked before allocation) |
-| In-flight `RpcCall` count | `64` concurrent, `250 / s` sustained | Core + `limend` per-embed rate limit |
-| `atrium:dom-batch` commit | `16_384` ops / `1 MiB` per frame | `atrium-dom` host validator (atomic reject on overflow) |
-| Live DOM nodes / tree depth | `65_536` nodes / depth `128` | `atrium-dom` arena allocator (refuses further creates, never panics) |
-| Attributes per node / attr value | `64` attrs / `16 KiB` value | `atrium-dom` validator |
-| Sibling `<atrium-embed>` slots | `16` per view | Core + `limend` (whole-or-hidden clipping inside view rect) |
-| App menu lifting (`SetMenu`) | `8` sections, `32` items, `64` B labels | Core + `forum-wm` (`APP_MENU_MAX_*`) |
-| Fresco nodes / groups / depth | `262_144` nodes, `4_096` groups, depth `32`, `96 MiB` texture budget | `fresco-scene-server` / `fresco-compute` (existing server authority) |
-| Clipboard activation token | Fresh `<= 1 s`, focused window press | Core `ActivationLedger` + `tabulad` (token never exposed to UI) |
-| UI worker `rctl` ceiling | Default `256 MiB` (`atrium-dom`) / `512 MiB` (`ladybird`), bounded CPU | `portcullisd` / `jaild` (`[resources]`) |
+Unlike Navigator's remote live islands, a `web-view` app's scripts come from a **publisher-signed bundle** consented at install time, so launching the app does **not** require a per-visit Start press or show Navigator's amber "live code" strip. Parallel to [app-composition.md §7](app-composition.md#7-monolithic-ports), **Opifex's install sheet and Curia's app details page** state plainly that the app uses the HTML/CSS web-view compatibility engine and display its manifest capabilities.
 
 ---
 
-## 8. Licensing audit and Columen compatibility
+## 3. Security invariants (W1–W6)
 
-### 8.1 Permissive-only license posture ([LICENSING-POLICY.md](../LICENSING-POLICY.md))
+| Invariant | Statement |
+|---|---|
+| **W1** | **Manifest-bounded blast radius.** The UI worker process holds zero capabilities. With a custom Core, the Core filters UI requests down to its own domain RPC. With `libatrium_webcore.so.1`, the UI worker can invoke only the fixed operations of §5.2, each gated by `atrium.toml` and (where gesture-bound) compositor attestation (§5.1). In both cases, **a fully compromised UI worker can do no more than a hostile native app with the same manifest, and never sees an `Arca` secret.** |
+| **W2** | **Server-side authority.** `fresco-scene-server`, `limend`, `portcullisd`, `forum-wm`, `tabulad`, `nuntius`, and `arcad` enforce all structural, memory, rate, network, and gesture bounds. Core treats every UI-worker message as hostile. |
+| **W3** | **No secrets and no ambient authority in the UI worker.** No Node.js, no writable filesystem, no raw sockets, and no `Arca` cookies/tokens/keys ever enter `org.atrium.webview.engine`. Authenticated requests are executed by `Arca` couriers outside the worker. |
+| **W4** | **No RWX JIT.** `LibJS` and `LibWasm` run interpreter-only (verified by [`scripts/navigator-i5-worker-audit.sh`](../../scripts/navigator-i5-worker-audit.sh)); `kern.elf64.allow_wx=0` (`MAP_WXORX`), `jail-sysfil`, and Capsicum hold with zero exceptions. |
+| **W5** | **Persona data isolation.** Persistent state (`localStorage`, `IndexedDB`, `Cache API`) is persisted strictly by the Core inside the app's per-(persona, app) encrypted Tessera overlay (or `Arca` for credentials), never by the UI worker and never in `/var/db` or `/tmp`. |
+| **W6** | **Zero app-specific daemon/kernel code.** No app-specific logic in `portcullisd` or `jaild`; zero new kernel syscalls or kmods. |
 
-| Component | License | Status |
+---
+
+## 4. Ladybird engine policy: content, origin, storage, data path, and budgets
+
+### 4.1 Content and Web API policy (enforced in engine + broker, never by preload)
+
+| Resource / API | Policy |
+|---|---|
+| **Scripts (`<script>`, ES modules) & WASM** | **Signed `ui.pack` archive only** (`atrium-bundle://<app-id>/...`). Remote `<script src>`, `data:` scripts, and `javascript:` URLs are refused by the engine's resource loader. `eval()` / `new Function()` are disabled by locked CSP (`script-src 'self' 'wasm-unsafe-eval'` strictly for bundle WASM compilation into `LibWasm` interpreter — never JIT). |
+| **Web Workers** | **Signed `ui.pack` files only** (`atrium-bundle://<app-id>/...`), inheriting the same locked CSP (no remote `importScripts()`, no `eval()`, JIT off). **`blob:` and `data:` Web Workers are refused in v1** (decided by Shankar, 2026-12-31, preserving D0 condition 4 strictly); `atrium-web-pack` emits worker entry points as regular files inside `ui.pack`. |
+| **Service Workers** | **Refused** (matching Navigator I6): offline assets are already local in the signed `ui.pack` archive. W1b verifies every target app starts cleanly when `navigator.serviceWorker` is absent/rejected. |
+| **Stylesheets & fonts** | Bundle-local stylesheets and fonts plus Atrium's read-only system font library ([fonts.md](fonts.md)). Remote stylesheets/fonts allowed only from hosts permitted by `net-fetch` (`net-fetch-sites` when present, or any public host when absent; typed validation, cookieless unless couriered). |
+| **Remote images & media** | Allowed only from hosts permitted by `net-fetch` (`net-fetch-sites` when present, or any public host when absent) via the per-embed Nuntius channel (§4.3). `<video>`/`<audio>` decodes exclusively in Limen's `media-player` sibling embed (`navigator-media`), never inside Ladybird. |
+| **Subframes (`<iframe>`)** | Same-bundle frames (`atrium-bundle://<app-id>/...`) run in the same worker. **Remote `<iframe>` origins are refused in v1.** |
+| **Fetch / XHR / SSE & Cross-Origin (CORS)** | Allowed to hosts permitted by `atrium.toml` `net-fetch = true`: narrowed to `net-fetch-sites` when that list is present, or unrestricted **public** hosts (excluding loopback and private LAN unless explicitly granted) when `net-fetch-sites` is absent (matching `portcullis-toml`, which an API client like Hoppscotch requires). **Manifest grant replaces CORS:** for granted hosts, `org.atrium.webview.engine` bypasses browser CORS enforcement against the `atrium-bundle://` origin, sends **no cookies** by default, and attaches credentials strictly via an **`Arca` courier** (`arca-courier = true`) outside the worker. **WebSockets are out of scope for v1.** |
+| **Web `Notification` API** | Mapped to Core `notify.send` → **`Praeco`** (gated by `notify = true` and `Praeco` rate limits; reports `"denied"` when ungranted). |
+| **Camera, mic, WebRTC, geolocation, Bluetooth, USB, MIDI, Serial, HID** | **Refused in v1** (return `NotAllowedError` / unavailable). |
+| **Navigation & `window.open()`** | Top-level navigation outside `atrium-bundle://<app-id>/` is forbidden. External `http:`/`https:` links and `window.open()` send `OpenLink` to Core, which requires **`SPEND_PRESS`** (§5.1) before forwarding the validated URL to `Monstrator`. |
+
+### 4.2 Origin and persistent storage
+
+- **Bundle origin:** Deterministic app-scoped origin **`atrium-bundle://<app-id>`** (e.g., `atrium-bundle://org.excalidraw.app`, from the validated reverse-DNS manifest ID). Never `file://`, never `null`, never shared across apps or personas.
+- **Shared storage crate (`atrium-live-idb`):** Extract `navigatord`'s private `live_idb` (IndexedDB + Cache API log-and-fold with per-store quota, [navigator-islands.md I6.7](navigator-islands.md#i67-proposal-indexeddb-kept-d15-2026-11-25)) into a shared crate **`atrium-live-idb`** used by both `navigatord` and `atrium-webview-core`.
+- **Synchronous `localStorage`:** Because `window.localStorage.getItem()` is synchronous in JS, Core sends a bounded initial `localStorage` snapshot (`<= 5 MiB`, via sealed `ProvideBlob` if `> 32 KiB`, inline in `Mount` otherwise) before first script execution so reads are instant in-worker. Mutations (`setItem`/`removeItem`/`clear`) flush asynchronously to Core (`storage.ls_commit`, bounded and quota-checked) for atomic persistence in the app overlay.
+- **Memory-only vs. persisted:** When `atrium.toml` omits `[resources].storage` (or app config opts into ephemeral mode), `localStorage`, `IndexedDB`, and `Cache API` run memory-only and are discarded on exit. Otherwise Core persists them in the per-(persona, app) encrypted Tessera overlay under the `[resources].storage` quota (default `256 MiB`).
+
+### 4.3 Data path (`Nuntius` extensions, sealed blobs, and chunked save)
+
+1. **Network streaming via `nuntius` (and explicit W1b extensions):**
+   - `REQUEST_WEBVIEW` creates a private fetch socketpair between Core and `org.atrium.webview.engine` (exact shape of `REQUEST_ISLAND` / `IslandFetch`, [limen.md](limen.md#L506-L512), worker fd 1 before `cap_enter`).
+   - Core backs this channel with **`nuntius`** ([`nuntius/src/lib.rs`](../../nuntius/src/lib.rs)), enforcing `net-fetch` (narrowed to `net-fetch-sites` when present) and routing credentialed hosts through **`Arca` couriers** (`arca-courier = true`) outside the worker (cookieless otherwise; manifest grant replaces CORS per §4.1).
+   - **Required W1b `nuntius` extensions (generic primitives, listed explicitly):** Today `nuntius` supports `Get`, `Head`, `Post`, `Form` with `BODY_MAX = 32 KiB` and `Deliver::Stream`/`Fd` responses. W1b extends `nuntius` with:
+     - `Method::Put`, `Method::Delete`, `Method::Patch`, and
+     - bounded streaming / sealed-fd request body uploads (up to `16 MiB` per request, avoiding in-memory buffering of large uploads).
+     - WebSockets remain **out of scope for v1**; SSE and streaming replies already ride `nuntius`'s `Deliver::Stream`.
+2. **Reading picked files & large assets (zero-copy `SEND_FD`):**
+   - When the user picks a file via `Scrinium` (`files.pickOpen`), Core seals the bytes into a read-only `memfd` (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`, `<= 64 MiB`) and transfers it via Limen **`SEND_FD`** (`ToChild::ProvideBlob { blob_id, mime, len }`), matching `doc-viewer`'s `Provide` ([limen.md §2.1](limen.md#21-doc-viewer)).
+3. **Saving files (single chosen design — chunked upload over `RpcCall`):**
+   - The UI worker sends **zero descriptors** to Core. After `files.pickSave` succeeds (gated by `SPEND_PRESS` + `Scrinium` picker), Core returns an opaque `save_id` and accepts sequential `files.saveChunk { save_id, seq, bytes, eof }` RPC frames (`<= 64 KiB` each, `~16 MiB/s` at Limen's `256 msg/s` cap, total capped at `MAX_SAVE_BYTES = 64 MiB`), writing atomically to the picked descriptor in Core.
+4. **Preload boundary (ergonomics only, never policy):**
+   - Any injected `window.atrium` helper shares the JS realm with app script and can be overwritten; it enforces **zero security policy**. All enforcement lives in the engine's loader, `atrium-webview-core`, `limend`, `nuntius`, `arcad`, and `frescod`.
+
+### 4.4 Start-up, interaction latency, and memory measurements (gated in W1b)
+
+A raw "time to first frame" metric can be gamed by painting a blank frame before JS initializes, and real-world SPA responsiveness on interpreter-only `LibJS` (JIT off) is the largest performance unknown in v1. W1b therefore measures and locks **three real metrics** (3 runs per arm on native arm64 HVF / amd64 KVM — never TCG):
+
+1. **Launch-to-app-`Ready` latency (cold and warm standby):** Measured from launch until the worker sends `Ready` **and** the captured Fresco frame passes a non-blank rendered-UI check (canvas/toolbar visible in Excalidraw, editor pane visible in StackEdit, request builder visible in Hoppscotch). Per-app cold and warm (`LIMEN_WEBVIEW_STANDBY`) regression ceilings are locked from W1b's initial baseline measurements.
+2. **Interaction latency on interpreter-only `LibJS` (measured first in W1b):**
+   - **Excalidraw:** pointer-drag / shape draw to presented Fresco frame.
+   - **StackEdit:** search/editor keystroke to updated Fresco frame.
+3. **Peak RSS:** `512 MiB` default `rctl` ceiling on `org.atrium.webview.engine` (configurable up to policy ceiling in `[resources]`), recorded per target app in W1b.
+
+---
+
+## 5. Gesture/clipboard attestation and generic Core contract
+
+### 5.1 Two explicit attestation mechanisms (verified in `frescod` and `limend`)
+
+User input lands in the **UI worker's embed window**, not the Core's parent window, so Core never trusts an unattested UI RPC. Two existing Atrium mechanisms cover all gesture-gated actions cleanly:
+
+1. **Clipboard (`Tabula`) — embed activation tokens (existing Navigator I6.4 path):**
+   - As already implemented in [`frescod/src/activation.rs`](../../frescod/src/activation.rs#L72-L78), activation tokens minted for presses inside an island slot record `parent_window` and `parent_uid`.
+   - `frescod` records `parent_window` and `parent_uid` identically for `web-view` slots. When the user presses Ctrl-C/Ctrl-X/Ctrl-V/Shift-Insert or clicks a copy/paste control inside the `web-view` window, `frescod` delivers the 16-byte activation token on that input event to the worker.
+   - The worker forwards that 16-byte token in `RpcCall::ClipboardRead { token }` / `ClipboardWrite { token, ... }`. Core presents `token` directly to `tabulad`, which asks `frescod` `CONSUME` for `presenter_uid = parent_uid` (single-use, 1 s window, focused window check). No custom ledger is needed.
+2. **Links, file pickers, printing, and `window.open` — Limen `SPEND_PRESS` (`0x0d`):**
+   - `limend` extends `SPEND_PRESS` ([limen.md](limen.md#L513-L518)) from `web-island` to `web-view`. Before acting on `links.open`, `files.pickOpen`, `files.pickSave`, or `print.submit`, Core calls `SPEND_PRESS { embed }`; `frescod` confirms an unspent real key or pointer press landed on the `web-view` window within 2 s and spends it once, else returns `NO_PRESS` and Core refuses the RPC.
+
+### 5.2 Fixed operation table for `libatrium_webcore.so.1` (`atrium-webview-core`)
+
+`atrium-webview-core` exposes **only** this fixed operation table; unknown operations are rejected and dropped:
+
+| Operation | Required `atrium.toml` Grant | Gesture Attestation | Backing Service |
+|---|---|---|---|
+| `storage.ls_commit / idb_commit / cache_commit` | App overlay (`[resources].storage`) | None (quota-enforced) | Core's `atrium-live-idb` in app overlay |
+| `files.pickOpen` | `embeds` includes `"picker"` | `SPEND_PRESS` | `Scrinium` → sealed `ProvideBlob` (`SEND_FD`) |
+| `files.pickSave` + `files.saveChunk` | `embeds` includes `"picker"` | `SPEND_PRESS` (on pick) | `Scrinium` (chunked `RpcCall`, `<= 64 MiB`) |
+| `clipboard.read / write` | `clipboard = true` | 16 B embed activation token → `tabulad` | `Tabula` (UTF-8 text & PNG only) |
+| `links.open` | `open-uri = true` | `SPEND_PRESS` | `Monstrator` (validated `http:`/`https:`) |
+| `notify.send` | `notify = true` | None (`Praeco` rate-limited) | `Praeco` |
+| `print.submit` | `embeds` includes `"print"` | `SPEND_PRESS` | `Prelum` (`print` sheet) |
+| `menu.set` | `status-item = true` | None | `forum-bar` (`SetAppMenu`) |
+| `embed.media_*` | `embeds` includes `"media-player"` | Autoplay/press per `navigator-media` | Limen sibling `media-player` |
+
+*(HTTP/HTTPS requests, streaming/SSE, and >32 KiB uploads flow over the dedicated per-embed fetch socket backed by `nuntius` + optional `arca-courier = true`, not `RpcCall`.)*
+
+---
+
+## 6. Native Fresco rendering, controls, pop-ups, accessibility, and Fenestra
+
+### 6.1 Fresco scenegraph output
+
+`org.atrium.webview.engine` renders directly through [`navigator-ladybird/painter.rs`](../../navigator-ladybird/painter.rs):
+- **Retained vector primitives:** `Node::Rect`, `Node::Fill` (paths & linear/radial gradients with unlinearized sRGB stops), `GROUP_FLAG_ALPHA_MASK`, `Node::Glyphs` / pinned glyph runs, `Node::Scroll`, and `ATRIUM_CORE_TEXTURE_PERSP` (`0x100F`).
+- **Tight per-node raster leaves:** `<img>`, `<canvas>`, and unsupported filters/blends use bounded texture slots within `fresco-scene-server`'s `96 MiB` per-client cap — never full-window pixel fallback.
+
+### 6.2 Controls, visual tokens, and `atrium-chrome`
+
+- **`@atrium/tokens.css` & `@atrium/controls.css`:** Generated from [`pergola/src/theme/tokens.rs`](../../pergola/src/theme/tokens.rs) and checked in CI by `pergola/tests/atrium_token_parity.rs`.
+  - `@atrium/tokens.css` exposes semantic CSS custom properties (`--atrium-bg`, `--atrium-surface`, `--atrium-fg`, `--atrium-accent`, `--atrium-border`, radii, spacing, `IBM Plex` fonts) and updates live on `frescod` `Event::Appearance` (light/dark, high contrast, accent, text scale) without reload.
+  - `@atrium/controls.css` provides Atrium user-agent defaults for `<button>`, `<input>`, `<textarea>`, `<select>`, scrollbars, and keyboard-only `:focus-visible` rings matching [atrium-visual-language.md §14](../design/atrium-visual-language.md).
+- **`atrium-chrome` waiver:** First-party apps never use `web-view` (D0). Third-party `web-view` apps automatically receive `forum-wm` SSD window chrome, focus rings, and `forum-bar` lifted global menus, and are exempt from `AGENTS.md`'s native `atrium-chrome` Rust widget requirement (while encouraged via `@atrium/controls.css` to keep at most one accent CTA per view).
+
+### 6.3 Pop-ups (explicit v1 behavior)
+
+HTML `<select>` dropdowns, context menus, tooltips, and date pickers render **inside the `web-view` slot** (clipped to the slot bounds) in v1, requiring zero new `frescod` popup-from-embed protocol. Top-level application menus lift out of the window into `forum-bar` via `SetMenu`. Embed-anchored Fresco pop-ups are deferred post-v1.
+
+### 6.4 Accessibility
+
+**None in v1.** Cross-boundary accessibility grafting waits on `atrium-ax` ([limen.md §9](limen.md#9-accessibility)) and is explicitly out of scope until `atrium-ax` lands.
+
+### 6.5 Automatic Fenestra remote and future web serving
+
+Because `org.atrium.webview.engine` submits standard retained Fresco scenes into `frescod`, every `web-view` app inherits [Fenestra](fenestra.md) automatically — streaming today to [`fenestra-view`](../../fenestra-view/src/lib.rs) on macOS and Linux (whole-desktop and per-app rootless), and later to browsers if/when [fenestra.md §14.5](fenestra.md#145-later-windows-and-a-browser)'s WebGPU/WebTransport viewer is built.
+
+---
+
+## 7. Limen `web-view` role messages and hard bounds
+
+### 7.1 `limen::webview` messages (postcard-encoded)
+
+| Direction | Message | Notes |
 |---|---|---|
-| `navigator-dom`, `navigator-style`, `navigator-render`, `navigator-svg` | MIT / Apache-2.0 | Already in tree & audited |
-| `taffy` (CSS Flexbox/Grid) | MIT | Audit in W0 via `scripts/licence-audit.py` |
-| `cranelift` / `wasmtime` AOT compiler (in Opifex install path) | Apache-2.0 WITH LLVM-exception | Audit in W0 |
-| `org.atrium.runtime.webview-ladybird` (compat profile) | BSD-2-Clause | Already in tree for Navigator (no GStreamer/FFmpeg) |
-| Optional `atrium-web-pack` JS-in-WASM shim (`QuickJS` or `Boa`) | MIT / Unlicense | App-side build tool only; never in base OS |
+| Core → UI | `Mount { entry_path, app_id, appearance, ls_inline? }` + **`SEND_FD` (`ui.pack` `S_IFREG`)** | Sent once before worker enters Capsicum; `fdpass.rs` verifies read-only regular file and narrows rights to read/seek/fstat. |
+| Core → UI | `SetAppearance { scheme, high_contrast, accent_rgba, text_scale_milli }` | Live `frescod` appearance update. |
+| Core → UI | `ProvideBlob { blob_id, kind, mime, len }` + **`SEND_FD` (sealed `memfd`)** | Zero-copy handoff for `Scrinium`-picked files or initial `localStorage` snapshot > 32 KiB (`<= 64 MiB`). |
+| Core → UI | `RpcReply { req_id, result }` / `Event { topic, payload }` | Bounded `<= 64 KiB`. |
+| Core → UI | `MenuPicked { item_id }` / `Find { query, step }` / `SetZoom { zoom_64 }` | Menu dispatch & reading controls. |
+| UI → Core | `Ready { title }` / `Title { text }` | Title `<= 256` B UTF-8, no control chars. |
+| UI → Core | `RpcCall { req_id, op, payload }` | Bounded `<= 64 KiB`, zero descriptors (`files.saveChunk`, `clipboard.*`, `storage.*`, etc.). |
+| UI → Core | `OpenLink { url }` | Validated `http:`/`https:` (`<= 2048` B); Core requires `SPEND_PRESS`. |
+| UI → Core | `SetMenu { sections }` | Bounded flat menus matching `forum-ctl` caps. |
+| UI → Core | `Embeds { list }` | Sibling embed rects (`media-player`, etc.) in UI window px. |
+| UI → Core | `UnhandledKey { key, mods }` | Chrome shortcut bubble-up (mirrors `doc-viewer`). |
 
-Zero GPL, LGPL, AGPL, CDDL, EPL, or OFL dependencies anywhere in the runtime stack.
+### 7.2 Hard bounds table (all enforced outside the UI worker)
 
-### 8.2 Forward compatibility with Columen ([peregrinus.md §11](peregrinus.md#11-if-columen-replaces-freebsd))
+| Resource / Field | Hard Limit | Enforcement Layer |
+|---|---|---|
+| Limen `web-view` frame size | `64 KiB` (`65_536` B) | `limend` + `atrium-webview-core` decoder (checked before allocation) |
+| Limen message rate | `256 msg/s` each way, `64` in-flight `RpcCall`s | `limend` + `atrium-webview-core` |
+| Sealed blob (`ProvideBlob`) / chunked save | `64 MiB` per blob or save, `128 MiB` total live blobs | `atrium-webview-core` + `limend` (`SEND_FD` sealed `memfd` check) |
+| `localStorage` snapshot & quota | `5 MiB` total per app | `atrium-webview-core` |
+| Sibling embeds (`Embeds`) | **`15`** per `web-view` (`1` web-view + `15` siblings = `16`, matching `limend`'s per-parent 16-embed hard cap in [limen.md §7](limen.md#L760)) | Core + `limend` (whole-or-hidden clipping inside slot) |
+| App menu lifting (`SetMenu`) | `8` menus (`APP_MENU_MAX_MENUS`), `24`-char menu titles (`APP_MENU_MAX_TITLE`), `32` items (`APP_MENU_MAX_ITEMS`), `64` B item labels | Core + `forum-wm` (`forum-ctl/src/lib.rs`) |
+| Fresco scene limits | `262_144` nodes, `4_096` groups, depth `32`, `96 MiB` texture budget | `fresco-scene-server` / `fresco-compute` |
+| Clipboard / gesture attestation | 16 B embed activation token (`1 s`, single-use, `tabulad` → `frescod` for `parent_uid`); `SPEND_PRESS` (`2 s`, single-use) for links/picker/print | `frescod` + `tabulad` + `limend` |
+| Storage quota (`atrium-live-idb`) | `[resources].storage` (default `256 MiB`, overlay `64M`–`8G`) | Core + overlay quota |
+| Worker `rctl` ceiling | `512 MiB` RAM default, bounded CPU | `portcullisd` / `jaild` |
 
-Unlike unmodified Electron apps — which require a real Linux kernel and are therefore blocked on Columen until v2 VM hosting (`peregrinus.md §11.3`) — **Tier B runs natively on Columen v1**:
+---
 
-- **No VM lane required:** Core and `web-view` UI worker map cleanly to two ordinary Columen cells connected by a capability endpoint.
-- **No dual-mapped RWX code cache:** Because JIT is off (`W4`), neither `atrium-dom` nor `ladybird` needs writable-and-executable memory or runtime code patching.
-- **WASM-AOT maps cleanly to Columen frames:** Opifex emits static read-execute ELF segments (`MapBatch`), requiring zero runtime `jit` grant on the app cell.
+## 8. Licensing and Columen posture
+
+### 8.1 Licensing ([LICENSING-POLICY.md](../LICENSING-POLICY.md), [fonts.md](fonts.md))
+
+- **Code:** Atrium crates (`limen`, `atrium-webview-core`, `atrium-live-idb`, `atrium-web-pack`, `navigator-ladybird`, `navigator-media`) are MIT / Apache-2.0; Ladybird itself is `BSD-2-Clause` (built with GStreamer/FFmpeg omitted).
+- **Fonts:** System fonts mounted read-only (`/usr/share/fonts/atrium`, including IBM Plex) follow [fonts.md](fonts.md), which explicitly admits OFL-1.1 and Apache-2.0 fonts and forbids GPL/LGPL/AGPL and proprietary fonts.
+- **Required W0 audit:** [`scripts/navigator-i5-worker-audit.sh`](../../scripts/navigator-i5-worker-audit.sh) verifies the JIT-off symbol table, **not** third-party licenses. Before W1b ships, **W0 must run and check in a complete third-party license audit** of every C, C++, and Rust dependency linked into the pinned `org.atrium.webview.engine` binary (`python3 scripts/licence-audit.py` for Rust crates plus hand-checked license inventory of Ladybird's C/C++ third-party libraries).
+
+### 8.2 Columen posture ([peregrinus.md §11](peregrinus.md#11-if-columen-replaces-freebsd))
+
+Unlike unmodified Electron apps — which depend on Linux namespaces and `vmm.ko` and wait on Columen v2 (`peregrinus.md §11.3`) — this lane needs **no VM lane and no dual-mapped RWX memory** (JIT is off, W4). Core and worker map cleanly onto two Columen cells connected by capability endpoints. Porting the C++ Ladybird engine and its libraries onto Columen's POSIX personality remains substantial open work and is not claimed as free in Columen v1.
 
 ---
 
 ## 9. Phased build plan and acceptance gates
 
-Every gate sources `scripts/lib/gate.sh`, verifies positive and negative security controls, and checks real kernel jail/Capsicum state rather than config files alone.
+Every gate sources `scripts/lib/gate.sh`, verifies positive and negative controls, and checks real kernel jail/Capsicum state. **Per D0 condition 5, the `web-view` lane does not ship until W2 (the hostile-UI security gate) passes.**
 
 | Phase | Deliverable | Acceptance Gate |
 |---|---|---|
-| **W0** | Spec review & D1–D8 sign-off; license audit of `taffy` and Cranelift WASM-AOT crates. | `python3 scripts/licence-audit.py` 0 failing; reviewer sign-off. |
-| **W1** | **Limen `web-view` role + Generic Core + `@atrium/tokens.css` + `ladybird` compat profile** (`org.atrium.runtime.webview-ladybird`). | `scripts/webview-compat-vm-check.sh`: bundled multi-view React/TS SPA runs in zero-cap Capsicum UI worker (`ECAPMODE` verified), fetches data via Core → `Nuntius` (direct UI socket refused), lifts menu to `forum-bar`, switches Light ↔ Dark live via `OP_APPEARANCE`, refuses remote `<script src>`, emits native Fresco scenegraph (verified via Fenestra frame capture). |
-| **W2** | **`atrium-dom` pure-Rust JS-free profile** (`org.atrium.runtime.webview-dom`): generational `navigator-dom`, `navigator-style` custom props, `taffy` Flexbox/Grid, interactive form controls, `atrium:dom-batch` ABI, direct Fresco emitter. | `scripts/webview-dom-vm-check.sh`: zero-JS HTML/CSS app renders `texture: 0` pure Fresco vectors + crisp `Node::Glyphs`, passes `pergola/tests/atrium_token_parity.rs` for `@atrium/tokens.css`, handles click/input/scroll/focus, and matches pixel-exact across local and Fenestra remote replay. |
-| **W3** | **Opifex WASM-AOT (`form = "ir"`) + `<atrium-embed>` Limen sibling slots**: Cranelift AOT at install cached in Tessera CAS; Rust + C/AssemblyScript sample apps driving `atrium:dom-batch`; `<atrium-embed>` hosting `media-player` + a native Fresco canvas embed. | `scripts/webview-wasm-vm-check.sh`: single `.insula` WASM bundle installs and runs natively on both `aarch64` and `amd64` with `W^X` enforced, zero JIT pages, and CSS-laid-out `media-player` + canvas embeds pinned cleanly in `frescod`. |
-| **W4** | **Migration tooling (`atrium-web-pack`) & Artifex integration**: optional `QuickJS`-in-WASM packager for clean SPAs + ~50 KiB HTMX WASM-AOT adapter; Artifex template & worker fuzz targets (`app-composition.md §6.1`). | `scripts/webview-migrate-check.sh`: unmodified Vite/Preact SPA and HTMX app pack and run on `atrium-dom` with zero OS JS engine. |
-| **W5** | **Hostile-UI security & fuzz gate**: fuzz `atrium:dom-batch` and `limen::webview` decoders (32k+ corpus cases), verify OOB/stale generational handles, batch overflow atomic rollback, unsolicited clipboard denial (no activation token), path-traversal refusal on `ui_dir_fd`, and `rctl` OOM containment (UI worker dies, Core survives and recovers). | `scripts/webview-security-vm-check.sh` 100% pass + 0 fuzzer crashes + Miri/Kani harnesses on `atrium-dom` batch decoder and `limen::webview` wire types. |
+| **W0** | Spec accepted (D0–D8 + findings 1–21 closed) + **full third-party license audit of pinned Ladybird build**. | License audit `0` failing; reviewer sign-off. |
+| **W1a** | **Plumbing without Ladybird:** Limen `web-view` role (fixed worker, per-`(persona, app)` worker UID, regular-file `SEND_FD` for `ui.pack` + `ProvideBlob`, `SPEND_PRESS` extension, `frescod` embed activation token `parent_window`/`parent_uid`, `REQUEST_WEBVIEW` per-embed fetch socket), shared crates (`atrium-webview-core`, `atrium-live-idb`), platform runtime `org.atrium.runtime.webcore` (`libatrium_webcore.so.1`) + ~30 KiB stub `bin/launch`, `@atrium/tokens.css` + `@atrium/controls.css` parity test, tested with a trivial fixture worker. | `scripts/webview-plumbing-vm-check.sh`: `ui.pack` regular-file `SEND_FD` passes unchanged `fdpass.rs`, distinct per-`(persona, app)` worker UID verified, embed clipboard activation token positive & negative controls against real `tabulad`, `SPEND_PRESS` positive & negative controls (link, picker, print), `ProvideBlob` + chunked save roundtrip, `localStorage` snapshot + commit, `forum-bar` menu lifting, live `OP_APPEARANCE`, `ECAPMODE` verified. |
+| **W1b** | **Ladybird engine (`org.atrium.webview.engine`) + `nuntius` extensions** (`Put`/`Delete`/`Patch` + streaming/fd upload >32 KiB) + Limen `media-player` + standby pool (`LIMEN_WEBVIEW_STANDBY`), packed via `atrium-web-pack` (emitting Web Workers as files in `ui.pack`). **First step in W1b:** measure interpreter-only `LibJS` start-up (`Ready`) and interaction latency on the three targets before locking UX budgets. | `scripts/webview-apps-vm-check.sh`: the **three permissive target apps** (**Excalidraw** MIT, **StackEdit** Apache-2.0, **Hoppscotch** MIT) pass offline launch without Service Workers or `blob:` workers, `IndexedDB`/`localStorage` persistence across restart, `Scrinium` file open/save, `Tabula` clipboard, `Nuntius` cross-origin fetch (manifest grant replacing CORS) + `Arca` courier auth, `Monstrator` links, `Prelum` print, live Light/Dark switch, JIT-off symbol audit, and recorded launch-to-`Ready` + interaction + `<= 512 MiB` RSS budgets (3 runs per arm on native HVF/KVM). |
+| **W2** *(ship blocker)* | **Hostile-UI security & fuzz gate:** Fuzz `limen::webview`, `ui.pack` archive reader, and `atrium-webview-core` RPC/storage/fetch decoders (32k+ corpus cases), verify forged/replayed clipboard tokens refused by `tabulad`, unsolicited link/picker/print refused without `SPEND_PRESS`, remote `<script src>` / `eval` / `blob:` worker / remote `<iframe>` / Service Worker / hardware API refusal, `rctl` OOM recovery (worker dies, Core survives), and Fenestra remote replay bit-exactness. | `scripts/webview-security-vm-check.sh` 100% pass + 0 fuzzer crashes + Miri/Kani harnesses on `limen::webview` and `ui.pack` decoders. |
+
+### Explicitly deferred (not in v1)
+
+- **Second pure-Rust DOM (`atrium-dom`) and WASM-AOT (`BundleForm::Ir`):** Deferred per D0 condition 3. Revisit only if: (1) W1b measurements show a concrete start-up, interaction, or memory gap on Ladybird, (2) a named app justifies it, (3) a strict HTML/CSS profile + conformance suite is written, and (4) it is compared directly against [insula.md §10.7](insula.md#107-declarative-ui) (an HTML/CSS-flavored declarative front end emitting Pergola widgets). *(Note: `taffy` 0.12.2 is already in Pergola; any future WASM-AOT path needs its own jailed install-time compiler spec and Cranelift/wasmtime license audit, distinguishing in-process robustness checks from external security bounds.)*
+- **QuickJS-in-WASM "Stage 2" SPA emulation:** Dropped — emulating the browser DOM in a thin shim recreates the compatibility treadmill Ladybird already solves.
+- **WebSockets**, **embed-anchored Fresco pop-ups**, and **cross-boundary accessibility** (`atrium-ax`, [limen.md §9](limen.md#9-accessibility)).
 
 ---
 
-## 10. Decisions for review (D1–D8)
+## 10. Decisions summary (D0–D8 — all accepted by Shankar, 2026-12-31)
 
-| # | Decision | Recommendation |
+| # | Decision | Status / Resolution |
 |---|---|---|
-| **D1** | Two UI-worker profiles (`atrium-dom` default + `ladybird` compat) behind one Limen `web-view` contract, or a single engine? | **Two profiles behind one contract** (§3): keeps `atrium-dom` tiny, pure-Rust, MIT, and JS-free while `ladybird` absorbs complex existing JS apps without turning `atrium-dom` into a browser clone. |
-| **D2** | Local-bundle UI assets only (`W7`)? | **Yes, strict by default.** No remote `<script src>` or remote stylesheets in `web-view`; remote data flows through Core → `Nuntius`. Remote web apps use Navigator (Tier A). |
-| **D3** | Ship a generic declarative Core (`bin/atrium-web-core`) inside `org.atrium.runtime.webview-*`? | **Yes.** Lets pure HTML/CSS/WASM (and migrated Stage 1/2 JS) apps ship with zero Rust backend code, while complex apps bring their own Rust or WASM-AOT Core. |
-| **D4** | Handle representation in `navigator-dom` for interactive mutations | **Generational handles** (`u64`: `u32` index + `u32` generation) behind a feature/interactive mode so stale handles never alias recycled nodes and static Navigator `Handle = u32` paths stay untouched. |
-| **D5** | Build order: W1 (`ladybird` + Limen role + Core + tokens) first, or W2 (`atrium-dom`) first? | **W1 first** (co-designing the `limen::webview` contract for both profiles): validates the entire Limen role, generic Core, `@atrium/tokens.css`, and Fresco pipeline immediately against existing `navigator-ladybird`, then W2 plugs `atrium-dom` into the proven harness. |
-| **D6** | In-UI WASM execution on the `ladybird` profile (`ui/*.wasm`) | **JIT-off `LibWasm` interpreter in v1** (`W4`); heavy compute goes in WASM-AOT `[[workers]]`. Defer install-time AOT precompilation of `ui/*.wasm` until a real app measures interpreter-bound latency. |
-| **D7** | Packaging of the optional `QuickJS`-in-WASM shim (`atrium-web-pack`) | **Strictly an opt-in app-side build tool** (bundled into the app's own `.wasm` if chosen), never shipped in Atrium base or `org.atrium.runtime.webview-dom`. |
-| **D8** | Naming in [NAMING.md](../NAMING.md) | Keep plain descriptive names (`web-view` Limen role, `org.atrium.runtime.webview-{dom,ladybird}`, `atrium-web-pack`) unless we want to elevate the runtime to a Latin platform name. |
+| **D0** | Admit HTML/CSS/JS as a bounded compatibility lane (amending `insula.md §10` and `atrium-navigator.md §3.1–3.2`) | **Accepted (2026-12-31)** under the five conditions in §0.1. |
+| **D1** | Engine scope | **Accepted (2026-12-31):** one engine for v1 (`org.atrium.webview.engine`, Ladybird). `atrium-dom` deferred behind §9's measured criteria. |
+| **D2** | Content policy | **Accepted (2026-12-31):** strict signed-bundle (`ui.pack`) scripts/WASM/Web Workers only (`blob:` workers refused in v1 per Shankar's Finding 19 decision), JIT off, no remote scripts, manifest grant replaces CORS for granted `net-fetch` hosts (cookieless unless `Arca`-couriered), explicit policy for Service Workers, hardware APIs, frames, and navigation (§4.1). |
+| **D3** | Generic declarative Core | **Accepted (2026-12-31):** fixed manifest-gated op table (§5.2) in platform-signed shared runtime `org.atrium.runtime.webcore` (`libatrium_webcore.so.1`) + tiny bundle stub `bin/launch` (§2.2). |
+| **D4** | Generational handles in `navigator-dom` | **Accepted (2026-12-31):** deferred with `atrium-dom` (separate crate if ever built; robustness, not a security bound). |
+| **D5** | Build order | **Accepted (2026-12-31):** **W1a** (role, plumbing, Core shared runtime, `SPEND_PRESS`, embed clipboard tokens, tokens/controls with trivial worker) before **W1b** (Ladybird + 3 permissive target apps); **W2** blocks shipping. |
+| **D6** | In-UI WASM execution (`ui/*.wasm`) | **Accepted (2026-12-31):** JIT-off `LibWasm` interpreter in v1; install-time AOT precompilation deferred until measured. |
+| **D7** | QuickJS-in-WASM Stage 2 | **Accepted (2026-12-31):** dropped from v1. |
+| **D8** | Naming | **Accepted (2026-12-31):** plain descriptive names (`web-view`, `org.atrium.webview.engine`, `org.atrium.runtime.webcore`, `atrium-web-pack`), recorded in [NAMING.md](../NAMING.md). |

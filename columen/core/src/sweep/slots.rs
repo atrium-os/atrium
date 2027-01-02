@@ -9,8 +9,9 @@ use crate::handle::{CapWord, GrantFor, Header, SlotAt};
 use crate::kernel::{has, Kernel, MAX_DEPTH, PAGE_BITS};
 use crate::layout::{handler, header, slot, thread, SLOT_WORDS};
 use crate::mem::{Fault, Mem};
+use crate::numbers::take;
 use crate::ports;
-use crate::pte::{Format, USED};
+use crate::pte::{Architecture, Format};
 
 impl<M: Mem> Kernel<M> {
     pub(super) fn sweep_slots(&self, h: Header, swept: &mut Swept) -> Check {
@@ -315,7 +316,7 @@ impl<M: Mem> Kernel<M> {
                 .checked_shl(u32::from(PAGE_BITS))
                 .and_then(|more| body.checked_add(more))
                 .ok_or(corrupt)?;
-            let entry = Format::of(r.dma).leaf_entry(
+            let entry = Format::of(r.dma).leaf_entry::<M::Arch>(
                 page,
                 level,
                 r.access == Access::Write,
@@ -323,7 +324,7 @@ impl<M: Mem> Kernel<M> {
                 r.uncached,
             );
             let index = r.index.checked_add(k).ok_or(corrupt)?;
-            let there = t.entry(&self.mem, index)? & !USED;
+            let there = t.entry(&self.mem, index)? & !M::Arch::USED;
             must(there == entry, Rule::Mapping, s.at())?;
         }
         Ok(())
@@ -347,8 +348,13 @@ impl<M: Mem> Kernel<M> {
 
     /// A space and its top table name each other, and a table lies in
     /// the entry its record says.
-    pub(super) fn sweep_table(&self, h: Header) -> Check {
+    pub(super) fn sweep_table(&self, h: Header, swept: &mut Swept) -> Check {
         if h.kind(&self.mem)? != ObjectType::PageTable {
+            if h.kind(&self.mem)? == ObjectType::AddressSpace {
+                let number = h.space_number(&self.mem)?;
+                let one = number == 0 || take(&mut swept.numbers, number);
+                must(one, Rule::Number, h.at())?;
+            }
             if let Some(p) = h.trap_page(&self.mem)? {
                 must(
                     p.frame != 0 && p.frame_born < self.clock(),
@@ -381,12 +387,12 @@ impl<M: Mem> Kernel<M> {
             up.top(&self.mem, self.keys)? == Some(h)
         } else {
             {
-                let entry = up.entry(&self.mem, p.index)? & !USED;
+                let entry = up.entry(&self.mem, p.index)? & !M::Arch::USED;
                 let page = h.body(&self.mem)?;
                 up.below(&self.mem, p.index)? == h.at().raw()
                     && [Format::Cpu, Format::Iommu]
                         .iter()
-                        .any(|f| f.table_entry(page, p.level) == Some(entry))
+                        .any(|f| f.table_entry::<M::Arch>(page, p.level) == Some(entry))
             }
         };
         must(there && h.caps(&self.mem)? != 0, Rule::Mapping, h.at())

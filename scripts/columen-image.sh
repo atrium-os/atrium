@@ -252,7 +252,7 @@ done
 
 # The code another processor begins in is copied to a page and never
 # run where it is linked: it lies among what is only read, it fits
-# before the words the page ends with (columen_hal::start::TABLE),
+# before the words the page ends with (columen_hal::x86_64::start::TABLE),
 # and it reaches its 64-bit part (LONG).
 python3 - "$KERNEL" >&2 <<'PY' || exit 1
 import subprocess, sys

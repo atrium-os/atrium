@@ -475,6 +475,11 @@ children that have no capability left (32 free bits of word 6). A device untyped
 object's watermark goes back to 0 only when it has no frame capability *and* no
 hold (gate list item 13).
 
+A page table that is taken out while a walk still reaches it is named with its place:
+the space, and the addresses that went through it (all 48 bits for a top table).
+`Kernel::place_waits` asks the unanswered records for it before a table, a page of 2 MiB,
+or anything in a DMA domain is put at an address (kernel spec §5.5 rule 9).
+
 **Stale mappings are named again by whoever removes them** (C25-1, C26-1). When
 `drop_mapping` finds the table or the address space of a mapping gone from where
 it was, it asks whether a record some party has not answered names that table,
@@ -1833,6 +1838,7 @@ What it asks, by the names in `Rule`:
 | `Lent` | Lent time and the Reply objects it went through. |
 | `Core` | What a core says it runs, what its record names, and its handlers, are there. |
 | `Counts` | The counts of one object, or of all: capabilities, revokes, holds, writers, runners, entries, tables, devices. |
+| `Number` | No two address spaces have one number, other than the one that is shared, and each that is given out is a space's. |
 
 **How the sweep itself is checked.** The comparison with the model runs it after every step of its
 random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by_the_sweep` changes
@@ -1971,7 +1977,8 @@ and a cell that never waits kept the core from it: the root task is above the ce
 ## 4za. A range of I/O ports (2026-12-30; kernel spec §7.4)
 
 `core/src/ports.rs`. The object is a header like the other control objects' (`Boot::io_ports`), with the slot below the published page's
-(`Boot::io_ports_index`). What is new is its badge: the one the kernel reads, and the one that can be set again.
+(`Boot::io_ports_index`). The kernel proper makes it only on a machine that has ports (`Found::ports`: x86-64): on arm64 the
+slot stays empty and the boot information names no `IoPorts`, which is how a program learns it (2027-01-01). What is new is its badge: the one the kernel reads, and the one that can be set again.
 
 - **Where a badge is set.** `derivable` is the one place where a capability gets a badge, for `Copy`, `CopyOwner`, `Mint`, the capabilities of a message and the copies the kernel keeps in a
   thread or a handler. It asks `may_badge`: for ports, both badges must be ranges and the new one inside the old; for an endpoint or a notification the old one must be nought; nothing else has a
@@ -1995,6 +2002,16 @@ and a cell that never waits kept the core from it: the root task is above the ce
 - **On and off** go by `Hardware::irq_set` as for a table's entries, with the handler's own words. `irq_forget` has nothing to do for one: no unit keeps an entry for it.
 - **The model** has the same place (`irq::REFUSED`) and the step `JoinStep::Refused`, for any set of groups at once. The lockstep walk of interrupts issues such handlers among the others
   and has the IOMMU speak on any core; after every step the set of groups whose refusals are to be said is the model's. The sweep asks that each name leads to a live handler of that group and that place, and that each such handler is named.
+
+## 4zc. The lines of a group (2026-12-31; [columen-lines.md](columen-lines.md), step 1)
+
+A handler for index `FIRST_LINE + n` (96 and up), count one, is one for the group's `n`th wire. It has a core and a vector as one for a message has.
+
+- **How many lines a group has** is a word beside its group's others, written once at boot by `Kernel::give_lines` and read when a handler is issued. No boot calls it yet, so no group has one, and the call says `BadArgument`.
+- **One arrival for each `Ack`.** The first arrival signals and enters the state a storm leads to, with a count of nought, and `irq_set` switches the line off in that same step. `Ack` switches it on and says "no", for there was no storm.
+  The sweep and the model hold for a line: switched off exactly while it waits for `Ack`, and never a count.
+- **The IOMMU has no part in it:** `irq_forget` is not called. The record that unbinds a handler still waits for the cores, which is what frees the vector and the line for the next.
+- **The model** raises a line by what it is set to now and remembers nothing of it. The lockstep walk of interrupts issues, raises, takes, acknowledges and unbinds lines beside messages; when a core has taken one it must be off.
 
 ## 5. Order of building
 

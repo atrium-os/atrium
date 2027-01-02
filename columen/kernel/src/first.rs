@@ -25,21 +25,31 @@
 //! - the boot information at [`INFO`], sealed and to be read;
 //! - the stack below [`STACK_TOP`], with nothing mapped under it.
 //!
+//! Which registers the thread begins with and what the page of trap
+//! stubs holds is the architecture's ([`crate::user`]); the rest is
+//! the same on each.
+//!
 //! No address is drawn at random: the root task is one program,
 //! started once, and what it starts it places itself.
 
-use crate::{Booted, Told};
-use columen_abi::boot::{Contents, Header as InfoHeader, Object, What};
+use crate::call::Enters;
+use crate::handed::{Sends, MOST_LISTED};
+use crate::user::Registers;
+use crate::Told;
+use columen_abi::boot::{Contents, Function, Group, Header as InfoHeader, Object, What};
 use columen_abi::{Access, ObjectType};
 use columen_core::{
-    First, Hardware, Header, Kernel, Mem, Progress, SlotName, Stop, MOST_LEVEL, ROOT_CNODE_INDEX,
+    First, Header, Kernel, Mem, Progress, SlotName, Stop, MOST_LEVEL, ROOT_CNODE_INDEX,
 };
 use columen_hal::acpi::Bytes;
-use columen_hal::elf::{self, File, Image, Segment};
-use columen_hal::paging::{Use, PAGE};
-use columen_hal::ram::{Firmware, Words};
-use columen_hal::registers::{self, Registers};
-use columen_hal::syscall;
+use columen_hal::elf::{self, File, Image, Segment, Use};
+use columen_hal::ram::{Firmware, Ram, Words};
+use core::marker::PhantomData;
+
+/// A page, on every architecture (four levels of tables of 4 KiB).
+const PAGE: u64 = 4096;
+const _: () = assert!(PAGE == columen_hal::x86_64::paging::PAGE);
+const _: () = assert!(PAGE == columen_hal::aarch64::tables::PAGE);
 
 /// Where the image may begin.
 pub const IMAGE_LOW: u64 = 0x20_0000;
@@ -113,9 +123,10 @@ pub enum Step {
     Resume,
 }
 
-/// Why there is no first cell.
+/// Why there is no first cell. `R` is why the hardware layer refused
+/// registers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Refused {
+pub enum Refused<R> {
     /// The loader carried no file.
     NoFile,
     /// The right to build the first cell was given out before.
@@ -136,7 +147,7 @@ pub enum Refused {
     Call(Step, Stop),
     /// The registers the thread was to start with are none a thread
     /// may have.
-    Registers(registers::Refused),
+    Registers(R),
 }
 
 /// The first cell, made and able to run.
@@ -157,7 +168,11 @@ pub struct Cell {
     pub from: u32,
 }
 
-struct Building<'a, M: Mem> {
+/// What a machine `H` refuses registers with.
+pub type RefusedBy<H> = Refused<<<H as Enters>::Registers as Registers>::Refused>;
+
+struct Building<'a, M: Mem, R> {
+    refuses: PhantomData<R>,
     k: &'a mut Kernel<M>,
     first: First,
     root: Header,
@@ -179,11 +194,37 @@ fn entry_bits(level: u8) -> u32 {
     above.saturating_mul(9).saturating_add(12)
 }
 
-fn call<T>(step: Step, r: Result<T, Stop>) -> Result<T, Refused> {
+/// A place for every group the listed functions can be in: one each.
+pub const NO_GROUPS: [Group; MOST_LISTED] = [Group {
+    number: 0,
+    entries: 0,
+    lines: 0,
+    first: 0,
+    address: 0,
+}; MOST_LISTED];
+
+/// How each group of `functions` sends its interrupts, once for each
+/// group, and how many there are. `None` if `groups` has no place for
+/// one: none is left out without a word.
+pub fn groups_of(functions: &[Function], sends: Sends, groups: &mut [Group]) -> Option<usize> {
+    let mut count = 0usize;
+    for number in functions.iter().filter_map(|f| f.group) {
+        let Some(group) = sends.of(number) else {
+            continue;
+        };
+        if !groups.get(..count)?.contains(&group) {
+            *groups.get_mut(count)? = group;
+            count = count.checked_add(1)?;
+        }
+    }
+    Some(count)
+}
+
+fn call<T, R>(step: Step, r: Result<T, Stop>) -> Result<T, Refused<R>> {
     r.map_err(|stop| Refused::Call(step, stop))
 }
 
-impl<M: Mem> Building<'_, M> {
+impl<M: Mem, R> Building<'_, M, R> {
     fn name(&self, index: u32) -> SlotName {
         SlotName {
             cnode: self.root,
@@ -192,7 +233,7 @@ impl<M: Mem> Building<'_, M> {
     }
 
     /// The next empty slot of the root CNode.
-    fn slot(&mut self) -> Result<SlotName, Refused> {
+    fn slot(&mut self) -> Result<SlotName, Refused<R>> {
         if self.next >= self.end {
             return Err(Refused::Slots);
         }
@@ -202,7 +243,7 @@ impl<M: Mem> Building<'_, M> {
     }
 
     /// Say of a capability what it is.
-    fn note(&mut self, what: What, slot: SlotName, value: u64) -> Result<(), Refused> {
+    fn note(&mut self, what: What, slot: SlotName, value: u64) -> Result<(), Refused<R>> {
         let place = self
             .objects
             .get_mut(self.object_count)
@@ -217,7 +258,7 @@ impl<M: Mem> Building<'_, M> {
     }
 
     /// A new object in a new slot.
-    fn make(&mut self, kind: ObjectType, bits: u8) -> Result<SlotName, Refused> {
+    fn make(&mut self, kind: ObjectType, bits: u8) -> Result<SlotName, Refused<R>> {
         let slot = self.slot()?;
         // The kernel zeroes a step a call, here as for anyone. Each
         // call that is to be made again zeroed a whole step more of the
@@ -235,7 +276,7 @@ impl<M: Mem> Building<'_, M> {
 
     /// The tables down to the one that pages at `vaddr` go into,
     /// each made the first time an address needs it.
-    fn tables_for(&mut self, vaddr: u64) -> Result<(), Refused> {
+    fn tables_for(&mut self, vaddr: u64) -> Result<(), Refused<R>> {
         for level in 1..=4u8 {
             // The top table stands for everything; a table below it
             // for one entry of the table above.
@@ -272,7 +313,7 @@ impl<M: Mem> Building<'_, M> {
     /// A new frame of `2^bits` bytes for `vaddr`, with the tables it
     /// will be mapped through. It is all zero and nothing has it
     /// mapped.
-    fn new_frame(&mut self, bits: u8, vaddr: u64) -> Result<SlotName, Refused> {
+    fn new_frame(&mut self, bits: u8, vaddr: u64) -> Result<SlotName, Refused<R>> {
         let bytes = 1u64.checked_shl(u32::from(bits)).ok_or(Refused::Objects)?;
         let end = vaddr.saturating_add(bytes);
         let mut page = vaddr;
@@ -286,7 +327,13 @@ impl<M: Mem> Building<'_, M> {
     /// Map a frame that has its words at `vaddr` for `to`. What is
     /// run or only read is sealed first, and what is run is vouched
     /// for by a ticket of its own.
-    fn finish(&mut self, frame: SlotName, vaddr: u64, to: Use, what: What) -> Result<(), Refused> {
+    fn finish(
+        &mut self,
+        frame: SlotName,
+        vaddr: u64,
+        to: Use,
+        what: What,
+    ) -> Result<(), Refused<R>> {
         let access = match to {
             Use::Write => Access::Write,
             Use::Read => Access::Read,
@@ -323,8 +370,8 @@ impl<M: Mem> Building<'_, M> {
         vaddr: u64,
         to: Use,
         what: What,
-        mut word: impl FnMut(u64) -> Result<u64, Refused>,
-    ) -> Result<SlotName, Refused> {
+        mut word: impl FnMut(u64) -> Result<u64, Refused<R>>,
+    ) -> Result<SlotName, Refused<R>> {
         let frame = self.new_frame(bits, vaddr)?;
         let bytes = 1u64.checked_shl(u32::from(bits)).ok_or(Refused::Objects)?;
         for i in 0..bytes >> 3 {
@@ -344,7 +391,7 @@ impl<M: Mem> Building<'_, M> {
     /// The frames of one segment of the image: each as large as its
     /// place and what is left allow, so that a segment takes few
     /// slots.
-    fn segment<F: File + ?Sized>(&mut self, file: &F, s: Segment) -> Result<(), Refused> {
+    fn segment<F: File + ?Sized>(&mut self, file: &F, s: Segment) -> Result<(), Refused<R>> {
         let end = s.at.saturating_add(s.pages().saturating_mul(PAGE));
         let filled = u64::try_from(s.filled).map_err(|_| Refused::File)?;
         let mut at = s.at;
@@ -408,17 +455,17 @@ fn block(told: &Told, need: u64) -> Option<usize> {
 /// What the kernel proper refuses with, as the outer error; the
 /// value refused, as the inner one, for which the caller's answer is
 /// `BadArgument`.
-pub fn write_registers<M: Mem, H: Hardware>(
+pub fn write_registers<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     thread: SlotName,
-    given: &Registers,
-) -> Result<Result<(), registers::Refused>, Stop> {
-    let cleaned = match registers::clean(given) {
+    given: &H::Registers,
+) -> Result<Result<(), <H::Registers as Registers>::Refused>, Stop> {
+    let cleaned = match given.clean(hw.able()) {
         Ok(cleaned) => cleaned,
         Err(refused) => return Ok(Err(refused)),
     };
-    k.write_registers(hw, thread, &registers::words(&cleaned))?;
+    k.write_registers(hw, thread, cleaned.image().as_ref())?;
     Ok(Ok(()))
 }
 
@@ -429,7 +476,7 @@ pub fn write_registers<M: Mem, H: Hardware>(
 /// # Errors
 /// [`Refused`]. What was made until then stays in the root CNode:
 /// the boot stops there.
-pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
+pub fn build<M: Mem, F: File + ?Sized, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
     root: Header,
@@ -437,8 +484,14 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     seed: [u64; 4],
     file: &F,
     core: u32,
-) -> Result<Cell, Refused> {
-    let image = Image::read_within(file, IMAGE_LOW, IMAGE_HIGH).map_err(Refused::Image)?;
+) -> Result<Cell, RefusedBy<H>> {
+    let image = Image::read_for(
+        <H::Registers as Registers>::MACHINE,
+        file,
+        IMAGE_LOW,
+        IMAGE_HIGH,
+    )
+    .map_err(Refused::Image)?;
     let first = k.first_cell().ok_or(Refused::NotFirst)?;
     // What it will take, roughly: the image, the stack, the boot
     // information at its largest, and a megabyte for the rest.
@@ -455,6 +508,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     let name = |index: u32| SlotName { cnode: root, index };
     let [sched_control, iommu_control, exec_grant, irq_control] = told.controls;
     let mut b = Building {
+        refuses: PhantomData::<<H::Registers as Registers>::Refused>,
         k,
         first,
         root,
@@ -478,7 +532,9 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     b.note(What::IommuControl, name(iommu_control), 0)?;
     b.note(What::ExecGrant, name(exec_grant), 0)?;
     b.note(What::IrqControl, name(irq_control), 0)?;
-    b.note(What::IoPorts, name(told.io_ports), 0)?;
+    if let Some(ports) = told.io_ports {
+        b.note(What::IoPorts, name(ports), 0)?;
+    }
     b.space = b.make(ObjectType::AddressSpace, 0)?;
     b.note(What::Space, b.space, 0)?;
 
@@ -489,7 +545,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     // The page of trap stubs, like any page that is run, and then
     // registered: a trap from anywhere else is a fault.
     let stubs = b.frame(12, TRAP_PAGE, Use::Run, What::TrapPage, |i| {
-        Ok(syscall::trap_page_word(i))
+        Ok(H::Registers::trap_page_word(i))
     })?;
     call(Step::SetTrapPage, b.k.set_trap_page(b.space, stubs, None))?;
     // The random words: not sealed, so that they can be overwritten.
@@ -535,19 +591,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     // It begins at the image's entry, on its stack as a function
     // that was called finds it, with the address of the boot
     // information as its argument.
-    let mut start = Registers {
-        instruction: image.entry,
-        ..Registers::default()
-    };
-    if let Some(stack) = start.general.get_mut(registers::STACK) {
-        *stack = STACK_TOP.saturating_sub(8);
-    }
-    if let Some(argument) = start
-        .general
-        .get_mut(usize::from(columen_abi::x86_64::Register::Rdi.raw()))
-    {
-        *argument = INFO;
-    }
+    let start = H::Registers::begin(image.entry, STACK_TOP, INFO);
     match write_registers(b.k, hw, thread, &start) {
         Ok(Ok(())) => {}
         Ok(Err(refused)) => return Err(Refused::Registers(refused)),
@@ -577,6 +621,12 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
         lost: told.lost,
     };
     let objects = b.objects;
+    let functions = told
+        .functions
+        .get(..told.function_count)
+        .ok_or(Refused::Info)?;
+    let mut groups = NO_GROUPS;
+    let group_count = groups_of(functions, told.sends, &mut groups).ok_or(Refused::Info)?;
     let contents = Contents {
         header,
         memory: told.memory.get(..told.memory_count).ok_or(Refused::Info)?,
@@ -589,10 +639,8 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
         taken: told.taken.get(..told.taken_count).ok_or(Refused::Info)?,
         objects: objects.get(..b.object_count).ok_or(Refused::Info)?,
         firmware: &[],
-        functions: told
-            .functions
-            .get(..told.function_count)
-            .ok_or(Refused::Info)?,
+        functions,
+        groups: groups.get(..group_count).ok_or(Refused::Info)?,
     };
     let info_words = contents.words().ok_or(Refused::Info)?;
     let bits = info_words
@@ -687,29 +735,47 @@ impl<B: Bytes> File for Carried<'_, B> {
     }
 }
 
+/// What of a boot the first cell is built from, whichever
+/// architecture's it is.
+#[derive(Debug)]
+pub struct Boot<'a, W: Words> {
+    /// The kernel.
+    pub kernel: &'a mut Kernel<Ram<W>>,
+    /// The root task's CNode.
+    pub root: Header,
+    /// Its random words, which are taken from here.
+    pub seed: &'a mut [u64; 4],
+    /// What it is told.
+    pub told: &'a Told,
+    /// The core it begins on.
+    pub core: u32,
+}
+
 /// Build the first cell of a boot from the file the loader carried,
 /// read through `words`, which reach `direct` bytes of memory. The
-/// random words go into the cell and are no longer in `booted`.
+/// random words go into the cell and are no longer in what the boot
+/// left.
 ///
 /// # Errors
 /// [`Refused`].
-pub fn build_from<W: Words, H: Hardware>(
-    booted: &mut Booted<W>,
+pub fn build_from<'a, W: Words + 'a, H: Enters>(
+    booted: impl Into<Boot<'a, W>>,
     words: W,
     direct: u64,
     hw: &mut H,
-) -> Result<Cell, Refused> {
+) -> Result<Cell, RefusedBy<H>> {
+    let booted = booted.into();
     let (base, bytes) = booted.told.task.ok_or(Refused::NoFile)?;
     let memory = Firmware::new(words, direct);
     let file = Carried::new(&memory, base, bytes).ok_or(Refused::File)?;
-    let seed = core::mem::take(&mut booted.seed);
+    let seed = core::mem::take(booted.seed);
     build(
-        &mut booted.kernel,
+        booted.kernel,
         hw,
         booted.root,
-        &booted.told,
+        booted.told,
         seed,
         &file,
-        booted.facts.core,
+        booted.core,
     )
 }

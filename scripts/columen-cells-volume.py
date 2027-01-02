@@ -10,6 +10,10 @@ columen/cells/tessera/volume/build.sh builds), and is what
 `columen_supervisor::trial::volume` says. Then one byte of one file is
 spoiled.
 
+If there is a directory `programs` beside TOOL, its files are put into one of
+that name at the top, under the names they have: programs, each by the SHA-256
+that the boot image names (docs/spec/columen-store-programs.md section 4).
+
 `look` reads it afterwards, with Atrium's own C code again: everything is as
 it was made, but for one directory, and there is what
 `columen_supervisor::trial::changes` says after so many rounds. The spoiled
@@ -90,6 +94,29 @@ def dumped(tool, image):
     return files
 
 
+def rounds_of(there):
+    """After how many rounds a directory is as `changes` says it is: its names,
+    each with a mode, a time and the bytes."""
+    count = there.pop("count", (0, 0, b""))[2]
+    rounds = len(count) // 8
+    if count != b"".join(struct.pack("<Q", n + 1) for n in range(rounds)):
+        sys.exit("the numbers of the rounds are wrong")
+    # The next round may have been under way.
+    later = rounds + 1
+    unfinished = there.pop("new", None)
+    if unfinished and unfinished[2] != content(later, later * 37_813 % 180_000, range(0)):
+        sys.exit("the file without a name is wrong")
+    for path in list(there):
+        number = int(path[1:])
+        mode, _, data = there.pop(path)
+        if path[0] == "d" and number in (rounds, later) and mode >> 12 == 4:
+            continue
+        fits = [n for n in range(max(1, rounds - 4), later + 1) if n % 5 == number]
+        if path[0] != "f" or data not in [content(n, n * 37_813 % 180_000, range(0)) for n in fits]:
+            sys.exit(f"{path} is wrong after {rounds} rounds")
+    return rounds
+
+
 def look(tool, image, fsck):
     chunk = bytearray(content(len(FILES) - 1, FILES[-1][1], range(0))[HURT : HURT + CHUNK])
     good = bytes(chunk)
@@ -125,23 +152,7 @@ def look(tool, image, fsck):
         rest["trial/changes"] = (rest["trial/changes"][0], CHANGED, b"")
     if rest != before:
         sys.exit("something else was changed")
-    count = there.pop("count", (0, 0, b""))[2]
-    rounds = len(count) // 8
-    if count != b"".join(struct.pack("<Q", n + 1) for n in range(rounds)):
-        sys.exit("the numbers of the rounds are wrong")
-    # The next round may have been under way.
-    later = rounds + 1
-    unfinished = there.pop("new", None)
-    if unfinished and unfinished[2] != content(later, later * 37_813 % 180_000, range(0)):
-        sys.exit("the file without a name is wrong")
-    for path in list(there):
-        number = int(path[1:])
-        mode, _, data = there.pop(path)
-        if path[0] == "d" and number in (rounds, later) and mode >> 12 == 4:
-            continue
-        fits = [n for n in range(max(1, rounds - 4), later + 1) if n % 5 == number]
-        if path[0] != "f" or data not in [content(n, n * 37_813 % 180_000, range(0)) for n in fits]:
-            sys.exit(f"{path} is wrong after {rounds} rounds")
+    rounds = rounds_of(there)
     print(f"good after {rounds} rounds" + (" and with what Atrium's kernel wrote" if theirs else ""))
 
 
@@ -171,7 +182,14 @@ def make(tool, image, spoiled):
         # Where the boot changes files.
         changes = plan.directory("flat", {})
         trial = {"own": plan.directory("flat", own), "other": secret, "changes": changes}
-        top = {"trial": plan.directory("flat", trial), "secret": secret}
+        # What an image names and does not have.
+        beside = os.path.join(os.path.dirname(os.path.abspath(tool)), "programs")
+        programs = {}
+        for name in sorted(os.listdir(beside)) if os.path.isdir(beside) else []:
+            with open(os.path.join(beside, name), "rb") as it:
+                programs[name] = plan.file(0o755, "list 16384 0", it.read())
+        programs = plan.directory("flat", programs)
+        top = {"trial": plan.directory("flat", trial), "secret": secret, "programs": programs}
         plan.directory("flat", top, 2)
         plan.lines.append("index good")
         text = "\n".join(plan.lines) + "\n"

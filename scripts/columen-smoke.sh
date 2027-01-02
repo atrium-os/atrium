@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 295; else gate_begin columen-smoke 289; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 297; else gate_begin columen-smoke 291; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -174,8 +174,8 @@ check "every pin of the interrupt controller and both old controllers were maske
     "$(has '^columen: 24 pins of 1 interrupt controllers masked and read back, and both old controllers$'),$(has '^columen: TEST: pins')"
 check "this machine has no IOMMU, and the smoke build says what that means" 1 \
     "$(has '^columen: NO IOMMU: a device that may start transfers writes where it likes$')"
-check "without an IOMMU the loader took bus mastering all the same, before and after the firmware" 2 \
-    "$(has '^columen-boot: \(after the firmware, \)\?bus mastering taken from [0-9][0-9]* \(more \)\?of [1-9][0-9]* functions$')"
+check "without an IOMMU the loader took bus mastering all the same, once the firmware was left" 1 \
+    "$(has '^columen-boot: after the firmware, bus mastering taken from [1-9][0-9]* of [1-9][0-9]* functions$')"
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.
@@ -465,7 +465,10 @@ MACHINE="--amd-iommu=pins --edu dma_mask=0xffffffff"
 # In this boot there are two of them, each in a group of its own
 # (Vaahana from PR 190 on): one storms and the other behaves.
 MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff --edu dma_mask=0xffffffff"
-EXTRA="$MACHINE_TRACED" boot "$LOADER" "$LOG.iommu"
+# And a disk the firmware writes its variables to while it is left: a
+# loader that takes bus mastering before that waits for ever (H5-2).
+python3 "$ROOT/scripts/columen-smoke-volume.py" "$RUN/volume" || gate_abort "the volume was not made"
+EXTRA="$MACHINE_TRACED --disk $RUN/volume" boot "$LOADER" "$LOG.iommu"
 traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
 # A line is `amdvi-ir unit=N device=XXXX address=0x.. data=0x..`
 # and then ` passed address=.. data=..` or ` refused code=N why=..`.
@@ -484,10 +487,14 @@ requests() {
          END { print n + 0 "," r + 0 "," p + 0 }' "$TRACE" 2>/dev/null || echo missing
 }
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
-check "the loader took bus mastering from the functions it found" 1 \
-    "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
-check "it walked again after the firmware was left, and found nothing switched back on" 1 \
-    "$(has '^columen-boot: after the firmware, bus mastering taken from 0 more of [1-9][0-9]* functions$')"
+check "the firmware wrote its variables to the disk, and the loader left it all the same" 1,1 \
+    "$(grep -a -c -i nvvars "$RUN/volume" || true),$(has '^columen-boot: leaving the firmware$')"
+check "the loader took bus mastering once the firmware was left, from the functions that had it" 1 \
+    "$(has '^columen-boot: after the firmware, bus mastering taken from [1-9][0-9]* of [1-9][0-9]* functions$')"
+check "it looked at what it had placed after that, and nothing was changed" 1 \
+    "$(has '^columen-boot: the kernel and the first program are in memory as they were placed$')"
+check "the kernel said whether the firmware claims to have guarded memory before" 1 \
+    "$(has '^columen: the firmware \(says\|does not say\) that it kept devices from memory until now$')"
 check "the kernel said where the unit is" 1 \
     "$(has "^columen: an iommu's registers are at 0x[0-9a-f]*, its table at 0x[0-9a-f]*$")"
 check "the kernel switched the IOMMU on with every device blocked, and it answered" 1 \

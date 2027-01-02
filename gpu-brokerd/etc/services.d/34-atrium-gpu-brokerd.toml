@@ -53,10 +53,13 @@ kind   = "rw_nullfs"
 source = "/var/run/atrium/gpu-broker-status"
 dest   = "var/run/atrium/gpu-broker-status"
 kind   = "rw_nullfs"
+# System-shipped read-only AOT shader archives stay in broker storage;
+# per-persona dynamically compiled app shaders live strictly in each persona's
+# encrypted key group (handed off via portcullisd PersonaServiceDir) or in memory only.
 [[mounts]]
 source = "/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache"
 dest   = "var/cache/shaders"
-kind   = "rw_nullfs"
+kind   = "ro_nullfs"
 
 # Pre-bound by portcullisd before any service launches (fast-boot.md §5), so
 # frescod, moderamend, memfed, memoryd, and opifexd can connect immediately
@@ -114,7 +117,9 @@ account  = "_memoryd"
 optional = true
 
 [capabilities]
-instance_snapshot = true
+instance_snapshot      = true
+persona_state_dir      = ".gpu-cache"
+persona_state_group_rw = true
 
 [supervision]
 restart                       = "always"

@@ -17,7 +17,7 @@
 
 use crate::handle::Header;
 use crate::kernel::{has, Kernel, SlotName, Stop, LEAF_ROUNDS};
-use crate::mem::{Fault, Mem};
+use crate::mem::{Fault, Mem, Order, Whose};
 use crate::object::Place;
 use crate::pte;
 use columen_abi::{Error, ObjectType, Rights, MAX_TABLE_LEVELS};
@@ -71,7 +71,8 @@ impl<M: Mem> Kernel<M> {
     /// first of an entry; `NotConfigured` where a table on the way is
     /// missing (`AlreadyMapped` where a large page is there instead);
     /// `Busy` for a table that a record some core has yet to answer
-    /// names or cut loose.
+    /// names or cut loose, and while such a record says that another
+    /// table or a large page was taken from where this one is to go.
     pub fn map_table(
         &mut self,
         table: SlotName,
@@ -130,6 +131,9 @@ impl<M: Mem> Kernel<M> {
                 return Err(Error::BadArgument.into());
             }
             let above_born = s.born(&self.mem)?;
+            if self.table_waits(s, scap.kind, vaddr, level)? {
+                return Err(Error::Busy.into());
+            }
             // Commit.
             if scap.kind == ObjectType::AddressSpace {
                 // A table that kept the half is not written again:
@@ -150,6 +154,8 @@ impl<M: Mem> Kernel<M> {
                     index: 0,
                 }),
             )?;
+            // Processors walk from it from now on.
+            self.mem.order(Order::BeforeEntries);
             s.set_top(&mut self.mem, Some((t, born)))?;
             self.top_changed(s)?;
             return Ok(());
@@ -158,7 +164,7 @@ impl<M: Mem> Kernel<M> {
         // A DMA domain's tables are the IOMMU's: another range of
         // addresses and another entry.
         let format = pte::Format::of(scap.kind == ObjectType::DmaDomain);
-        if !format.starts_entry(vaddr, upper) {
+        if !format.starts_entry::<M::Arch>(vaddr, upper) {
             return Err(Error::BadArgument.into());
         }
         // Walk to the table of the level above, by the kernel's own
@@ -174,8 +180,11 @@ impl<M: Mem> Kernel<M> {
             .ok_or(Fault::Corrupt(at.at()))?;
         let above_born = at.born(&self.mem)?;
         let entry = format
-            .table_entry(t.body(&self.mem)?, level)
+            .table_entry::<M::Arch>(t.body(&self.mem)?, level)
             .ok_or(corrupt)?;
+        if self.table_waits(s, scap.kind, vaddr, level)? {
+            return Err(Error::Busy.into());
+        }
         // Commit.
         if has_half {
             t.set_kernel_half(&mut self.mem, None)?;
@@ -191,8 +200,27 @@ impl<M: Mem> Kernel<M> {
             }),
         )?;
         at.set_tables(&mut self.mem, tables)?;
+        let place = at.entry_place(&self.mem, index)?;
+        self.mem.order(Order::BeforeEntries);
         at.set_entry(&mut self.mem, index, entry, t.at().raw())?;
+        self.mem.order(Order::Stored {
+            at: place,
+            count: 1,
+        });
         Ok(())
+    }
+
+    /// Whether a table of this level has to wait for what was there
+    /// ([`Kernel::place_waits`]).
+    fn table_waits(
+        &self,
+        space: Header,
+        kind: ObjectType,
+        vaddr: u64,
+        level: u8,
+    ) -> Result<bool, Fault> {
+        let bits = pte::table_bits(level).ok_or(Fault::Corrupt(space.at()))?;
+        self.place_waits(space, kind == ObjectType::DmaDomain, true, (vaddr, bits))
     }
 
     /// The table of `level` that `vaddr` falls in, walking down from
@@ -247,6 +275,8 @@ impl<M: Mem> Kernel<M> {
     /// the table above still exists, the entry there and its count.
     fn forget_place(&mut self, t: Header) -> Result<(), Fault> {
         let above = self.above(t)?;
+        let root = self.reached_from(t)?;
+        let whose = self.whose(root.map(|r| r.space))?;
         if t.place(&self.mem)?.is_some() {
             t.set_place(&mut self.mem, None)?;
         }
@@ -267,7 +297,28 @@ impl<M: Mem> Kernel<M> {
             .checked_sub(1)
             .ok_or(Fault::Corrupt(p.at()))?;
         p.set_tables(&mut self.mem, left)?;
-        p.set_entry(&mut self.mem, place.index, 0, 0)
+        p.set_entry(&mut self.mem, place.index, 0, 0)?;
+        // The table may hold mappings still, which go with it.
+        let at = p.entry_place(&self.mem, place.index)?;
+        self.mem.order(Order::Cleared {
+            at,
+            count: 1,
+            range: None,
+            whose,
+        });
+        Ok(())
+    }
+
+    /// Whose translations go through the tables of `space`, or of
+    /// none ([`Order::Cleared`]).
+    pub(crate) fn whose(&self, space: Option<Header>) -> Result<Whose, Fault> {
+        let Some(space) = space else {
+            return Ok(Whose::Nobody);
+        };
+        if space.kind(&self.mem)? == ObjectType::DmaDomain {
+            return Ok(Whose::Device);
+        }
+        Ok(Whose::Space(space.space_number(&self.mem)?))
     }
 
     /// Cut a page table loose from where it is installed, or an

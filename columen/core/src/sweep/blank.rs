@@ -10,7 +10,7 @@ use crate::handle::{CapWord, Header, SlotAt};
 use crate::kernel::Kernel;
 use crate::layout::{header, sched, slot, thread, ADDRESS};
 use crate::mem::{Fault, Mem, Phys};
-use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES, USED};
+use crate::pte::{Architecture, KERNEL_HALF, TABLE_ENTRIES};
 
 impl<M: Mem> Kernel<M> {
     /// The word `n` of the header or slot at `at`.
@@ -206,7 +206,7 @@ impl<M: Mem> Kernel<M> {
         // The word beside entry 256 is a link in a table that lies below
         // another: only a top table, or one that is in none, has the
         // half.
-        let half = h.below(&self.mem, KERNEL_HALF)? == KERNEL_HALF_MARK;
+        let half = h.has_kernel_half(&self.mem).unwrap_or(false);
         let lower = h.place(&self.mem)?.is_some_and(|p| p.level != 1);
         must(!(half && lower), Rule::Blank, h.at())?;
         let end = if half { KERNEL_HALF } else { TABLE_ENTRIES };
@@ -223,7 +223,7 @@ impl<M: Mem> Kernel<M> {
                 None => 0,
             };
             let entry = h.entry(&self.mem, n.saturating_add(KERNEL_HALF))?;
-            must((entry ^ boot) & !USED == 0, Rule::Mapping, h.at())?;
+            must((entry ^ boot) & !M::Arch::USED == 0, Rule::Mapping, h.at())?;
         }
         let (mut entries, mut below) = (0, 0);
         for n in 0..end {

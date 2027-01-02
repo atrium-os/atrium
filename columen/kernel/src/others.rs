@@ -9,14 +9,13 @@
 //! otherwise by the firmware is left out. It says so itself and
 //! halts; the others go on without it.
 
-use crate::Platform;
-use columen_hal::alike::{Likeness, TooMany, Unlike};
-use columen_hal::extended;
-use columen_hal::features::{self, control};
 use columen_hal::memory::PAGE;
 use columen_hal::ram::Words;
-use columen_hal::start::{self, Start};
-use columen_hal::{apic, paging, syscall};
+use columen_hal::x86_64::alike::{Likeness, TooMany, Unlike};
+use columen_hal::x86_64::extended;
+use columen_hal::x86_64::features::{self, control};
+use columen_hal::x86_64::start::{self, Start};
+use columen_hal::x86_64::{apic, paging, syscall};
 
 /// What a processor that arrives must turn out to be.
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +257,7 @@ pub struct Arrived {
     /// and were written as that has them.
     pub ranges_given: bool,
     /// What it can do of what programs are told
-    /// ([`columen_hal::common`]).
+    /// ([`columen_hal::x86_64::common`]).
     pub can: u64,
     /// Whether its instructions' times tell of their data.
     pub timing: crate::Timing,
@@ -271,7 +270,7 @@ pub struct Arrived {
 /// # Errors
 /// [`Left`]: the caller says why and halts the processor, with
 /// nothing of the kernel's touched.
-pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Left> {
+pub fn arrive<P: crate::x86_64::Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Left> {
     p.load_tables(expect.segments, paging::INTERRUPT_TABLE);
     // The timer that is set by a count of the time counter is needed
     // only where the boot processor has it: all cores' timers are
@@ -330,7 +329,7 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
     crate::timer_on(p, expect.once.is_some()).map_err(Left::Controller)?;
     Ok(Arrived {
         ranges_given,
-        can: columen_hal::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
+        can: columen_hal::x86_64::common::of(|leaf, subleaf| p.cpuid(leaf, subleaf), state.mask),
         timing: crate::secret_timing(p),
     })
 }

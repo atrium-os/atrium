@@ -742,7 +742,7 @@ impl<M: Mem> Kernel<M> {
                     self.set_registers(block, Some(me))?;
                 }
             }
-            hw.load_root(&self.mem, core, Some(root));
+            hw.load_root(&self.mem, core, Some((space, root)));
             return Ok(());
         }
         // An idle core holds no thread's registers.

@@ -1385,6 +1385,9 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     fpu: [Option<(ObjId, u64)>; K],
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
+    /// Said of the next call from outside, since the model has no
+    /// addresses ([`Joined::place_was_taken_from`]).
+    place_taken_from: bool,
     /// Records posted so far.
     posted: u64,
     /// Whether the cores take what they run from the queues of ready
@@ -1479,6 +1482,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             running: [None; K],
             fpu: [None; K],
             records: [None; K],
+            place_taken_from: false,
             posted: 0,
             queues: false,
             idle: [Idle::Awake; K],
@@ -1493,6 +1497,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             cut_for: [None; K],
             stood_down: 0,
         }
+    }
+
+    /// Whether the next `Map` or `MapTable` goes to a place from which
+    /// an unanswered record took something that has to be forgotten
+    /// first (kernel spec §5.5 rule 9). The model has no addresses, so
+    /// whoever makes the call says so; the call then is `Busy`, unless
+    /// it is refused.
+    pub fn place_was_taken_from(&mut self, taken: bool) {
+        self.place_taken_from = taken;
     }
 
     /// The same cores, taking what they run from the queues of ready
@@ -2887,12 +2900,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Fire { group, index } => {
-                // A device can name no index beyond its table.
-                let named = Some(index).filter(|i| *i < crate::irq::ENTRIES);
+                // A device can name no index beyond its table; and it
+                // raises a line that is its own.
+                let line = self.caps.is_line(group, index);
+                let named = Some(index).filter(|i| line || *i < crate::irq::ENTRIES);
                 let Some(handler) = named.and_then(|i| self.caps.handler_for(group, i)) else {
                     return Err(JoinError::NotEnabled);
                 };
                 let irq = self.caps.irq_of(handler).ok_or(JoinError::Internal)?;
+                // The controller goes by what a line is set to now:
+                // the IOMMU has no part in it.
+                if line {
+                    return self.fly(irq.core, irq.vector);
+                }
                 let born = self
                     .caps
                     .objs
@@ -3595,6 +3615,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             Err(Error::NoMemory) if self.held_in(call) => return Ok(JoinOutcome::Busy),
             Err(e) => return Ok(JoinOutcome::Refused(e)),
         };
+        // Rule 9: what was at the place is forgotten first.
+        if self.place_taken_from && (call.maps().is_some() || call.installs().is_some()) {
+            return Ok(JoinOutcome::Busy);
+        }
         let outcome = match progress {
             Progress::Done => JoinOutcome::Done,
             Progress::Preempted => JoinOutcome::Preempted,
@@ -3908,8 +3932,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         // Handlers the call unbinds: with the capability of their
         // device that they held, or with their own last capability.
-        // The IOMMU may remember their entries and each core's page
-        // names them for a vector.
+        // The IOMMU may remember their entries, unless they are lines,
+        // and each core's page names them for a vector.
         let mut handlers = [None; O];
         let mut vectors = [0u8; MOST_CORES];
         let mut groups = gone_groups;
@@ -3927,7 +3951,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     continue;
                 }
                 *named = Some(before.born);
-                device = true;
+                // Of a line the IOMMU knows nothing.
+                device |= !irq.of_line();
                 irq_groups |= 1u64
                     .checked_shl(u32::from(irq.group))
                     .ok_or(JoinError::Internal)?;

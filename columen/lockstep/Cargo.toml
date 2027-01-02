@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The tables of arm64 in every world, instead of x86-64's.
+aarch64 = []
+
 [dependencies]
 columen-abi = { path = "../abi" }
 columen-core = { path = "../core", features = ["checking", "free-dispatch", "test-memory"] }

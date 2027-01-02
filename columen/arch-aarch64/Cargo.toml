@@ -1,0 +1,53 @@
+[package]
+name = "columen-arch-aarch64"
+description = "Columen on arm64: the primitives. Each unsafe block is one instruction or one access to memory; every decision about what value goes where is in columen-hal. With columen-arch-x86_64, the only crates of the kernel with unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The code the processor enters at the image's start and at an
+# exception. It calls functions the kernel's image defines, so only
+# that image turns it on.
+entry = []
+# Plants of a test image only: what the kernel's table writes forget is
+# forgotten on the core that writes alone, or nowhere. A test must see
+# it (the second thread's unmap).
+plant-local-forget = ["columen-hal/plant-local-forget"]
+# A checking build: EL1 has no vector registers while the kernel runs
+# (CPACR_EL1.FPEN 00 from each entry until the way back to EL0), so a
+# vector instruction of the kernel's faults. The plain build rests on
+# the image check alone.
+vector-guard = []
+# A test image's probe of the GIC: `ICC_CTLR_EL1` written and
+# `ICC_DIR_EL1`, for `EOImode = 1`.
+gic-probe = []
+# Save only q0 to q15 of a thread's vector registers: the first
+# program's check of the whole state must fail.
+plant-half-vector-save = []
+plant-no-forget = []
+plant-forget-first = ["columen-hal/plant-forget-first"]
+
+# Not the workspace's lints: those forbid unsafe code. The same list
+# otherwise, and three more that hold this crate to its rule.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+
+[dependencies]
+columen-abi = { path = "../abi" }
+columen-hal = { path = "../hal" }

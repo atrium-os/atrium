@@ -1,5 +1,6 @@
 //! What happened of late (`docs/spec/columen-log.md` §6): the lines the
 //! supervisor would say if it could wait for a log.
+use crate::fetch::NoFile;
 use crate::Why;
 
 /// How many are kept of each entry: whatever happens to one, and however
@@ -18,6 +19,13 @@ pub enum Wrong {
     /// The supervisor asked it something, and had no answer or none that
     /// is one.
     Silent,
+    /// Its program could not be had from the store.
+    File(NoFile),
+    /// The loader or the scheduler gave no answer in time while it was
+    /// started.
+    Unanswered,
+    /// The scheduler gives no time like the one of its entry.
+    Time,
 }
 
 /// What happened to an instance.
@@ -45,6 +53,8 @@ pub enum What {
     /// Its device wanted to reach what is not its driver's: how many times
     /// at least, and the last address.
     Strayed(u64, u64),
+    /// It waits for its program from the store, for a long time already.
+    Waits,
 }
 
 impl What {
@@ -58,6 +68,9 @@ impl What {
             What::Wrong(Wrong::Late) => [3, 2, 0],
             What::Wrong(Wrong::Said(label)) => [3, 3, label.into()],
             What::Wrong(Wrong::Silent) => [3, 4, 0],
+            What::Wrong(Wrong::File(not)) => [3, 5, not.raw()],
+            What::Wrong(Wrong::Unanswered) => [3, 6, 0],
+            What::Wrong(Wrong::Time) => [3, 7, 0],
             What::CutOff(server, ways) => [4, server, ways.into()],
             What::Down(Why::Done) => [5, 1, 0],
             What::Down(Why::Failed) => [5, 2, 0],
@@ -67,6 +80,7 @@ impl What {
             What::ToStart => [7, 0, 0],
             What::Unknown => [8, 0, 0],
             What::Strayed(count, address) => [9, count, address],
+            What::Waits => [10, 0, 0],
         }
     }
 
@@ -80,6 +94,9 @@ impl What {
             [3, 2, 0] => What::Wrong(Wrong::Late),
             [3, 3, label] => What::Wrong(Wrong::Said(u16::try_from(label).ok()?)),
             [3, 4, 0] => What::Wrong(Wrong::Silent),
+            [3, 5, not] => What::Wrong(Wrong::File(NoFile::from_raw(not)?)),
+            [3, 6, 0] => What::Wrong(Wrong::Unanswered),
+            [3, 7, 0] => What::Wrong(Wrong::Time),
             [4, server, ways] => What::CutOff(server, u32::try_from(ways).ok()?),
             [5, 1, 0] => What::Down(Why::Done),
             [5, 2, 0] => What::Down(Why::Failed),
@@ -89,6 +106,7 @@ impl What {
             [7, 0, 0] => What::ToStart,
             [8, 0, 0] => What::Unknown,
             [9, count, address] if count != 0 => What::Strayed(count, address),
+            [10, 0, 0] => What::Waits,
             _ => return None,
         })
     }

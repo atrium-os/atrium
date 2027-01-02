@@ -113,7 +113,7 @@ mod program {
             match self.below(32) {
                 0 if self.once_in(8) => FOREVER,
                 0..12 => NO_WAIT,
-                n => counter().saturating_add(1 << (n.min(23))),
+                n => counter().saturating_add(nanos(1 << (n.min(23)))),
             }
         }
 
@@ -555,7 +555,7 @@ mod program {
             // It rings as it begins; so do others.
             let bell = Cap::at(root(BELL));
             for _ in 0..3 {
-                let soon = counter().saturating_add(1 << 24);
+                let soon = counter().saturating_add(nanos(1 << 24));
                 let _ = ipc::wait(&self.k, bell, soon);
             }
             spare.unbind(&self.k)
@@ -577,7 +577,7 @@ mod program {
                 caps: &[],
             };
             let parent = Cap::at(SlotAddr::root(PARENT));
-            let until = counter().saturating_add(1 << 28);
+            let until = counter().saturating_add(nanos(1 << 28));
             if ipc::call(&self.k, parent, &message, until).is_ok() {
                 self.made = 0;
                 self.done = 0;
@@ -641,10 +641,20 @@ mod program {
 
     static TRAP_PAGE: AtomicU64 = AtomicU64::new(0);
 
+    /// How many counts of the time counter a millisecond has, as whoever
+    /// started this says it.
+    static MILLI: AtomicU64 = AtomicU64::new(1_000_000);
+
+    /// So many nanoseconds in counts.
+    fn nanos(nanoseconds: u64) -> u64 {
+        let milli = MILLI.load(Ordering::Relaxed);
+        nanoseconds.saturating_mul(milli) / 1_000_000
+    }
+
     /// What the second thread runs: it answers whoever calls, asks
     /// others itself first now and then, and sometimes drops what it
     /// was asked by listening again.
-    extern "sysv64" fn serves(page: u64, seed: u64) -> ! {
+    extern "C" fn serves(page: u64, seed: u64) -> ! {
         // SAFETY: `main` wrote the address its start record names, at
         // which the trap page is mapped for the life of the cell.
         let gate = unsafe { TrapPage::at(page) };
@@ -690,6 +700,9 @@ mod program {
         let Some((_, seed)) = started.record.given(Given::Service) else {
             stop()
         };
+        if let Some((_, milli)) = started.record.given(Given::Patience) {
+            MILLI.store(milli, Ordering::Relaxed);
+        }
         let mut it = Free {
             k: Kernel::new(&started.gate).with(started.buffer),
             dice: Dice(seed | 1),

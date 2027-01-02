@@ -65,6 +65,16 @@ impl Draft {
     }
 }
 
+/// What a step of freeing has done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tended {
+    /// There is more to do at once.
+    pub more: bool,
+    /// How many bytes can be written now without anything being freed
+    /// before, if the store knows it already.
+    pub room: Option<u64>,
+}
+
 /// How often a change is asked for that isn't done yet: a store looks
 /// through its volume before the first one.
 const MOST_TIMES: u32 = 10_000;
@@ -456,19 +466,26 @@ impl Files {
     }
 
     /// Have the store go on for one step with freeing what nobody needs any
-    /// more. Whether there is more to do at once. The way to it needs the
-    /// right [`MAY_TEND`].
+    /// more. The way to it needs the right [`MAY_TEND`].
     ///
     /// # Errors
     /// [`No`].
-    pub fn tend<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<bool, No> {
+    pub fn tend<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<Tended, No> {
         let answer = match self.ask(k, (TEND, &[]), now) {
             // The store is still finding out what is on the volume.
-            Err(No::Later) => return Ok(true),
+            Err(No::Later) => {
+                return Ok(Tended {
+                    more: true,
+                    room: None,
+                })
+            }
             answer => answer?,
         };
-        let more = answer.word(k, 1).ok_or(No::Answer(answer.label))?;
-        Ok(more != 0)
+        let word = |n| answer.word(k, n).ok_or(No::Answer(answer.label));
+        Ok(Tended {
+            more: word(1)? != 0,
+            room: Some(word(2)?),
+        })
     }
 
     /// It is not needed any more.

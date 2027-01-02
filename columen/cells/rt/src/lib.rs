@@ -27,6 +27,7 @@ pub mod log;
 pub mod memory;
 pub mod record;
 pub mod rows;
+pub mod secret;
 pub mod sheets;
 pub mod slots;
 pub mod start;
@@ -39,7 +40,8 @@ pub const TEST_KERNEL: bool = cfg!(feature = "test-kernel");
 
 use columen_abi::Trap;
 
-/// The registers of a trap, as `columen_abi::x86_64` assigns them: in,
+/// The registers of a trap, as this processor's ABI assigns them
+/// (`arch::own::abi`): in,
 /// what the trap is made with; out, in the same fields, what the
 /// kernel answered. Every trap passes all of them, so none goes into
 /// the kernel "as it happens to be" (a blocking trap reads the

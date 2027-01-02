@@ -676,6 +676,7 @@ impl Asked {
 /// What the IVRS says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Iommus {
+    guarded: bool,
     units: [Iommu; MAX_IOMMUS],
     count: usize,
     asked: [Asked; MAX_ASKED],
@@ -687,6 +688,14 @@ pub struct Iommus {
 }
 
 impl Iommus {
+    /// Whether the firmware says that it had the IOMMUs keep devices
+    /// from memory before the boot (`IVinfo`, bit 1). Until the
+    /// kernel's own are on, everything rests on that (hal spec H5-2).
+    #[must_use]
+    pub const fn guarded(&self) -> bool {
+        self.guarded
+    }
+
     /// The ranges of functions some IOMMU stands before.
     #[must_use]
     pub fn covered(&self) -> &[Covered] {
@@ -837,7 +846,9 @@ impl Iommus {
     pub fn read(mem: &impl Bytes, t: &Table) -> Result<Iommus, Error> {
         let sig = t.signature;
         let bad = Error::BadEntry(sig);
+        let info = u32_at(mem, t.within(HEADER, 4)?)?;
         let mut v = Iommus {
+            guarded: info & 1 << 1 != 0,
             units: [Iommu::default(); MAX_IOMMUS],
             count: 0,
             asked: [Asked::default(); MAX_ASKED],
@@ -1030,6 +1041,7 @@ pub(crate) mod tests {
             };
         }
         Iommus {
+            guarded: false,
             units,
             count: 1,
             asked: [Asked::default(); MAX_ASKED],
@@ -1214,7 +1226,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_ports_the_fixed_table_names_are_kept() {
-        use crate::ports::Kept;
+        use crate::x86_64::ports::Kept;
         use columen_abi::ports::Width;
         // One block at a time, in the short form and in the long.
         let read = |len: usize, put: &[(usize, &[u8])]| {
@@ -1630,6 +1642,20 @@ pub(crate) mod tests {
         let fw = firmware(&[table(b"IVRS", &body)]);
         let root = Root::find(&fw, BASE)?;
         Iommus::read(&fw, &root.needed(&fw, b"IVRS")?)
+    }
+
+    /// One bit of the table's own word, and no other.
+    #[test]
+    fn whether_the_firmware_guarded_memory_is_read_from_its_bit() {
+        for bit in 0..96u32 {
+            let mut body = vec![0u8; 12];
+            body[(bit / 8) as usize] = 1 << (bit % 8);
+            body.extend(ivhd(0x10, 2, 0x40, 0xfeb8_0000, 0, 8));
+            let fw = firmware(&[table(b"IVRS", &body)]);
+            let root = Root::find(&fw, BASE).unwrap();
+            let read = Iommus::read(&fw, &root.needed(&fw, b"IVRS").unwrap()).unwrap();
+            assert_eq!(read.guarded(), bit == 1, "bit {bit}");
+        }
     }
 
     #[test]

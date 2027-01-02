@@ -15,6 +15,8 @@ pub mod devices;
 #[cfg(feature = "test-kernel")]
 pub mod free;
 pub mod grants;
+#[cfg(feature = "test-kernel")]
+mod lanes;
 pub mod loader;
 #[cfg(feature = "loads")]
 pub mod loads;

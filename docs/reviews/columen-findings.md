@@ -6991,8 +6991,72 @@ Review of 2de36fe (no High). Asked for and built:
   took, and no order was found in which the kernel forgets a count that can still fire, as long as a
   write of the deadline replaces the one before it for good. Whether the software machine keeps to that
   (its timer's thread stopped by the host between finding a deadline passed and raising the interrupt)
-  is asked of Vaahana's thread. If it does: that image's ring of settings and interrupts in the image
-  of the cells' boot.
+  was asked of Vaahana's thread: it does, looking, clearing and raising are one step under one lock, and a stop
+  of the host only makes a timer late. So the test image now keeps, for each core, the last 14 settings of
+  its timer and interrupts it handled, and says them for the first interrupt that comes much too early, with
+  what the processor's register held then (`Hasty` in the kernel image; tried by forcing one). **Recorded the same day** in
+  a boot of the cells' (core 2, 3.6 ms early): the timer was set for 171,441,289,233, an interrupt was handled at
+  171,441,680,730, the timer was set for 171,445,365,834, and an interrupt of the timer came at once. The kernel had
+  forgotten the first count by then, which only `expire` does, so that count seems to have interrupted twice; or
+  the interrupt that was handled was another one. The record did not say which, nor whether one waited: now it
+  names the timer's own and says at each setting whether one of the timer's waits in the controller. Next: the same
+  record once more, from the boots that run anyway. Nothing but the count is known to be wrong: the look finds
+  nothing due and ends no wait.
+- **A64-14 (High, the reviewer's, 2026-12-31; arm64 only), fixed:** a program may use the vector registers, and the
+  arm64 kernel neither saves nor loads them, so a thread could read what the one before it on the core left there.
+  x86-64 is not affected. As it turned out nothing could be read: with `FPEN` at 01 a program's use traps, which
+  we had taken for the kernel's. The registers are to be saved and loaded with the others
+  ([columen-vectors.md](../spec/columen-vectors.md) §8); built by the ARM thread (9dc618690), on main since c7824afc9.
+- **C-PS-1 (Medium-High while open, the reviewer's, 2026-12-31, on both architectures), fixed:** between a removal and
+  the last core's answer another core could put a page table where a page of 2 MiB had been, or the other way round. A
+  core that had not answered then had one address in two sizes, which stops some processors with a machine check: any
+  cell with two threads could have tried for it, also on main up to dfdc7ee5a. Kernel spec §5.5 rule 9 is new:
+  such a call is `Busy` until the place is forgotten. The record of a table that is taken out now says which addresses
+  it was for. Only the place counts, so nobody can hold another back by removing elsewhere
+  (`whoever_removes_elsewhere_holds_no_table_back`). Tests: both directions
+  (`a_page_changes_its_size_only_when_nobody_remembers_the_old_one`), a device's page, a top table. Planted: no wait, the
+  space alone, a top table without its place, the large page ignored, the table ignored, a device's small page let
+  through: six of six found; and with the rule off in the kernel and in the harness's own reckoning, the look at what
+  the cores remember finds the two sizes. (A top table whose record named fewer addresses is no fault by itself: the
+  next one is for all addresses and overlaps it anyway.)
+- **A DMA domain's page mapped anew before the IOMMU has answered (asked by the arm64 thread's work, 2026-12-31),
+  fixed by the same rule:** harmless on the IOMMUs of x86-64, not allowed on an SMMU.
+- **Whose entries were made nought (the arm64 thread's and the reviewer's question, 2026-12-31), built:**
+  `Order::Cleared` says so, with the number of the space, so that arm64 forgets for one space and not for all. It stays
+  a broadcast that is over before the lock is free. A shorter way, a store barrier there and the cores' own answers,
+  was looked at and is not safe: nothing holds a small `Map` back from the place. On the Mac a missing broadcast does
+  not show (its host broadcasts by itself), so that is owed to a board or to KVM on arm64.
+- **A64-13 (Medium, the reviewer's, 2026-12-31, on arm64's address-space numbers), built in the core:** a processor
+  has 255 numbers for spaces at the least, so a cell that makes spaces could have used them all and kept everybody
+  else, the root task included, from another. A space now gets the lowest free number when it is made and, where none
+  is free, the number 0, which all such spaces share and which a core forgets each time it loads one of them: nobody
+  is refused, and only the spaces beyond the numbers are slower (`core/src/numbers.rs`). A number is free again when
+  the space's memory is, which is after every core has answered the record that names the space. The sweep has a rule
+  for it (`Number`): no two spaces have one number, and every number given out is a space's. Planted: a number given
+  back as the space is destroyed, before the cores have answered: found by the sweep in all seven of the walks among
+  cores that were tried. x86-64 does not use the numbers (decision H-D2).
+  The lowest free number is found by a look at four words, under the lock of the call that makes the space, so nothing
+  that grows is added to the longest hold (the reviewer's Low). x86-64's PCIDs, if they are ever used, are the same
+  numbers under the same rule; that is said beside the numbering.
+- **Who is waited for (asked by the arm64 thread, 2026-12-31):** every core but the one that calls, whether or not it
+  runs anything, so a core that sleeps with translations of a space it ran is waited for too. That was so already and
+  is now tested by itself (`a_core_that_ran_a_space_and_sleeps_now_is_waited_for`); a kernel that skips cores that run
+  nothing fails that test and 20 others of the 23 among cores.
+- **A counter read is held in order by the compiler too (Low, own finding, 2026-12-31), built:** the instructions that
+  read a time counter were ordered for the processor (C-T-15), but the compiler was told that they touch no memory,
+  and could have moved the read ahead of the lock or of a word another core wrote. Nothing was seen moved. The check
+  script now refuses an unordered read of a counter in the kernel, with four planted ones.
+- **A least lead of nought (Low, the reviewer's, 2026-12-31), built:** `Found::check` let it pass where nobody knows
+  the counter's rate. It is refused now, and `rest::least_ahead` never answers it.
+- **A64-3, A64-4 (Medium, the reviewer's, 2026-12-31, on arm64), built as far as the core goes:** what cores
+  share without the kernel's lock is listed in [columen-orders.md](../spec/columen-orders.md), and the core announces
+  each store to a translation table (`Mem::order`), which the lockstep suite checks over both architectures' tables.
+  13 planted faults, all found. Every arm64 entry of a program is of one address space (`nG`), marked used, and
+  never the kernel's to run: a test over all of them, 4 planted faults found. Open until an arm64
+  kernel runs: the barrier before an interrupt to another core, cleaning before `CPU_ON`, the forms of `TLBI`, `ASIDBits`.
+- **C-H4-3, one step more (2026-12-31):** the lock and the published page's reader are tried in every order of
+  two cores over a memory that shows a load any value it may (`columen/hal/tests/orders.rs`). Left: a run
+  on real arm64 cores.
 - **C-F-5 accepted by the reviewer** (2026-12-27); it asked for the state of a thread
   whose queued report ends as the slot is emptied, which the model test asserts: it
   runs its instruction again, faults, finds no endpoint and stops, counted.
@@ -7709,3 +7773,25 @@ The cells that do as they like (core spec §4z) had only run on the software mac
   Each was tried on a kernel with the fault it is for: a processor said to lack AES, seven faults in what the look reads, an x87 instruction in the kernel, a save without AVX, and a first state that is not loaded.
 - **The reviewer (2026-12-31) found nothing High in the code.** C-VX-2 (Low to Medium, built): writes of CR4 are looked for like those of CR0. Built too: every named target of a jump is an instruction that was read, and a program left with its registers forbidden stops the sweeping kernel by name; a kernel whose way out forgets to allow them is found by that.
   A processor cannot arrive after the words are written: the boot core waits for each to say how it went, then has the start page halt whoever still begins there, and only then writes them.
+
+### The loader, a full log in the storm test, and a late entry on arm64 (2026-12-31)
+
+- **The boot stopped for good with a writable FAT disk (found by the cells' thread), repaired.** The loader took bus mastering from every function before it left the firmware and again after. EDK2 keeps its variables in a file on the first FAT volume it can write to, and writes it while its drivers are told to stop: behind an IOMMU the disk no longer answered, and the firmware waited for ever.
+  Now the loader takes it only after it has left (hal spec H5-2). Nothing is lost by it: until that moment the devices could write anyway, while the kernel was being copied, and the kernel looks at every function again before it touches an IOMMU. The smoke's boot with an IOMMU has such a disk now (`scripts/columen-smoke-volume.py`), and checks that the firmware wrote to it; the old loader stops there.
+- **The storm test waited for a refusal that was lost (the test's fault), repaired.** With that disk 3 of 17 boots failed `device-dma`: while one device storms, the unit's log fills up and what comes then is lost. The kernel said so each time (`LOST`), and the test went on asking for the one access that was gone. It now has the access made again when it hears that. Shown by waiting on purpose until the log is full: 4 of 4 failed before, with 1 to 3 losses told, 5 of 5 pass after.
+- **A64-9 (Medium, the reviewer's; arm64), the core's part built:** without `FEAT_ETS2` another core may still fault at a page that was just mapped. `Kernel::reaches_now` says whether the tables of the thread that runs let it do that access at that address now; if so the fault is nobody's news and the instruction runs again. Tests in the core and beside the model. The call from arm64's fault path is still to come with its count.
+- **An address outside the direct map reads as all ones and says nothing (Low, the reviewer's):** on x86-64 no address of the kernel proper gets there. `Ram` refuses one outside the memory map, which stops the machine, and the boot walks the direct map over every range of that map. arm64 needs the same walk.
+- **C-BM-1 (first Medium, now Low; the reviewer's):** what the loader checked can be changed by a device until bus mastering is off. A second look by the loader stops an accident and not an attacker, who could change the loader too; against that only the firmware's own protection helps. Built: after the walk the loader compares the kernel's segments, the noughts behind them and the first program with its own copies and stops at the first difference (three plants, each found), and the kernel says whether the IVRS claims protection before the boot (`IVinfo`, bit 1). Whether to refuse a machine that does not claim it belongs to the measured boot, and is Shankar's.
+- **C-SF-1 (Medium, the reviewer's; arm64, open):** the retry of A64-9 has to be bounded: three times in a row for the same thread, instruction and address, then the fault is reported and a second count says that the tables and the processor disagree. With the call from arm64's fault path. The plant: an entry without the access flag.
+- **Open on arm64 (the reviewer's):** A64-10, a clean of code outside the direct map must stop and not be passed over; A64-11, what runs before the MMU is on; C17-6, how long the clean of a 2 MiB frame holds the lock.
+- **The boot in two halves (2026-12-31; the reviewer found nothing High).** `columen_kernel::rest` is the same on every architecture and takes one record of what was found ([columen-arm64-notes.md](../spec/columen-arm64-notes.md)).
+  - **C-SD-1 (Medium), built but for arm64's part:** an arm64 processor without random numbers of its own may make its key from the firmware's bytes. Bytes that are plainly not random stop the boot. arm64's half has to wipe the firmware's copy; Vaahana's tree needs a new seed at each start, with a check that two boots differ.
+  - **C-SD-2 (Medium), built:** `Found::check`, before anything is made of the record. Ten plants, one for each thing it looks at and one for the seeds, each found by its test.
+- **The calls and the first program without x86-64's registers (2026-12-31).** [columen-arm64-notes.md](../spec/columen-arm64-notes.md), "The calls and the first program". x86-64 does what it did; arm64's half is tested on a host with a hardware of the test's own.
+  - **A64-9 and C-SF-1, the kernel's call:** built, under the lock, with the machine's count.
+  - **No right widens in place (Low, the reviewer's), built:** `set_entry` refuses to make an entry in use another one.
+  - **The least lead of a timer** is worked out once (`rest::least_ahead`).
+  - **The stack a call takes on x86-64 (Low, the reviewer's), made less:** the check of the frames measures it at every build, and it had come to 7,992 bytes of the 8,192 allowed. The largest frame on that path, 2,760 bytes, was a test image's: the numbers it says when the first program has gone, under everything the core did afterwards. They are said by a function of their own now: 7,448 bytes, and 9,328 with a fault of the kernel's own inside.
+    8 KiB is half of the core's stack. The other half is for that fault, which saves and says on the same stack, and for what the reading of the disassembly cannot see.
+  - **The frame of `rest::rest` on arm64 (Low, the reviewer's), made less:** 42 KiB from 48, and the boot's deepest path 79.6 KB from 85.6 of the 98.3 allowed, which are three quarters of the stack. What is left is what a boot makes and hands on by value, once: the kernel with its record of the free memory, the list of what the root task is told, and the free memory while it is given out. Nobody but the boot has it on a stack, and each build measures it.
+  - **Trap dispatch on arm64 (Low, the reviewer's), tested:** registering an entry is answered `Unsupported` and registers nothing, and a trap from outside the trap page stays the program's fault, told at its `SVC` and never answered.

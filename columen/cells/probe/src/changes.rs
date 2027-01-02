@@ -5,7 +5,7 @@
 
 use crate::reads::{done, is, Is};
 use columen_files::calls::{MAY_READ, MAY_TEND, MAY_WRITE};
-use columen_files::client::{Draft, File, Files, No, HERE};
+use columen_files::client::{Draft, File, Files, No, Tended, HERE};
 use columen_files::{How, Time};
 use columen_rt::arch::own::counter;
 use columen_rt::cap::Kernel;
@@ -123,6 +123,12 @@ impl<'a, G: Gate> Changes<'a, G> {
         self.notes(round)?;
         self.told = round;
         Ok(round)
+    }
+
+    /// One step of tidying up, for one that is alone on its volume. Whether
+    /// there is more to do.
+    pub fn tidies(&self) -> Is<bool> {
+        done(self.files.tend(&self.k, counter()), 60).map(|tended| tended.more)
     }
 
     /// Make the new file of this round.
@@ -253,7 +259,7 @@ impl<'a, G: Gate> Changes<'a, G> {
     }
 }
 
-/// One step of tidying up. Whether there is more to do.
-pub fn tidies<G: Gate>(k: &Kernel<'_, G>, files: Service) -> Is<bool> {
+/// One step of tidying up.
+pub fn tidies<G: Gate>(k: &Kernel<'_, G>, files: Service) -> Is<Tended> {
     done(Files(files).tend(k, counter()), 1)
 }

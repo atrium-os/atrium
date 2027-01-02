@@ -12,8 +12,8 @@
 //! that lay in one stops the boot.
 
 use columen_hal::memory::{Free, PAGE};
-use columen_hal::paging::{self, Pages};
 use columen_hal::ram::Words;
+use columen_hal::x86_64::paging::{self, Pages};
 
 /// The pages set aside for the window's own tables: three for the
 /// first page read and one or two more wherever a table lies far from
