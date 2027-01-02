@@ -560,7 +560,9 @@ fn first_of(blocks: u64) -> u16 {
 /// Where the packet in a slot begins.
 fn start_of(slot: u8) -> usize {
     let each = usize::try_from(SLOT).unwrap_or(0);
-    usize::from(slot).saturating_mul(each).saturating_add(BEFORE)
+    usize::from(slot)
+        .saturating_mul(each)
+        .saturating_add(BEFORE)
 }
 
 fn bit(slot: u8) -> u32 {
