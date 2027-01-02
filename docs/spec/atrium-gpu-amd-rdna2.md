@@ -718,8 +718,8 @@ Checks on the iGPU (`contain.sh`; log
 
 Still open from the RDNA4 list:
 - reset blame per uid (9e337339);
-- power: GC idles at its lowest clock (below); GFXOFF exists but is
-  opt-in (`hw.atrium_rdna2.gfxoff=1`, "GFXOFF" below; rule A3.7 in
+- power: GC idles at its lowest clock (below), and GFXOFF is on by
+  default (`hw.atrium_rdna2.gfxoff=0` turns it off, "GFXOFF" below; rule A3.7 in
   [gpu-power-management.md](gpu-power-management.md));
 - a WITNESS kernel run.
 
@@ -758,8 +758,8 @@ at once (6 pairs), the SDMA, CP and queue checks, and frescod's GPU check
 (8/8 ×3, the same GPU times as before) still pass. Log:
 [idle-power.txt](../igpu-runs/igpu-20261221T081000Z/idle-power.txt).
 
-GFXOFF (powering GC down between jobs) came later, opt-in: see "GFXOFF"
-below.
+GFXOFF (powering GC down between jobs) came later and is on by default:
+see "GFXOFF" below.
 
 ### Copy queues for clients (2026-12-21)
 
@@ -1098,8 +1098,8 @@ With `turns=1` GFX was never off for more than about 1 ms while a
 queue was open: `rdna2_turn_run`, which runs with the service task every 100 ms, held GFX
 before it looked whether any job waits. It looks first now.
 
-On by default on branch `rdna2-gfxoff-default`, opt-in on main; `kenv
-hw.atrium_rdna2.gfxoff=0` before attach turns it off. It needs the client
+On by default; **the way out is `kenv hw.atrium_rdna2.gfxoff=0`** before
+attach. It needs the client
 node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:
 `rdna2/rdna2_gfxoff.c`.
@@ -1152,13 +1152,23 @@ no graphics queue at all the gating stays off, and that is logged.
 The driver has no suspend method. One added later must first hold GFX on
 (`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
 
-Before `gfxoff=1` can be the default on main, still owed on the commit that ships it:
-- several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
-  over several cold boots, with crash recording on;
-- the idle power it saves, measured: without that there is no reason to switch. In next73 the
-  chip took less with it in 7 of 7 rounds, about 1.6 W, but no 10 s of that run was quiet by
-  the rule set beforehand, so that is a lead and not a result;
-- the full set and the lost-ping test.
+**Why it is the default** (kits next74 to next77, 2026-12-31 to 2027-01-02, each run's
+README in `docs/igpu-runs` on branch `rdna2-hang-trail`; host kernel 7.3.0-27 from next75 on):
+- No first job lost and no freeze in 10190 wakes: 4363 in next74 (`2ecbfa010`, a warm boot)
+  and 5827 on the shipping module (`39ea88a8f`) over three cold boots, each after a full
+  power-off. That bounds the rate below 0.03 % at 95 %. In each cold boot the armed control
+  (gating set for each allow, `97f075343`) lost one within 190 wakes. `allow_ping_fails`,
+  `pg_found` and `gpu_resets` stayed 0. The slowest ping took 0.97 ms of its 100.
+- Idle, the package less its cores takes 1.49 W less (median of 7 rounds, +1.43 to +1.88;
+  off against off +0.08, +0.19, -0.31; next75).
+- An app that draws each 500 ms saves too, where the wakes might have cost more: 1.46 W
+  (median of 5 rounds, 1.13 to 1.79; off against off +0.24, -0.16, +0.01; next77). GFX was
+  off 120 of each 150 s.
+- Three accounts drawing by turns stayed exact, the full set passed on `2ecbfa010` (next74),
+  and the lost-ping test on the shipping module (next75): the device is given up, no reset.
+
+Not covered: days of everyday use, and Ludus with GFXOFF on. Watts are compared within
+one run only, never across runs or kernels.
 
 **RLC power gating is made sure of, not assumed.** It needs no SMU message, and
 the iGPU gets no full power cycle between guests, so an earlier guest or the
