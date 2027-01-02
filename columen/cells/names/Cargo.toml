@@ -23,3 +23,4 @@ as_conversions = "deny"
 
 [dependencies]
 columen-filter = { path = "../filter" }
+columen-rt = { path = "../rt" }

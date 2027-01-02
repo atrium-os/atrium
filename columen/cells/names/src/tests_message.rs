@@ -10,7 +10,7 @@
 
 extern crate std;
 
-use crate::message::{Came, Kind, Question, Says, MOST_ADDRESSES, MOST_QUESTION};
+use crate::message::{Came, Kind, Less, Question, Says, MOST_ADDRESSES, MOST_QUESTION};
 use crate::name::Name;
 use columen_filter::address::Address;
 use std::vec;
@@ -379,8 +379,13 @@ fn a_cookie_comes_back() {
         question.knows_cookies = knows;
         assert_eq!(question.read(&others), Came::Strange);
         assert_eq!(question.read(&strange), Came::Strange);
-        // Who knew them before doesn't forget them.
-        assert_eq!(question.read(&none.bytes) == Came::Strange, knows);
+        // Who knew them before doesn't forget them, as a rule.
+        let less = Less {
+            letters: false,
+            cookie: true,
+        };
+        let came = question.read(&none.bytes);
+        assert_eq!(matches!(came, Came::Less(is, _) if is == less), knows);
         assert_eq!(says(&question, &again), Says::Again);
     }
     assert_eq!(question.read(&long), Came::Strange);
@@ -404,7 +409,9 @@ fn what_is_not_to_the_question_is_strange() {
         let letter = bit / 8 >= 12 && bit % 8 == 5 && m.bytes[bit / 8].is_ascii_alphabetic();
         match came {
             Came::Strange => assert!(!same && !letter, "{bit}"),
-            Came::Small(is) => assert!(letter && Came::Is(is) == good, "{bit}"),
+            Came::Less(less, is) => {
+                assert!(letter && !less.cookie && Came::Is(is) == good, "{bit}")
+            }
             // Another number of how it went, or it was cut.
             Came::Is(_) if matches!(bit, 17 | 24..=27) => assert_ne!(came, good, "{bit}"),
             Came::Is(_) => assert!(same && came == good, "{bit}"),
@@ -424,7 +431,7 @@ fn what_is_not_to_the_question_is_strange() {
         ..question
     };
     let m = Message::to(&small, 0);
-    assert!(matches!(question.read(&m.bytes), Came::Small(_)));
+    assert!(matches!(question.read(&m.bytes), Came::Less(..)));
 }
 
 #[test]

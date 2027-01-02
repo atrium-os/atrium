@@ -47,9 +47,11 @@ Somebody who can't see the question can still send answers, as many as they like
 | which letters of the name are large: drawn by chance, and the answer repeats them | one for each letter, commonly 8 to 20 |
 | a word of 8 bytes, if the server knows cookies (RFC 7873) and has once repeated one of ours | 64 |
 
-- *A new socket for each question* would use up the ports: an app of the stack has 320 in two minutes. So there are 16 sockets. A question goes by one that has none open, and is drawn among those. Each is closed after 8 questions, and never for what comes: a stranger who found a port could else have them all closed with one packet each, and then no name is found until the ports are free again (C-NM-1). That makes some 20 questions a second for long, and 16 at a time.
+- *A new socket for each question* would use up the ports: an app of the stack has 320 in two minutes. So there are up to 32 sockets, each for one server, and a question goes by one that has none open, drawn among those. Each is closed after 8 questions, and never for what comes: a stranger who found a port could else have them all closed with one packet each, and then no name is found until the ports are free again (C-NM-1). That makes some 20 questions a second for long, and 32 at a time.
 - *Whoever guesses:* the first answer that fits ends a question. After 4 that don't, in all its tries together, it is given up as *strange*. With TCP it is asked that way then. A million answers a second for the 20 ms that a question is open, against 2^38, hit once in ten million questions.
 - *A server that doesn't repeat the letters:* some routers make all of them small. An answer with the right number, at the right port, from the right server, whose name is ours but for that, doesn't count, and the question is asked once more with another number, by another socket. If the same happens again that server is known to do so for as long as this network is the one, and its answers count without. Who could bring that about by guessing would have to hit 2^30 twice, for one question. It goes to the log.
+- *A server that knew cookies and forgets them* is believed again by the same rule: behind one address there are often several machines, and not all need be alike.
+- *An answer that comes late*, to the question that was on that socket before, has that one's number. It is passed over, and doesn't count as strange.
 - *The stack sends no "nobody is here"*, so that the port can't be found out by asking around.
 
 ## 5. What an answer may be
@@ -57,7 +59,7 @@ Somebody who can't see the question can still send answers, as many as they like
 Read from our own copy, once, by a reader that only goes forward but for the names' jumps, each of which goes to an earlier place and to no more than 255 bytes in all:
 
 1. The number, one question, and that is ours, letter for letter. That it is an answer, and whole.
-2. The records of the answer's own part, 64 at most. First what the name is another name for (`CNAME`), up to 8 in a row, each from the one before, in any order in the packet. Then the addresses of the last one. What is about any other name is passed over.
+2. The records of the answer's own part, as many as fit. First what the name is another name for (`CNAME`), up to 8 in a row, each from the one before, in any order in the packet. Then the addresses of the last one. What is about any other name is passed over.
 3. From the other parts only how long *none* lasts (the `SOA` of a name above ours), and the server's own word about sizes and cookies. Nothing else there is ever looked at. That is where false answers were hidden.
 
 Of an address that no one machine can have (0/8, 127/8, 224/3, our own network's first and last) nothing is told. An answer that has only such ones is *none*.
@@ -68,7 +70,7 @@ Of an address that no one machine can have (0/8, 127/8, 224/3, our own network's
 
 It runs on its persona's time, and is one of the stack's apps. It hears its callers and the stack in one receive, as the stack hears its apps and the filter: it *listens* to the stack (columen-supervisor.md §18), which then has to ring such pairs as the filter does. Who comes next among the apps is the same `Credit` and turns, by questions sent.
 
-*One question:* to the first server, again after 1 s, then to each of the others after 2 s more, and given up after 8 s in all. An `Unreachable` from the stack goes on to the next at once. So does an answer that the server can't help. It isn't remembered which server was good: that is a store again, if a small one, and the first one almost always is.
+*One question:* to the first server, the same again after 1 s, 2 s later to the second, after 2 s more to the third, then to the first once more, and given up after 8 s in all. With fewer servers they come in turn. An `Unreachable` from the stack goes on to the next at once. So does an answer that the server can't help. It isn't remembered which server was good: that is a store again, if a small one, and the first one almost always is.
 
 ## 7. When something ends
 
@@ -80,7 +82,7 @@ It runs on its persona's time, and is one of the stack's apps. It hears its call
 
 ## 8. How it is built and checked, and in which steps
 
-1. `message`, on the host: to write a question, and to read an answer. Against random bytes, against every bit of good answers changed, and against another reader (`hickory-proto`, MIT or Apache-2.0, in the tests alone) on a few thousand random good ones.
+1. `message`, on the host: to write a question, and to read an answer. Against random bytes, against every bit of good answers changed, and against another reader and writer: `dnspython` (ISC) makes messages and says what it reads in them (`scripts/columen-names-vectors.py`), 60 of which are in the tests. *Built:* 20,000 were read alike.
 2. The stack's right *names*, and that it rings for who listens.
 3. `questions` (what is open, on which socket, and until when) over a model with servers that are slow, silent, wrong, and somebody who guesses. What must always hold: an app hears only of its own, each question ends once and within its time, no answer counts that wasn't to the question that stands, and the ports never run out.
 4. The cell, the client and its library, and a boot with a server in the peer: a good name, one that is none, one with other names, one that is at home, a server that lies and one that is silent.

@@ -7,7 +7,13 @@
 
 pub mod message;
 pub mod name;
+pub mod questions;
 #[cfg(test)]
 mod tests_message;
 #[cfg(test)]
 mod tests_name;
+#[cfg(test)]
+mod tests_questions;
+
+/// The most apps that ask: as many as a stack has.
+pub const MOST_APPS: usize = 32;

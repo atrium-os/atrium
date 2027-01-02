@@ -94,7 +94,7 @@ pub struct Question {
     pub ours: [u8; 8],
     /// What it gave us before, for it to have again.
     pub theirs: Option<Theirs>,
-    /// This server did so before: an answer without it is somebody else's.
+    /// This server did so before: an answer without it may be somebody else's.
     pub knows_cookies: bool,
 }
 
@@ -103,10 +103,19 @@ pub struct Question {
 pub enum Came {
     /// It is not to this question, or damaged.
     Strange,
-    /// It would be, but the letters of the name aren't as we sent them.
-    Small(Answer),
+    /// It would be, but something is missing by which we know that.
+    Less(Less, Answer),
     /// It is.
     Is(Answer),
+}
+
+/// What is missing in an answer that may be to our question.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Less {
+    /// The letters of the name aren't as large as we sent them.
+    pub letters: bool,
+    /// It doesn't say our word again, and the server did before.
+    pub cookie: bool,
 }
 
 /// An answer.
@@ -230,7 +239,15 @@ impl Question {
         if (from.number()?, from.number()?) != (self.kind.number(), INTERNET) {
             return None;
         }
-        let came = if is { Came::Is } else { Came::Small };
+        let came = |answer: Answer| {
+            let cookie = self.knows_cookies && answer.theirs.is_none();
+            let letters = !is;
+            if letters || cookie {
+                Came::Less(Less { letters, cookie }, answer)
+            } else {
+                Came::Is(answer)
+            }
+        };
 
         // All of it is to be there, or none of it counts. But of one that was
         // cut the server may have left out what it likes.
@@ -242,7 +259,7 @@ impl Question {
         let mut options = None;
         for record in all.by_ref() {
             let Some(record) = record else {
-                if flags & CUT != 0 && !self.knows_cookies {
+                if flags & CUT != 0 {
                     return Some(came(Answer {
                         says: Says::Cut,
                         theirs: None,
@@ -262,9 +279,6 @@ impl Question {
             return None;
         }
         let (high, theirs) = options.unwrap_or((0, None));
-        if theirs.is_none() && self.knows_cookies {
-            return None;
-        }
         let records = || {
             let (from, left) = (first, [answers, above, 0]);
             Records { from, left }.map_while(|record| record)
