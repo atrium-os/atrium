@@ -1,6 +1,6 @@
 # Columen: a name's addresses
 
-Design, 2027-01-02, before its review. The cell `names` is given a name and says which addresses it has. There is one beside each persona's [stack](columen-stack.md), and it is one of that stack's apps. What it reads is written by strangers, and that is why it is a cell and not a part of the stack. It is not the Nomenclator, which looks up who published something and uses this.
+Design, 2027-01-02, reviewed (§9). The cell `names` is given a name and says which addresses it has. There is one beside each persona's [stack](columen-stack.md), and it is one of that stack's apps. What it reads is written by strangers, and that is why it is a cell and not a part of the stack. It is not the Nomenclator, which looks up who published something and uses this.
 
 ## 1. What it is, and what not
 
@@ -13,7 +13,7 @@ It asks the servers that the network named (the filter's `About`, which the stac
 
 ## 2. Who stops whom
 
-**A name is a way out.** `secret-text.somebody.example` is a question that reaches whoever has `somebody.example`, by our own router, and the answer is a way in. So only an app with the right to **the internet** may ask for any name. One that has *around here* alone may ask for what ends in `home.arpa` or `internal`, which no server sends on. An app with neither has no way to this cell.
+**A name is a way out.** `secret-text.somebody.example` is a question that reaches whoever has `somebody.example`, by our own router, and the answer is a way in. So only an app with the right to **the internet** may ask for any name. One that has *around here* alone may ask for what ends in `home.arpa` or `internal`, which belong to nobody outside. Many routers send these on all the same, against RFC 8375, so this is not shut: the provider can read such a question, and the servers at the root. Whoever wrote the app can't, unless they are on that way. An app with neither has no way to this cell.
 
 **What a taken-over one can do:** send its persona's apps elsewhere, which TLS in them notices, and see what they ask. It must not be able to do more, so it doesn't get the stack's rights to the internet or to what is around here. The stack gets a fifth one, **names**: to the servers that `About` names, to port 53, and nowhere else.
 
@@ -47,9 +47,9 @@ Somebody who can't see the question can still send answers, as many as they like
 | which letters of the name are large: drawn by chance, and the answer repeats them | one for each letter, commonly 8 to 20 |
 | a word of 8 bytes, if the server knows cookies (RFC 7873) and has once repeated one of ours | 64 |
 
-- *A new socket for each question* would use up the ports: an app of the stack has 320 in two minutes. So there are 16 sockets. A question goes by one that has none open, and is drawn among those. Each is closed after 8 questions, or at once when something came that wasn't an answer to its question. That makes some 20 questions a second for long, and 16 at a time.
+- *A new socket for each question* would use up the ports: an app of the stack has 320 in two minutes. So there are 16 sockets. A question goes by one that has none open, and is drawn among those. Each is closed after 8 questions, and never for what comes: a stranger who found a port could else have them all closed with one packet each, and then no name is found until the ports are free again (C-NM-1). That makes some 20 questions a second for long, and 16 at a time.
 - *Whoever guesses:* the first answer that fits ends a question. After 4 that don't, in all its tries together, it is given up as *strange*. With TCP it is asked that way then. A million answers a second for the 20 ms that a question is open, against 2^38, hit once in ten million questions.
-- *A server that doesn't repeat the letters* (there are few) would always be *strange*. Then the app can't use that network's server. That is better than to ask again without them, which is what somebody would bring about who wants them gone. The question for the reviewer is whether this is too strict.
+- *A server that doesn't repeat the letters:* some routers make all of them small. An answer with the right number, at the right port, from the right server, whose name is ours but for that, doesn't count, and the question is asked once more with another number, by another socket. If the same happens again that server is known to do so for as long as this network is the one, and its answers count without. Who could bring that about by guessing would have to hit 2^30 twice, for one question. It goes to the log.
 - *The stack sends no "nobody is here"*, so that the port can't be found out by asking around.
 
 ## 5. What an answer may be
@@ -74,7 +74,7 @@ It runs on its persona's time, and is one of the stack's apps. It hears its call
 
 - **The app:** its next instance's `Look` or `Hear` forgets what the one before had open.
 - **This cell:** the app's call ends with the epoch, and its library asks again.
-- **The stack, or the network becomes another one:** all sockets are gone. Every open question is asked anew, of the new servers, with the time it has left. The library is told of the new network by a number in each answer, and forgets what it kept: a name at home may be another machine at the airport.
+- **The stack, or the network becomes another one:** all sockets are gone. Every open question is asked anew, of the new servers, with the time it has left. The library is told of the new network by a number in each answer, and forgets all that it kept under another number, whatever time it had left: a name at home may be another machine at the airport.
 
 *In the log:* how many were *strange*, and that no server answers. Never a name.
 
@@ -87,3 +87,7 @@ It runs on its persona's time, and is one of the stack's apps. It hears its call
 5. After TCP: long answers, and questions by TLS to a server that the person chose (RFC 7858), for which this cell then needs a name to check and a list of who may sign.
 
 *Not decided:* records for mail and for the web's keys (`MX`, `SRV`, `HTTPS`), which don't fit in a message. They come when an app needs one.
+
+## 9. What the review said
+
+2027-01-02, no High. *C-NM-1 (Medium):* a socket that is closed because junk came gives a stranger our ports to use up: closed by its uses alone (§4). To refuse a server for the letters' case was too strict: it is learned now, by two answers and not by one, as with one the case would be worth nothing (§4). That `home.arpa` stays at home is not true of many routers (§2).

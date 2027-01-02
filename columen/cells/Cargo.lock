@@ -124,6 +124,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-names"
+version = "0.0.1"
+dependencies = [
+ "columen-filter",
+]
+
+[[package]]
 name = "columen-net"
 version = "0.0.1"
 dependencies = [
