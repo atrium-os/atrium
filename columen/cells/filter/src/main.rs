@@ -57,9 +57,11 @@ mod program {
     const _: () = assert!(SLOT == 2048);
     /// How long a driver that may not be there is waited for, and how long
     /// until it is asked again, if it doesn't ring before: as parts of a
-    /// second.
-    const LOOKS: u64 = 1_000;
-    const AGAIN: u64 = 10;
+    /// second. Nobody has anything of this cell meanwhile, as without a card
+    /// there is nothing to do. But it is to be enough for an answer on a slow
+    /// machine: one that is given up each time never comes.
+    const LOOKS: u64 = 20;
+    const AGAIN: u64 = 5;
     /// How long the log may take.
     const LOGS: u64 = 500;
     /// So many rings a second that bring nothing are worth a line.

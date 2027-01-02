@@ -360,6 +360,16 @@ fn the_uplink_says_who_we_are() {
     assert_eq!(rig.about(0).blocks, one.blocks);
     rig.comes(&tcp((FAR, 443), (FOUR, port), SYN | ACK));
     assert_eq!((rig.about(0).came, rig.filter.work.strange()), ([0; 2], 1));
+    // Each is told of its own packets.
+    let no_way = usize::from(Why::NoWay.number());
+    assert_eq!([0, 1].map(|n| rig.about(n).refused[no_way]), [0, 1]);
+
+    // An address for one lane alone is a change too, and not of the ports.
+    let changes = rig.about(1).changes;
+    assert!(rig.tell(MORE, &[Fact::Address(is(SIX[1]), 64, Some(1))]));
+    let now = rig.about(1);
+    assert_eq!((now.changes, now.six), (changes + 1, Some(is(SIX[1]))));
+    assert_eq!(now.blocks, !1 & !one.blocks);
 }
 
 /// What a lane may is what its badge says, and what the instance before it

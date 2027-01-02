@@ -191,3 +191,27 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 - A lane that begins has all its slots at once: nothing of its memory is ever half used between two steps.
 - Who is next on the way is not asked for yet: if nobody knows, the packet comes back as `Refused` at once. Waiting a second for the uplink's answer comes with the uplink.
 - There are up to 16 addresses in place of 8, as each lane has its own of IPv6 and a local one.
+
+*Step 3, the cell:* `calls` (what is said to it), `service` (who may say what), `client` (for a stack and for the uplink) and the program. It maps the card's region and each lane's, and its tables are in statics, as the flows of eight lanes take half a MiB.
+
+- **Who has which rights** is by bits of the badge until there is a cell that knows the personas' (§3): a lane, the uplink, *the internet*, *around here*. So there are only rules *out* so far, and no ports below 1024.
+- The uplink says what the network is in up to 32 facts a message (an address, the router, who has which hardware address), all of them or none; the first message of a new network forgets the old one. Its notification rings for nothing yet: waiting there ends when the filter does, and so it hears of the next one and says everything again.
+- A lane asks for its address and ports with `About`, whose first word grows with each change of them. Each change rings its notification.
+- After a turn that did something it hears one caller without waiting, and it talks to the driver when there was nothing more to do, or everybody had a turn.
+- **How long a driver is waited for that may not be there** is 50 ms, five times a second. First it was 1 ms. On the software machine a driver's first answer often takes longer, and a call that is given up is not only lost: the driver works on it on its own reserve, and the next call found it slow again. So the cell once heard nothing of a good driver for minutes.
+- What goes to the log: how many packets of a lane were refused, how many frames were for nobody, and when the driver rings for nothing more than a thousand times a second.
+
+*On a boot* there is a second plan, for a supervisor that the root task starts in the place of the trial's first one when that is done (`supervisor/src/trial_network_plan.rs`). Its eight entries are the log, two lanes, whoever says what the network is, a witness, this cell, the driver and the devices' manager. One core has 13 parts in 100 left for the filter beside what the system's plan has out: 600 µs in every 5 ms. The checks:
+
+| check | what has to be so |
+|---|---|
+| `another-plan-is-started` | the same endpoints, another program and plan |
+| `each-lane-has-its-own-ports` | no block is both's, and all but the lowest are given out |
+| `each-lane-has-its-own-packets` | answers come to who asked, whole; what a lane may not send (another's port, another's source, no rule, no way, itself, fragments) is refused for that reason; and what the peer sends besides reaches nobody |
+| `a-flood-leaves-the-other-its-turn` | the one goes on while the other fills every slot it has |
+| `lanes-go-on-over-another-driver` | neither the filter nor a lane was started again, and the ports are the same |
+| `another-filter-gives-the-same-ports` | while the flood goes on |
+| `another-in-a-lane-has-its-ports` | its instance is another, and the other lane's is not |
+| `what-was-refused-is-in-the-log` | of both lanes, and the frames for nobody |
+
+The peer (`scripts/columen-cells-peer.py`) checks each packet that gets out, and sends what must not come in: to a port nobody asked from, from somebody else's address and our own, to an address that isn't here, fragments, a wrong sum, one shorter than it says, and a hundred at once.
