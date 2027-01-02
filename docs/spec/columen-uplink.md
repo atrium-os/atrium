@@ -138,4 +138,6 @@ In the boot test's second plan it has the place of the cell that said fixed numb
 
 *An answer to nobody.* The first version didn't read an ARP answer whose receiver is nought, and that is what a machine answers to who asks as nobody. So an address that somebody had would have been used if its owner only answered. The network in software had hidden it, as its machines spoke up by a second frame, which real ones don't.
 
+*Its lines* are few and each is said once, so one that the log didn't take was lost for good; a whole boot missed the one with our address. Now each waits until it arrived (`owes` in the log's crate, for every cell that has such lines), and is tried again six seconds later.
+
 The first boot found that `Work`, with the packets that wait, had outgrown the filter's stack of 32 KiB, on which it was made before it went to its static. A larger stack was no answer: the next build made two copies of it there. Now what belongs to the lanes goes to its static a lane at a time, and the build fails if a lane's part or the rest has more than 5 KiB.

@@ -272,17 +272,21 @@ pub(crate) fn run<G: Gate>(
         }
         false
     };
-    // The uplink has one of the three, and which one is as they came.
+    // The uplink has one of the three, and which one is as they came. It has
+    // a line too if the filter kept a frame of its back, before it had seen
+    // whose the address is.
     let lanes = [
         "refused packets of lane 0",
         "refused packets of lane 1",
         "refused packets of lane 2",
     ];
     let lanes = lanes.iter().filter(|text| has(b"filter", text)).count();
-    let good = lanes == 2
-        && has(b"filter", "frames that were for nobody here")
-        && has(b"uplink", "this is our address");
-    said.check(log, good);
+    let strange = has(b"filter", "frames that were for nobody here");
+    let ours = has(b"uplink", "this is our address");
+    let line = Line::new().text("root log of the lanes");
+    let line = line.hex(u64::try_from(lanes).unwrap_or(0));
+    line.hex(strange.into()).hex(ours.into()).say(k.gate);
+    said.check(log, lanes >= 2 && strange && ours);
 
     for slot in made {
         root.own.root.delete(&k, slot)?;

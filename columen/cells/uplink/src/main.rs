@@ -16,6 +16,7 @@ mod program {
     use columen_filter::rounds::{Done, BEFORE, LONGEST};
     use columen_log::calls::Severity;
     use columen_log::client::Says;
+    use columen_log::owes::Owes;
     use columen_net::{Give, Wakes, SLOT};
     use columen_rt::arch::own::{counter, stop, TrapPage};
     use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Notification};
@@ -63,6 +64,11 @@ mod program {
     const TELLS: u64 = 3_600 * SECOND;
     /// How long the log may take, as a part of a second.
     const LOGS: u64 = 10;
+    /// How long after one that didn't arrive it is said again: later than the
+    /// log is left alone for.
+    const LATER: u64 = 6 * SECOND;
+    /// How many texts there are for it.
+    const TEXTS: usize = 6;
 
     fn main(started: Started) -> ! {
         let _ = serve(&started);
@@ -107,6 +113,7 @@ mod program {
         secret: Secret,
         uplink: Option<(Hardware, Uplink)>,
         says: Says,
+        owes: Owes<TEXTS>,
         /// What this filter was told of the network.
         told: Option<(Four, u8, Option<Four>)>,
         /// A bit for each slot that the filter has.
@@ -152,6 +159,7 @@ mod program {
             secret,
             uplink: None,
             says: Says::new(log, None),
+            owes: Owes::new(),
             told: None,
             given: 0,
             goes: [None; MANY],
@@ -160,6 +168,7 @@ mod program {
         loop {
             // It ends with the filter, and then looks for the next one.
             let Ended = whole.with_one().err()?;
+            let _ = whole.says_to_log();
             let at = whole.clock.now().saturating_add(AGAIN);
             let _ = ipc::wait(&whole.k, nobody, whole.clock.count(at));
         }
@@ -181,8 +190,16 @@ mod program {
     }
 
     impl Whole<'_> {
-        fn log(&mut self, severity: Severity, code: u64, text: &str) {
-            self.says.say(&self.k, counter, (severity, code), text);
+        fn log(&mut self, severity: Severity, code: u64, text: &'static str) {
+            self.owes.owes(((severity, code), text));
+        }
+
+        /// What waits for the log, and when there is more to say to it.
+        fn says_to_log(&mut self) -> Option<u64> {
+            let (now, k, says) = (self.clock.now(), &self.k, &mut self.says);
+            self.owes
+                .says(now, LATER, |(what, text)| says.say(k, counter, *what, text));
+            self.owes.next()
         }
 
         /// What an answer that is none means: if the filter is there and
@@ -232,6 +249,7 @@ mod program {
                 let now = self.clock.now();
                 let next = self.uplink.as_ref().map_or(u64::MAX, |(_, it)| it.next());
                 let until = next.min(now.saturating_add(LOOKS));
+                let until = self.says_to_log().map_or(until, |at| until.min(at));
                 // If the filter ended the next call says so.
                 let _ = ipc::wait(&self.k, bell, self.clock.count(until));
             }
