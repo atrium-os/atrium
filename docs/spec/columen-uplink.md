@@ -1,6 +1,6 @@
 # Columen: the cell that finds out who we are in a network
 
-Design, 2027-01-02, before any code. It is the *uplink* of [the network filter](columen-network-filter.md) §6: that one believes what it is told about the network, and this one finds it out. Until it exists the boot test's uplink says fixed numbers.
+Design, 2027-01-02, before any code, with the review of the same day worked in (§12). It is the *uplink* of [the network filter](columen-network-filter.md) §6: that one believes what it is told about the network, and this one finds it out. Until it exists the boot test's uplink says fixed numbers.
 
 ## 1. What it is, and what not
 
@@ -16,9 +16,11 @@ It is a lane of the filter with the right `UPLINK`, and what it shares with the 
 
 | | goes out | comes in |
 |---|---|---|
-| ARP (0x0806) | 42 bytes for Ethernet and IPv4, the sender's hardware address the card's in both places | the same form, to us or to all |
-| DHCP | UDP from port 68 to 67, from nought or from an address of ours | from 67 to 68, to us or to all |
+| ARP (0x0806) | 42 bytes for Ethernet and IPv4, the sender's hardware address the card's in both places, and its IPv4 address ours or nought; an answer goes to one host and not to all; ten a second at most | the same form, to us or to all |
+| DHCP | UDP from port 68 to 67, from nought or from an address of ours, which are also the only ones inside; the hardware address inside is the card's; four a second at most | from 67 to 68, to us or to all |
 | IPv6, later | router and neighbour messages and those of group membership, with 255 hops or 1 as each wants | the same kinds |
+
+**So an uplink that was taken over harms the local network no more than one client that looks honest** (C-UL-1): it can't claim the router's address to other hosts, or take all of a server's addresses with invented names. It can say to the filter that the router's address is ours, but then that is the only one, every stack loses its network, and the log says it. What is above the two bounds is refused and counted.
 
 All else is refused for it as for a stack: `Kind`. A DHCP packet that comes in reaches no stack, whoever asked from port 68. What comes in for the uplink has the same turn as all that comes in, and a slot of the uplink's: if it has none empty the frame is lost. So a flood of ARP costs this cell its own time and nobody a packet, beside the turn that any flood takes (filter §7).
 
@@ -38,7 +40,7 @@ RFC 826, with what hostile networks taught since:
 
 RFC 2131, as a client and nothing else.
 
-- **What is believed** of an answer: our address, its prefix (option 1), the router (3), up to three name servers (6), how long it is ours (51, 58, 59), who said so (54) and the longest packet (26, from 1280 to 1500). It has to be from port 67, with our transaction's number, our hardware address and the magic word, and an option may not reach beyond the end. Each of these once; a second one makes the packet no good.
+- **What is believed** of an answer: our address, its prefix (option 1), the router (3), up to three name servers (6), how long it is ours (51, 58, 59), who said so (54) and the longest packet (26, from 1280 to 1500). It has to be from port 67, with our transaction's number, our hardware address and the magic word, and an option may not reach beyond the end. Each of these once; a second one makes the packet no good. After we took an offer only its server (54) can grant or refuse it; when the lease is renewed, only that one and only directly to us, until all are asked.
 - **What is not,** though many clients do. *Routes (121, 249):* with them anybody in the network can lead traffic past a tunnel (CVE-2024-3661). We have one router and no table. *Names, domains, a proxy's address (252), time servers, files to boot from:* they are somebody's wish about what this machine does, from a stranger.
 - **What is said about us** is as little as RFC 7844 has it: no name, no maker, no list of options that gives the system away but the eight above in one order for all. The identifier is the hardware address, which the network sees anyway.
 - **The number of a transaction** and the waits are drawn by the cell's secret, which is this start's own. The secret stays the same for each instance, so the counter goes in with it: a second instance doesn't say the same numbers.
@@ -98,8 +100,6 @@ A lane of frames beside those of packets, with §2's list; `Wanted` and a packet
 3. The cell, its entry and the boot check.
 4. IPv6: router and neighbour messages, an address for each lane, as a part of this note to be written then.
 
-## 12. Questions to the review
+## 12. What the review said
 
-1. Is a day right as the longest time that the filter goes on without an uplink?
-2. Keeping the router's hardware address as long as the old one answers: a true change of the router (a spare one takes over, and the first still answers by ARP) would be held up. Is the log line enough, or should the user be able to say *forget it*?
-3. Who asks `State` sees the local address and the name servers. Is a stack the right one to have that, or only its resolver?
+2027-01-02, no High. *C-UL-1 (Medium):* the filter holds an uplink to what this machine may say in the local network, not only to the card's address (§2). Also that only the chosen server grants (§4). Of the three questions: what the filter keeps ends with the lease, and after a day at the latest (§6); a router that is taken over by a spare one as it is usually done (VRRP) keeps its hardware address, so the old one isn't held on to in vain, and *forget it* comes with Curia's settings; a stack is the right one to ask for `State`, which says nothing of other lanes. For IPv6: no routes but the one router, and no name servers from a router's message, for the reason of §4.
