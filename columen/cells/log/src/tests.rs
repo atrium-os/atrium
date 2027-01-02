@@ -534,7 +534,7 @@ fn a_badge_is_taken_apart_in_one_place() {
 
 #[test]
 fn a_line_is_owed_until_it_arrives() {
-    use crate::owes::Owes;
+    use crate::owes::{Owes, NO_ROOM};
     let mut owes: Owes<2> = Owes::new();
     assert_eq!(owes.next(), None);
     let line = |code, text| ((Severity::Note, code), text);
@@ -547,7 +547,12 @@ fn a_line_is_owed_until_it_arrives() {
         (10, 0, vec![line(3, "a")]),
         (109, 9, vec![]),
         (110, 1, vec![line(3, "a"), line(2, "b")]),
-        (210, 9, vec![line(2, "b")]),
+        // And that there was one more.
+        (
+            210,
+            9,
+            vec![line(2, "b"), ((Severity::Warning, 1), NO_ROOM)],
+        ),
         (211, 9, vec![]),
     ] {
         let mut all = vec![];
@@ -562,4 +567,17 @@ fn a_line_is_owed_until_it_arrives() {
     }
     owes.owes(line(5, "c"));
     assert_eq!(owes.next(), Some(210));
+    // Nothing but that, which is owed until it arrives like all others.
+    let mut owes: Owes<0> = Owes::new();
+    owes.owes(line(1, "a"));
+    owes.owes(line(1, "a"));
+    for (now, takes) in [(1, false), (200, true)] {
+        let mut all = vec![];
+        owes.says(now, 100, |line| {
+            all.push(*line);
+            takes
+        });
+        assert_eq!(all, [((Severity::Warning, 2), NO_ROOM)]);
+        assert_eq!(owes.next().is_none(), takes);
+    }
 }
