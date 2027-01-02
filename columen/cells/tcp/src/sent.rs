@@ -230,7 +230,6 @@ impl Sent {
             if went.again && took < shortest {
                 // That was the first one, which was late and not lost.
                 self.other_order = true;
-                self.far = self.far.max(piece.1);
                 return None;
             }
             let end = went.piece.1.min(piece.1);

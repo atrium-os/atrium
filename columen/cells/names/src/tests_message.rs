@@ -457,6 +457,18 @@ fn names_that_go_on_in_a_circle_end() {
     for kind in [0x40, 0x80] {
         assert_eq!(record(&[kind, 0]), Came::Strange);
     }
+    // To a name that stands further on, which is whole and the right one.
+    let whole = wire(ASKED);
+    let rest = [0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 9, 9, 9, 9];
+    let second = end + 2 + rest.len();
+    for (name, good) in [(to(12), true), (to(second), false)] {
+        let mut bytes = m.bytes.clone();
+        bytes[7] = 2;
+        for part in [&name[..], &rest, &whole, &rest] {
+            bytes.extend(part);
+        }
+        assert_eq!(matches!(question.read(&bytes), Came::Is(_)), good);
+    }
     // One that gets too long by going on.
     let mut long = vec![63; 1];
     long.extend([b'a'; 63]);
@@ -465,6 +477,25 @@ fn names_that_go_on_in_a_circle_end() {
     assert!(matches!(record(&fits), Came::Is(_)));
     let not = [&long[..], &[2, b'a', b'a'], &[43], &[b'b'; 43], &to(12)].concat();
     assert_eq!(record(&not), Came::Strange);
+}
+
+#[test]
+fn there_is_one_record_of_options_and_it_has_no_name() {
+    let question = question(ASKED);
+    let m = Message::to(&question, 0);
+    let options = [0, 41, 4, 208, 0, 0, 0, 0, 0, 0];
+    let read = |names: &[&[u8]]| {
+        let mut bytes = m.bytes.clone();
+        bytes[11] = names.len() as u8;
+        for name in names {
+            bytes.extend(*name);
+            bytes.extend(options);
+        }
+        question.read(&bytes) != Came::Strange
+    };
+    assert!(read(&[]) && read(&[&[0]]));
+    assert!(!read(&[&[0], &[0]]));
+    assert!(!read(&[&[1, b'a', 0]]) && !read(&[&[0xc0, 12]]));
 }
 
 /// Of a random message with other names, others' addresses and garbage, what

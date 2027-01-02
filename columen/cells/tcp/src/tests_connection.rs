@@ -429,7 +429,8 @@ fn a_guess_changes_nothing() {
         let before = std::format!("{c:?}");
         let times = c.time(now);
         let mut answers = 0;
-        for _ in 0..500 {
+        let mut skipped = 0;
+        for n in 0..500 {
             let mut segment = Segment {
                 from: 443,
                 to: 50_000,
@@ -460,8 +461,16 @@ fn a_guess_changes_nothing() {
                 assert!(goes.segment.wants == Some(theirs.number(1)) && !goes.segment.resets);
                 answers += 1;
             }
+            // Each of them is answered, as long as there are answers, but a
+            // reset for which there is no such place.
+            let strays = segment.resets && c.into.count(segment.number, 1) >= Some(c.told);
+            assert!(
+                answers == 5 || strays || answers > n - skipped,
+                "{segment:?}"
+            );
+            skipped += i32::from(strays);
         }
-        assert!(answers <= 5, "{answers}");
+        assert_eq!(answers, 5);
         c.challenges = (now, 0);
         assert!(c.came == 1 && c.stands() == Stands::Open);
         // But for the count of answers it is as it was.
@@ -770,4 +779,238 @@ fn what_is_left_answers_for_a_minute() {
     let data = says(&c, theirs, (1, 2), now);
     assert!(left.hears(&data, 9, now + 30 * SECOND).is_some());
     assert!(left.is_over(now + SECOND + KEPT));
+}
+
+#[test]
+fn a_beginning_that_was_lost_begins_slowly() {
+    let mut chance = Chance(42);
+    let now = 50 * SECOND;
+    let a = opens(&mut chance, (50_000, 443), PLAIN, 1460);
+    let mut c = Connection::new(a, now);
+    assert!(c.sends(now).is_some());
+    let again = now + SECOND;
+    let first = c.sends(again).unwrap().segment;
+    let b = opens(&mut chance, (443, 50_000), PLAIN, 1460);
+    let (_, answer) = answers_to(b, &first, again);
+    let _ = c.hears(&answer, 0, again + MS);
+    let packet = c.longest;
+    assert_eq!(c.pace.window(), packet);
+    // It doubles from there, as it does from the beginning.
+    for (upto, window) in [(1, 2), (3, 4), (7, 8)] {
+        let now = again + upto * 10 * MS;
+        let upto = (upto * packet, (2 * upto + 1) * packet);
+        c.pace.grows(c.pace.window(), upto, (now, None, MS));
+        assert_eq!(c.pace.window(), window * packet);
+    }
+}
+
+#[test]
+fn a_window_is_not_taken_back_by_the_same_answer() {
+    let mut chance = Chance(43);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    let hears = |c: &mut Connection, count, window| {
+        let segment = Segment {
+            window,
+            ..says(c, theirs, (count, 1), now)
+        };
+        let _ = c.hears(&segment, 0, now);
+        c.edge - 1
+    };
+    // What stood beside the beginning is older than all.
+    assert_eq!(hears(&mut c, 1, 100), 100 << c.shift_out);
+    assert_eq!(hears(&mut c, 1, 40_000), 40_000 << c.shift_out);
+    assert_eq!(hears(&mut c, 1, 39_000), 40_000 << c.shift_out);
+}
+
+/// The first of ten packets is missing, and goes again. Then an answer comes
+/// that says by its time whether it was to the first one or to the second.
+#[test]
+fn the_time_says_whether_it_was_lost() {
+    let mut chance = Chance(44);
+    for was_lost in [false, true] {
+        let start = 50 * SECOND;
+        let (mut c, theirs) = open(&mut chance, PLAIN, start);
+        let wide = |segment| Segment {
+            window: 60_000,
+            ..segment
+        };
+        let _ = c.hears(&wide(says(&c, theirs, (1, 1), start)), 0, start);
+        let packet = c.longest;
+        assert!(c.writes(20 * packet, (false, false), start));
+        while c.sends(start).is_some() {}
+        let window = c.pace.window();
+        let now = start + 5 * MS;
+        let mut some = wide(says(&c, theirs, (1, 1), start));
+        let piece = (c.out.number(1 + packet), c.out.number(1 + 6 * packet));
+        some.options.pieces[0] = Some(piece);
+        let _ = c.hears(&some, 0, now);
+        let goes = c.sends(now).unwrap();
+        assert_eq!(goes.bytes, (0, packet));
+        assert!(c.pace.repairs() && c.mends.is_some());
+        while c.sends(now).is_some() {}
+        // In the same millisecond as the second one, or in that of the first.
+        let echo = if was_lost { now } else { start };
+        let mut all = wide(says(&c, theirs, (1, 1 + 10 * packet), echo));
+        let later = now + 5 * MS;
+        let _ = c.hears(&all, 0, later);
+        if was_lost {
+            assert!(c.pace.window() < window, "{}", c.pace.window());
+        } else {
+            assert!(c.pace.window() >= window && !c.pace.repairs());
+        }
+        // That is settled then: nothing takes it back any more.
+        let is = c.pace.window();
+        c.pace.was_none();
+        assert!(c.pace.window() == is, "{was_lost}");
+        let end = c.next;
+        all.wants = Some(c.out.number(end));
+        let _ = c.hears(&all, 0, later);
+        assert!(!c.under_way());
+    }
+}
+
+#[test]
+fn long_packets_that_vanish_become_shorter() {
+    let mut chance = Chance(45);
+    let now = 50 * SECOND;
+    let (mut c, _) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(5000, (false, false), now));
+    let (_, went) = runs(&mut c, now, now + 20 * SECOND);
+    let longest = |went: &[(u64, Goes)]| {
+        let all = went.iter().map(|(_, goes)| goes.bytes.1 - goes.bytes.0);
+        all.max().unwrap()
+    };
+    let (early, late): (Vec<_>, Vec<_>) = went.iter().partition(|(at, _)| *at < now + 500 * MS);
+    assert_eq!((longest(&early), longest(&late)), (1448, 1208));
+}
+
+/// Nothing is heard for so long that all goes again. What was lost is then
+/// counted once: with the first answer it grows from one packet.
+#[test]
+fn after_a_long_silence_it_begins_slowly() {
+    let mut chance = Chance(46);
+    let start = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    let packet = c.longest;
+    assert!(c.writes(10 * packet, (false, false), start));
+    let mut now = start;
+    while c.tries == 0 {
+        (now, _) = runs(&mut c, now, now + 10 * MS);
+    }
+    assert_eq!(c.pace.window(), packet);
+    for come in [1, 3, 7] {
+        let answer = says(&c, theirs, (1, 1 + come * packet), now);
+        now += MS;
+        let window = c.pace.window();
+        let _ = c.hears(&answer, 0, now);
+        assert!(c.pace.window() > window && !c.pace.repairs(), "{come}");
+        while c.sends(now).is_some() {}
+    }
+}
+
+/// The shorter of both is the longest, but no shorter than what every network
+/// carries.
+#[test]
+fn the_other_end_says_how_long() {
+    let mut chance = Chance(47);
+    let now = 50 * SECOND;
+    for (theirs, want) in [
+        (Some(9000), 1448),
+        (Some(1000), 988),
+        (Some(1), 524),
+        (None, 524),
+    ] {
+        let mut c = Connection::new(opens(&mut chance, (50_000, 443), PLAIN, 1460), now);
+        let first = c.sends(now).unwrap().segment;
+        let b = opens(&mut chance, (443, 50_000), PLAIN, 1460);
+        let (_, mut answer) = answers_to(b, &first, now);
+        answer.options.longest = theirs;
+        let _ = c.hears(&answer, 0, now + MS);
+        assert_eq!((c.stands(), c.longest), (Stands::Open, want));
+    }
+}
+
+/// The end comes before what goes before it.
+#[test]
+fn an_end_that_comes_early_is_remembered() {
+    let mut chance = Chance(48);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    let second = says(&c, theirs, (101, 1), now);
+    assert!(c.hears(&second, 100, now).is_some());
+    let mut end = says(&c, theirs, (201, 1), now);
+    end.ends = true;
+    assert!(c.hears(&end, 0, now).is_none());
+    assert!(c.hears(&says(&c, theirs, (1, 1), now), 100, now).is_some());
+    let last = c.sends(now).unwrap().segment;
+    assert_eq!(last.wants, Some(theirs.number(202)));
+}
+
+/// An end before what came already is none.
+#[test]
+fn an_end_before_others_bytes_is_none() {
+    let mut chance = Chance(49);
+    let now = 50 * SECOND;
+    for (upto, at) in [(1, 201), (401, 201)] {
+        let (mut c, theirs) = open(&mut chance, PLAIN, now);
+        if upto > 1 {
+            assert!(c.hears(&says(&c, theirs, (1, 1), now), 400, now).is_some());
+        } else {
+            assert!(c
+                .hears(&says(&c, theirs, (301, 1), now), 100, now)
+                .is_some());
+        }
+        let mut end = says(&c, theirs, (at, 1), now);
+        end.ends = true;
+        let _ = c.hears(&end, 0, now);
+        assert_eq!(c.their_end, None);
+    }
+}
+
+/// Who says the end first keeps the port: said, and not only wanted.
+#[test]
+fn who_ends_first_keeps_the_port() {
+    let mut chance = Chance(50);
+    let now = 50 * SECOND;
+    for first in [false, true] {
+        let (mut c, theirs) = open(&mut chance, PLAIN, now);
+        assert!(c.writes(10, (false, false), now));
+        while c.sends(now).is_some() {}
+        c.leaves(now);
+        if first {
+            assert!(c.sends(now).unwrap().segment.ends);
+        }
+        let mut end = says(&c, theirs, (1, 11), now);
+        end.ends = true;
+        let _ = c.hears(&end, 0, now);
+        let _ = c.sends(now);
+        end = says(&c, theirs, (2, 12), now);
+        let _ = c.hears(&end, 0, now);
+        assert_eq!(c.keeps_its_port(), first);
+    }
+}
+
+#[test]
+fn after_a_pause_it_begins_anew() {
+    let mut chance = Chance(51);
+    let mut now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    let packet = c.longest;
+    let mut wrote = 0;
+    for pause in [0, 0, 0, 0, 10 * SECOND] {
+        now += pause;
+        let window = c.pace.window();
+        wrote += window;
+        assert!(c.writes(wrote, (false, false), now));
+        assert!(c.sends(now).is_some());
+        let first = 10 * packet;
+        assert_eq!(c.pace.window(), if pause > 0 { first } else { window });
+        while c.sends(now).is_some() {}
+        now += MS;
+        let mut answer = says(&c, theirs, (1, 1 + wrote), now);
+        answer.window = 60_000;
+        answer.wants = Some(c.out.number(c.next));
+        let _ = c.hears(&answer, 0, now);
+    }
 }

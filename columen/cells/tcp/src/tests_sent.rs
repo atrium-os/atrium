@@ -239,3 +239,19 @@ fn what_went_between_two_has_its_own_time() {
         "{lost:?}"
     );
 }
+
+/// Ten packets that went soon one after the other have one place. The time of
+/// each is about its own.
+#[test]
+fn a_part_has_about_its_own_time() {
+    let mut sent = Sent::new();
+    let gap = TRIP / 1000;
+    for n in 0..10 {
+        sent.goes((n * PACKET, (n + 1) * PACKET), false, (n * gap, TRIP));
+    }
+    for (n, upto) in [(4, 5), (9, 10)] {
+        let news = sent.arrived(upto * PACKET, &[], (TRIP + n * gap, TRIP));
+        let took = news.took.unwrap();
+        assert!(took.abs_diff(TRIP) <= gap, "{n}: {took}");
+    }
+}

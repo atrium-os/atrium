@@ -16,9 +16,10 @@ use crate::calls::{
     REFUSED,
 };
 use crate::known::{Known, MOST_KNOWN};
+use crate::message::LONGEST;
 use crate::message::{Addresses, Kind};
 use crate::name::Name;
-use crate::post::{Broken, Post, Slots, LONGEST};
+use crate::post::{Broken, Post, Slots};
 use crate::questions::{Questions, Sockets, Told, MOST_OPEN};
 use crate::service::{Answer, Names, Request};
 use crate::MOST_APPS;

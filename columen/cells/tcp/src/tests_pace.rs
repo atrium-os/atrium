@@ -82,6 +82,55 @@ fn it_stops_doubling_when_trips_become_longer() {
     assert!(pace.window() < before * 12, "{} {before}", pace.window());
 }
 
+/// RFC 9406: eight trips of a round say it, if the shortest is longer than the
+/// shortest before by an eighth.
+#[test]
+fn eight_longer_trips_slow_it_down() {
+    for (trip, slow) in [(44_999, false), (45_000, true)] {
+        let mut pace = Pace::new(PACKET);
+        let (mut upto, mut now) = (0, 0);
+        round(&mut pace, (&mut upto, &mut now), 40_000);
+        // A round ends here, and the next one does not.
+        upto += pace.window();
+        pace.grows(0, (upto, u64::MAX), (now, None, 40_000));
+        for n in 1..12 {
+            let before = pace.window();
+            pace.grows(PACKET, (upto + n, u64::MAX), (now, Some(trip), 40_000));
+            let more = if slow && n > 8 { PACKET / 4 } else { PACKET };
+            assert_eq!(pace.window() - before, more, "{trip} {n}");
+        }
+    }
+}
+
+/// RFC 9293 and 2861: after a silence it begins anew, up to most of where it
+/// was.
+#[test]
+fn a_silence_is_followed_by_a_beginning() {
+    let mut pace = Pace::new(PACKET);
+    let (mut upto, mut now) = (0, 0);
+    while pace.window() < 200 * PACKET {
+        round(&mut pace, (&mut upto, &mut now), 20_000);
+    }
+    pace.loses(pace.window());
+    pace.is_repaired();
+    for _ in 0..200 {
+        round(&mut pace, (&mut upto, &mut now), 20_000);
+    }
+    let was = pace.window();
+    pace.was_quiet();
+    assert_eq!(pace.window(), 10 * PACKET);
+    for _ in 0..3 {
+        round(&mut pace, (&mut upto, &mut now), 20_000);
+    }
+    assert_eq!(pace.window(), 80 * PACKET);
+    while pace.window() < was * 3 / 4 {
+        let before = pace.window();
+        round(&mut pace, (&mut upto, &mut now), 20_000);
+        let want = (2 * before).min(was * 3 / 4);
+        assert!(pace.window() >= want, "{before} {}", pace.window());
+    }
+}
+
 #[test]
 fn repairs_keep_to_the_lower_window() {
     let mut pace = Pace::new(PACKET);

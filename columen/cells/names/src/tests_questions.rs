@@ -258,6 +258,20 @@ fn what_cannot_be_sent_waits() {
     assert!(matches!(rig.told(0), Some((_, Told::Nobody))));
 }
 
+/// With two questions, what is to be done first is next.
+#[test]
+fn the_first_to_be_done_is_next() {
+    let mut rig = Rig::new(THREE);
+    rig.look(0).unwrap();
+    rig.one();
+    let first = rig.all.next(true);
+    rig.now = first / 2;
+    rig.look(1).unwrap();
+    rig.one();
+    assert_eq!(rig.all.next(true), first);
+    assert_eq!(rig.all.next(false), 8 * HZ);
+}
+
 /// Who can't help is passed over at once, and nobody is asked twice for it.
 /// There is always an end, and never a time to do something that is past.
 #[test]
@@ -356,6 +370,11 @@ fn small_letters_twice() {
     assert!(!rig.has_told(0));
     // By another number: who guessed the first has to guess again.
     assert_ne!(rig.one().number(), sent.number());
+    // Another network in the middle of it: that is another one's first.
+    rig.all.network(THREE, false, rig.now);
+    let sent = rig.one();
+    rig.came(&sent, &sent.answer(0, Some([1, 2, 3, 4]), (true, false)));
+    assert!(!rig.has_told(0));
 }
 
 /// A server that says our word again is not believed without it, but for the
@@ -380,6 +399,23 @@ fn a_cookie_that_is_forgotten() {
     assert_eq!(rig.all.less, 1);
     ask(&mut rig, &[true]);
     ask(&mut rig, &[false]);
+}
+
+/// A server that wants another word of its own has it once, and is passed over
+/// if it goes on.
+#[test]
+fn a_server_that_always_wants_another_cookie() {
+    let mut rig = Rig::new(THREE);
+    rig.look(0).unwrap();
+    for whom in [FIRST, FIRST, SECOND] {
+        let sent = rig.one();
+        assert_eq!(sent.to.server, whom);
+        // 23 is one times 16, which the options have, and 7.
+        let mut again = sent.answer(7, None, (false, true));
+        again[12 + sent.name().len() + 4 + 5] = 1;
+        rig.came(&sent, &again);
+        assert!(!rig.has_told(0));
+    }
 }
 
 /// The server's word goes back to it, and to nobody else.

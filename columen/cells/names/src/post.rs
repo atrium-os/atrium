@@ -1,6 +1,6 @@
 //! What goes through the slots that are shared with the stack.
 
-use crate::message::MOST_QUESTION;
+use crate::message::{LONGEST, MOST_QUESTION};
 use crate::questions::{Questions, Sockets};
 use columen_net::Give;
 use columen_stack::datagrams::{Head, HEAD};
@@ -8,9 +8,6 @@ use columen_stack::work::{Done, MOST_APP_SLOTS};
 
 /// Where servers listen.
 const PORT: u16 = 53;
-/// The longest answer: what we say that we take.
-pub const LONGEST: usize = 1232;
-
 /// The memory of the slots. The stack can write to it at any time.
 pub trait Slots {
     /// Read from the start of this one.
