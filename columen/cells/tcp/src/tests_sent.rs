@@ -255,3 +255,40 @@ fn a_part_has_about_its_own_time() {
         assert!(took.abs_diff(TRIP) <= gap, "{n}: {took}");
     }
 }
+
+/// Once something came after what went after it, it waits a little longer
+/// before it says that something is lost.
+#[test]
+fn who_comes_late_once_is_waited_for() {
+    for mixes in [false, true] {
+        let mut sent = Sent::new();
+        let far = TRIP;
+        for n in 0..10 {
+            sent.goes((n * PACKET, (n + 1) * PACKET), false, (n * far, TRIP));
+        }
+        let piece = |n: u64| [Some((n * PACKET, (n + 1) * PACKET))];
+        let order = if mixes { [5, 3, 6] } else { [3, 5, 6] };
+        let now = 6 * far + TRIP;
+        for n in order {
+            let _ = sent.arrived(0, &piece(n), (now, TRIP));
+        }
+        // The fourth would have to come now, if it is as fast as the sixth.
+        let at = 4 * far + TRIP;
+        let _ = sent.looks((at, TRIP), PACKET);
+        let lost = sent.first_lost();
+        assert_eq!(lost.map(|lost| lost.0), Some(0));
+        let _ = sent.arrived(3 * PACKET, &[], (now, TRIP));
+        assert_eq!(sent.first_lost().is_none(), mixes);
+    }
+}
+
+#[test]
+fn nothing_was_lost_after_all() {
+    let mut sent = Sent::new();
+    sent.goes((0, 9 * PACKET), false, (0, TRIP));
+    sent.all_lost(9 * PACKET);
+    assert_eq!(sent.first_lost(), Some((0, 9 * PACKET)));
+    sent.none_lost(9 * PACKET, TRIP);
+    assert_eq!(sent.first_lost(), None);
+    assert_eq!(sent.on_the_way(9 * PACKET), 9 * PACKET);
+}

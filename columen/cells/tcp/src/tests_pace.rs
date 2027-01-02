@@ -99,6 +99,10 @@ fn eight_longer_trips_slow_it_down() {
             let more = if slow && n > 8 { PACKET / 4 } else { PACKET };
             assert_eq!(pace.window() - before, more, "{trip} {n}");
         }
+        // With a new beginning that is forgotten.
+        pace.stops(true, 0);
+        pace.grows(PACKET, (upto + 20, u64::MAX), (now, None, 40_000));
+        assert_eq!(pace.window(), 2 * PACKET);
     }
 }
 

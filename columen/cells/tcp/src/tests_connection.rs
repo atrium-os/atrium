@@ -11,7 +11,7 @@
 
 extern crate std;
 
-use crate::connection::{Connection, Goes, Opens, Owes, Stands, Times, Why, SMALLEST, TIMES};
+use crate::connection::{Connection, Goes, Opens, Owes, Stands, Times, Why, HELD, SMALLEST, TIMES};
 use crate::minute::{Left, KEPT};
 use crate::numbers::Start;
 use crate::pace::Pace;
@@ -851,13 +851,15 @@ fn the_time_says_whether_it_was_lost() {
         while c.sends(now).is_some() {}
         // In the same millisecond as the second one, or in that of the first.
         let echo = if was_lost { now } else { start };
-        let mut all = wide(says(&c, theirs, (1, 1 + 10 * packet), echo));
+        let upto = if was_lost { 10 } else { 7 };
+        let mut all = wide(says(&c, theirs, (1, 1 + upto * packet), echo));
         let later = now + 5 * MS;
         let _ = c.hears(&all, 0, later);
         if was_lost {
             assert!(c.pace.window() < window, "{}", c.pace.window());
         } else {
             assert!(c.pace.window() >= window && !c.pace.repairs());
+            assert!(c.mends.is_none() && c.sent.first_lost().is_none());
         }
         // That is settled then: nothing takes it back any more.
         let is = c.pace.window();
@@ -883,6 +885,7 @@ fn long_packets_that_vanish_become_shorter() {
     };
     let (early, late): (Vec<_>, Vec<_>) = went.iter().partition(|(at, _)| *at < now + 500 * MS);
     assert_eq!((longest(&early), longest(&late)), (1448, 1208));
+    assert_eq!(c.pace.window(), 1208);
 }
 
 /// Nothing is heard for so long that all goes again. What was lost is then
@@ -1013,4 +1016,212 @@ fn after_a_pause_it_begins_anew() {
         answer.wants = Some(c.out.number(c.next));
         let _ = c.hears(&answer, 0, now);
     }
+}
+
+#[test]
+fn pieces_that_cannot_be_count_for_nothing() {
+    let mut chance = Chance(52);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    let packet = c.longest;
+    assert!(c.writes(10 * packet, (false, false), now));
+    while c.sends(now).is_some() {}
+    let end = c.next;
+    for (from, upto) in [
+        (1 + 2 * packet, end + 1),
+        (1 + packet, 1 + 3 * packet),
+        (1, 1 + 4 * packet),
+        (1 + 5 * packet, 1 + 4 * packet),
+        (1 + 5 * packet, 1 + 5 * packet),
+    ] {
+        let mut some = says(&c, theirs, (1, 1 + packet), now);
+        some.options.pieces[0] = Some((c.out.number(from), c.out.number(upto)));
+        let _ = c.hears(&some, 0, now + MS);
+        assert_eq!(c.sent.on_the_way(end), end - 1 - packet, "{from} {upto}");
+        assert!(!c.sent.has_gaps());
+    }
+}
+
+/// The last byte of all that there is says so, and nothing else does.
+#[test]
+fn the_last_one_pushes() {
+    let mut chance = Chance(53);
+    let now = 50 * SECOND;
+    let (mut c, _) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(3 * c.longest, (false, false), now));
+    let mut pushes = || c.sends(now).map(|goes| goes.segment.pushes);
+    let all: [_; 4] = core::array::from_fn(|_| pushes());
+    assert_eq!(all, [Some(false), Some(false), Some(true), None]);
+    c.leaves(now);
+    let end = c.sends(now).unwrap().segment;
+    assert!(end.ends && !end.pushes);
+}
+
+/// RFC 2018: the piece that came last is the first, and with times there are
+/// three.
+#[test]
+fn what_came_early_is_said() {
+    let mut chance = Chance(54);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    for at in [2000, 8000, 4000, 6000] {
+        assert!(c.hears(&says(&c, theirs, (at, 1), now), 100, now).is_some());
+        // At once, and also what came already.
+        assert_eq!(c.owes, Owes::Now);
+    }
+    let said = c.sends(now).unwrap().segment;
+    let is = |at| Some((theirs.number(at), theirs.number(at + 100)));
+    assert_eq!(
+        said.options.pieces,
+        [is(6000), is(4000), is(8000), None],
+        "{said:?}"
+    );
+    assert_eq!(said.wants, Some(theirs.number(1)));
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    for (owes, comes) in [
+        (Owes::By(now + HELD), true),
+        (Owes::Now, false),
+        (Owes::Now, false),
+    ] {
+        let takes = c.hears(&says(&c, theirs, (1, 1), now), 100, now);
+        assert_eq!((c.owes, takes.is_some()), (owes, comes));
+        if owes == Owes::Now {
+            assert!(c.sends(now).is_some());
+        }
+    }
+}
+
+/// RFC 1191: only for what is under way, and never shorter than every way has
+/// to take.
+#[test]
+fn somebody_on_the_way_says_it_is_too_long() {
+    let mut chance = Chance(55);
+    let now = 50 * SECOND;
+    let (mut c, _) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(5 * 1448, (false, false), now));
+    while c.sends(now).is_some() {}
+    for count in [0, c.next, c.next + 1000] {
+        c.is_told_too_long(c.out.number(count), 1300);
+        assert_eq!(c.longest, 1448);
+    }
+    for (says, is) in [(1400, 1388), (100, 1228)] {
+        c.is_told_too_long(c.out.number(1), says);
+        assert_eq!(c.longest, is);
+        assert_eq!(c.sends(now).unwrap().bytes, (0, is));
+        c.is_told_too_long(c.out.number(1), 1450);
+        assert_eq!(c.longest, is);
+    }
+    c.pace.stops(false, 0);
+    assert_eq!(c.pace.window(), c.longest);
+}
+
+/// An app that says that more comes has it wait, but not for long.
+#[test]
+fn more_is_waited_for() {
+    let mut chance = Chance(56);
+    let now = 50 * SECOND;
+    let (mut c, _) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(100, (false, true), now));
+    let (_, went) = runs(&mut c, now, now + 210 * MS);
+    let went: Vec<_> = went
+        .iter()
+        .map(|(at, goes)| (at - now, goes.bytes))
+        .collect();
+    assert_eq!(went, [(200 * MS, (0, 100))]);
+}
+
+/// A sign of life is asked for so long after the last that came.
+#[test]
+fn silence_begins_with_the_last_that_came() {
+    let mut chance = Chance(57);
+    let start = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    c.asks_every(Some(100 * SECOND));
+    let now = start + 50 * SECOND;
+    assert!(c.writes(100, (false, false), now));
+    assert!(c.sends(now).is_some());
+    assert_eq!(c.asks_at(), None);
+    let later = now + 10 * MS;
+    let _ = c.hears(&says(&c, theirs, (1, 101), now), 0, later);
+    assert_eq!(c.asks_at(), Some(later + 100 * SECOND));
+}
+
+/// An answer to an older beginning of the same ports: it is to be forgotten
+/// there. And so many strange ones are answered each second.
+#[test]
+fn an_older_ones_answer_is_reset() {
+    let mut chance = Chance(58);
+    let now = 50 * SECOND;
+    let mut c = Connection::new(opens(&mut chance, (50_000, 443), PLAIN, 1460), now);
+    let first = c.sends(now).unwrap().segment;
+    let b = opens(&mut chance, (443, 50_000), PLAIN, 1460);
+    let (_, mut answer) = answers_to(b, &first, now);
+    answer.wants = Some(77);
+    for second in 0..3 {
+        let now = now + second * SECOND;
+        let many = (0..20).filter(|_| {
+            let _ = c.hears(&answer, 0, now);
+            let went = c.sends(now);
+            went.is_some_and(|goes| goes.segment.resets && goes.segment.number == 77)
+        });
+        assert_eq!(many.count(), 5, "{second}");
+    }
+    assert_eq!(c.stands(), Stands::Begins);
+}
+
+/// The window is shut and nobody is there any more: it isn't asked for ever.
+#[test]
+fn a_shut_window_of_nobody() {
+    let mut chance = Chance(59);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    let mut shut = says(&c, theirs, (1, 1), now);
+    shut.window = 0;
+    let _ = c.hears(&shut, 0, now);
+    assert!(c.writes(100, (false, false), now));
+    let (end, went) = runs(&mut c, now, now + 4000 * SECOND);
+    assert_eq!(c.stands(), Stands::Over(Why::Silent));
+    assert!(went.len() <= 20 && end < now + 1000 * SECOND, "{end}");
+}
+
+/// Each sign of life begins the count anew.
+#[test]
+fn who_is_asked_and_answers_lives() {
+    let mut chance = Chance(60);
+    let mut now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    c.asks_every(Some(60 * SECOND));
+    for _ in 0..20 {
+        // Two are lost, and the third is answered.
+        (now, _) = runs(&mut c, now, now + 81 * SECOND);
+        assert_eq!((c.stands(), c.asked), (Stands::Open, 3));
+        let _ = c.hears(&says(&c, theirs, (1, 1), now), 0, now);
+        assert_eq!(c.asked, 0);
+    }
+}
+
+/// Who left waits so long for the other's end only once its own has come.
+#[test]
+fn an_end_that_goes_again_is_waited_for() {
+    let mut chance = Chance(61);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(10, (false, false), now));
+    c.leaves(now);
+    assert!(c.sends(now).unwrap().segment.ends);
+    let _ = c.hears(&says(&c, theirs, (1, 11), now), 0, now);
+    assert_eq!(c.left_at(), None);
+    let _ = c.hears(&says(&c, theirs, (1, 12), now), 0, now);
+    assert!(c.left_at().is_some());
+}
+
+#[test]
+fn who_leaves_before_it_began_is_dropped() {
+    let mut chance = Chance(62);
+    let now = 50 * SECOND;
+    let mut c = Connection::new(opens(&mut chance, (50_000, 443), PLAIN, 1460), now);
+    assert!(c.sends(now).is_some());
+    c.leaves(now);
+    assert_eq!(c.stands(), Stands::Over(Why::Dropped));
+    assert!(c.sends(now).is_none() && c.when().is_none());
 }

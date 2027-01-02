@@ -312,7 +312,6 @@ impl Sent {
 
     /// Nothing was lost after all: it is under way, as if it went now.
     pub fn none_lost(&mut self, next: u64, now: u64) {
-        self.lost = Pieces::NONE;
         self.went = [None; MOST_SENT];
         if self.upto < next {
             self.goes((self.upto, next), true, (now, 0));

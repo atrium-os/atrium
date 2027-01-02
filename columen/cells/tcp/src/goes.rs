@@ -30,11 +30,13 @@ impl Connection {
             Stands::Over(_) => return None,
             Stands::Open => self.times_out(now),
         }
-        if let Stands::Over(_) = self.stands {
-            return self.resets.is_some().then(|| self.sends(now)).flatten();
-        }
-        if let Some(piece) = self.what_goes(now) {
+        let piece = (self.stands == Stands::Open).then(|| self.what_goes(now));
+        if let Some(piece) = piece.flatten() {
             return Some(self.goes(piece, now));
+        }
+        if let Stands::Over(_) = self.stands {
+            // Either of them may have ended it, and the other end is told.
+            return self.resets.is_some().then(|| self.sends(now)).flatten();
         }
         let owed = match self.owes {
             Owes::Nothing => false,
