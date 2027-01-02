@@ -79,7 +79,7 @@ Fragments: stacks find out how long a packet may be and don't make any. What is 
 
 With the names an app with "may use the internet" doesn't reach the router's settings page or the printer, which has to be said on its own. They are numbers of a typed message, checked where they are read, and never text. Until there is a cell that has the personas' rights, the plan says them.
 
-**Until that cell is there** the plan says them by the bits of the lane's badge: TCP, UDP and echo to *the internet*, and the same to *around here*. So no lane has an *in* rule or a port below 1024 yet: the judgement knows both, and the boot can't show them.
+**Until that cell is there** the plan says them by the bits of the lane's badge: TCP, UDP and echo to *the internet*, and the same to *around here*. So no lane has an *in* rule or a port below 1024 yet: the judgement knows both, and the boot can't show them. They are read at `Begin` and at no other time. When the rights' cell comes, a change of rights ends the lane's instance, and the next one begins with a new badge: the rules of a running one are never changed in place.
 
 **Groups** (multicast) go neither out nor in for a stack. Atrium's names that end in `.local` need them, and they will be a lane with rights of its own, as today one service asks for all.
 
@@ -171,7 +171,7 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 
 ## 12. What the review said
 
-2027-01-02, no High. *C-NF-1 (Medium):* fixed blocks show which persona a connection is from: drawn by chance for each start and each network (§2). *C-NF-2 (Medium):* four blocks are too few to pick a port from: all 63 are given out, and the resolver is told not to rest on it (§2). *C-NF-3 (Medium to Low):* a server never heard that its packets are too long (§5). *C-NF-4 (Low to Medium):* ways around *around here* by broadcast, by IPv6 and by addresses within addresses (§4), and by a lying network (§6). *C-NF-5 (Low):* a forged reset could have cut a silent connection's time to nothing (§5). Of the three questions: what else sharing ports costs is in §2; holding the router to an address of the plan adds little, bounding the prefixes does (§6); 2 hours and 4 minutes stay, as mail that waits in silence needs them.
+2027-01-02, no High. *C-NF-1 (Medium):* fixed blocks show which persona a connection is from: drawn by chance for each start and each network (§2). *C-NF-2 (Medium):* four blocks are too few to pick a port from: all 63 are given out, and the resolver is told not to rest on it (§2). *C-NF-3 (Medium to Low):* a server never heard that its packets are too long (§5). *C-NF-4 (Low to Medium):* ways around *around here* by broadcast, by IPv6 and by addresses within addresses (§4), and by a lying network (§6). *C-NF-5 (Low):* a forged reset could have cut a silent connection's time to nothing (§5). Of the three questions: what else sharing ports costs is in §2; holding the router to an address of the plan adds little, bounding the prefixes does (§6); 2 hours and 4 minutes stay, as mail that waits in silence needs them. *Of step 3*, no High and no Medium: a change of rights ends the instance (§4), and a network that changes again and again is said (C-NF-13, §13).
 
 ## 13. As built
 
@@ -199,7 +199,7 @@ Then the uplink with ARP and DHCP, and then the first stack with UDP. The superv
 - A lane asks for its address and ports with `About`, whose first word grows with each change of them. Each change rings its notification.
 - After a turn that did something it hears one caller without waiting, and it talks to the driver when there was nothing more to do, or everybody had a turn.
 - **How long a driver is waited for that may not be there** is 50 ms, five times a second. First it was 1 ms. On the software machine a driver's first answer often takes longer, and a call that is given up is not only lost: the driver works on it on its own reserve, and the next call found it slow again. So the cell once heard nothing of a good driver for minutes.
-- What goes to the log: how many packets of a lane were refused, how many frames were for nobody, and when the driver rings for nothing more than a thousand times a second.
+- What goes to the log: how many packets of a lane were refused, how many frames were for nobody, when the driver rings for nothing more than a thousand times a second, and when the network became another one more than once in a minute. An uplink that was taken over can end all connections that way as often as it likes; it could as well say nothing at all, so that is only said (C-NF-13).
 
 *On a boot* there is a second plan, for a supervisor that the root task starts in the place of the trial's first one when that is done (`supervisor/src/trial_network_plan.rs`). Its eight entries are the log, two lanes, whoever says what the network is, a witness, this cell, the driver and the devices' manager. One core has 13 parts in 100 left for the filter beside what the system's plan has out: 600 µs in every 5 ms. The checks:
 

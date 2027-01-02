@@ -300,6 +300,13 @@ impl<'f> Filter<'f> {
         own.any(|own| own.address == address && own.lane != lane)
     }
 
+    /// How often the addresses or the network became others: each time all
+    /// ports are drawn anew, and who asked for what is forgotten.
+    #[must_use]
+    pub const fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// Do one turn ([`Work::step`]).
     ///
     /// # Errors

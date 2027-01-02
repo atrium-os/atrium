@@ -66,6 +66,9 @@ mod program {
     const LOGS: u64 = 500;
     /// So many rings a second that bring nothing are worth a line.
     const IDLE: u64 = 1_000;
+    /// More than one other network in so many seconds is, too: each ends all
+    /// connections.
+    const CALM: u64 = 60;
 
     type Own<'a> = Kernel<'a, TrapPage>;
 
@@ -210,6 +213,7 @@ mod program {
         refused: [(u64, u64); MOST_LANES],
         strange: (u64, u64),
         idle: (u64, u64),
+        changes: (u64, u64),
         hz: u64,
     }
 
@@ -225,13 +229,18 @@ mod program {
     ];
 
     /// Whether it is time to say this number: it is another by more than
-    /// `least`, and the last time was a second ago.
-    fn is_due((said, next): &mut (u64, u64), is: u64, (now, hz): (u64, u64), least: u64) -> bool {
+    /// `least`, and the last time was `apart` ago.
+    fn is_due(
+        (said, next): &mut (u64, u64),
+        is: u64,
+        (now, apart): (u64, u64),
+        least: u64,
+    ) -> bool {
         if now < *next || is == *said {
             return false;
         }
         let due = is.saturating_sub(*said) > least;
-        (*said, *next) = (is, now.saturating_add(hz));
+        (*said, *next) = (is, now.saturating_add(apart));
         due
     }
 
@@ -255,6 +264,13 @@ mod program {
             if is_due(&mut self.idle, idle, at, IDLE) {
                 let text = "the driver rang for nothing";
                 self.says.say(k, counter, (Severity::Warning, idle), text);
+            }
+            let changes = filter.changes();
+            let at = (at.0, self.hz.saturating_mul(CALM));
+            if is_due(&mut self.changes, changes, at, 1) {
+                let text = "the network became another one again and again";
+                self.says
+                    .say(k, counter, (Severity::Warning, changes), text);
             }
         }
     }
@@ -380,6 +396,7 @@ mod program {
                 refused: [(0, 0); MOST_LANES],
                 strange: (0, 0),
                 idle: (0, 0),
+                changes: (0, 0),
                 hz,
             },
         };
