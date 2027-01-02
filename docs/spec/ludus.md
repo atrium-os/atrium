@@ -4453,7 +4453,8 @@ picture. Levels are not renamed, moved in their order or removed in Artifex: tha
 
 ### 9.53 The guest gate on `gpu-brokerd`
 
-Two things kept a jailed game on Atrium's own driver from starting on main, found 2027-01-02:
+Three things stood between main and a jailed game on Atrium's own driver, found 2027-01-02. The first two
+kept it from starting, the third left its picture empty where the CPU draws:
 
 - **The broker itself was refused.** Since 18379c850 (2026-12-31) its service file mounts the store of
   shipped shaders read-only, and jaild's policy allowed that directory only for a writable mount
@@ -4461,6 +4462,12 @@ Two things kept a jailed game on Atrium's own driver from starting on main, foun
   names the directory. `portcullisd`'s test
   `the_gpu_control_node_is_shown_to_the_gpu_broker_alone` fails on the old policy and passes on the new one;
   it builds for FreeBSD and macOS only, so a Linux host does not see it.
+- **The CPU executor cleared a depth it was told to keep.** Since 2026-12-29 the scene is drawn after a depth
+  pre-pass, by a pass that loads that depth. `Tier2Backend` cleared the depth at the first bind of every
+  pass whatever the pass said, so nothing of the scene was at the depth it expected and only the sky was
+  drawn. It now heeds the keep-depth bit the driver already sent in `BeginRenderPass`
+  ([tier2-renderer.md](tier2-renderer.md)). The yard's frame with the pre-pass is equal to the one
+  without it, pixel for pixel.
 - **The gate started the old broker**, as follows.
 
 On 2026-12-29 (84cfbf691) the GPU broker a system ships became
@@ -4487,12 +4494,14 @@ the control node are as they say, with the new names.
 - **Descriptors the gate mints itself** are minted as the broker's user in the
   broker's jail: the driver takes no other caller while the lease is set.
 
-**Seen so far** (2027-01-02, a disposable guest in the cloud on an emulated processor, no GPU): with both
-repairs the broker runs as its own user in its jail and holds the doors; two supervised games and one
-launched the ordinary way each got an executor jail of their own through it and said they draw on
-`atrium-vk-icd (software:2)`. The plays were not finished: a frame that takes 0.3 s on that machine
-natively takes minutes under its emulated processor, past every limit of the gate. **Not run:** the whole
-gate on a machine with KVM, and anything of the iGPU stage.
+**Seen so far** (2027-01-02, a disposable guest in the cloud on an emulated processor, no GPU): with the
+first two repairs the broker runs as its own user in its jail and holds the doors; two supervised games and
+one launched the ordinary way each got an executor jail of their own through it and said they draw on
+`atrium-vk-icd (software:2)`. The launched game played to its end: the ball was where it belongs and every
+one of its 179 pictures was presented and shown. A frame takes about four seconds there and the first one
+minutes, past the supervisor's limits, so the supervised games were ended early. The third repair was seen
+on a Linux host with the same executor. **Not run:** the whole gate on a machine with KVM, and anything of
+the iGPU stage.
 
 **Also open.** On FreeBSD `ludus-worker` draws with the native backend unless it is told `vulkan`, and the
 broker refuses the native protocol where no GPU is proven, so there a scene worker with neither ends

@@ -1747,6 +1747,98 @@ fn tier2_backend_depth_attachment_persists_across_passes() {
             "background still cleared after both passes; got {}", dz(0, 0));
 }
 
+#[test]
+fn tier2_backend_a_pass_that_loads_its_depth_draws_on_what_the_last_one_left() {
+    // A depth pre-pass: the first pass leaves the triangle's depth, the
+    // second loads it and draws where the depth is equal, in green. A
+    // second pass that cleared its depth instead would draw nothing.
+    use aqueduct_gpu::frame::{
+        BindDepthAttachmentCmd, BindVertexBufCmd, DrawCmd, FrameBuilder,
+        SetViewportCmd,
+    };
+    use aqueduct_gpu::opcodes::FrameOp;
+    use aqueduct_gpu::{
+        Tier2DepthState, VertexAttributeDesc, VertexBindingDesc,
+        VertexFormat, VertexInputState,
+    };
+
+    let cache_dir = TempDir::new().unwrap();
+    let registry = Arc::new(Tier2Registry::new(LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: locate_compile_binary(),
+    }));
+    let vs_id = registry.register(&build_passthrough_vs_d5()).unwrap();
+    let fs_id = registry.register(&build_constant_color_spirv([0.0, 1.0, 0.0, 1.0])).unwrap();
+    let backend = Tier2Backend::new(registry);
+
+    let color_id = ResourceId::new(IdNamespace::IcdRuntime, 0x41101);
+    let depth_id = ResourceId::new(IdNamespace::IcdRuntime, 0x41102);
+    let pipe_id  = ResourceId::new(IdNamespace::IcdRuntime, 0x41103);
+    let vbuf_id  = ResourceId::new(IdNamespace::IcdRuntime, 0x41104);
+    backend.image_created(color_id, 8, 8);
+    backend.register_depth_image(depth_id, 8, 8);
+    backend.bind_pipeline_vs(pipe_id, vs_id);
+    backend.bind_pipeline(pipe_id, fs_id);
+    backend.bind_layout(pipe_id, VertexInputState {
+        bindings: vec![VertexBindingDesc {
+            binding: 0, stride: 12, per_instance: false,
+        }],
+        attributes: vec![VertexAttributeDesc {
+            location: 0, binding: 0,
+            format: VertexFormat::R32g32b32Sfloat, offset: 0,
+        }],
+    });
+    backend.bind_raster_state(pipe_id,
+        Some(Tier2DepthState { test_enable: true, write_enable: true, compare_op: aqueduct_gpu::Tier2CompareOp::LessOrEqual, ..Default::default() }),
+        None, &[], None, Default::default(), None, false);
+
+    let mut src = Vec::new();
+    for v in [[-0.5_f32, -0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.5, 0.5]] {
+        for f in v { src.extend_from_slice(&f.to_le_bytes()); }
+    }
+    backend.buffer_created(vbuf_id, 36);
+    backend.buffer_write_bytes(vbuf_id, 0, &src).unwrap();
+
+    // Both passes name a clear value of 1.0; the second keeps its depth.
+    // What it clears its colour to is what the first drew over.
+    let mut fb = FrameBuilder::new(8192);
+    for loads in [false, true] {
+        let mut begin = [0u8; 12];
+        begin[..4].copy_from_slice(&color_id.raw().to_le_bytes());
+        begin[8..].copy_from_slice(&(if loads { 0x402u32 } else { 0 }).to_le_bytes());
+        fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+        if loads {
+            fb.push(FrameOp::SetDepthCompareOp, &2u32.to_le_bytes()).unwrap();
+        }
+        fb.push_bind_depth_attachment(BindDepthAttachmentCmd {
+            image_id: depth_id.raw(), clear_value: 1.0,
+        }).unwrap();
+        fb.push_set_viewport(SetViewportCmd {
+            x: 0.0, y: 0.0, width: 8.0, height: 8.0,
+            min_depth: 0.0, max_depth: 1.0,
+        }).unwrap();
+        fb.push(FrameOp::BindPipeline, &pipe_id.raw().to_le_bytes()).unwrap();
+        fb.push_bind_vertex_buf(BindVertexBufCmd {
+            binding: 0, buffer_id: vbuf_id.raw(), offset: 0,
+        }).unwrap();
+        fb.push_draw(DrawCmd {
+            vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0,
+        }).unwrap();
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    }
+
+    let fence = ResourceId::new(IdNamespace::IcdRuntime, 0x41105);
+    backend.submit_frame(fence, 1, fb.as_bytes());
+
+    let depth = backend.read_depth_image_pixels(depth_id).unwrap();
+    assert!((depth[3 * 8 + 3] - 0.5).abs() < 1e-5, "the triangle's depth is there: {}", depth[3 * 8 + 3]);
+    let colour = backend.read_image_pixels(color_id).unwrap();
+    let pixel = |x: usize, y: usize| &colour[(y * 8 + x) * 4..][..4];
+    assert_eq!(pixel(3, 3), [0, 255, 0, 255], "the second pass drew where the first had been");
+    assert_eq!(pixel(0, 0), [0, 0, 0, 0], "and nowhere else");
+}
+
 /// A vertex shader that emits a full-screen triangle purely from
 /// `gl_VertexIndex` — no vertex-input attributes, no bound vertex
 /// buffer. This is the canonical post-processing / present pattern

@@ -420,6 +420,9 @@ struct PassState {
     /// means draws fall back to the per-pass scratch depth
     /// buffer.
     depth_attachment: Option<u32>,
+    /// The pass keeps what its depth attachment holds (loadOp LOAD or
+    /// NONE), so binding the attachment does not clear it.
+    preserve_depth: bool,
     /// MRT secondary colour attachment image IDs (colour
     /// attachments 1..N; attachment 0 is the pass's primary
     /// target).  Set by `FrameOp::BindColorAttachments`.
@@ -1561,6 +1564,8 @@ impl Tier2Backend {
                             u32::from_le_bytes(body[8..12].try_into().unwrap())
                         } else { 0 };
                         const BEGIN_RP_FLAG_NO_CLEAR: u32 = 0x1;
+                        const BEGIN_RP_FLAG_KEEP_DEPTH: u32 = 0x2;
+                        state.preserve_depth = flags & BEGIN_RP_FLAG_KEEP_DEPTH != 0;
                         if flags & BEGIN_RP_FLAG_NO_CLEAR == 0 {
                             let rgba = [body[4], body[5], body[6], body[7]];
                             let words = begin_rp_clear_words(body, rgba);
@@ -1866,11 +1871,12 @@ impl Tier2Backend {
                             // re-binds of the same image inside the
                             // pass leave existing depth alone (lets
                             // apps re-issue the bind without
-                            // wiping work-in-progress).
+                            // wiping work-in-progress). A pass that
+                            // loads its depth never clears it.
                             let already_cleared = self.depth_clear_cleared
                                 .lock().unwrap()
                                 .get(&cmd.image_id).copied().unwrap_or(false);
-                            if !already_cleared {
+                            if !already_cleared && !state.preserve_depth {
                                 if let Some(d) = self.depth_images
                                     .lock().unwrap()
                                     .get_mut(&cmd.image_id)
@@ -1994,10 +2000,9 @@ impl Tier2Backend {
                         &mut batch_draws, &mut depth_buffer,
                         &mut stencil_buffer, &state);
                     // Mark this pass's depth attachment as
-                    // "needs clear next pass". Vulkan's
-                    // default LoadOp is Clear, so the next
-                    // pass that binds the same depth image
-                    // expects fresh `clear_value` pixels.
+                    // "needs clear next pass": the next pass that
+                    // binds the same depth image and does not load
+                    // it expects fresh `clear_value` pixels.
                     if let Some(id) = state.depth_attachment {
                         self.depth_clear_cleared.lock().unwrap().remove(&id);
                     }

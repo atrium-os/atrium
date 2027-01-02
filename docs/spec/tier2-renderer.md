@@ -687,6 +687,10 @@ runs on the CPU backend. The backend advertises `CAPS_WIDE_COLOR_TARGETS`
   size with no colour bytes. A pass that draws nothing into a wide or
   depth-only target is left as cleared (the legacy full-screen fill is
   for 8-bit targets only).
+- **Kept depth.** Binding a pass's depth image clears it, once per pass,
+  to the value the bind names, unless bit 1 of `BeginRenderPass`'s flags
+  says the pass keeps its depth (loadOp LOAD or NONE). A depth pre-pass
+  needs it.
 - **Sampled depth.** A depth image bound as a combined image sampler
   samples as `R32Float`, one f32 a texel.
 - **The table comes from the shader.** Whether a fragment shader gets a
