@@ -202,11 +202,11 @@ impl<'a, G: Gate> Asks<'a, G> {
         let counts = &mut self.counts;
         let count = match heard.told {
             Told::Nobody => &mut counts.nobody,
-            // The guess came each time, and what came right behind it found
-            // no room somewhere.
-            Told::Strange if first == LIES => &mut counts.nobody,
             Told::Nothing(seconds) if first == NONE && seconds == 30 => &mut counts.none,
             Told::Strange if first == GUESSED => &mut counts.guessed,
+            // The guesses for that one are as many again each time it is asked,
+            // and those that come late find the next question at its port.
+            Told::Strange => &mut counts.nobody,
             Told::Addresses(all) if all.seconds == 60 => {
                 let [a, b, c, _] = FAR;
                 let last = self.batch.checked_rem(200).unwrap_or(0).saturating_add(1);

@@ -100,6 +100,7 @@ It runs on its persona's time, and is one of the stack's apps. It hears its call
 
 - *`Hear`* is answered with one question's end. It counts as heard only once the answer has reached somebody: whoever gave up waiting hears it with the next call. A second call takes the place of the first, which is refused.
 - *The bell of the stack* was lost when it rang while an answer was handed over (columen-supervisor.md §18). Found by a boot that failed once, and then by both cells writing down each question and answer, and an image of the machine's memory.
+- *Who guesses at a port* can hit the next question there too, as the port stays (§4, C-NM-1): that one ends as *strange* as well, and the app asks again. It happened in the boot test when a question had been asked twice, and its check allows it.
 - *A call without an answer* may have opened a question of which the app knows nothing. Eight of them would leave it without room for good, so the refusal (*full*) says the cell's epoch, and the library hears of one that is over, throws it away, and asks again.
 - *It waits for the stack 2 seconds at most* in one call, and tries again after a fifth of one. With the 15 seconds of the trial's plan a stack that was started again on a slow machine kept it from its apps for longer than they wait (10 seconds), and their calls failed.
 - *Guesses* before a change of the network don't count for the question that is asked anew: it has another number and another port.
