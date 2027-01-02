@@ -21,8 +21,10 @@
  *   reaches a job that did not start.
  * - A holder that others wait behind has turn_ms for a job (turn_comp_ms when
  *   the compositor waits): past it rdna2_turn_check marks its queue, and the
- *   service pass kills it (fe/queue.rs). That kill, and a close's, is one of
- *   the free ones; a hang at HANG_MS with others waiting is not.
+ *   service pass kills it (fe/queue.rs). A queue that is closing has what is
+ *   left of that limit, not the whole second a close gives it otherwise. That
+ *   kill, and a close's, is one of the free ones; a hang at HANG_MS with others
+ *   waiting is not.
  *
  * All state is under hq_mtx. Only the service task (one thread) writes a
  * waiting job or cleans: no ioctl reaches rdna2_turn_run, they only wake it.
@@ -384,12 +386,18 @@ rdna2_turn_check(struct rdna2_softc *sc)
 	if (!over)
 		goto out;
 	for (i = 0; i < nitems(sc->hq_live); i++)
-		/* One being closed is ended by its close (1 s at most). */
-		if ((q = turn_q(sc, i)) != NULL && !q->overrun && !q->stopping &&
+		/*
+		 * One being closed is ended by its close, which looks at the
+		 * mark (fe_vq_drain): a close is no way to a longer turn.
+		 */
+		if ((q = turn_q(sc, i)) != NULL && !q->overrun &&
 		    turn_is(q, v.busy->owner_kind, v.busy->owner) &&
 		    rdna2_hq_busy(q)) {
 			q->overrun = true;
-			sc->turn_overruns++;
+			if (q->stopping)
+				sc->turn_close_overruns++;
+			else
+				sc->turn_overruns++;
 		}
 out:
 	mtx_unlock(&sc->hq_mtx);

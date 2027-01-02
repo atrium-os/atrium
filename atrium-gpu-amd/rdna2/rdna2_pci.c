@@ -1154,6 +1154,11 @@ rdna2_attach(device_t dev)
 	    "turns: queues killed past the limit with others waiting");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "turn_close_overruns", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->turn_close_overruns, 0, priv_uint_sysctl, "IU",
+	    "turns: closing queues whose work ran past it");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "switches", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->switches, 0, priv_uint_sysctl, "IU",
 	    "graphics state cleared on the shared ring for another owner");

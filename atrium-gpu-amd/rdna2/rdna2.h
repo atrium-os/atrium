@@ -251,6 +251,7 @@ struct rdna2_softc {
 	uint32_t		turn_landed;
 	u_int			turn_handovers, turn_us_last, turn_us_max;
 	u_int			turn_overruns;	/* queues past the limit */
+	u_int			turn_close_overruns; /* the same, closing */
 	u_int			turn_overlap;	/* two owners' work at once */
 	u_int			turn_foreign;	/* kills with others' work on */
 	/* The last jobs written, slot turn_no % RDNA2_TURN_LOG (turn_log). */
@@ -873,6 +874,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_CE_IB	0x8000	/* clients' graphics IBs go to it */
 #define RDNA2_TURN_TEST_KIQ	0x10000	/* one app's unmap: the KIQ is silent */
 #define RDNA2_TURN_TEST_KIQ_IDLE 0x20000 /* silent from an allow to a GPU reset */
+#define RDNA2_TURN_TEST_GRACE	0x40000	/* a close has its whole second */
 int	rdna2_ce_prepare(struct rdna2_softc *sc);
 u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
 int	rdna2_switch_prepare(struct rdna2_softc *sc);

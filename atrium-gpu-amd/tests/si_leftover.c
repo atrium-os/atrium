@@ -141,6 +141,8 @@
  *   turn*: (kenv turns 1) owners taking turns, above excl_only: turnleak
  *          (control: inject 0x100), turnlimit, turncomp, turnfault,
  *          turnclose, turnreset (kenv turns_test 8), turnhang, turndodge,
+ *          turngrace (graphics only; control: kenv turns_test 0x40000 with
+ *          SI_GRACE_OLD=1),
  *          turnsib (control: kenv turns_test 4), turnalone, turnshare,
  *          turncomporder (control for both: turns_test 16), turnclaim, turnlong (kenv turn_ms 4000; control:
  *          kenv turns_test 2), turnoverlap (kenv turns_test 1), turnslots, turntime
@@ -197,6 +199,17 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
  */
 static const uint32_t left_timed[] = { 0xb00405dcu, 0xbf8e007fu, 0x80848104u,
     0xbf078004u, 0xbf85fffcu, 0xbf810000u };
+#define SPAN_OFF	10752u
+/*
+ * One workgroup that ends 0.9 s after it began, whatever the clock:
+ * s_memrealtime (100 MHz) s[20:21], plus 90000000; L: s_sleep 10;
+ * s_memrealtime s[22:23]; 64-bit subtract; s_cbranch_scc1 L while it is
+ * negative; s_endpgm.
+ */
+static const uint32_t left_span[] = { 0xf4940500u, 0x00000000u, 0xbf8c0000u,
+    0x8014ff14u, 90000000u, 0x82158015u, 0xbf8e000au, 0xf4940580u,
+    0x00000000u, 0xbf8c0000u, 0x80961416u, 0x82971517u, 0xbf048017u,
+    0xbf85fff8u, 0xbf810000u };
 #define LOAD_OFF	10240u
 /*
  * A steady load for the vector units, about 30 ms with 16 workgroups:
@@ -489,6 +502,8 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    sizeof(left_loop), LOOP_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_timed),
 	    sizeof(left_timed), TIMED_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_span),
+	    sizeof(left_span), SPAN_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_duw),
 	    sizeof(left_duw), DUW_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
@@ -1218,6 +1233,11 @@ ap_control(struct cl *c, const char *when)
 /* A job that never ends: one workgroup of left_loop. */
 static const struct kind loopk = { "loop", left_loop, left_loop,
     sizeof(left_loop), sizeof(left_loop), LOOP_OFF, LOOP_OFF,
+    RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
+
+/* One workgroup of left_span. */
+static const struct kind spank = { "span", left_span, left_span,
+    sizeof(left_span), sizeof(left_span), SPAN_OFF, SPAN_OFF,
     RSRC1(1, 0), RSRC2(0), 0, 0, 0, INIT_W32 };
 
 /* One workgroup of left_timed. */
@@ -2248,6 +2268,109 @@ turn_dodge(void)
 	gate("turndodge", ok && c0 >= 0);
 }
 
+/* A 0.9 s job. */
+static int
+cl_span(struct cl *c)
+{
+	const struct kind *k0 = K;
+	int nwg0 = nwg, r;
+
+	K = &spank;
+	nwg = 1;
+	r = cl_pass(c, 1, 0, 0);
+	K = k0;
+	nwg = nwg0;
+	return (r);
+}
+
+/*
+ * (SI_TURN_FAMILY=gfx) Opening a queue, sending 0.9 s of work and closing it,
+ * over and over, is no way to long turns. Alone, such a close lets the job
+ * finish. With B waiting the job is killed at the turn's limit and counted
+ * as one: B runs soon, and the fourth in a minute bans A. The control,
+ * turns_test 0x40000, gives each close its whole second: the job finishes, B
+ * waits for it and nothing is counted.
+ */
+static void
+turn_grace(void)
+{
+	const int old = env_int("SI_GRACE_OLD", 0);
+	const uint32_t uid = UID_T + 120;
+	long c0 = dev_sysctl("kill_charges"), h0 = dev_sysctl("hang_kills");
+	long g0 = dev_sysctl("turn_close_overruns"), c, h, g, ms, span = -1;
+	int i, r, ja, jb, mint, alone = 0, ok = 1;
+	struct timespec t0;
+	struct cl a, b;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&b);
+	/* How long the job takes, then the same one closed: nobody waits. */
+	for (i = 0; i < 2; i++) {
+		r = tc_open(&a, uid);
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		if (r == 0 && (r = cl_span(&a)) == 0) {
+			if (i == 1) {
+				usleep(20000);
+				close(a.q);
+				a.q = -1;
+			}
+			r = cl_wait(&a, 5000);
+			if (i == 0)
+				span = ms_since(&t0);
+		}
+		tc_close(&a);
+		if (r != 0)
+			break;
+	}
+	h = dev_sysctl("hang_kills") - h0;
+	alone = r == 0 && span >= 800 && span <= 980 && h == 0 && h0 >= 0;
+	printf("RESULT: turngrace: the job takes %ld ms; closed with nobody "
+	    "waiting: %d, hang_kills +%ld\n", span, r, h);
+	check(alone, "turngrace: a close with nobody waiting lets 0.9 s of work "
+	    "finish", "%d, %ld ms", r, span);
+	gate("turngrace-alone", alone);
+	r = alone ? tc_open(&b, uid + 1) : ENXIO;
+	for (i = 0; i < (old ? 3 : 4) && r == 0; i++) {
+		ja = jb = -1;
+		ms = -1;
+		cl_none(&a);
+		if ((r = tc_open(&a, uid)) == 0 && (r = cl_span(&a)) == 0) {
+			usleep(20000);
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			r = cl_pass(&b, 1, 0x7a660000u + (uint32_t)i, 0);
+		}
+		if (r == 0) {
+			close(a.q);
+			a.q = -1;
+			jb = cl_wait(&b, 10000);
+			ms = ms_since(&t0);
+			ja = cl_wait(&a, 5000);
+		}
+		tc_close(&a);
+		c = dev_sysctl("kill_charges") - c0;
+		h = dev_sysctl("hang_kills") - h0;
+		g = dev_sysctl("turn_close_overruns") - g0;
+		mint = mint_err(uid);
+		printf("RESULT: turngrace %d: setup %d, A's job %d, B's %d after "
+		    "%ld ms; hang_kills +%ld, closes over the limit +%ld, "
+		    "charges +%ld, A's mint %d\n", i + 1, r, ja, jb, ms, h, g,
+		    c, mint);
+		ok = ok && r == 0 && jb == 0 && (old ? ja == 0 && ms >= 700 &&
+		    h == 0 && c == 0 && mint == 0 : ja == ECANCELED &&
+		    ms <= env_int("SI_TURN_WANT", 600) && h == i + 1 &&
+		    g == i + 1 && c == (i == 3) &&
+		    mint == (i == 3 ? EBUSY : 0));
+		usleep(1000000);	/* or two would be one event */
+	}
+	tc_close(&b);
+	ok = ok && r == 0 && c0 >= 0 && g0 >= 0;
+	check(ok, old ? "turngrace: (control) each close had its second, and "
+	    "none was counted" : "turngrace: a close with others waiting ends "
+	    "at the limit and counts, and the fourth is charged", NULL);
+	gate(old ? "turngrace-old" : "turngrace", ok);
+}
+
 /*
  * A's queue is killed while another queue of the same VM has a job that waits
  * for its turn: that job did not start, so it runs after and reads done, with
@@ -2685,6 +2808,8 @@ turn_modes(const char *mode)
 		turn_wrong("hang", UID_T + 20);
 	else if (strcmp(mode, "turndodge") == 0)
 		turn_dodge();
+	else if (strcmp(mode, "turngrace") == 0)
+		turn_grace();
 	else if (strcmp(mode, "turnsib") == 0)
 		turn_sib();
 	else if (strcmp(mode, "turnalone") == 0)
@@ -3835,7 +3960,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, idlejob, handtime, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turngrace, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, idlejob, handtime, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -6217,12 +6342,17 @@ wake_at(void)
  * and more than 5 % of those is a failure.
  */
 #define WS_N	8192	/* wakes whose times are kept */
+#define WS_SLOW	10	/* and the slowest pings, each with what came before */
 static void
 wake_soak(void)
 {
 	static const int ws_at[] = { 100, 300, 1000, 3000, 10000, 30000, 30000,
 	    100000, 100000, 100000, 300000, 1000000 };
 	static long dis[WS_N], ping[WS_N];
+	struct { long ping, off, smu, idle, last; int wake; } slow[WS_SLOW + 1];
+	struct timespec tq;
+	long idle, last = -1;
+	int ns = 0;
 	int n = env_int("SI_WA", 1000), most = env_int("SI_WA_LOST", 3);
 	int top = env_int("SI_SOAK_US", 1000000), nt = 0;
 	int hn[nitems(ws_at)] = { 0 }, hl[nitems(ws_at)] = { 0 };
@@ -6239,6 +6369,7 @@ wake_soak(void)
 	cl_none(&c);
 	if (nt == 0 || gap_client(&c) != 0)
 		setup = 1;
+	clock_gettime(CLOCK_MONOTONIC, &tq);
 	for (r = 0; r < n && setup == 0 && lost < most; r++) {
 		a = dev_sysctl("gfxoff_allows");
 		clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -6258,6 +6389,7 @@ wake_soak(void)
 		while (us_since(&t0) < (double)us)
 			;
 		w = dev_sysctl("gfxoff_wakes");
+		idle = (long)us_since(&tq);
 		if (first_queue(&c, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0) {
 			setup = 3;
 			break;
@@ -6276,10 +6408,23 @@ wake_soak(void)
 				dis[nd] = ds;
 				ping[nd++] = pg;
 			}
+			/* Kept in order, slowest first; the last place is spare. */
+			for (i = ns; i > 0 && slow[i - 1].ping < pg; i--)
+				slow[i] = slow[i - 1];
+			slow[i].ping = pg;
+			slow[i].off = off;
+			slow[i].smu = ds;
+			slow[i].idle = idle;
+			slow[i].last = last;
+			slow[i].wake = r;
+			ns += ns < WS_SLOW;
 		} else
 			other++;
+		clock_gettime(CLOCK_MONOTONIC, &tq);
 		close(c.q);
 		c.q = -1;
+		last = (long)us_since(&tq);	/* this queue's close took */
+		clock_gettime(CLOCK_MONOTONIC, &tq);
 		if (e != 0) {
 			lost++;
 			printf("wakesoak: lost (%d): wake %d, %ld us after the "
@@ -6299,6 +6444,11 @@ wake_soak(void)
 		printf("RESULT: wakesoak: SMU's OK after %ld us (%ld to %ld), "
 		    "ping %ld us (%ld to %ld)\n", dis[nd / 2], dis[0],
 		    dis[nd - 1], ping[nd / 2], ping[0], ping[nd - 1]);
+	for (i = 0; i < ns; i++)
+		printf("wakesoak: slow ping %d: %ld us at wake %d, %ld us after "
+		    "the allow, SMU %ld us; the queue before it was closed %ld us "
+		    "earlier, in %ld us\n", i + 1, slow[i].ping, slow[i].wake,
+		    slow[i].off, slow[i].smu, slow[i].idle, slow[i].last);
 	printf("RESULT: wakesoak: %d lost, %d wakes of ours, %d left out, setup "
 	    "%d\n", lost, done, other, setup);
 	cl_step = 0;

@@ -988,6 +988,23 @@ fe_vq_kill(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 	return (false);
 }
 
+/*
+ * A closing queue's newest work: true when it finished within VQ_CLOSE_MS. Not
+ * waited for past the turn's limit while another account waits behind it
+ * (rdna2_turn_check marks the queue), or closing would buy a longer turn.
+ */
+static bool
+fe_vq_drain(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
+	const int end = ticks + MAX(1, VQ_CLOSE_MS * hz / 1000);
+
+	while (!fe_vq_wait(sc, q, seq, VQ_KILL_STEP_MS))
+		if (ticks - end >= 0 || (rdna2_fe_q_overrun(sc, q) &&
+		    (sc->turn_test & RDNA2_TURN_TEST_GRACE) == 0))
+			return (false);
+	return (true);
+}
+
 /* Killed after a VM fault: the next job must not meet that fault. hq_mtx. */
 static void
 fe_vq_unlatch(struct rdna2_softc *sc, const struct rdna2_hq *q)
@@ -997,7 +1014,7 @@ fe_vq_unlatch(struct rdna2_softc *sc, const struct rdna2_hq *q)
 }
 
 /*
- * Stop a virtual queue: its newest work lands (VQ_CLOSE_MS), else its
+ * Stop a virtual queue: its newest work lands (fe_vq_drain), else its
  * VMID's waves are killed and the ring must move on (VQ_KILL_MS), else the
  * ring is stuck and a GPU reset is owed. The ring runs on. Not live: the
  * device is dead, or the ring did not take after a GPU reset.
@@ -1016,7 +1033,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	live = q->live;
 	seq = q->seq;
 	mtx_unlock(&sc->hq_mtx);
-	if (live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
+	if (live && !fe_vq_drain(sc, q, seq)) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
 		mtx_lock(&sc->hq_mtx);
 		beside = rdna2_turn_beside(sc, q);
