@@ -4453,8 +4453,8 @@ picture. Levels are not renamed, moved in their order or removed in Artifex: tha
 
 ### 9.53 The guest gate on `gpu-brokerd`
 
-Three things stood between main and a jailed game on Atrium's own driver, found 2027-01-02. The first two
-kept it from starting, the third left its picture empty where the CPU draws:
+Four things stood between main and a jailed game on Atrium's own driver, found 2027-01-02. The first two
+kept it from starting, the next two spoiled its picture where the CPU draws:
 
 - **The broker itself was refused.** Since 18379c850 (2026-12-31) its service file mounts the store of
   shipped shaders read-only, and jaild's policy allowed that directory only for a writable mount
@@ -4468,6 +4468,9 @@ kept it from starting, the third left its picture empty where the CPU draws:
   drawn. It now heeds the keep-depth bit the driver already sent in `BeginRenderPass`
   ([tier2-renderer.md](tier2-renderer.md)). The yard's frame with the pre-pass is equal to the one
   without it, pixel for pixel.
+- **The CPU executor handed a cut-out's pre-pass the wrong coordinates.** That stage reads the texture
+  coordinates alone, the second of what the vertex stage writes, and got the first. So surfaces with holes
+  lost the wrong pixels. Varyings now meet by location.
 - **The gate started the old broker**, as follows.
 
 On 2026-12-29 (84cfbf691) the GPU broker a system ships became
@@ -4499,7 +4502,7 @@ first two repairs the broker runs as its own user in its jail and holds the door
 one launched the ordinary way each got an executor jail of their own through it and said they draw on
 `atrium-vk-icd (software:2)`. The launched game played to its end: the ball was where it belongs and every
 one of its 179 pictures was presented and shown. A frame takes about four seconds there and the first one
-minutes, past the supervisor's limits, so the supervised games were ended early. The third repair was seen
+minutes, past the supervisor's limits, so the supervised games were ended early. The two repairs of the picture were seen
 on a Linux host with the same executor. **Not run:** the whole gate on a machine with KVM, and anything of
 the iGPU stage.
 

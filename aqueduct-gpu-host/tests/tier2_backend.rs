@@ -1978,6 +1978,12 @@ fn tier2_backend_vertexless_fullscreen_triangle_renders() {
 /// [0,1] as a `Location=0` vec4 varying. Pairs with a varying-reading FS to
 /// exercise the VS→FS varying path on the compiled Tier-2 backend.
 fn build_fullscreen_tri_uv_vs() -> Vec<u8> {
+    build_fullscreen_tri_uv_vs_at(0)
+}
+
+/// The same with the UV at `Location=at`; past 0 it also writes a vec3 of
+/// ones at `Location=0`, so that the UV is not the first varying.
+fn build_fullscreen_tri_uv_vs_at(at: u32) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::dr::Operand;
     use rspirv::spirv::{
@@ -2004,7 +2010,8 @@ fn build_fullscreen_tri_uv_vs() -> Vec<u8> {
     b.decorate(in_idx, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::VertexIndex)]);
     let pv_var = b.variable(ptr_pv, None, StorageClass::Output, None);
     let uv_var = b.variable(ptr_out_v4, None, StorageClass::Output, None);
-    b.decorate(uv_var, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(uv_var, Decoration::Location, vec![Operand::LiteralBit32(at)]);
+    let mut iface = vec![in_idx, pv_var, uv_var];
     let c0i = b.constant_bit32(i32t, 0);
     let c1i = b.constant_bit32(i32t, 1);
     let c2i = b.constant_bit32(i32t, 2);
@@ -2012,6 +2019,14 @@ fn build_fullscreen_tri_uv_vs() -> Vec<u8> {
     let c1f = b.constant_bit32(f32t, 1.0f32.to_bits());
     let chalf = b.constant_bit32(f32t, 0.5f32.to_bits());
     let c0f = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let first = (at > 0).then(|| {
+        let v3 = b.type_vector(f32t, 3);
+        let ptr = b.type_pointer(None, StorageClass::Output, v3);
+        let var = b.variable(ptr, None, StorageClass::Output, None);
+        b.decorate(var, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+        iface.push(var);
+        (var, b.constant_composite(v3, vec![c1f, c1f, c1f]))
+    });
     let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
     b.begin_block(None).unwrap();
     let idx = b.load(i32t, None, in_idx, None, vec![]).unwrap();
@@ -2033,14 +2048,22 @@ fn build_fullscreen_tri_uv_vs() -> Vec<u8> {
     let v = b.f_add(f32t, None, vy, chalf).unwrap();
     let uv = b.composite_construct(v4, None, vec![u, v, c0f, c1f]).unwrap();
     b.store(uv_var, uv, None, vec![]).unwrap();
+    if let Some((var, ones)) = first {
+        b.store(var, ones, None, vec![]).unwrap();
+    }
     b.ret().unwrap();
     b.end_function().unwrap();
-    b.entry_point(ExecutionModel::Vertex, main, "main", vec![in_idx, pv_var, uv_var]);
+    b.entry_point(ExecutionModel::Vertex, main, "main", iface);
     b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 /// FS that passes a `Location=0` vec4 input varying straight to the output.
 fn build_uv_passthrough_fs() -> Vec<u8> {
+    build_uv_passthrough_fs_at(0)
+}
+
+/// The same reading `Location=at`, its only input.
+fn build_uv_passthrough_fs_at(at: u32) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::dr::Operand;
     use rspirv::spirv::{
@@ -2057,7 +2080,7 @@ fn build_uv_passthrough_fs() -> Vec<u8> {
     let void_fn = b.type_function(void, vec![]);
     let ptr_in = b.type_pointer(None, StorageClass::Input, v4);
     let in_uv = b.variable(ptr_in, None, StorageClass::Input, None);
-    b.decorate(in_uv, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    b.decorate(in_uv, Decoration::Location, vec![Operand::LiteralBit32(at)]);
     let ptr_out = b.type_pointer(None, StorageClass::Output, v4);
     let out = b.variable(ptr_out, None, StorageClass::Output, None);
     b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
@@ -2112,6 +2135,46 @@ fn tier2_backend_vs_output_varying_roundtrip() {
     // Interpolated screen UV: TL dark, BR bright (R≈u, G≈v).
     assert!(br[0] > 180 && br[1] > 180, "BR bright, got {br:?}");
     assert!(tl[0] < 60 && tl[1] < 60, "TL dark, got {tl:?}");
+}
+
+/// Varyings meet by location, not by where each shader packs them: a
+/// fragment shader that reads only the second of its vertex shader's
+/// varyings gets that one, and one that reads a location nobody writes
+/// gets zeros.
+#[test]
+fn tier2_backend_a_fragment_shader_may_leave_out_a_varying_before_the_one_it_reads() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+    const N: u32 = 16;
+    let (_cache, registry) = tier2_registry();
+    let picture = |written: u32, read: u32| -> Vec<u8> {
+        let vs = registry.register(&build_fullscreen_tri_uv_vs_at(written)).expect("vs");
+        let fs = registry.register(&build_uv_passthrough_fs_at(read)).expect("fs");
+        let backend = Tier2Backend::new(registry.clone());
+        let image = ResourceId::new(IdNamespace::IcdRuntime, 0xF261);
+        let pipeline = ResourceId::new(IdNamespace::IcdRuntime, 0xF262);
+        backend.image_created(image, N, N);
+        backend.bind_pipeline_vs(pipeline, vs);
+        backend.bind_pipeline(pipeline, fs);
+        let mut fb = FrameBuilder::new(4096);
+        let mut begin = [0u8; 12];
+        begin[..4].copy_from_slice(&image.raw().to_le_bytes());
+        fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+        fb.push(FrameOp::BindPipeline, &pipeline.raw().to_le_bytes()).unwrap();
+        fb.push_set_viewport(SetViewportCmd {
+            x: 0.0, y: 0.0, width: N as f32, height: N as f32, min_depth: 0.0, max_depth: 1.0,
+        }).unwrap();
+        fb.push_draw(DrawCmd {
+            vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0,
+        }).unwrap();
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+        backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF263), 1, fb.as_bytes());
+        backend.read_image_pixels(image).unwrap()
+    };
+    let gradient = picture(0, 0);
+    assert!(gradient[..4] != gradient[gradient.len() - 4..], "the UV changes over the picture");
+    assert_eq!(picture(2, 2), gradient, "the second varying alone, by its location");
+    assert_eq!(picture(2, 5), vec![0; gradient.len()], "a location nobody writes");
 }
 
 /// `gl_FragCoord` fragment shader: a gradient `(x/W, y/H, 0.5, 1)` read from

@@ -92,6 +92,8 @@ pub struct Tier2Registry {
     /// Per-FS `Flat` input lanes (lazy, cached): see [`Self::fs_flat_lanes`].
     fs_input_bytes_by_id: Mutex<HashMap<Tier2ShaderId, u32>>,
     fs_flat_lanes_by_id: Mutex<HashMap<Tier2ShaderId, Arc<[usize]>>>,
+    /// Per-shader varying places (lazy, cached): see [`Self::varying_places`].
+    varying_places_by_id: Mutex<HashMap<Tier2ShaderId, VaryingPlaces>>,
     /// Per-FS image slots (lazy, cached): see [`Self::fs_image_slots`].
     fs_image_slots_by_id: Mutex<HashMap<Tier2ShaderId, Option<Arc<atrium_spv_ir::ImageSlots>>>>,
     /// Per-VS input records (lazy, cached): see [`Self::vs_inputs`].
@@ -108,6 +110,53 @@ pub struct Tier2Registry {
 /// `maxVertexOutputComponents` and `maxFragmentInputComponents`, 64 each).
 /// The rasterizer's per-vertex capture holds this much.
 pub const MAX_VARYING_BYTES: u32 = 256;
+
+/// Where a shader keeps each of its varyings: location, byte offset and
+/// bytes. `None` when that can't be told by location.
+type VaryingPlaces = Option<Arc<[(u32, usize, usize)]>>;
+
+/// The Location outputs of a vertex shader or inputs of a fragment shader.
+/// `None` for a module of several stages, whose lists are mixed, and for
+/// one with two varyings at one location (`component`).
+fn varying_places_of(m: &atrium_spv_ir::Module) -> VaryingPlaces {
+    let [entry] = m.entry_points.as_slice() else { return None };
+    let mut places: Vec<(u32, usize, usize)> = match entry.stage {
+        atrium_spv_ir::ShaderStage::Vertex => m.varyings.iter()
+            .map(|v| (v.location, v.offset as usize, ir_type_bytes(&v.ty) as usize))
+            .collect(),
+        atrium_spv_ir::ShaderStage::Fragment => m.vertex_inputs.iter()
+            .map(|v| (v.location, v.offset as usize, ir_type_bytes(&v.ty) as usize))
+            .collect(),
+        _ => return None,
+    };
+    places.sort_unstable();
+    if places.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    Some(places.into())
+}
+
+/// Puts one vertex's varyings where the fragment shader reads them. Each
+/// shader packs its own varyings in location order, so where the fragment
+/// shader leaves out one the vertex shader writes, the later ones stand at
+/// other offsets. An input the vertex shader doesn't write reads zeros.
+fn place_varyings(vs: &VaryingPlaces, fs: &VaryingPlaces, block: &mut [u8]) {
+    let (Some(vs), Some(fs)) = (vs, fs) else { return };
+    let written = |location: u32| vs.iter().find(|v| v.0 == location);
+    if fs.iter().all(|f| written(f.0).is_some_and(|v| v.1 == f.1 && v.2 >= f.2)) {
+        return;
+    }
+    let mut placed = [0u8; MAX_VARYING_BYTES as usize];
+    for &(location, to, bytes) in fs.iter() {
+        let Some(&(_, from, has)) = written(location) else { continue };
+        let bytes = bytes.min(has);
+        if let (Some(to), Some(from)) = (placed.get_mut(to..to + bytes), block.get(from..from + bytes)) {
+            to.copy_from_slice(from);
+        }
+    }
+    let n = block.len().min(placed.len());
+    block[..n].copy_from_slice(&placed[..n]);
+}
 
 /// Each graphics stage's uniform blocks, in the order its code reads them.
 #[derive(Debug, Default)]
@@ -196,6 +245,7 @@ impl Tier2Registry {
             fs_table_by_id: Mutex::new(HashMap::new()),
             fs_color_slots_by_id: Mutex::new(HashMap::new()),
             fs_flat_lanes_by_id: Mutex::new(HashMap::new()),
+            varying_places_by_id: Mutex::new(HashMap::new()),
             fs_image_slots_by_id: Mutex::new(HashMap::new()),
             vs_inputs_by_id: Mutex::new(HashMap::new()),
             uniform_blocks_by_id: Mutex::new(HashMap::new()),
@@ -423,6 +473,19 @@ impl Tier2Registry {
         lanes
     }
 
+    /// Where a vertex shader writes, or a fragment shader reads, each
+    /// varying, from its own SPIR-V.
+    fn varying_places(&self, id: Tier2ShaderId) -> VaryingPlaces {
+        if let Some(p) = self.varying_places_by_id.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            return p.clone();
+        }
+        let places = self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+            .and_then(|m| varying_places_of(&m));
+        self.cache_if_held(&self.varying_places_by_id, id, places.clone());
+        places
+    }
+
     /// Which bound image fills each slot of this fragment shader's
     /// descriptor table, from its own SPIR-V and the same pass the
     /// compiler ran (`atrium_spv_ir::assign_cpu_image_slots`). `None`, and
@@ -554,6 +617,7 @@ impl Tier2Registry {
             self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            self.varying_places_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
             self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
@@ -572,6 +636,7 @@ impl Tier2Registry {
             + self.fs_color_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_input_bytes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_flat_lanes_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
+            + self.varying_places_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.fs_image_slots_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.vs_inputs_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
             + self.texblit_by_id.lock().unwrap_or_else(PoisonError::into_inner).len()
@@ -851,6 +916,13 @@ impl Tier2Registry {
                     clip_dist.as_mut_ptr(),
                     ssbo_table_ptr,
                 );
+            }
+        }
+
+        if capture_from_vs {
+            let (vs, fs) = (self.varying_places(vs_shader_id), self.varying_places(fs_shader_id));
+            for block in &mut vary_scratch {
+                place_varyings(&vs, &fs, block);
             }
         }
 
@@ -1452,6 +1524,7 @@ impl Tier2Registry {
 
         if draw.stride == 0 { return Ok(()); }
         let vertex_count = draw.vertices.len() / draw.stride;
+        let (vs_places, fs_places) = (self.varying_places(vs_shader_id), self.varying_places(fs_shader_id));
 
         for v in 0..vertex_count {
             let attr = &draw.vertices[v * draw.stride .. (v + 1) * draw.stride];
@@ -1473,6 +1546,7 @@ impl Tier2Registry {
                     std::ptr::null(), // VS StorageBuffer table — N/A for points
                 );
             }
+            place_varyings(&vs_places, &fs_places, &mut vary);
 
             // Near/far + behind-camera clip (Vulkan: 0 <= z <= w).
             let w = clip[3];
@@ -1615,6 +1689,7 @@ impl Tier2Registry {
 
         // Run the VS for one endpoint, returning its clip-space
         // position + decoded f32 varying lanes.
+        let (vs_places, fs_places) = (self.varying_places(vs_shader_id), self.varying_places(fs_shader_id));
         let run_vs = |v: usize| -> ([f32; 4], Vec<f32>) {
             let attr = &draw.vertices[v * draw.stride .. (v + 1) * draw.stride];
             let attr_ptr = if attr.is_empty() {
@@ -1634,6 +1709,7 @@ impl Tier2Registry {
                     std::ptr::null(), // VS StorageBuffer table — N/A for lines
                 );
             }
+            place_varyings(&vs_places, &fs_places, &mut vary);
             let mut lanes = vec![0.0f32; n];
             for k in 0..n {
                 lanes[k] = f32::from_le_bytes(

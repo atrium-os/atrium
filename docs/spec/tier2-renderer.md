@@ -888,6 +888,13 @@ past the last vertex memory the daemon had not written, so a frame
 changed from run to run
 (`tier2_backend_an_input_without_an_attribute_reads_zeros`).
 
+**Varyings meet by location.** Each shader packs its own varyings in
+location order, so a fragment shader that leaves out one its vertex
+shader writes keeps the later ones at other offsets. The rasterizer moves
+each vertex's varyings to where the fragment shader reads them
+(`place_varyings`); a location nobody writes reads zeros. Shaders with two
+varyings at one location (`component`) must still pack alike.
+
 **Varyings are bounded.** A vertex shader's Location outputs and the
 reach of a fragment shader's Location inputs are each at most
 `MAX_VARYING_BYTES` (256, the driver's 64 components); a module past
