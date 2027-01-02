@@ -532,6 +532,25 @@ Also needed before `turns` goes on, from the review:
 | 12 | **The limit written down for app authors**, and Shankar's choice of its value | the ICD's notes say to split long compute |
 | 13 | **The limit for a queue being closed.** Today a close gives the job up to 1 s to finish whoever waits, and one that finishes in it is not counted. While another account waits, the grace must be what is left of the 250 ms, and a job that runs over is killed and counted as a kill at the limit | a loop of open, 0.9 s of work and close, with B waiting: each is killed at the limit and counted, and the fourth bans. Control: today's grace, none is counted |
 
+*Item 10, what it has to do* (reviewed 2 January, not written). On main only
+the display's reset event sends frescod to the CPU path. Any other renderer
+error but EBUSY ends its frame loop, and a raster whose fence reads an error
+never lands, so its window stays on its last frame.
+
+- A compose that fails, or a device reset: everything goes to the CPU path at
+  once and the frame is drawn again.
+- A window's raster that fails is that window's fault (it runs a client's
+  scene): after its second failure in a short time that window alone is drawn
+  on the CPU, the rest stay on the GPU. A failed raster never becomes the front
+  surface.
+- Back to the GPU after 5 s without a failure, doubled (to about 60 s) each
+  time it fails again, with a new queue and VM: a lost queue answers EIO for
+  good. A banned jail stays on the CPU path; frescod does not exit.
+- One function for the display loop and the headless one, and headless can take
+  the GPU renderer, since the iGPU has no display driver before stage 8. Test
+  there: a raster killed, a compose failed, a GPU reset; each path against its
+  own reference frame. On a screen: owed until stage 8.
+
 *Item 13 as built* (branch `rdna2-close-limit`, not run yet): `rdna2_turn_check`
 marks a closing queue past the limit too, and the close (`fe_vq_drain`) stops
 waiting at that mark, so its grace is what is left of the limit; with nobody
