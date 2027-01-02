@@ -1,6 +1,6 @@
 # Columen: TCP in a persona's stack
 
-Design, 2027-01-02, before its review and before any code. TCP is a part of the cell [`stack`](columen-stack.md), beside UDP. The [system's spec](atrium-microkernel-system.md) §7 has decided that it follows FreeBSD's. This note says what of that is taken over and what isn't, what an app and its stack say to each other about a connection, and how it is known to be right.
+Design, 2027-01-02, reviewed (§11), before any code. TCP is a part of the cell [`stack`](columen-stack.md), beside UDP. The [system's spec](atrium-microkernel-system.md) §7 has decided that it follows FreeBSD's. This note says what of that is taken over and what isn't, what an app and its stack say to each other about a connection, and how it is known to be right.
 
 ## 1. What is taken from FreeBSD, and what isn't
 
@@ -38,6 +38,8 @@ Three more calls beside §3 of the stack's note, and `Exchange` gets words for c
 - `Exchange` takes for each connection where something changed one word of what, and the count: *written up to here*, *read up to here*, *no more will come* (the end of our direction), *drop it*. It gives back, for each where something changed: *the other has up to here*, *came up to here*, *the other ends its direction here*, and how the connection stands: under way, open, over, and if it failed, why: nobody there, refused, reset, no answer for too long, another network.
 - `Close` frees the place. What was written still goes out if the app lives and leaves its ring alone: it hears when that is done, and only then gives the ring to something else.
 
+**Every count from a call is checked** before anything of the call is done: *written up to* never goes back, and is at most the ring's length beyond what the other end has; *read up to* never goes back, and is at most what came. One that breaks this refuses the whole call, as a slot does that isn't the app's.
+
 One call can so speak for 30 connections, and an app that writes a lot says it once for many packets. A stack with nothing new for an app doesn't wake it: it rings when bytes came, when the ring for going out is half empty again, and at each change of how it stands.
 
 *When does a small piece go?* At once. An app that writes in small pieces puts them into the ring and says so once; *more comes* is a bit in that word for who knows better. If more than one piece shorter than a packet is on its way the next waits for an answer (Minshall's rule), so that a thousand calls don't make a thousand packets.
@@ -54,13 +56,13 @@ What anybody can send from anywhere, in somebody else's name:
 - **A reset** counts only if its number is exactly the next one. One that is merely within the window is answered by a *challenge*, and so is a new beginning within a connection, and an acknowledgement of what was never sent (RFC 5961).
 - **How many challenges** are sent is counted for each connection and never for all together: one count for all told strangers which ports are in use (CVE-2016-5696). FreeBSD has done it in this way since, and so it is taken over.
 - **An error by ICMP** ends no connection that is open, whatever it says (RFC 5927). While it begins, "nobody is there" is passed on as a hint, and ends it after the second try. "Too long" counts only if its quoted number is one that is on its way, and never leads below 1280.
-- **Small packets:** what the other says it takes is never believed below 536 bytes, and a list of gaps has 32 places. Many tiny pieces, each acknowledged by itself, are what has brought down others (CVE-2019-11477 to 11479).
+- **Small packets:** what the other says it takes is never believed below 536 bytes, and a list of gaps has 32 places. If they are full, what would need one more is dropped as if it had been lost; only what joins a piece that is there is still taken. Many tiny pieces, each acknowledged by itself, are what has brought down others (CVE-2019-11477 to 11479).
 - **A window that stays shut** costs the app that wrote there its own ring and a probe each minute. Nobody else has a part in it.
 - **To a port where nobody is** nothing is answered, as with UDP. A packet that belongs to one of our flows but to no connection any more (§6) is answered by a reset, which only whoever we were talking to can cause.
 
 ## 5. Time
 
-*Found lost* is a packet when one that was sent later has arrived, and a quarter of a round trip has gone by since (RFC 8985, where this grows if packets are merely out of order). After the last packet, and two round trips of silence, one more is sent to find out (the probe). Only if that stays unanswered the long timer runs: the round trip and four times its spread, 200 ms at least, 1 s before anything was measured, twice as long each time, and given up after 2 minutes without an answer (FreeBSD: 12 tries, which is some 5 minutes; here a person waits, and a laptop has changed its place by then). An app may ask for longer.
+*Found lost* is a packet when one that was sent later has arrived, and a quarter of a round trip has gone by since (RFC 8985, where this grows if packets are merely out of order). RACK wants the time of each packet, and 4 MiB on the way are 2,900 of them: so those that went one after the other within a sixteenth of a round trip share one of 32 entries, with the time of the last. If all 32 are taken, the next packet goes into the last one. That can find a loss a little later, and never one that is none. So what a connection costs here doesn't depend on how small the other end wants its packets. After the last packet, and two round trips of silence, one more is sent to find out (the probe). Only if that stays unanswered the long timer runs: the round trip and four times its spread, 200 ms at least, 1 s before anything was measured, twice as long each time, and given up after 2 minutes while it begins, and after 12 tries, some 5 minutes, once it is open, as with FreeBSD. An app may ask for less or more. What counts is the time that the machine was awake: a laptop that sleeps for a night loses no connection by that alone.
 
 *How much may be on its way:* CUBIC (RFC 9438), 10 packets at first (RFC 6928), HyStart++ (RFC 9406), and PRR (RFC 6937) while something is being sent again. If everything turns out to have arrived after all, the step back is undone (RFC 3522 and 4015, by time stamps).
 
@@ -68,7 +70,7 @@ What anybody can send from anywhere, in somebody else's name:
 
 *An acknowledgement* goes after every second full packet, after 40 ms, and at once if something is missing or out of order.
 
-*A clock of its own:* time stamps (RFC 7323) are offered, with a start that is drawn for each connection, or they would tell everybody how long the machine is up and which connections are one machine's.
+*A clock of its own:* time stamps (RFC 7323) are offered, with a start that is drawn for each connection, or they would tell everybody how long the machine is up and which connections are one machine's. Nothing else that goes out follows the time since the start either, neither the port nor the window.
 
 *Silent for long:* an app can have a probe sent every so many seconds, at least 15. By itself nothing is sent: the filter keeps a flow for 2 hours and 4 minutes.
 
@@ -84,15 +86,17 @@ What anybody can send from anywhere, in somebody else's name:
 
 ## 7. Who pays
 
-A connection is some 400 bytes in the stack, in the same 64 places per app that UDP's sockets have. Turns go by bytes, as for datagrams, over all sockets of an app together: who opens 60 connections gets one app's share and not sixty. Within one app each connection has its turn. An acknowledgement has no turn and goes first, but 40 bytes count as 256 as before.
+A connection is some 1.2 KiB in the stack, most of it when what was sent and what of it has arrived. It has one of the same 64 places per app that UDP's sockets have, and all places are there from the beginning, 2.4 MiB for a stack, so that no app can use up another's. Turns go by bytes, as for datagrams, over all sockets of an app together: who opens 60 connections gets one app's share and not sixty. Within one app each connection has its turn. An acknowledgement has no turn and goes first, but 40 bytes count as 256 as before.
 
 What comes is bounded by what the rings have room for, and the stack says no more to the other end than there is. An app that reads nothing fills its ring, and then its connection stands still, and nobody else's.
+
+A connection that waits for its last minute (§6) has one of its app's 320 ports, and so there are never more than these.
 
 ## 8. What it can't know
 
 - *Whoever is on the way* sees everything that isn't TLS, can change it, and can end every connection. That is TLS's, and for the last nothing helps.
 - *An app that says it has read* what it hasn't loses its own bytes.
-- *A router that forgets us* after a few minutes of silence, against RFC 5382: the app finds out by its next write, 2 minutes later at the worst. Who can't have that asks for probes.
+- *A router that forgets us* after a few minutes of silence, against RFC 5382: the app finds out by its next write, 5 minutes later at the worst. Who can't have that asks for probes.
 - *A way that swallows long packets without a word:* after the second long timer for a full packet the next ones have 1220 bytes, and stay so for this connection (FreeBSD's `pmtud_blackhole`; RFC 8899 would do it better, and can come later).
 
 ## 9. How it is built and checked
@@ -101,15 +105,16 @@ What comes is bounded by what the rings have room for, and the stack says no mor
 
 *On the host:*
 
-1. **Two of ours** against each other, over a way that loses, delays, doubles, reorders and cuts, with a clock that is turned by hand. Always: what is read is what was written, in order, once; each connection comes to an end; nothing is acknowledged that didn't come; no more is on its way than both limits allow; no number is taken from a ring.
-2. **Ours against `smoltcp`**, as a dependency of the tests alone.
-3. **Somebody who guesses**, who sends anything with one of the numbers wrong: nothing changes but the count of challenges.
-4. **Random bytes** into `segment`, and every bit of good ones changed.
-5. **Proofs** with Kani: `numbers`, `gaps`, and that no place outside a ring is ever named.
+1. **Somebody who wants the smallest packets**, 536 bytes, with a ring of 4 MiB that is full: what the connection holds stays as it was (C-TCP-1).
+2. **Two of ours** against each other, over a way that loses, delays, doubles, reorders and cuts, with a clock that is turned by hand. Always: what is read is what was written, in order, once; each connection comes to an end; nothing is acknowledged that didn't come; no more is on its way than both limits allow; no number is taken from a ring.
+3. **Ours against `smoltcp`**, as a dependency of the tests alone.
+4. **Somebody who guesses**, who sends anything with one of the numbers wrong: nothing changes but the count of challenges.
+5. **Random bytes** into `segment`, and every bit of good ones changed.
+6. **Proofs** with Kani: `numbers`, `gaps`, and that no place outside a ring is ever named.
 
 *Against FreeBSD*, the gate: the same scripts of packets go to FreeBSD's stack in a virtual machine and to ours, and what both answer is compared: which, in which order, and how late by classes. Where they differ one of both is wrong, or the difference is on the list of §1. Scripts are written by us. Google's `packetdrill` is under the GPL: nothing of it or its tests is copied, it may at most be run beside.
 
-*On a boot:* an app fetches some megabytes from the peer, whole, over a cable that loses one in fifty; one connects to where nobody is, and one to who never answers; one reads nothing; and driver, filter and stack are started again under way.
+*On a boot:* an app fetches some megabytes from the peer, whole, over a cable that loses one in fifty; one connects to where nobody is, and one to who never answers; one reads nothing; and driver, filter and stack are started again under way. When the stack is, in the middle of the megabytes, the peer has its reset within a second. That works because the filter still has the flow.
 
 *In numbers,* under KVM: how fast one connection is, and sixteen; how much of a core it costs; how long 1 byte takes there and back; what one lost in a hundred costs. All of it beside FreeBSD on the same machine, which the system's §16.3 wants within 15%. **First of all**, before any of TCP is built, how many packets in a second go through driver, filter and stack as they are: if that is far too few, the way between these cells changes, and §2 and §3 with it.
 
@@ -124,4 +129,12 @@ What comes is bounded by what the rings have room for, and the stack says no mor
 7. Serving.
 8. IPv6, with the uplink's.
 
-*Open questions for the review:* whether two minutes is right for giving up (§5); whether §3's words in a call are enough, or a page with counts that only the stack writes saves a call per packet, which the measurement of step 1 may say; and whether the stack should end an app's connections by itself when the supervisor knows that the app is gone for good (§6, as C-ST-10).
+## 11. What the review said
+
+2027-01-02, no High.
+
+- *C-TCP-1 (Medium):* the other end chooses how small the packets are, and with that how many times of sending RACK has to keep: 7,800 for one connection with 4 MiB. It is 32 entries now, whatever it chooses (§5).
+- *Giving up:* two minutes are right for a beginning and short for an open connection: 12 tries, and the time asleep doesn't count (§5).
+- *A page with counts that only the stack writes* and only the app reads is no breach of §2, as the app trusts its stack. Whether it is worth it the first measurement says.
+- *An app that is gone for good:* its next `Begin` is enough as long as the plan stands; once servers hear of an end (C-ST-10) the stack resets by itself.
+- Besides: the checks of every count (§3), what happens when the gaps are full (§4), the minute's table and its bound (§7), and the boot check for the reset (§9).
