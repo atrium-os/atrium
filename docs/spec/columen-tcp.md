@@ -165,4 +165,14 @@ So far the library, `columen/cells/tcp`, without a cell, without bytes and witho
 
 **Checked:** 20,000 connections between two of ours with rings from 4 to 512 KiB, packets from 536 to 8960 bytes, up to one in five lost, doubled, late by up to 300 ms, or nothing at all for up to 40 s: all arrived whole and came to an end (1,500 of them are in the tests). 300 with `smoltcp`. 100,000 guesses by somebody who knows the ports: nothing changed, and five answers. With one in a hundred lost 1.4 in a hundred go again; of packets that are only late none does.
 
+**The first measurement** (§10 step 1), on girivs-ubuntu under KVM on 2 January 2027, e5628e6ca built with `COLUMEN_SPEEDS`: three boots, eight times one second each. One app over stack, filter and driver, with 8 slots each way, beside the boot test's other cells; the peer is a Python script.
+
+| in a second | least | median | most | calls of the app (median) |
+|---|---|---|---|---|
+| datagrams of 1472 bytes out | 1,468 | 1,785 | 1,922 | 360 |
+| the same in, at most 32 ahead | 264 | 325 | 368 | 98 |
+| a small one there and back | 91 | 116, and in 7 of 24 seconds 598 to 836 | 836 | 215 |
+
+That is 21 Mbit/s out and 4 in, and some 9 ms there and back: far too few. An app calls only every 3 ms, so what is counted here is mostly waiting, and not work: the filter has 600 µs in every 5 ms, and who rings for whom decides the rest. How much of it is the peer isn't known. So before the cells are judged by this it has to be found where a packet waits, with a time taken at each step of its way; what comes out of that may change the filter's time, its plan, or the way between the cells (§2, §3).
+
 *A connection has 3.3 KiB* and not the 1.2 that were thought. Half would do with counts of 32 bits beside one of 64; that can come when somebody has many stacks.

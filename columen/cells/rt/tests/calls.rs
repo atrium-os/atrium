@@ -24,7 +24,7 @@ use columen_rt::ipc::{self, HandedOver, Heard, Message, Nobody};
 use columen_rt::memory::Untypeds;
 use columen_rt::slots::Slots;
 use columen_rt::{again, retype_tries, Error, Gate, Registers};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A gate that keeps every trap made and answers each with the next
@@ -772,18 +772,25 @@ fn an_answer_given_alone_says_what_became_of_it() {
         answer(refused, 0, 0, [0; 6]),
         answer(quiet | REPLIED | 1 << 63, 0, 0, [0; 6]),
         answer(0, 7, header, [0; 6]),
+        answer(0, 0b101, NOTIFIED, [0; 6]),
+        answer(ANSWER_LOST, 0b10, NOTIFIED, [0; 6]),
+        answer(REPLIED | CAPS_KEPT, 0b100, NOTIFIED, [0; 6]),
     ]);
     let k = Kernel::new(&gate);
     let mut slots: Slots = Slots::of_cnode(4, 4).unwrap();
     let block = Untypeds::of(Cap::at(s(5)), 20);
     let nobody = Nobody::make(&k, &block, &mut slots).unwrap();
+    let rang = Cell::new(0);
     let give = |k: &Kernel<'_, Recorder>, caps| {
         let answer = Message {
             label: 1,
             words: &[5],
             caps,
         };
-        ipc::hand_over(k, Cap::at(s(2)), &nobody, &answer)
+        let mut bits = rang.take();
+        let went = ipc::hand_over(k, Cap::at(s(2)), &nobody, &answer, &mut bits);
+        rang.set(bits);
+        went
     };
     assert_eq!(give(&k, &[]), Ok(HandedOver::Whole));
     let first = gate.made.borrow()[1];
@@ -807,6 +814,15 @@ fn an_answer_given_alone_says_what_became_of_it() {
     // Beside a mark nobody knows, nothing is taken for an outcome.
     assert!(matches!(give(&k, &[]), Err(Error::Unknown(_))));
     assert!(matches!(give(&k, &[]), Err(Error::BadAnswer(_))));
+    assert_eq!(rang.get(), 0);
+    // A notification that the server listens to ends this receive as it does
+    // any other. It is rung for once: the server has the bits, and is told
+    // how the answer went besides.
+    assert_eq!(give(&k, &[]), Ok(HandedOver::Whole));
+    assert_eq!(rang.get(), 0b101);
+    assert_eq!(give(&k, &[]), Ok(HandedOver::Nobody));
+    assert_eq!(give(&k, &[]), Ok(HandedOver::Kept));
+    assert_eq!(rang.get(), 0b111);
     // Without a buffer nothing is sent.
     let made = gate.made.borrow().len();
     let gift = [(s(9), Transfer::Give)];

@@ -290,12 +290,5 @@ fn a_ring_is_as_if_it_had_no_end() {
             ring.runs((from, from.saturating_add(length + 1))).is_some(),
             from > u64::MAX - length - 1
         );
-        let other = Ring::new(chance.below(8) as usize * 4096, 12, 1 << 15).unwrap();
-        let (mine, theirs) = (
-            ring.runs((0, length)).unwrap()[0].0,
-            other.runs((0, 1)).unwrap()[0].0,
-        );
-        let inside = (mine..mine + length as usize).contains(&theirs);
-        assert_eq!((ring.meets(&other), other.meets(&ring)), (inside, inside));
     }
 }

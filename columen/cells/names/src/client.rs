@@ -18,8 +18,10 @@ pub enum No {
     Refused,
     /// The cell was started again, and what was asked is lost.
     Anew,
-    /// The app has as many questions open as it may.
-    Full,
+    /// The app has as many questions open as it may, at the cell of this
+    /// epoch: it has to hear of one first. There may be some of which it knows
+    /// nothing, if a call had no answer.
+    Full(u64),
     /// Nothing came in time.
     Late,
     /// An answer this does not know.
@@ -45,7 +47,7 @@ impl Names {
             DONE => Ok(answer),
             REFUSED => Err(No::Refused),
             ANOTHER => Err(No::Anew),
-            FULL => Err(No::Full),
+            FULL => Err(No::Full(answer.word(k, 0).ok_or(No::Answer(FULL))?)),
             other => Err(No::Answer(other)),
         }
     }
@@ -133,14 +135,26 @@ impl Names {
         what: (&[u8], Kind),
         (clock, until): (&impl Fn() -> u64, u64),
     ) -> Result<Heard, No> {
-        let (epoch, number) = self.look(k, what, clock())?;
+        let mut asked = None;
         loop {
             let now = clock();
             if now >= until {
                 return Err(No::Late);
             }
+            let (epoch, number) = match asked {
+                Some((epoch, number)) => (epoch, Some(number)),
+                None => match self.look(k, what, now) {
+                    // What is open is left of calls that had no answer. Once
+                    // one of them is heard of there is room.
+                    Err(No::Full(epoch)) => (epoch, None),
+                    looked => {
+                        asked = Some(looked?);
+                        continue;
+                    }
+                },
+            };
             let heard = self.hear(k, epoch, (now, until))?;
-            if heard.number == number {
+            if number == Some(heard.number) {
                 return Ok(heard);
             }
         }

@@ -26,6 +26,7 @@ use crate::MOST_APPS;
 use columen_filter::address::Address;
 use columen_net::Give;
 use columen_rt::badge::InstanceBadge;
+use columen_rt::ipc::HandedOver;
 use columen_rt::secret::Secret;
 use columen_stack::calls::About;
 use columen_stack::datagrams::{Head, HEAD};
@@ -253,7 +254,8 @@ impl Rig {
     /// What the next app that waits hears, which it has then.
     fn hears(&mut self) -> Option<(usize, Heard)> {
         let (app, heard) = self.names.answers()?;
-        self.names.arrived(app, heard.number, true);
+        self.names
+            .arrived(app, heard.number, Some(HandedOver::Whole));
         Some((app, heard))
     }
 }
@@ -392,9 +394,11 @@ fn each_hears_its_own() {
     rig.comes(sent.head, &sent.answer(&[]));
     let (app, heard) = rig.names.answers().unwrap();
     assert_eq!((app, heard.number), (1, c));
-    rig.names.arrived(app, c, false);
-    assert!(rig.hears().is_none());
-    assert_eq!(rig.ask(one, HEAR, &[EPOCH]), Answer::Later(1));
+    for went in [None, Some(HandedOver::Nobody), Some(HandedOver::Kept)] {
+        rig.names.arrived(app, c, went);
+        assert!(rig.hears().is_none());
+        assert_eq!(rig.ask(one, HEAR, &[EPOCH]), Answer::Later(1));
+    }
     assert_eq!(rig.hears(), Some((1, heard)));
 
     // The next instance: a call that waited is over, and a question too.
@@ -415,7 +419,7 @@ fn each_hears_its_own() {
     }
     assert_eq!(
         rig.look(next, "g.example.com"),
-        Answer::Now(FULL, [0; 2], 0)
+        Answer::Now(FULL, [EPOCH, 0], 1)
     );
 }
 
@@ -593,7 +597,7 @@ fn whatever_the_network_does() {
                 Answer::Now(DONE, [_, number], 2) => {
                     assert!(open.insert((app, number), rig.now).is_none());
                 }
-                other => assert_eq!(other, Answer::Now(FULL, [0; 2], 0)),
+                other => assert_eq!(other, Answer::Now(FULL, [EPOCH, 0], 1)),
             }
         }
         for app in 0..6 {

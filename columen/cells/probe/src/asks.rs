@@ -59,6 +59,9 @@ pub struct Asks<'a, G: Gate> {
     batch: u64,
     /// Of the cell for names, if there is one.
     pub epoch: u64,
+    /// A call had no answer: there may be some open of which this knows
+    /// nothing.
+    behind: bool,
     /// See [`Counts`].
     pub counts: Counts,
 }
@@ -106,6 +109,7 @@ impl<'a, G: Gate> Asks<'a, G> {
             second,
             batch: 0,
             epoch: 0,
+            behind: false,
             counts: Counts::default(),
         }
     }
@@ -114,7 +118,7 @@ impl<'a, G: Gate> Asks<'a, G> {
     fn ended(&mut self, no: No) -> u64 {
         match no {
             No::Anew | No::Call(_) => {
-                self.epoch = 0;
+                (self.epoch, self.behind) = (0, true);
                 0
             }
             _ => wrong::CALL,
@@ -137,33 +141,59 @@ impl<'a, G: Gate> Asks<'a, G> {
         }
         let seldom = self.batch.checked_rem(SELDOM) != Some(0);
         let mut asked = [None; ALL.len()];
-        for (to, first) in asked.iter_mut().zip(ALL) {
-            if first == SILENT && seldom {
+        for (n, first) in ALL.iter().enumerate() {
+            if *first == SILENT && seldom {
                 continue;
             }
             let text = Text::of(first, self.batch).ok_or(wrong::HERE)?;
             let what = (text.bytes(), Kind::Four);
-            let looked = self.names.look(&self.k, what, counter());
-            let (epoch, number) = looked.map_err(|no| self.ended(no))?;
-            self.epoch = epoch;
-            *to = Some(number);
-        }
-        let until = counter().saturating_add(self.second.saturating_mul(MOST));
-        while asked.iter().any(Option::is_some) {
-            let now = counter();
-            if now >= until {
-                return Err(wrong::LATE);
+            let (epoch, number) = loop {
+                match self.names.look(&self.k, what, counter()) {
+                    Err(No::Full(epoch)) if self.behind => {
+                        self.epoch = epoch;
+                        let until = self.most();
+                        self.hears(&mut asked, until)?;
+                    }
+                    looked => break looked.map_err(|no| self.ended(no))?,
+                }
+            };
+            if epoch != self.epoch && asked.iter().any(Option::is_some) {
+                // The next cell knows nothing of those before this one.
+                return Err(self.ended(No::Anew));
             }
-            let heard = self.names.hear(&self.k, self.epoch, (now, until));
-            let heard = heard.map_err(|no| self.ended(no))?;
-            let mut all = (0..).zip(&mut asked);
-            let (n, place) = all
-                .find(|(_, number)| **number == Some(heard.number))
-                .ok_or(wrong::NOT_ITS)?;
-            *place = None;
-            self.judges(n, &heard)?;
+            self.epoch = epoch;
+            *asked.get_mut(n).ok_or(wrong::HERE)? = Some(number);
         }
+        let until = self.most();
+        while asked.iter().any(Option::is_some) {
+            self.hears(&mut asked, until)?;
+        }
+        self.behind = false;
         Ok(())
+    }
+
+    fn most(&self) -> u64 {
+        counter().saturating_add(self.second.saturating_mul(MOST))
+    }
+
+    /// Hear of one of these by then, or of one from before a call that had no
+    /// answer.
+    fn hears(&mut self, asked: &mut [Option<u64>; ALL.len()], until: u64) -> Result<(), u64> {
+        let now = counter();
+        if now >= until {
+            return Err(wrong::LATE);
+        }
+        let heard = self.names.hear(&self.k, self.epoch, (now, until));
+        let heard = heard.map_err(|no| self.ended(no))?;
+        let mut all = (0..).zip(asked);
+        match all.find(|(_, number)| **number == Some(heard.number)) {
+            Some((n, place)) => {
+                *place = None;
+                self.judges(n, &heard)
+            }
+            None if self.behind => Ok(()),
+            None => Err(wrong::NOT_ITS),
+        }
     }
 
     /// Whether the `n`th had the answer that it has.
@@ -172,6 +202,9 @@ impl<'a, G: Gate> Asks<'a, G> {
         let counts = &mut self.counts;
         let count = match heard.told {
             Told::Nobody => &mut counts.nobody,
+            // The guess came each time, and what came right behind it found
+            // no room somewhere.
+            Told::Strange if first == LIES => &mut counts.nobody,
             Told::Nothing(seconds) if first == NONE && seconds == 30 => &mut counts.none,
             Told::Strange if first == GUESSED => &mut counts.guessed,
             Told::Addresses(all) if all.seconds == 60 => {

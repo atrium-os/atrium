@@ -242,7 +242,7 @@ impl<G: Gate> Root<'_, G> {
         };
         it.ran.starts(counter());
         // It may call at once: that is for whoever serves.
-        match ipc::hand_over(&k, self.reply, &self.nobody, &answer)? {
+        match ipc::hand_over(&k, self.reply, &self.nobody, &answer, &mut 0)? {
             HandedOver::Whole => Ok(()),
             _ => Err(gone),
         }

@@ -159,7 +159,7 @@ impl Connection {
         let room = self.pace.room(on_the_way);
         if let Some((from, end)) = self.sent.first_lost() {
             self.probe = None;
-            let end = end.min(from.saturating_add(self.longest));
+            let end = end.min(from.saturating_add(self.full()));
             let end = end.min(self.edge.max(from.saturating_add(1)));
             let fits = room >= end.saturating_sub(from) || on_the_way == 0;
             return fits.then_some(((from, end), (true, false)));
@@ -176,7 +176,7 @@ impl Connection {
         if !self.under_way() {
             return None;
         }
-        let from = self.next.saturating_sub(self.longest);
+        let from = self.next.saturating_sub(self.full());
         Some(((from.max(self.sent.upto()), self.next), (true, true)))
     }
 
@@ -188,14 +188,15 @@ impl Connection {
         }
         let owed = all.saturating_sub(self.next);
         let takes = self.edge.saturating_sub(self.next);
-        let full = owed.min(self.longest);
+        let longest = self.full();
+        let full = owed.min(longest);
         let many = full.min(takes);
         let some = many > 0 && many >= self.widest >> 1;
         if many < full && !some && !self.under_way() {
             return self.at_a_shut_window(many, now);
         }
         self.shut = None;
-        let small = many < self.longest;
+        let small = many < longest;
         if many == 0 || (many < full && !some) {
             return None;
         }
@@ -218,6 +219,9 @@ impl Connection {
             let wait = SHUT.0.saturating_mul(times).min(SHUT.1);
             now.saturating_add(wait)
         };
+        if self.shut.is_none() {
+            self.shut_at = now;
+        }
         let (when, tries) = *self.shut.get_or_insert((wait(0), 0));
         if when > now {
             return None;
@@ -249,7 +253,7 @@ impl Connection {
         if again {
             self.again = self.again.or(Some(self.time(now)));
         } else {
-            if bytes < self.longest {
+            if bytes < self.full() {
                 self.small = end;
             }
             self.next = end;
@@ -323,6 +327,19 @@ impl Connection {
         let said = u64::from(window) << self.shift_in;
         self.told = self.told.max(self.came.saturating_add(said));
         window
+    }
+
+    /// How many bytes go at once beside what is to be said of what came too
+    /// early.
+    fn full(&self) -> u64 {
+        if !self.knows_pieces {
+            return self.longest;
+        }
+        let count = self.pieces().iter().flatten().count();
+        let takes = count.saturating_mul(8).saturating_add(4);
+        let takes = if count == 0 { 0 } else { takes };
+        let takes = u64::try_from(takes).unwrap_or(0);
+        self.longest.saturating_sub(takes)
     }
 
     /// What came too early, the newest first.

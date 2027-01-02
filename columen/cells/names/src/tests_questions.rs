@@ -528,6 +528,37 @@ fn another_network_is_asked_anew() {
     assert!(rig.sockets.open.values().all(|server| *server == THIRD));
     rig.came(&sent, &sent.good());
     assert!(has(rig.told(0), number));
+    // Guesses at what it had there don't count here.
+    let number = rig.look(0).unwrap();
+    for server in [FIRST, SECOND] {
+        rig.all.network([Some(server), None, None], false, rig.now);
+        let sent = rig.one();
+        for nth in 1..4u8 {
+            let mut guess = sent.good();
+            guess[1] ^= nth;
+            rig.came(&sent, &guess);
+        }
+        assert!(!rig.has_told(0));
+    }
+    rig.all.network([Some(THIRD), None, None], false, rig.now);
+    let sent = rig.one();
+    rig.came(&sent, &sent.good());
+    assert!(has(rig.told(0), number));
+    // What the one before said and the app hasn't heard of is no answer here,
+    // and without the time for another there is none.
+    let number = rig.look(0).unwrap();
+    let sent = rig.one();
+    rig.came(&sent, &sent.good());
+    assert!(rig.has_told(0));
+    rig.all.network([Some(FIRST), None, None], false, rig.now);
+    assert!(!rig.has_told(0));
+    let sent = rig.one();
+    assert_eq!(sent.to.server, FIRST);
+    rig.came(&sent, &sent.good());
+    assert!(rig.has_told(0));
+    rig.now += 9 * HZ;
+    rig.all.network([Some(THIRD), None, None], false, rig.now);
+    assert!(matches!(rig.told(0), Some((n, Told::Nobody)) if n == number));
     // None at all: it ends all the same, and looks seldom.
     rig.all.network([None; 3], true, rig.now);
     rig.sockets.open.clear();

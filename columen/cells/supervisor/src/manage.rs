@@ -149,7 +149,7 @@ impl<G: Gate> Supervisor<'_, G> {
             caps: &[],
         };
         // An error says that whoever asked has gone.
-        let _ = ipc::hand_over(&self.k, reply, self.own.nobody, &message);
+        let _ = ipc::hand_over(&self.k, reply, self.own.nobody, &message, &mut 0);
         self.waits = None;
     }
 

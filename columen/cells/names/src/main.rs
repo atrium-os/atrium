@@ -54,7 +54,11 @@ mod program {
     /// How long until a stack is asked again that didn't answer, as a part
     /// of a second.
     const AGAIN: u64 = 5;
-    /// How long the log may take, likewise.
+    /// How long the stack may take at most, in seconds: one that is started
+    /// again has to be waited for, but the apps wait for this cell all the
+    /// while, each for some seconds only.
+    const ANSWERS: u64 = 2;
+    /// How long the log may take, as a part of a second.
     const LOGS: u64 = 50;
     /// What is said in the log, each with a number that grows. Never a name.
     const TEXTS: [&str; 4] = [
@@ -242,7 +246,6 @@ mod program {
         let parent: Cap<Endpoint> = Cap::at(record.given(Given::Parent)?.0);
         let serving = Serving::of_record(record, &mut slots)?;
         let secret = Secret::of_record(record)?;
-        let stack = Stack(Service::of_record(record, TO_STACK)?);
         let nobody = Nobody::make(&k, &memory, &mut slots).ok()?;
 
         let mut space = started.own_space()?;
@@ -260,6 +263,11 @@ mod program {
         if answer.label != HEARD || hz == 0 {
             return None;
         }
+        let stack = Service::of_record(record, TO_STACK)?;
+        let stack = Stack(Service {
+            patience: stack.patience.min(hz.saturating_mul(ANSWERS)),
+            ..stack
+        });
         let open = OPEN.take([None; MOST_OPEN])?.try_into().ok()?;
         // The counter goes on over all instances, so none draws the numbers of
         // the one before.
@@ -368,14 +376,12 @@ mod program {
             let came = self.lane.exchange(&self.k, &mut self.names);
             while let Some((app, heard)) = self.names.answers() {
                 let (words, count) = heard.words();
-                let has = self.take(app).is_some_and(|reply| {
-                    let went = self.say(reply, (DONE, words.get(..count).unwrap_or(&[])));
-                    went != Some(HandedOver::Nobody)
-                });
-                self.names.arrived(app, heard.number, has);
+                let words = words.get(..count).unwrap_or(&[]);
+                let went = self.take(app).and_then(|r| self.say(r, (DONE, words)));
+                self.names.arrived(app, heard.number, went);
             }
             self.lines();
-            came
+            came || self.lane.rang
         }
 
         /// Say one line that is new.
@@ -433,7 +439,7 @@ mod program {
                 }
                 Answer::Later(app) => {
                     if self.holds(app).is_none() {
-                        self.names.arrived(app, 0, false);
+                        self.names.arrived(app, 0, None);
                         let _ = self.say(self.free, (REFUSED, &[]));
                     }
                 }
@@ -441,13 +447,17 @@ mod program {
         }
 
         /// Answer. Whoever is gone by now is that one's own matter.
-        fn say(&self, to: Cap<Reply>, (label, words): (u16, &[u64])) -> Option<HandedOver> {
+        fn say(&mut self, to: Cap<Reply>, (label, words): (u16, &[u64])) -> Option<HandedOver> {
             let message = Message {
                 label,
                 words,
                 caps: &[],
             };
-            ipc::hand_over(&self.k, to, &self.nobody, &message).ok()
+            // What rings meanwhile is heard here, and by nothing after this.
+            let mut rang = 0;
+            let went = ipc::hand_over(&self.k, to, &self.nobody, &message, &mut rang);
+            self.lane.rang |= rang != 0;
+            went.ok()
         }
     }
 }

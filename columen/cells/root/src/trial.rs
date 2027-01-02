@@ -231,7 +231,10 @@ pub(crate) fn who_is_late<G: Gate>(k: &Kernel<'_, G>, by: Manager, until: u64) {
             break;
         };
         from = event.number.saturating_add(1);
-        if matches!(event.what, What::Wrong(_) | What::Fault(..) | What::Runs(_)) {
+        if matches!(
+            event.what,
+            What::Wrong(_) | What::Fault(..) | What::Runs(_) | What::CutOff(..) | What::Down(_)
+        ) {
             let line = Line::new().text("root late event").hex(event.instance);
             let what = event.what.raw();
             what.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);

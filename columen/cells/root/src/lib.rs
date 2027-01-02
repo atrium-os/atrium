@@ -325,7 +325,7 @@ impl<'a, G: Gate> Root<'a, G> {
             // Whether a capability was handed over has to be known
             // before anything else is heard.
             Some(answer) if !answer.caps.is_empty() => {
-                let handed = ipc::hand_over(&self.k, self.reply, &self.nobody, answer);
+                let handed = ipc::hand_over(&self.k, self.reply, &self.nobody, answer, &mut 0);
                 if handed != Ok(HandedOver::Whole)
                     && self.grants.not_given(&self.k, answer).is_err()
                 {

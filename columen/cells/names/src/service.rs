@@ -10,6 +10,7 @@ use crate::MOST_APPS;
 use columen_filter::address::{Address, Prefix};
 use columen_filter::judge::{is_around, is_nobody, Own};
 use columen_rt::badge::InstanceBadge;
+use columen_rt::ipc::HandedOver;
 use columen_stack::calls::About;
 
 pub use columen_net::service::Request;
@@ -132,7 +133,7 @@ impl Names {
                 }
                 Some(match self.questions.look(n, name, kind, at) {
                     Some(number) => now::<2>(DONE, [self.epoch, number]),
-                    None => now::<0>(FULL, [0; 2]),
+                    None => now::<1>(FULL, [self.epoch, 0]),
                 })
             }
             HEAR => {
@@ -170,13 +171,15 @@ impl Names {
         })
     }
 
-    /// The call of this app is over, and it has heard of that question, or had
-    /// gone.
-    pub fn arrived(&mut self, n: usize, number: u64, has: bool) {
+    /// The call of this app is over, and so went the answer that told of that
+    /// question, if that is known. It has heard of it only if the answer
+    /// arrived: what is told twice does no harm, and an app waits in vain for
+    /// what is never told.
+    pub fn arrived(&mut self, n: usize, number: u64, went: Option<HandedOver>) {
         if let Some(app) = self.apps.get_mut(n) {
             app.waits = false;
         }
-        if has {
+        if went == Some(HandedOver::Whole) {
             self.questions.heard(n, number);
         }
     }

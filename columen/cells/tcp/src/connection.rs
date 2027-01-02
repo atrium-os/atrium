@@ -137,6 +137,8 @@ pub struct Connection {
     pub(crate) lost_by: Option<u64>,
     /// The window is shut, and it is asked again then; so often it was.
     pub(crate) shut: Option<(u64, u32)>,
+    /// Since when it is.
+    pub(crate) shut_at: u64,
     pub(crate) last_went: u64,
     pub(crate) last_heard: u64,
     /// A sign of life is asked for after so long, and so many went unanswered.
@@ -219,6 +221,7 @@ impl Connection {
             probed: None,
             lost_by: None,
             shut: None,
+            shut_at: 0,
             last_went: now,
             last_heard: now,
             every: None,
@@ -263,6 +266,13 @@ impl Connection {
         upto.saturating_sub(1)
     }
 
+    /// How many bytes were written and have not arrived, as far as is known.
+    #[must_use]
+    pub fn waits(&self) -> u64 {
+        let written = self.written.saturating_sub(1);
+        written.saturating_sub(self.has())
+    }
+
     /// How many bytes came.
     #[must_use]
     pub fn came(&self) -> u64 {
@@ -281,12 +291,10 @@ impl Connection {
     /// ring has room for.
     #[must_use]
     pub fn writes(&mut self, upto: u64, (all, more): (bool, bool), now: u64) -> bool {
-        let most = self.has().saturating_add(u64::from(self.opens.rings.0));
-        let count = upto.saturating_add(1);
-        if count < self.written || upto > most || (self.ended && count != self.written) {
+        if !self.may_write(upto) {
             return false;
         }
-        self.written = count;
+        self.written = upto.saturating_add(1);
         self.ended |= all;
         self.more = (more && !self.ended).then_some(now.saturating_add(MORE));
         true
@@ -296,11 +304,10 @@ impl Connection {
     /// be: no more than came.
     #[must_use]
     pub fn reads(&mut self, upto: u64) -> bool {
-        let count = upto.saturating_add(1);
-        if count < self.read || upto > self.came() {
+        if !self.may_read(upto) {
             return false;
         }
-        self.read = count;
+        self.read = upto.saturating_add(1);
         // The other end is told once it is worth a packet.
         let worth = self.opens.rings.1 >> 1;
         let worth = u64::from(worth).min(self.longest.saturating_mul(2));
@@ -309,6 +316,20 @@ impl Connection {
             self.owes = Owes::Now;
         }
         true
+    }
+
+    /// Whether [`Connection::writes`] could have this count.
+    #[must_use]
+    pub fn may_write(&self, upto: u64) -> bool {
+        let most = self.has().saturating_add(u64::from(self.opens.rings.0));
+        let count = upto.saturating_add(1);
+        count >= self.written && upto <= most && (!self.ended || count == self.written)
+    }
+
+    /// Whether [`Connection::reads`] could have this one.
+    #[must_use]
+    pub fn may_read(&self, upto: u64) -> bool {
+        upto.saturating_add(1) >= self.read && upto <= self.came()
     }
 
     /// Up to where the ring has room, and a head can say so.
@@ -412,8 +433,15 @@ impl Connection {
     /// When it is over because nobody here reads any more, and the other end
     /// has all and doesn't end: `tcp_finwait2_timeout`.
     pub(crate) fn left_at(&self) -> Option<u64> {
-        let since = self.left.filter(|_| self.sent.upto() > self.written)?;
-        Some(since.max(self.last_heard).saturating_add(LEFT))
+        let since = self.left?;
+        let since = if self.sent.upto() > self.written {
+            since.max(self.last_heard)
+        } else {
+            // Whoever takes nothing doesn't keep this for ever either, as in
+            // `tcp_timer_persist`.
+            self.shut.map(|_| since.max(self.shut_at))?
+        };
+        Some(since.saturating_add(LEFT))
     }
 
     /// When a sign of life is asked for. Not while anything is under way: then

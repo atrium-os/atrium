@@ -25,6 +25,8 @@ use std::vec::Vec;
 const TIMES_ALL: u64 = 1500;
 const MS: u64 = 1000;
 const SECOND: u64 = 1000 * MS;
+/// A head without options.
+const TCP: usize = 20;
 
 /// What the way does, in 1000.
 #[derive(Clone, Copy, Debug, Default)]
@@ -101,6 +103,8 @@ impl End {
         for n in goes.bytes.0..goes.bytes.1 {
             packet.push(self.rings.0[(n % ring) as usize]);
         }
+        let most = TCP + usize::from(self.c.opens.longest).max(SMALLEST as usize);
+        assert!(packet.len() <= most, "{goes:?}");
         self.went += 1;
         self.went_bytes += goes.bytes.1 - goes.bytes.0;
         packet
@@ -1224,4 +1228,35 @@ fn who_leaves_before_it_began_is_dropped() {
     c.leaves(now);
     assert_eq!(c.stands(), Stands::Over(Why::Dropped));
     assert!(c.sends(now).is_none() && c.when().is_none());
+}
+
+/// Who left isn't kept by somebody who takes nothing, however alive they are.
+#[test]
+fn who_left_does_not_wait_for_a_shut_window() {
+    let mut chance = Chance(63);
+    let start = 50 * SECOND;
+    for leaves in [false, true] {
+        let (mut c, theirs) = open(&mut chance, PLAIN, start);
+        let mut shut = says(&c, theirs, (1, 1), start);
+        shut.window = 0;
+        let _ = c.hears(&shut, 0, start);
+        assert!(c.writes(100, (false, false), start));
+        let mut now = start + 10 * SECOND;
+        let _ = runs(&mut c, start, now);
+        if leaves {
+            c.leaves(now);
+        }
+        while now < start + 300 * SECOND && c.stands() == Stands::Open {
+            let (then, went) = runs(&mut c, now, now + SECOND);
+            if !went.is_empty() {
+                let _ = c.hears(&shut_at(&shut, c.time(then)), 0, then);
+            }
+            now = then;
+        }
+        let over = matches!(c.stands(), Stands::Over(Why::Dropped));
+        assert_eq!(over, leaves);
+        if leaves {
+            assert_eq!((now - start) / SECOND, 70);
+        }
+    }
 }

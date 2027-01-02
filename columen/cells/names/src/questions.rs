@@ -298,10 +298,16 @@ impl Questions {
             }
         }
         for open in self.open.iter_mut().flatten().flatten() {
-            if !matches!(open.stands, Stands::Over(_)) {
-                open.stands = Stands::Waits(now);
-                (open.at, open.less, open.again) = (0, false, false);
-            }
+            // One that is over and that the app hasn't heard of is as the
+            // network before had it, whose names may have been others.
+            open.stands = match open.stands {
+                Stands::Over(_) if now >= open.ends => Stands::Over(Told::Nobody),
+                _ => Stands::Waits(now),
+            };
+            (open.at, open.less, open.again) = (0, false, false);
+            // It gets another number and another port: who guessed those
+            // before has nothing of it.
+            open.strange = 0;
         }
     }
 

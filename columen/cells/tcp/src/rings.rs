@@ -38,17 +38,6 @@ impl Ring {
         1u32.checked_shl(self.bits.into()).unwrap_or(0)
     }
 
-    /// Whether both have a place in common.
-    #[must_use]
-    pub fn meets(&self, other: &Ring) -> bool {
-        self.at < other.end() && other.at < self.end()
-    }
-
-    fn end(&self) -> usize {
-        let length = 1usize.checked_shl(self.bits.into()).unwrap_or(0);
-        self.at.saturating_add(length)
-    }
-
     /// Where these bytes are, as the app counts them: in one run, or in two if
     /// the ring's end is between them. Nothing if they are more than it has.
     #[must_use]

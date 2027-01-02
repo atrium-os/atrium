@@ -1280,7 +1280,13 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         };
         let reply = Cap::at(SlotAddr::root(self.own.replies.saturating_add(reply)));
         // An error says that it holds nobody, as it is to be.
-        let _ = ipc::hand_over(&self.k, reply, self.own.nobody, &Message::empty(REFUSED));
+        let _ = ipc::hand_over(
+            &self.k,
+            reply,
+            self.own.nobody,
+            &Message::empty(REFUSED),
+            &mut 0,
+        );
         if let Some(row) = self.rows.get_mut(n) {
             row.held = None;
         }
@@ -1759,7 +1765,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             words: &told.words,
             caps: &[],
         };
-        ipc::hand_over(&k, reply, self.own.nobody, &message).map(|_| ())
+        ipc::hand_over(&k, reply, self.own.nobody, &message, &mut 0).map(|_| ())
     }
 }
 

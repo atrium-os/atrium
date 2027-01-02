@@ -416,7 +416,7 @@ mod program {
             self.rings();
             self.lines();
             // With nothing to do and nobody to hear, the next receive waits.
-            Some(step == Step::Round || came)
+            Some(step == Step::Round || came || self.lane.rang)
         }
 
         /// Say one line that is new.
@@ -476,14 +476,17 @@ mod program {
 
         /// Answer. Whoever is gone by now, or takes no bell, is that one's
         /// own matter.
-        fn say(&self, to: Cap<Reply>, (label, words): (u16, &[u64]), bell: Option<SlotAddr>) {
+        fn say(&mut self, to: Cap<Reply>, (label, words): (u16, &[u64]), bell: Option<SlotAddr>) {
             let caps = bell.map(|bell| (bell, Transfer::Copy(Rights::READ)));
             let message = Message {
                 label,
                 words,
                 caps: caps.as_slice(),
             };
-            let _ = ipc::hand_over(&self.k, to, &self.nobody, &message);
+            // What rings meanwhile is heard here, and by nothing after this.
+            let mut rang = 0;
+            let _ = ipc::hand_over(&self.k, to, &self.nobody, &message, &mut rang);
+            self.lane.rang |= rang != 0;
         }
     }
 }

@@ -358,6 +358,11 @@ impl Nobody {
 /// on its caller's time and has none of its own left when the answer
 /// has given that back.
 ///
+/// But whoever listens to a notification hears it with *any* receive,
+/// this one too, and then its bits are gone: they are added to `rang`,
+/// and the server has to look at that before it waits again. One that
+/// listens to none has nothing there.
+///
 /// # Errors
 /// [`Error::TooLong`] or [`Error::NoBuffer`], before any trap; the
 /// kernel's, for an answer it refused. The caller is still held.
@@ -368,9 +373,14 @@ pub fn hand_over<G: Gate>(
     reply: Cap<Reply>,
     nobody: &Nobody,
     answer: &Message<'_>,
+    rang: &mut u64,
 ) -> Result<HandedOver, Error> {
     let served = reply_recv(k, reply, nobody.0, answer, columen_abi::NO_WAIT)?;
     match served.heard {
+        Ok(Heard::Notified(bits)) => {
+            *rang |= bits;
+            served.handed_over().ok_or(Error::BadAnswer(bits))
+        }
         Ok(_) => Err(Error::BadAnswer(0)),
         Err(e @ Error::Unknown(_)) => Err(e),
         Err(e) => served.handed_over().ok_or(e),

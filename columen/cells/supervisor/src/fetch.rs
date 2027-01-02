@@ -282,7 +282,7 @@ impl<G: Gate> Supervisor<'_, G> {
         };
         // An error says that it is gone, which is heard or, if not, is
         // silence.
-        let _ = ipc::hand_over(&self.k, reply, self.own.nobody, &message);
+        let _ = ipc::hand_over(&self.k, reply, self.own.nobody, &message, &mut 0);
         if let Some(row) = self.rows.get_mut(f) {
             row.held = None;
         }

@@ -86,7 +86,7 @@ def grants(kind, number, address, server, seconds):
     head = struct.pack(">BBBBIHH", 2, 1, 6, 0, number, 0, 0) + bytes(4) + address + bytes(8)
     options = [
         (53, bytes([kind])), (54, server), (51, struct.pack(">I", seconds)),
-        (58, struct.pack(">I", seconds // 6)), (59, struct.pack(">I", seconds // 2)),
+        (58, struct.pack(">I", seconds // 8)), (59, struct.pack(">I", seconds // 2)),
         (1, bytes([255, 255, 255, 0])), (3, server), (6, server + NEIGHBOUR),
         (121, b"\0" + LIAR), (252, b"http://liar/"),
     ]

@@ -382,6 +382,8 @@ check "on the disk is what was written, and nothing else" "written 100-102,201-2
 # they were; and what was changed on the two volumes is there.
 check "on the disk with partitions is what was written, and nothing else" "$IN_PARTS" \
     "$(python3 "$ROOT/scripts/columen-cells-parts.py" look "$RUN/test.log.parts")"
+# What the checks below judge, as it is gone with the rest at the end.
+sed 's/^/  the peer: /' "$RUN/test.log.peer" || true
 # The peer had each frame as the cell wrote it, the longest and the shortest
 # that say what they are among them.
 check "the peer at the other end of the cable had whole frames, and no others" 1 \
