@@ -1,0 +1,14 @@
+ludus78: the Ludus gate (scripts/cloud-vm.sh test ludus-igpu) on the iGPU, twice: GPU power saving (GFXOFF) off, the control, then as the driver has it, on.
+Driver: main's (GFXOFF on by default), built for ATRIUM-NODEBUG by build.sh (the kernel Ludus's guest boots).
+Everything else, the gate too: branch rdna2-ludus-gfxoff-dec29, the commit in GATE: d9cb4df04, the last tree whose ludus-igpu gate passed on this iGPU (29 Dec, 57 and 12 checks), plus the power-saving check.
+Why not main: since 84cfbf691 (29 Dec) main gives the GPU control node to gpu-brokerd, and the Ludus gate there still asks for the old broker, so it stops before the game.
+run.sh rehearse: the gate without the iGPU (ludus-gamemode): builds everything, fetches FreeBSD's graphics packages in the guest, tries this wrapper.
+run.sh run: refuses unless the kit matches MANIFEST.md5, the gate's tree is at GATE and unchanged, crash recording is on, both box locks are held and the iGPU is on vfio-pci.
+The gate itself checks that power saving was on or off as asked, that GFX was woken (on) or never (off), no lost ping, no refused access, and the two GPU resets the gate makes on purpose.
+Host errors (AER, vfio, MCE, IOMMU, lockups) are looked at each 10 s; an arm has 50 min; the first failure ends the run. No retries.
+Guest disk: a clone of ~/atrium-vm-amd64-ludus/vm.raw, the one the earlier iGPU gate runs used (it has the jail policy; the plain base does not). ~/atrium-scratch/w/pptk links to ~/pptk, which atrium-spv-compile builds from.
+No ping is lost on purpose, so no power-off is owed after a good run.
+To read a result: a job lost to someone else's GPU reset now ends with ECANCELED, not EIO as on 29 December: that is the driver's change, not a failure. "2 resets" needs the fourth play to have its account; if the off arm shows 1, look at that before the driver.
+abi/: the 29 December programs against main's driver interface, header by header (compare.py, RESULT.txt): all requests, structs and constants agree.
+Driver rdna2-nodebug.ko: md5 6f4b5e4f9a18502e9f46dd37904cf330, built from main d0e2db7c8 (worktree at 8082e52f9, which changes scripts only). Gate and userspace: d9cb4df04 + two commits = 7bdcc629f. MANIFEST.md5 holds the kernel and firmware the guest boots too.
+Rehearsal without the iGPU, 2 January 2027: 12 and 37 checks passed in 10 min 17 s (ludus-20270102T161337Z); the three before it stopped at setup (a missing ~/pptk link, the wrong base disk, main's gate against main's broker policy).
