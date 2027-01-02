@@ -460,6 +460,11 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             [ "$tries" -lt 40 ] || gate_abort "the guest did not come back on Atrium's kernel"
             sleep 3
         done
+        # LUDUS_IGPU_GFXOFF=0 or 1 sets the driver's power saving; without it
+        # the driver's own default holds.
+        case "${LUDUS_IGPU_GFXOFF:-}" in ''|0|1) ;; *) gate_abort "LUDUS_IGPU_GFXOFF is 0 or 1" ;; esac
+        [ -z "${LUDUS_IGPU_GFXOFF:-}" ] || vssh "kenv hw.atrium_rdna2.gfxoff=$LUDUS_IGPU_GFXOFF" ||
+            gate_abort "the guest did not take the gfxoff setting"
         vssh 'uname -v; sysctl kern.sched.name; kenv hw.atrium_rdna2.psp=4; kenv hw.atrium_rdna2.gmc=1; kenv hw.atrium_rdna2.gfx=1; kenv hw.atrium_rdna2.client=1
             kldload /boot/kernel.atrium/atrium_gpu_amd_rdna2.ko; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED
             sleep 2; ls -l /dev/atrium-gpu0; kldstat; dmesg | tail -40' >"$evidence/igpu-attach.txt" 2>&1 || true
@@ -475,6 +480,8 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     fi
     vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_READBACK_COMPARE=${LUDUS_READBACK_COMPARE:-0} LUDUS_GATE_BIG_PLAY=${LUDUS_BIG_PLAY:-} LUDUS_GATE_BIG_CRATES=${LUDUS_BIG_CRATES:-} LUDUS_GATE_BIG_FIGURE=${LUDUS_BIG_FIGURE:-0} LUDUS_GATE_BIG_LIT=${LUDUS_BIG_LIT:-0} LUDUS_GATE_FIXTURES=${LUDUS_FIXTURES:-0} LUDUS_GATE_FIXTURE_SECONDS=${LUDUS_FIXTURE_SECONDS:-} LUDUS_GATE_ONLY_RUNS=${LUDUS_ONLY_TESTS:+${LUDUS_ONLY_RUNS:-0}} LUDUS_GATE_ONLY_EXPECT=${LUDUS_ONLY_EXPECT:-} LUDUS_GATE_NO_KILL_EXPORT=${LUDUS_NO_KILL_EXPORT:-0} LUDUS_GATE_SCENE_PROBE=${LUDUS_SCENE_PROBE:-0} LUDUS_GATE_DIRECT_MAP=${LUDUS_DIRECT_MAP:-0} LUDUS_GATE_SHADOW_SIDE=${LUDUS_SHADOW_SIDE:-} LUDUS_GATE_IGPU_BROKER=${LUDUS_IGPU_BROKER:-own} LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound LUDUS_GATE_GAMEMODE=$mode LUDUS_GATE_DRIVER=${LUDUS_GUEST_DRIVER:-} LUDUS_GATE_DRAW_CPU=${LUDUS_GUEST_DRAW_CPU:-} LUDUS_GATE_EXECUTOR_CPU=${LUDUS_GUEST_EXECUTOR_CPU:-} timeout $gate_seconds sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
+    # What power saving did, read while the driver still has the GPU.
+    [ "$igpu" = 0 ] || vssh 'kenv -q hw.atrium_rdna2.gfxoff; sysctl dev.atrium_gpu_amd_rdna2.0' >"$evidence/igpu-sysctl.txt" 2>&1 || true
     [ "$igpu" = 0 ] || vssh 'devctl set driver -f atrium_gpu_amd_rdna20 vgapci || echo DETACH-FAILED; kldunload atrium_gpu_amd_rdna2; dmesg' \
         >"$evidence/igpu-detach.txt" 2>&1 || true
     old_driver=0
@@ -540,6 +547,20 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             check "what reached the sound device is silence before the game and its knock after" "sound ok" "$verdict"
             GATE_EXPECT=$((GATE_EXPECT + 1))
         fi
+    fi
+    if [ "$igpu" = 1 ]; then
+        # GFX went off and came back during the run (or never went off with
+        # power saving turned off), every ping before an allow was answered,
+        # no wake found RLC power gating on, and the GPU was not given up.
+        igpu_count() { sed -n "s/^dev\.atrium_gpu_amd_rdna2\.0\.$1: //p" "$evidence/igpu-sysctl.txt"; }
+        wakes=$(igpu_count gfxoff_wakes)
+        case "$wakes" in ''|*[!0-9]*) woke=unread ;; 0) woke=never ;; *) woke=yes ;; esac
+        want=yes
+        [ "${LUDUS_IGPU_GFXOFF:-1}" = 1 ] || want=never
+        check "power saving did as it was set (GFX woken: $want), no ping lost, gating never on, the GPU not given up" "$want 0 0 0" \
+            "$woke $(igpu_count allow_ping_fails) $(igpu_count pg_found) $(igpu_count gpu_dead)"
+        echo "power saving: wakes $wakes, allows $(igpu_count gfxoff_allows), off for $(igpu_count gfxoff_ms) ms, slowest ping $(igpu_count ping_max_us) us, GPU resets $(igpu_count gpu_resets)"
+        GATE_EXPECT=$((GATE_EXPECT + 1))
     fi
     if [ "$old_driver" = 1 ]; then
         # Refused for the right reason: the node was there to ask, the
