@@ -124,8 +124,9 @@ pub(crate) const AT_MOST: u64 = 600_000_000_000;
 
 /// How often it is looked, a tenth of a second apart, whether something
 /// has come again. In the software machine the devices' manager and a
-/// driver after it take 5 to 9 seconds, and more than 10 were seen once.
-const LOOKS_AGAIN: u32 = 400;
+/// driver after it take 9 to 15 seconds, and 30 to 42 on a day when the
+/// machine below was that much slower for everything.
+const LOOKS_AGAIN: u32 = 1200;
 
 pub(crate) fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -> Told {
     let ask = Message {
