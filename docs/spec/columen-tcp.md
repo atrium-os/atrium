@@ -78,7 +78,7 @@ What anybody can send from anywhere, in somebody else's name:
 
 ## 6. When something ends
 
-- **A connection** that we ended first waits for one minute and keeps its port so long (stack §3 has two minutes for UDP; the same count, 320, holds for both). It is 24 bytes in a table of its own, and no more: what comes late is acknowledged from there, at most five times a second for each, as in §4. The same holds for the resets to what belongs to no connection any more.
+- **A connection** that we ended first waits for one minute and keeps its port so long (stack §3 has two minutes for UDP; the same count, 320, holds for both). It is 40 bytes in a table of its own, besides who it was with: what comes late is acknowledged from there, at most five times a second for each, as in §4. The same holds for the resets to what belongs to no connection any more.
 - **The app:** its next instance's `Begin` drops all that it had open, each with a reset. Until then the stack goes on as the other end sees it: its ring is there as long as the cell's memory is. Without a next instance it is over when the other end or the long timer says so.
 - **The stack:** all its connections are lost, as the system's §7.5 has it. Its next instance knows nothing of them, and answers what still comes for them with a reset, so the other end doesn't wait for an hour. The app hears of it with the epoch.
 - **The filter** or the driver: some packets are lost, and nothing else happens.

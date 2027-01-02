@@ -12,6 +12,7 @@ extern crate std;
 
 use crate::gaps::{Full, Piece, Pieces};
 use crate::numbers::Start;
+use crate::rings::Ring;
 use crate::segment::{Options, Segment, LEAST, MOST};
 use std::collections::BTreeSet;
 use std::vec::Vec;
@@ -257,5 +258,44 @@ fn options_that_cannot_be() {
                 assert!((LEAST..=length).contains(&at));
             }
         }
+    }
+}
+
+#[test]
+fn a_ring_is_as_if_it_had_no_end() {
+    let mut chance = Chance(51);
+    assert!(Ring::new(0, 11, 1 << 20).is_none() && Ring::new(0, 23, 1 << 30).is_none());
+    assert!(Ring::new(100, 12, 1 << 20).is_none());
+    assert!(Ring::new(4096, 12, 8191).is_none() && Ring::new(4096, 12, 8192).is_some());
+    assert!(Ring::new(usize::MAX & !0xfff, 12, usize::MAX).is_none());
+    for _ in 0..2000 {
+        let bits = 12 + chance.below(3) as u8;
+        let at = chance.below(4) as usize * 4096;
+        let Some(ring) = Ring::new(at, bits, 1 << 15) else {
+            assert!(at + (1 << bits) > 1 << 15);
+            continue;
+        };
+        let length = u64::from(ring.length());
+        assert_eq!(length, 1 << bits);
+        let from = chance.next() >> chance.below(40);
+        let many = chance.below(length + 1);
+        let Some(end) = from.checked_add(many) else {
+            continue;
+        };
+        let runs = ring.runs((from, end)).unwrap();
+        let named = runs.iter().flat_map(|(at, many)| *at..*at + *many);
+        let plain = (from..end).map(|n| at + (n % length) as usize);
+        assert!(named.eq(plain));
+        assert_eq!(
+            ring.runs((from, from.saturating_add(length + 1))).is_some(),
+            from > u64::MAX - length - 1
+        );
+        let other = Ring::new(chance.below(8) as usize * 4096, 12, 1 << 15).unwrap();
+        let (mine, theirs) = (
+            ring.runs((0, length)).unwrap()[0].0,
+            other.runs((0, 1)).unwrap()[0].0,
+        );
+        let inside = (mine..mine + length as usize).contains(&theirs);
+        assert_eq!((ring.meets(&other), other.meets(&ring)), (inside, inside));
     }
 }

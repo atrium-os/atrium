@@ -12,6 +12,7 @@
 extern crate std;
 
 use crate::connection::{Connection, Goes, Opens, Owes, Stands, Times, Why, SMALLEST, TIMES};
+use crate::minute::{Left, KEPT};
 use crate::numbers::Start;
 use crate::pace::Pace;
 use crate::segment::{Options, Segment, MOST};
@@ -731,4 +732,42 @@ fn how_large_one_is() {
     let size = core::mem::size_of::<Connection>();
     std::eprintln!("size {size}");
     assert!(size <= 3400, "{size}");
+}
+
+#[test]
+fn what_is_left_answers_for_a_minute() {
+    let mut chance = Chance(40);
+    let start = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, start);
+    c.leaves(start);
+    assert!(c.sends(start).unwrap().segment.ends);
+    let mut end = says(&c, theirs, (1, 2), start + MS);
+    end.ends = true;
+    assert!(c.hears(&end, 0, start + MS).is_none() && c.keeps_its_port());
+    let last = c.sends(start + MS).unwrap().segment;
+    let now = start + MS;
+    let mut left = Left::of(&c, now);
+    assert!(core::mem::size_of::<Left>() <= 40);
+    // What it says is what the connection said last, but for the window.
+    let answer = left.hears(&end, 0, now).unwrap();
+    assert_eq!((answer.number, answer.wants), (last.number, last.wants));
+    assert_eq!(
+        (answer.options, answer.from, answer.to),
+        (last.options, last.from, last.to)
+    );
+    assert_eq!(answer.window, 0);
+    // Neither an answer nor a reset is answered, and no more than five.
+    let mut reset = says(&c, theirs, (2, 2), now);
+    assert_eq!(left.hears(&reset, 0, now), None);
+    assert!(left.hears(&reset, 1, now).is_some());
+    reset.resets = true;
+    assert_eq!(left.hears(&reset, 0, now), None);
+    let all = (0..100).filter(|_| left.hears(&end, 0, now).is_some());
+    assert_eq!(all.count(), 3);
+    assert!(left.hears(&end, 0, now + SECOND).is_some());
+    // Each end that comes begins the minute anew, and nothing else does.
+    assert!(!left.is_over(now + SECOND + KEPT - MS) && left.is_over(now + SECOND + KEPT));
+    let data = says(&c, theirs, (1, 2), now);
+    assert!(left.hears(&data, 9, now + 30 * SECOND).is_some());
+    assert!(left.is_over(now + SECOND + KEPT));
 }

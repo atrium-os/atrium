@@ -6,8 +6,10 @@ pub mod connection;
 pub mod gaps;
 mod goes;
 mod hears;
+pub mod minute;
 pub mod numbers;
 pub mod pace;
+pub mod rings;
 pub mod segment;
 pub mod sent;
 #[cfg(test)]
