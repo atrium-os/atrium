@@ -152,6 +152,17 @@ impl Pace {
         }
     }
 
+    /// Whether so much on the way is what the window allows, about: only then
+    /// has it been tried whether more would go.
+    #[must_use]
+    pub const fn is_full(&self, on_the_way: u64) -> bool {
+        if self.window < self.bend {
+            on_the_way.saturating_mul(2) >= self.window
+        } else {
+            on_the_way.saturating_add(self.longest.saturating_mul(4)) >= self.window
+        }
+    }
+
     /// So many bytes went.
     pub fn went(&mut self, bytes: u64) {
         if let Some(repairs) = &mut self.repairs {
@@ -222,6 +233,16 @@ impl Pace {
             (self.window, self.bend, self.top) = (self.window.max(window), bend, top);
             self.curve = None;
         }
+    }
+
+    /// Packets are shorter from here on.
+    pub fn is_shorter(&mut self, longest: u64) {
+        self.longest = self.longest.min(longest.max(1));
+    }
+
+    /// Something had been lost: what was before is over.
+    pub const fn was_right(&mut self) {
+        self.before = None;
     }
 
     /// It was quiet for longer than an answer may take: what the window says is

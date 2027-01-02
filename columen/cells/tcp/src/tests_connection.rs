@@ -1,0 +1,634 @@
+//! Two ends against each other, over a way that loses, delays, doubles and
+//! mixes up; with a clock that is turned by hand.
+
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation
+)]
+
+extern crate std;
+
+use crate::connection::{Connection, Goes, Opens, Owes, Stands, Times, Why, SMALLEST, TIMES};
+use crate::numbers::Start;
+use crate::pace::Pace;
+use crate::segment::{Options, Segment, MOST};
+use crate::tests_parts::Chance;
+use std::collections::BTreeMap;
+use std::vec;
+use std::vec::Vec;
+
+/// How many ways are gone in one test.
+const TIMES_ALL: u64 = 1500;
+const MS: u64 = 1000;
+const SECOND: u64 = 1000 * MS;
+
+/// What the way does, in 1000.
+#[derive(Clone, Copy, Debug, Default)]
+struct Way {
+    loses: u64,
+    doubles: u64,
+    late: u64,
+    /// One way, and how much more if it is late, in microseconds.
+    takes: u64,
+    more: u64,
+    /// From when to when nothing gets through.
+    cut: (u64, u64),
+}
+
+fn byte(who: usize, n: u64) -> u8 {
+    (n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8 ^ (who as u8)
+}
+
+struct End {
+    c: Connection,
+    rings: (Vec<u8>, Vec<u8>),
+    all: u64,
+    wrote: u64,
+    read: u64,
+    went: u64,
+    went_bytes: u64,
+}
+
+impl End {
+    fn new(c: Connection, all: u64) -> End {
+        let (out, into) = c.opens.rings;
+        End {
+            c,
+            rings: (vec![0; out as usize], vec![0; into as usize]),
+            all,
+            wrote: 0,
+            read: 0,
+            went: 0,
+            went_bytes: 0,
+        }
+    }
+
+    /// The app does some of its work.
+    fn app(&mut self, who: usize, chance: &mut Chance, now: u64) {
+        let ring = self.rings.0.len() as u64;
+        let room = (self.c.has() + ring - self.wrote).min(self.all - self.wrote);
+        let bits = chance.below(23);
+        let many = room.min(chance.below(1 << bits));
+        for n in self.wrote..self.wrote + many {
+            self.rings.0[(n % ring) as usize] = byte(who, n);
+        }
+        self.wrote += many;
+        let more = chance.below(20) == 0;
+        assert!(self
+            .c
+            .writes(self.wrote, (self.wrote == self.all, more), now));
+        let came = self.c.came();
+        let many = (came - self.read).min(chance.below(1 << bits));
+        let ring = self.rings.1.len() as u64;
+        for n in self.read..self.read + many {
+            assert_eq!(self.rings.1[(n % ring) as usize], byte(1 - who, n), "{n}");
+        }
+        self.read += many;
+        assert!(self.c.reads(self.read));
+    }
+
+    /// What goes, as it is on the way.
+    fn packet(&mut self, goes: &Goes) -> Vec<u8> {
+        let mut head = [0; MOST];
+        let long = goes.segment.write(&mut head).unwrap();
+        let mut packet = head[..long].to_vec();
+        let ring = self.rings.0.len() as u64;
+        assert!(goes.bytes.1 <= self.wrote, "{goes:?}");
+        for n in goes.bytes.0..goes.bytes.1 {
+            packet.push(self.rings.0[(n % ring) as usize]);
+        }
+        self.went += 1;
+        self.went_bytes += goes.bytes.1 - goes.bytes.0;
+        packet
+    }
+
+    fn hears(&mut self, packet: &[u8], now: u64) {
+        let (segment, begin) = Segment::read(packet).unwrap();
+        let bytes = &packet[begin..];
+        if let Stands::Over(why) = self.c.stands() {
+            // The table of ports that are kept answers in its place.
+            let at = (segment.number, segment.wants);
+            let (number, wants) = (
+                self.c.out.number(self.c.next),
+                self.c.into.number(self.c.came),
+            );
+            let nothing = bytes.is_empty() && !segment.ends && at == (wants, Some(number));
+            if why == Why::Done && self.c.keeps && !segment.resets && !nothing {
+                self.c.owes = Owes::Now;
+            }
+            return;
+        }
+        let Some(takes) = self.c.hears(&segment, bytes.len() as u64, now) else {
+            return;
+        };
+        let ring = self.rings.1.len() as u64;
+        assert!(takes.bytes.1 <= self.read + ring, "beyond the ring");
+        assert!(takes.bytes.0 >= self.read, "what was read already");
+        for (n, place) in (takes.bytes.0..takes.bytes.1).zip(takes.skip..) {
+            self.rings.1[(n % ring) as usize] = bytes[place as usize];
+        }
+    }
+}
+
+/// The end that answers a beginning, and its answer.
+fn answers_to(opens: Opens, first: &Segment, now: u64) -> (Connection, Segment) {
+    let mut c = Connection::new(opens, now);
+    c.stands = Stands::Open;
+    c.into = Start(first.number);
+    (c.came, c.said) = (1, 1);
+    let window = c.first_window();
+    c.told = 1 + u64::from(window);
+    let theirs = first.options.longest.map_or(SMALLEST, u64::from);
+    c.longest = c.longest.min(theirs.max(SMALLEST));
+    c.knows_pieces = first.options.knows_pieces;
+    let shift = first.options.shift.map(|_| c.shift_in);
+    if let Some(shift) = first.options.shift {
+        c.shift_out = shift;
+    } else {
+        c.shift_in = 0;
+    }
+    if let Some((recent, _)) = first.options.times {
+        c.times = Some(Times { recent, at: now });
+        c.longest -= TIMES;
+    }
+    c.pace = Pace::new(c.longest);
+    c.widest = u64::from(first.window);
+    c.edge = 1 + c.widest;
+    c.sent.goes((0, 1), false, (now, 0));
+    c.next = 1;
+    c.long = None;
+    let segment = Segment {
+        from: opens.ports.0,
+        to: opens.ports.1,
+        number: c.out.number(0),
+        wants: Some(c.into.number(1)),
+        begins: true,
+        window,
+        options: Options {
+            longest: Some(opens.longest),
+            shift,
+            knows_pieces: c.knows_pieces,
+            times: c.times.map(|times| (c.time(now), times.recent)),
+            ..Options::default()
+        },
+        ..Segment::default()
+    };
+    (c, segment)
+}
+
+fn opens(chance: &mut Chance, ports: (u16, u16), rings: (u32, u32), longest: u16) -> Opens {
+    Opens {
+        ports,
+        first: chance.next() as u32,
+        times: chance.next() as u32,
+        rings,
+        longest,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Result {
+    time: u64,
+    went: [u64; 2],
+    bytes: [u64; 2],
+}
+
+/// Everything that both write arrives at the other, and both come to an end.
+fn talk(
+    chance: &mut Chance,
+    way: &Way,
+    opens: (Opens, Opens),
+    all: (u64, u64),
+    app_every: u64,
+) -> Result {
+    let mut now = 1000 * SECOND;
+    let limit = now + 1200 * SECOND;
+    let start = now;
+    let mut wire: BTreeMap<(u64, u64), (usize, Vec<u8>)> = BTreeMap::new();
+    let mut count = 0u64;
+    let mut ends: [Option<End>; 2] = [Some(End::new(Connection::new(opens.0, now), all.0)), None];
+    let mut begun = None;
+    let mut next_app = now;
+    while now < limit {
+        for who in 0..2 {
+            let other = ends[1 - who].as_ref();
+            let other_told = other.map(|end| end.c.told.max(1 + u64::from(end.c.first_window())));
+            let Some(end) = &mut ends[who] else {
+                continue;
+            };
+            let mut packets = Vec::new();
+            for n in 0.. {
+                assert!(n < 20_000, "no end of packets: {:?}", end.c);
+                // Who answers a beginning waits for the answer to that.
+                let waits = who == 1 && end.c.sent.upto() == 0;
+                let Some(goes) = (!waits).then(|| end.c.sends(now)).flatten() else {
+                    break;
+                };
+                if let Some(told) = other_told.filter(|_| goes.bytes.1 > 0) {
+                    assert!(goes.bytes.1 < told, "{goes:?} beyond {told}");
+                }
+                assert!(goes.bytes.1 - goes.bytes.0 <= u64::from(end.c.opens.longest));
+                packets.push(end.packet(&goes));
+            }
+            if who == 1 {
+                if let Some(answer) = begun.take() {
+                    let mut head = [0; MOST];
+                    let segment: Segment = answer;
+                    let long = segment.write(&mut head).unwrap();
+                    packets.push(head[..long].to_vec());
+                }
+            }
+            for packet in packets {
+                let times = 1 + u64::from(chance.below(1000) < way.doubles);
+                for _ in 0..times {
+                    let cut = (way.cut.0..way.cut.1).contains(&(now - start));
+                    if cut || chance.below(1000) < way.loses {
+                        continue;
+                    }
+                    let late = chance.below(1000) < way.late;
+                    let more = if late { chance.below(way.more) } else { 0 };
+                    count += 1;
+                    wire.insert((now + way.takes + more, count), (1 - who, packet.clone()));
+                }
+            }
+        }
+        let whole =
+            |end: &End, other: u64| end.c.stands() == Stands::Over(Why::Done) && end.read == other;
+        if let Some(a) = &ends[0] {
+            let bad = way.loses >= 200 || way.cut.1 > 0;
+            if bad && a.c.stands() == Stands::Over(Why::Silent) && a.c.came == 0 {
+                // All seven beginnings were lost.
+                return Result::default();
+            }
+        }
+        if let [Some(a), Some(b)] = &ends {
+            if whole(a, all.1) && whole(b, all.0) {
+                assert!(a.c.keeps_its_port() || b.c.keeps_its_port());
+                return Result {
+                    time: now - start,
+                    went: [a.went, b.went],
+                    bytes: [a.went_bytes, b.went_bytes],
+                };
+            }
+            for end in [a, b] {
+                let fine = matches!(
+                    end.c.stands(),
+                    Stands::Begins | Stands::Open | Stands::Over(Why::Done)
+                );
+                assert!(fine, "{:?}", end.c);
+            }
+        }
+        let first = wire.first_key_value().map(|((when, _), _)| *when);
+        let heard = |end: &&End| end.c.came == 0 || end.c.sent.upto() > 0;
+        let whens = ends.iter().flatten().filter(heard);
+        let whens = whens.filter_map(|end| end.c.when());
+        let then = whens.chain(first).chain([next_app]).min().unwrap();
+        now = now.max(then);
+        while let Some(entry) = wire.first_entry().filter(|e| e.key().0 <= now) {
+            let (to, packet) = entry.remove();
+            if to == 1 {
+                let (segment, _) = Segment::read(&packet).unwrap();
+                let fresh = ends[1].as_ref().is_none_or(|end| end.c.sent.upto() == 0);
+                if segment.begins && fresh {
+                    let (c, answer) = answers_to(opens.1, &segment, now);
+                    ends[1] = Some(End::new(c, all.1));
+                    begun = Some(answer);
+                    continue;
+                }
+            }
+            if let Some(end) = &mut ends[to] {
+                end.hears(&packet, now);
+            }
+        }
+        if now >= next_app {
+            next_app = now + 1 + chance.below(app_every);
+            for (who, end) in ends.iter_mut().enumerate() {
+                if let Some(end) = end {
+                    end.app(who, chance, now);
+                }
+            }
+        }
+    }
+    unreachable_end(&ends)
+}
+
+#[allow(clippy::panic, reason = "the test is over")]
+fn unreachable_end(ends: &[Option<End>; 2]) -> ! {
+    for end in ends.iter().flatten() {
+        std::eprintln!("read {} wrote {} {:#?}", end.read, end.wrote, end.c);
+    }
+    panic!("it has no end");
+}
+
+const PLAIN: (u32, u32) = (1 << 18, 1 << 18);
+
+#[test]
+fn a_good_way_loses_nothing() {
+    let mut chance = Chance(31);
+    let way = Way {
+        takes: 10 * MS,
+        ..Way::default()
+    };
+    let a = opens(&mut chance, (50_000, 443), PLAIN, 1460);
+    let b = opens(&mut chance, (443, 50_000), PLAIN, 1460);
+    let result = talk(&mut chance, &way, (a, b), (4 << 20, 1000), 2 * MS);
+    assert_eq!(result.bytes, [4 << 20, 1000], "{result:?}");
+    // 256 KiB in each 20 ms are 320 ms, and a beginning.
+    assert!(result.time < SECOND, "{result:?}");
+    // An answer for every second packet.
+    assert!(result.went[1] < result.went[0], "{result:?}");
+}
+
+#[test]
+fn whatever_the_way_does_it_all_arrives() {
+    let mut chance = Chance(32);
+    for n in 0..TIMES_ALL {
+        let way = Way {
+            loses: [0, 1, 10, 50, 200][chance.below(5) as usize],
+            doubles: [0, 0, 20, 200][chance.below(4) as usize],
+            late: [0, 0, 30, 300][chance.below(4) as usize],
+            takes: [20, MS, 10 * MS, 100 * MS][chance.below(4) as usize],
+            more: [1, MS, 20 * MS, 300 * MS][chance.below(4) as usize],
+            cut: if chance.below(8) == 0 {
+                let from = chance.below(SECOND);
+                (from, from + chance.below(40 * SECOND))
+            } else {
+                (0, 0)
+            },
+        };
+        let mut ring = || 1u32 << (12 + chance.below(8));
+        let rings = ((ring(), ring()), (ring(), ring()));
+        let mut longest = || [536, 1220, 1460, 8960][chance.below(4) as usize];
+        let both = (longest(), longest());
+        let a = opens(&mut chance, (50_000, 443), rings.0, both.0);
+        let b = opens(&mut chance, (443, 50_000), rings.1, both.1);
+        let mut many = || {
+            let bits = chance.below(18);
+            chance.below(1 << bits)
+        };
+        let all = (many(), many());
+        let every = [MS, 50 * MS][chance.below(2) as usize];
+        std::eprintln!("{n}: {way:?} {rings:?} {both:?} {all:?}");
+        let result = talk(&mut chance, &way, (a, b), all, every);
+        std::eprintln!("    {result:?}");
+    }
+}
+
+#[test]
+fn what_is_lost_costs_little() {
+    let mut chance = Chance(33);
+    // Reno's law has 12 packets a round trip for one lost in a hundred: 2.4 s.
+    for (loses, late, limit) in [(10, 0, 3500), (50, 0, 9000), (0, 30, 1000)] {
+        let way = Way {
+            loses,
+            late,
+            takes: 10 * MS,
+            more: 4 * MS,
+            ..Way::default()
+        };
+        let a = opens(&mut chance, (50_000, 443), PLAIN, 1460);
+        let b = opens(&mut chance, (443, 50_000), PLAIN, 1460);
+        let all = 2 << 20;
+        let result = talk(&mut chance, &way, (a, b), (all, 1000), 2 * MS);
+        let more = (result.bytes[0] - all) * 1000 / all;
+        std::eprintln!("{loses} {late}: {result:?}, {more} in 1000 again");
+        assert!(more <= loses * 3 / 2 + 5, "{more}");
+        assert!(result.time < limit * MS, "{result:?}");
+    }
+}
+
+/// An open one, and the other's first number.
+fn open(chance: &mut Chance, rings: (u32, u32), now: u64) -> (Connection, Start) {
+    let a = opens(chance, (50_000, 443), rings, 1460);
+    let mut c = Connection::new(a, now);
+    let first = c.sends(now).unwrap().segment;
+    assert!(c.sends(now).is_none() && first.begins);
+    let b = opens(chance, (443, 50_000), PLAIN, 1460);
+    let (other, answer) = answers_to(b, &first, now + MS);
+    assert_eq!(c.hears(&answer, 0, now + MS), None);
+    assert_eq!(c.stands(), Stands::Open);
+    let answer = c.sends(now + MS).unwrap().segment;
+    assert_eq!(answer.wants, Some(other.out.number(1)));
+    (c, other.out)
+}
+
+/// Who knows nothing but the ports changes nothing, and is answered but a few
+/// times.
+#[test]
+fn a_guess_changes_nothing() {
+    let mut chance = Chance(34);
+    for _ in 0..200 {
+        let now = 50 * SECOND;
+        let (mut c, theirs) = open(&mut chance, PLAIN, now);
+        assert!(c.writes(5000, (false, false), now));
+        while c.sends(now).is_some() {}
+        let before = std::format!("{c:?}");
+        let times = c.time(now);
+        let mut answers = 0;
+        for _ in 0..500 {
+            let mut segment = Segment {
+                from: 443,
+                to: 50_000,
+                number: theirs.number(1),
+                wants: Some(c.out.number(1)),
+                window: 1000,
+                options: Options {
+                    times: Some((c.times.unwrap().recent, times)),
+                    ..Options::default()
+                },
+                ..Segment::default()
+            };
+            segment.ends = chance.below(4) == 0;
+            // One of them is wrong, and the others are as if they were known.
+            match chance.below(6) {
+                0 => segment.number = theirs.number(c.told + 1 + chance.below(1 << 30)),
+                1 => segment.wants = Some(c.out.number(c.next + 1 + chance.below(1 << 30))),
+                2 => segment.begins = true,
+                3 => {
+                    segment.resets = true;
+                    segment.number = theirs.number(2 + chance.below(c.told + 1000));
+                }
+                4 => segment.options.times = Some((c.times.unwrap().recent.wrapping_sub(1), 0)),
+                _ => segment.options.times = None,
+            }
+            assert_eq!(c.hears(&segment, chance.below(1000), now), None);
+            while let Some(goes) = c.sends(now) {
+                assert!(goes.segment.wants == Some(theirs.number(1)) && !goes.segment.resets);
+                answers += 1;
+            }
+        }
+        assert!(answers <= 5, "{answers}");
+        c.challenges = (now, 0);
+        assert!(c.came == 1 && c.stands() == Stands::Open);
+        // But for the count of answers it is as it was.
+        let mut after = c.clone();
+        after.challenges = (50 * SECOND, 0);
+        let strip = |text: &str| text.split("challenges").next().unwrap().len();
+        assert_eq!(strip(&std::format!("{after:?}")), strip(&before));
+        // The right number, and it is over.
+        let reset = Segment {
+            from: 443,
+            to: 50_000,
+            number: theirs.number(1),
+            resets: true,
+            ..Segment::default()
+        };
+        assert_eq!(c.hears(&reset, 0, now), None);
+        assert_eq!(c.stands(), Stands::Over(Why::Reset));
+        assert!(c.sends(now).is_none() && c.when().is_none());
+    }
+}
+
+fn runs(c: &mut Connection, mut now: u64, until: u64) -> (u64, Vec<(u64, Goes)>) {
+    let mut all = Vec::new();
+    while now < until {
+        while let Some(goes) = c.sends(now) {
+            all.push((now, goes));
+        }
+        let Some(when) = c.when() else {
+            break;
+        };
+        assert!(when > now, "{c:?}");
+        now = when.min(until);
+    }
+    (now, all)
+}
+
+#[test]
+fn nobody_answers() {
+    let mut chance = Chance(35);
+    let now = 50 * SECOND;
+    let a = opens(&mut chance, (50_000, 443), PLAIN, 1460);
+    let mut c = Connection::new(a, now);
+    let (end, went) = runs(&mut c, now, now + 1000 * SECOND);
+    assert_eq!((end - now, went.len()), (120 * SECOND, 7));
+    assert_eq!(c.stands(), Stands::Over(Why::Silent));
+    assert!(went[2].1.segment.options.knows_pieces && !went[3].1.segment.options.knows_pieces);
+    // Refused, if it is for this beginning.
+    let mut c = Connection::new(a, now);
+    let first = c.sends(now).unwrap().segment;
+    let mut reset = Segment {
+        from: 443,
+        to: 50_000,
+        wants: Some(first.number),
+        resets: true,
+        ..Segment::default()
+    };
+    assert!(c.hears(&reset, 0, now).is_none() && c.stands() == Stands::Begins);
+    reset.wants = Some(first.number.wrapping_add(1));
+    assert!(c.hears(&reset, 0, now).is_none() && c.stands() == Stands::Over(Why::Refused));
+    // Somebody on the way says so, twice.
+    let mut c = Connection::new(a, now);
+    let first = c.sends(now).unwrap().segment.number;
+    c.is_told_nobody(first.wrapping_add(1));
+    c.is_told_nobody(first);
+    assert_eq!(c.stands(), Stands::Begins);
+    c.is_told_nobody(first);
+    assert_eq!(c.stands(), Stands::Over(Why::Nobody));
+    // It falls silent once it is open, with something under way.
+    let (mut c, _) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(10, (false, false), now + MS));
+    let (end, went) = runs(&mut c, now + MS, now + 4000 * SECOND);
+    assert_eq!(c.stands(), Stands::Over(Why::Silent));
+    // Once, twelve times again, and a reset.
+    assert_eq!(went.len(), 14, "{went:?}");
+    assert!(went[13].1.segment.resets);
+    let took = (end - now) / SECOND;
+    assert!((200..=400).contains(&took), "{took}");
+    // And with nothing under way it is never over by itself.
+    let (mut c, _) = open(&mut chance, PLAIN, now);
+    assert_eq!(c.when(), None);
+    c.asks_every(Some(60 * SECOND));
+    let (end, went) = runs(&mut c, now + MS, now + 4000 * SECOND);
+    assert_eq!(c.stands(), Stands::Over(Why::Silent));
+    assert_eq!((went.len(), (end - now) / SECOND), (9, 140), "{went:?}");
+    assert_eq!(went[0].1.segment.number, c.out.number(0));
+}
+
+#[test]
+fn a_shut_window_is_asked() {
+    let mut chance = Chance(36);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, PLAIN, now);
+    assert!(c.writes(3000, (false, false), now + MS));
+    let (_, went) = runs(&mut c, now + MS, now + 2 * MS);
+    assert_eq!(went.len(), 3);
+    let says = |c: &Connection, window: u16, at: u64| Segment {
+        from: 443,
+        to: 50_000,
+        number: theirs.number(1),
+        wants: Some(c.out.number(3001)),
+        window,
+        options: Options {
+            times: Some((c.times.unwrap().recent, c.time(at))),
+            ..Options::default()
+        },
+        ..Segment::default()
+    };
+    let at = now + 10 * MS;
+    let shut = says(&c, 0, at);
+    let _ = c.hears(&shut, 0, at);
+    assert!(c.writes(9000, (false, false), at) && c.sends(at).is_none());
+    let mut now = at;
+    for n in 0..30u32 {
+        let (then, went) = runs(&mut c, now, now + 61 * SECOND);
+        let (asked, goes) = went[0];
+        // No byte goes, and the number is one that makes it answer.
+        assert_eq!(goes.bytes, (0, 0), "{n}");
+        assert_eq!(goes.segment.number, c.out.number(3000));
+        assert!(asked - now <= 60 * SECOND);
+        let _ = c.hears(&shut_at(&shut, c.time(then)), 0, then);
+        while c.sends(then).is_some() {}
+        now = then;
+    }
+    assert_eq!(c.stands(), Stands::Open);
+    // It opens: for less than a packet it waits, and for more it goes.
+    let wide = says(&c, 1000, now);
+    let _ = c.hears(&wide, 0, now);
+    let goes = c.sends(now).unwrap();
+    assert_eq!(goes.bytes, (3000, 4448));
+}
+
+fn shut_at(shut: &Segment, echo: u32) -> Segment {
+    let mut shut = *shut;
+    let (time, _) = shut.options.times.unwrap();
+    shut.options.times = Some((time, echo));
+    shut
+}
+
+#[test]
+fn what_an_app_says_is_checked() {
+    let mut chance = Chance(37);
+    let now = 50 * SECOND;
+    let (mut c, theirs) = open(&mut chance, (4096, 4096), now);
+    assert!(!c.writes(4097, (false, false), now));
+    assert!(c.writes(4096, (false, false), now));
+    assert!(!c.writes(4095, (false, false), now));
+    assert!(!c.reads(1));
+    assert!(c.writes(4096, (true, false), now));
+    assert!(!c.writes(4097, (true, false), now));
+    // It leaves, and what still comes is answered by a reset.
+    while c.sends(now).is_some() {}
+    c.leaves(now);
+    assert_eq!(c.stands(), Stands::Open);
+    let data = Segment {
+        from: 443,
+        to: 50_000,
+        number: theirs.number(1),
+        wants: Some(c.out.number(1)),
+        window: 100,
+        options: Options {
+            times: Some((c.times.unwrap().recent, 0)),
+            ..Options::default()
+        },
+        ..Segment::default()
+    };
+    assert_eq!(c.hears(&data, 10, now), None);
+    assert_eq!(c.stands(), Stands::Over(Why::Dropped));
+    let reset = c.sends(now).unwrap().segment;
+    assert!(reset.resets && reset.number == c.out.number(c.next));
+    assert!(c.sends(now).is_none());
+}

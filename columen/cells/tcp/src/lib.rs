@@ -2,11 +2,18 @@
 //! clock of its own.
 #![no_std]
 
+pub mod connection;
 pub mod gaps;
+mod goes;
+mod hears;
 pub mod numbers;
 pub mod pace;
 pub mod segment;
 pub mod sent;
+#[cfg(test)]
+mod tests_connection;
+#[cfg(test)]
+mod tests_other;
 #[cfg(test)]
 mod tests_pace;
 #[cfg(test)]

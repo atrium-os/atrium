@@ -27,6 +27,18 @@ struct Went {
     again: bool,
 }
 
+impl Went {
+    /// About when what is before `end` went.
+    fn at(&self, end: u64) -> u64 {
+        let all = u128::from(self.piece.1.saturating_sub(self.piece.0));
+        let part = u128::from(end.saturating_sub(self.piece.0));
+        let time = u128::from(self.last.saturating_sub(self.first));
+        let time = time.saturating_mul(part).checked_div(all).unwrap_or(0);
+        let time = u64::try_from(time).unwrap_or(u64::MAX);
+        self.first.saturating_add(time).min(self.last)
+    }
+}
+
 /// What is under way.
 #[derive(Clone, Debug)]
 pub struct Sent {
@@ -54,6 +66,8 @@ pub struct News {
     pub arrived: u64,
     /// It answers for more than any before.
     pub goes_on: bool,
+    /// How long ago the last of it went, if it went only once.
+    pub took: Option<u64>,
 }
 
 impl Sent {
@@ -171,7 +185,8 @@ impl Sent {
                     break;
                 }
                 news.arrived = news.arrived.saturating_add(many);
-                self.is_there(new, (now, shortest));
+                let took = self.is_there(new, (now, shortest));
+                news.took = took.or(news.took);
                 at = new.1;
             }
         }
@@ -201,11 +216,12 @@ impl Sent {
         }
     }
 
-    /// This piece has arrived.
-    fn is_there(&mut self, piece: Piece, (now, shortest): (u64, u64)) {
+    /// This piece has arrived. How long ago its last went, if only once.
+    fn is_there(&mut self, piece: Piece, (now, shortest): (u64, u64)) -> Option<u64> {
         self.found(piece);
         let overlaps = |went: &Went| went.piece.0 < piece.1 && piece.0 < went.piece.1;
         let last = self.went.iter().flatten().rfind(|went| overlaps(went));
+        let mut once = None;
         if let Some(went) = last.copied() {
             if piece.1 < self.far && !went.again {
                 self.other_order = true;
@@ -215,15 +231,19 @@ impl Sent {
                 // That was the first one, which was late and not lost.
                 self.other_order = true;
                 self.far = self.far.max(piece.1);
-                return;
+                return None;
             }
             let end = went.piece.1.min(piece.1);
+            if !went.again {
+                once = Some(now.saturating_sub(went.at(end)));
+            }
             let newer = |(last, far, _): (u64, u64, u64)| (went.last, end) > (last, far);
             if self.newest.is_none_or(newer) {
                 self.newest = Some((went.last, end, took));
             }
         }
         self.far = self.far.max(piece.1);
+        once
     }
 
     /// Look for what is lost by now, with the shortest round trip that there
@@ -289,6 +309,15 @@ impl Sent {
         (self.lost, self.has) = (Pieces::NONE, Pieces::NONE);
         let _ = self.lost.put((self.upto, next));
         self.went = [None; MOST_SENT];
+    }
+
+    /// Nothing was lost after all: it is under way, as if it went now.
+    pub fn none_lost(&mut self, next: u64, now: u64) {
+        self.lost = Pieces::NONE;
+        self.went = [None; MOST_SENT];
+        if self.upto < next {
+            self.goes((self.upto, next), true, (now, 0));
+        }
     }
 
     /// When the last of them went.

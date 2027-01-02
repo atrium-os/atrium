@@ -20,3 +20,9 @@ todo = "deny"
 unimplemented = "deny"
 arithmetic_side_effects = "deny"
 as_conversions = "deny"
+
+# Somebody else's, as the other end in the tests (0BSD).
+[dev-dependencies.smoltcp]
+version = "0.13"
+default-features = false
+features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"]
