@@ -246,8 +246,8 @@ fn words_are_what_they_were() {
     }
     let mut words: [u64; ABOUT_WORDS] = core::array::from_fn(|n| ((n as u64 + 1) << 40) | n as u64);
     // A third name is half a word.
-    words[5] = 7;
-    words[7] = 1400;
+    (words[3], words[6]) = (24, 7);
+    words[8] = 1400;
     assert_eq!(About::of(&words).words(), words);
     let nothing = About::of(&[0; ABOUT_WORDS]);
     assert_eq!((nothing.four, nothing.six), (None, None));
@@ -347,6 +347,7 @@ fn the_uplink_says_who_we_are() {
     let [one, other] = [0, 1].map(|n| rig.about(n));
     assert_eq!((one.changes, other.changes), (1, 1));
     assert_eq!((one.four, other.four), (Some(is(FOUR)), Some(is(FOUR))));
+    assert_eq!((one.bits, other.bits), (24, 24));
     assert_eq!((one.six, other.six), (Some(is(SIX[0])), None));
     // All blocks are somebody's, and none is two's.
     assert_eq!(one.blocks & other.blocks, 0);

@@ -70,7 +70,7 @@ pub const MOST_FACTS: usize = 32;
 /// How many words a fact has.
 pub const FACT: usize = 3;
 /// How many words [`About`] has.
-pub const ABOUT_WORDS: usize = 30;
+pub const ABOUT_WORDS: usize = 31;
 /// The most words of a request, and of an answer.
 pub const ROOM: usize = MOST_FACTS * FACT;
 /// How many words of an answer to [`LOOK`] come before the addresses.
@@ -214,10 +214,12 @@ pub(crate) fn whole([high, low]: [u64; 2]) -> Address {
 /// Who a lane is, and what became of its packets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct About {
-    /// It grows with each change of the next eight.
+    /// It grows with each change of the next nine.
     pub changes: u64,
     /// The machine's IPv4 address, which all lanes have.
     pub four: Option<Address>,
+    /// How many bits of it are the network's.
+    pub bits: u8,
     /// The first IPv6 address that is this lane's alone.
     pub six: Option<Address>,
     /// Who knows names, by IPv4. Nought is none.
@@ -247,6 +249,7 @@ impl About {
         let address = |address: Option<Address>| halves(address.unwrap_or(Address(0)));
         let mut all = [0; ABOUT_WORDS];
         let head = [self.changes].into_iter().chain(address(self.four));
+        let head = head.chain([self.bits.into()]);
         let names = Fact::Names(self.names).words().into_iter().skip(1);
         let (changes, is_in) = self.cable;
         let more = [self.longest.into(), link(changes, is_in), self.blocks];
@@ -275,6 +278,7 @@ impl About {
         };
         let changes = next();
         let four = address(&mut next);
+        let bits = u8::try_from(next()).unwrap_or(0);
         let six = address(&mut next);
         let names = match Fact::of([NAMES.into(), next(), next()]) {
             Some(Fact::Names(names)) => names,
@@ -292,6 +296,7 @@ impl About {
         About {
             changes,
             four,
+            bits,
             six,
             names,
             longest,

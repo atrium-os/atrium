@@ -267,10 +267,12 @@ impl<'f> Filter<'f> {
             *to = port;
         }
         let counts = self.work.counts(n);
+        let four = own().find(|own| own.lane.is_none());
         let (names, longest) = self.told.for_lanes();
         About {
             changes: self.changes,
-            four: own().find(|own| own.lane.is_none()).map(|own| own.address),
+            four: four.map(|own| own.address),
+            bits: four.map_or(0, |own| u8::try_from(own.near.bits()).unwrap_or(0)),
             six: own().find(|own| own.lane == Some(n)).map(|own| own.address),
             names,
             longest,

@@ -6,6 +6,7 @@
 //! it is the next one's. Between two steps the cell hears who calls.
 
 use crate::address::Address;
+use crate::credit::Credit;
 use crate::flows::Flows;
 use crate::frames::{self, Form, ARPS, DECLINES, DHCPS, LONGEST_OUT};
 use crate::judge::{Comes, Goes, World};
@@ -112,7 +113,7 @@ pub struct Lane {
     /// What it wants to be woken for.
     wakes: Wakes,
     /// What it may still cost.
-    credit: usize,
+    credit: Credit,
     counts: Counts,
 }
 
@@ -132,7 +133,7 @@ impl Lane {
         done: Queue::NONE,
         calls: false,
         wakes: QUIET,
-        credit: 0,
+        credit: Credit::NONE,
         counts: Counts {
             sent: [0; 2],
             came: [0; 2],
@@ -160,7 +161,7 @@ struct Card {
     free: Queue<u8, MOST_SLOTS>,
     /// Those that are to be sent.
     sends: Queue<(u8, u16), MOST_SLOTS>,
-    credit: usize,
+    credit: Credit,
     /// Frames that were for nobody here, or may not come in.
     strange: u64,
 }
@@ -174,7 +175,7 @@ impl Card {
         came: Queue::NONE,
         free: Queue::NONE,
         sends: Queue::NONE,
-        credit: 0,
+        credit: Credit::NONE,
         strange: 0,
     };
 }
@@ -679,16 +680,16 @@ impl Work {
         let to = self.lane(lane).ok_or(Broken)?;
         if new {
             // What is left is less than a packet costs, or nothing.
-            to.credit = to.credit.saturating_add(SHARE);
+            to.credit.gets(SHARE);
         }
         loop {
             let to = self.lane(lane).ok_or(Broken)?;
             let Some(packet) = to.sends.first() else {
-                to.credit = 0;
+                to.credit = Credit::NONE;
                 return Ok(true);
             };
             let (slot, length) = (packet.slot, packet.length);
-            let Some(left) = to.credit.checked_sub(cost(length)) else {
+            let Some(left) = to.credit.after(cost(length)) else {
                 return Ok(true);
             };
             let Some(free) = self.card.free.first() else {
@@ -841,9 +842,9 @@ impl Work {
         if self.card.came.is_empty() {
             return Ok(false);
         }
-        self.card.credit = self.card.credit.saturating_add(SHARE);
+        self.card.credit.gets(SHARE);
         while let Some((slot, length)) = self.card.came.first() {
-            let Some(left) = self.card.credit.checked_sub(cost(length)) else {
+            let Some(left) = self.card.credit.after(cost(length)) else {
                 break;
             };
             self.card.credit = left;
@@ -854,7 +855,7 @@ impl Work {
             self.card_has(slot)?;
         }
         if self.card.came.is_empty() {
-            self.card.credit = 0;
+            self.card.credit = Credit::NONE;
         }
         Ok(true)
     }

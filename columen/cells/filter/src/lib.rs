@@ -15,6 +15,7 @@
 pub mod address;
 pub mod calls;
 pub mod client;
+pub mod credit;
 pub mod flows;
 pub mod frames;
 pub mod judge;
